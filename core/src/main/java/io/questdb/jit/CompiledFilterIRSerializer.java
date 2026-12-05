@@ -41,6 +41,7 @@ import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.engine.functions.bind.CompiledFilterLeanSelector;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds;
@@ -127,7 +128,8 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     public static final int VARCHAR_HEADER_TYPE = 9;
     // Stub value for opcodes and options
     static final int UNDEFINED_CODE = -1;
-    private static final int BIND_VAR_SLOT_SIZE = 2 * Long.BYTES;
+    // The width of a bind variable slot, see AsyncFilterUtils.prepareBindVarMemory()
+    static final int BIND_VAR_SLOT_SIZE = 2 * Long.BYTES;
     private static final int EXEC_HINT_MIXED_SIZE_TYPE = 2;
     private static final int EXEC_HINT_SCALAR = 0;
     private static final int EXEC_HINT_SINGLE_SIZE_TYPE = 1;
@@ -206,6 +208,14 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     private final ObjIntHashMap<ExpressionNode> bindVarIndexes = new ObjIntHashMap<>(16, 0.5, NOT_CACHED);
     // List to collect predicates from AND chains for reordering
     private final ObjList<ExpressionNode> collectedPredicates = new ObjList<>();
+    // The bounds of each IN over a date variable expression whose lean filter leaves out trailing
+    // padded ranges, see writeLeanFilter()
+    private final ObjList<CompiledFilterTickBounds> leanBounds = new ObjList<>();
+    // For each of leanBounds, the IR range [lo, hi) that the lean filter leaves out: the range checks
+    // after the IN's lean limit and the inline ORs that join them
+    private final LongList leanCuts = new LongList();
+    // Parallel to leanBounds: the maximum live interval count each IN allows in the lean filter
+    private final IntList leanLimits = new IntList();
     // Memoizes containsFloatExpression() for the current predicate. See arithExprTypeCache.
     private final ObjIntHashMap<ExpressionNode> containsFloatCache = new ObjIntHashMap<>(16, 0.5, NOT_CACHED);
     // Memoizes containsNarrowIntegerValue() for the current predicate. See arithExprTypeCache.
@@ -344,6 +354,9 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         orderingRewindOffsets.clear();
         bindVarIndexes.clear();
         collectedPredicates.clear();
+        leanBounds.clear();
+        leanCuts.clear();
+        leanLimits.clear();
         // The memo caches below are keyed by ExpressionNode identity and live for a whole filter, so
         // this is their ONLY reset point - the node pool can hand the same objects to the next
         // filter, where the cached answers would no longer describe the same subtree. The mark sets
@@ -925,6 +938,11 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
      */
     public int serialize(ExpressionNode node, boolean forceScalar, boolean debug, boolean nullChecks) throws SqlException {
         final int options = serializeFilter(node, forceScalar, debug, nullChecks);
+        if (leanBounds.size() > 0) {
+            // the last slot, which the IR does not read, tells CompiledFilter whether its lean
+            // function serves the execution, see writeLeanFilter()
+            bindVarFunctions.add(new CompiledFilterLeanSelector(leanBounds, leanLimits));
+        }
         final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
         final long capacity = (long) configuration.getSqlJitBindVarsMemoryPageSize() * configuration.getSqlJitBindVarsMemoryMaxPages();
         final long required = (long) bindVarFunctions.size() * BIND_VAR_SLOT_SIZE;
@@ -934,6 +952,43 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                     .put(", capacity=").put(capacity).put(']');
         }
         return options;
+    }
+
+    /**
+     * Returns whether {@link #writeLeanFilter} has a lean filter to write for the filter that
+     * {@link #serialize} wrote last: the filter has an IN over a date variable expression whose
+     * normal-day interval count is smaller than its worst-case range check count, see
+     * {@link CompiledTickExpression#getLeanIntervalCount(int)}.
+     */
+    public boolean hasLeanFilter() {
+        return leanBounds.size() > 0;
+    }
+
+    /**
+     * Writes the lean filter of the filter that {@link #serialize} wrote last, see
+     * {@link #hasLeanFilter}. The IR checks every range that an IN over a date variable expression
+     * can yield, as {@link CompiledTickExpression#getMaxIntervalCount(int)} counts them, and the
+     * execution pads the ranges that the expression does not yield with an interval that matches no
+     * row. On normal executions, each such expression yields at most its lean interval limit, as
+     * clock changes and the like account for the others, so the lean filter keeps the first
+     * {@code leanIntervalCount} range checks of each such IN and leaves out the rest, which then
+     * hold the padding. The last bind variable slot, see {@link CompiledFilterLeanSelector}, tells
+     * whether the execution can run the lean filter, see {@link CompiledFilter#call}. It reads the
+     * same bind variable slots, and with the same operand types it takes the same compiler options
+     * as the filter.
+     *
+     * @param out the memory to write the IR of the lean filter to, which this method truncates
+     *            first
+     */
+    public void writeLeanFilter(MemoryCARW out) {
+        assert hasLeanFilter();
+        out.truncate();
+        long lo = 0;
+        for (int i = 0, n = leanCuts.size(); i < n; i += 2) {
+            copyInstructions(lo, leanCuts.getQuick(i), out);
+            lo = leanCuts.getQuick(i + 1);
+        }
+        copyInstructions(lo, memory.getAppendOffset(), out);
     }
 
     private int serializeFilter(ExpressionNode node, boolean forceScalar, boolean debug, boolean nullChecks) throws SqlException {
@@ -951,6 +1006,9 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         // Same reason again: the slots this memo names belong to the bindVarFunctions list the
         // CALLER owns, and that list is re-created per filter.
         bindVarIndexes.clear();
+        leanBounds.clear();
+        leanCuts.clear();
+        leanLimits.clear();
         isWideLaneMode = !forceScalar && isWideLaneEligible(node) && requiresWideLane(node);
         // Detect if scalar mode is guaranteed by checking for mixed column sizes.
         // Short-circuit optimizations (including IN() short-circuit) only work correctly
@@ -2244,6 +2302,15 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
             // the range has to raise PRIORITY_COUNT with it.
             assert priority >= 0 && priority < PRIORITY_COUNT;
             predicatePriorities.add(priority);
+        }
+    }
+
+    private void copyInstructions(long lo, long hi, MemoryCARW out) {
+        for (long offset = lo; offset < hi; offset += INSTRUCTION_SIZE) {
+            out.putInt(memory.getInt(offset));
+            out.putInt(memory.getInt(offset + Integer.BYTES));
+            out.putLong(memory.getLong(offset + 2 * Integer.BYTES));
+            out.putLong(memory.getLong(offset + 2 * Integer.BYTES + Long.BYTES));
         }
     }
 
@@ -4548,6 +4615,9 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         // emit a VAR index past the end of the vars block.
         bindVarIndexes.clear();
         discardBackfillNodesFrom(offset);
+        // The operands of a CHAR or IPv4 ordering comparison hold no IN, so no range check that
+        // writeLeanFilter() leaves out lies past the offset.
+        assert leanCuts.size() == 0 || leanCuts.getLast() <= offset : "rewind over an IN of a date variable";
     }
 
     private void serializeBindVariable(final ExpressionNode node) throws SqlException {
@@ -4986,15 +5056,24 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                 intervalEx,
                 0,
                 intervalEx.length(),
-                position
+                position,
+                executionContext.getCircuitBreaker()
         );
+        compiledExpr.setExpiryPolicy(predicateContext.inOperationNode.isExpiryPolicy);
         final int threshold = configuration.getSqlJitMaxInListSizeThreshold();
-        final int maxIntervalCount = compiledExpr.getMaxIntervalCount(threshold);
-        if (maxIntervalCount < 1) {
+        // Gate JIT eligibility on the normal-day interval count so DST repeat doubling does not
+        // reject 6..10-element zoned TICK filters; the lean filter runs <= threshold checks on
+        // normal days while the full filter covers up to 3x repeat splits on clock-change days.
+        final int normalIntervalCount = compiledExpr.getNormalIntervalCount(threshold);
+        if (normalIntervalCount < 1) {
             throw SqlException.position(position)
                     .put("date variable interval has no bound within the JIT IN list threshold [threshold=")
                     .put(threshold).put("]: ").put(token);
         }
+        final int maxCap = threshold > Integer.MAX_VALUE / 3 ? Integer.MAX_VALUE : threshold * 3;
+        final int maxIntervalCount = compiledExpr.getMaxIntervalCount(maxCap, executionContext.getCircuitBreaker());
+        assert maxIntervalCount >= normalIntervalCount
+                : "maxIntervalCount=" + maxIntervalCount + ", normalIntervalCount=" + normalIntervalCount;
 
         final CompiledFilterTickBounds bounds = new CompiledFilterTickBounds(
                 compiledExpr,
@@ -5002,9 +5081,12 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                 maxIntervalCount,
                 isDate
         );
+        final int leanIntervalCount = compiledExpr.getLeanIntervalCount(maxIntervalCount);
         final ExpressionNode lhs = predicateContext.inOperationNode.lhs;
-        // The operand order of the constant intervals in serializeInTimestampRange(). No lo == hi
-        // shortcut: whether an interval is a point is only known at run time.
+        // Emit each OR inline after its check so the native JIT value stack stays at depth 2 and
+        // cutting after leanIntervalCount checks leaves a single contiguous IR range to skip.
+        // No lo == hi shortcut: whether an interval is a point is only known at run time.
+        long leanCheckHi = 0;
         for (int i = 0; i < maxIntervalCount; i++) {
             bindVarFunctions.add(new CompiledFilterTickBoundBindVariable(bounds, 2 * i));
             putOperand(VAR, I8_TYPE, bindVarFunctions.size() - 1);
@@ -5015,9 +5097,17 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
             traverseAlgo.traverse(lhs, this);
             putOperator(LE);
             putOperator(AND);
+            if (i > 0) {
+                putOperator(OR);
+            }
+            if (i == leanIntervalCount - 1) {
+                leanCheckHi = memory.getAppendOffset();
+            }
         }
-        for (int i = 1; i < maxIntervalCount; i++) {
-            putOperator(OR);
+        if (leanIntervalCount < maxIntervalCount) {
+            leanBounds.add(bounds);
+            leanLimits.add(leanIntervalCount);
+            leanCuts.add(leanCheckHi, memory.getAppendOffset());
         }
     }
 
@@ -5044,7 +5134,10 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                 intervalEx,
                 intervals,
                 position,
-                sink
+                sink,
+                driver.getTicks(),
+                IntervalUtils.TICK_CHECK_ALL,
+                executionContext.getCircuitBreaker()
         );
 
         final int intervalCount = intervals.size() / 2;

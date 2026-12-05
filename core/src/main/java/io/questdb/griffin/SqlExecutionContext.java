@@ -43,6 +43,7 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.model.IntrinsicModel;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.std.Decimal128;
@@ -329,6 +330,19 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     /**
+     * Returns the TICK evaluation override active on this context, one of
+     * {@link IntervalUtils#TICK_EVAL_DEFAULT}, {@link IntervalUtils#TICK_EVAL_STRICT}, or
+     * {@link IntervalUtils#TICK_EVAL_DEFER_RANGE_ORDER}. Partition filter compilation sets this
+     * around {@code function.init()} so WAL client compile and {@code /api/v1/sql/validate} defer
+     * only the clock-dependent range-order check without swallowing parse, timezone, or
+     * interval-limit errors, and WAL apply evaluates partition predicates strictly instead of
+     * inheriting {@link #isBackgroundJob()} leniency.
+     */
+    default byte getTickEvaluationMode() {
+        return IntervalUtils.TICK_EVAL_DEFAULT;
+    }
+
+    /**
      * Returns the token of the table, view, materialized view or live view of the given name, or null
      * when there is no such object or the principal may not see it, see
      * {@link SecurityContext#isTableVisible(TableToken)}. Statements that act on an existing object
@@ -364,6 +378,42 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     boolean isCacheHit();
+
+    /**
+     * Returns true while the compiler probes a cursor or function to inspect a statement without
+     * running it: the page frame cursor that the JIT filter compiler reads symbol tables from, the
+     * cursors that {@code CREATE MATERIALIZED VIEW} and the {@code EXPIRE ROWS} checks open to
+     * check a SELECT ({@code CREATE VIEW} and {@code ALTER VIEW} open no cursor of their SELECT),
+     * and the {@code LIMIT} probe in {@link SqlOptimiser}. Nobody receives what such a probe
+     * computes, and its "now" need not be the one the statement runs at: a PostgreSQL Parse,
+     * {@code /api/v1/sql/validate}, or {@code CREATE VIEW} compiles at an earlier clock than the
+     * Execute that runs it.
+     * <p>
+     * The flag stays up from before the open or {@code init()} until the caller's last call on the
+     * cursor or function, reads included, because a cursor can bind part of its plan in its first
+     * {@code hasNext()}, as the parallel HORIZON JOIN and WINDOW JOIN do, and a dynamic function
+     * can evaluate during its value read. {@link #isMetadataProbe()} differs: view auditing reads
+     * it at the open, and it covers the open only.
+     */
+    default boolean isCompileProbe() {
+        return false;
+    }
+
+    /**
+     * Returns true while {@link SqlCodeGenerator} is re-parsing an expression to produce
+     * per-worker clones of an already-compiled primary function (filters, group-by inner
+     * projections, or window functions). Any compile-time validation that ran when the primary
+     * function compiled has already succeeded on the identical AST, so factories may skip
+     * repeating it on worker clones and defer compile-time IR work whose runtime state the
+     * primary donates via {@link io.questdb.cairo.sql.Function#offerStateTo}, keeping a lazy
+     * fallback in {@code init()} when an ancestor does not propagate {@code offerStateTo()}.
+     * <p>
+     * Callers raise the flag in a {@code try/finally} block that restores the prior value, and
+     * {@link SqlExecutionContextImpl#reset()} clears it defensively.
+     */
+    default boolean isCompilingWorkerClone() {
+        return false;
+    }
 
     // Returns false only for materialized view refresh contexts when the
     // cairo.mat.view.covering.index.enabled property is set to false.
@@ -641,6 +691,12 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void setCloneSymbolTables(boolean cloneSymbolTables);
 
+    default void setCompileProbe(boolean value) {
+    }
+
+    default void setCompilingWorkerClone(boolean value) {
+    }
+
     // A context without per-table read policies ignores this and reads every table under
     // getExpiryReadPolicy().
     default void setExpiryRawReadTable(@Nullable TableToken tableToken) {
@@ -735,6 +791,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     void setStreamGroupByEnabled(boolean isEnabled);
+
+    default void setTickEvaluationMode(byte mode) {
+    }
 
     // For a materialized view refresh, the compiler reports whether the SELECT it has just parsed has a wildcard
     // in its top-level select list, before the optimiser expands it. The refresh compares the query's column

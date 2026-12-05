@@ -1792,11 +1792,143 @@ public class InsertTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInsertTimestampErrorPosition() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (t1 TIMESTAMP_NS) TIMESTAMP(t1) PARTITION BY DAY");
+
+            // Runtime NULL string/varchar designated timestamp points at the value expression.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, null);
+            assertQuery("INSERT INTO tab VALUES ($1)")
+                    .noLeakCheck()
+                    .fails(24, "designated timestamp column cannot be NULL");
+
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, null);
+            assertQuery("INSERT INTO tab VALUES ($1)")
+                    .noLeakCheck()
+                    .fails(24, "designated timestamp column cannot be NULL");
+
+            // Runtime string bind overflow points at the bind variable, then accepts a valid value.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2300-01-03T00:00:00.000001123");
+            assertQuery("INSERT INTO tab VALUES ($1)")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: `2300-01-03T00:00:00.000001123` [STRING -> TIMESTAMP_NS] tuple: 0");
+
+            // getRowWithTimestamp: unpositioned ImplicitCastException gets timestampFunctionPosition.
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'm');
+            assertQuery("INSERT INTO tab VALUES (cast($1 as timestamp_ns))")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: m [CHAR -> TIMESTAMP_NS]");
+
+            // getRowWithTimestamp: already-positioned inner ImplicitCastException keeps its inner position.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "999");
+            assertQuery("INSERT INTO tab VALUES (dateadd('s', cast($1 as decimal(2, 0))::int, '2020-01-01'::timestamp_ns))")
+                    .noLeakCheck()
+                    .fails(42, "inconvertible value: `999` [STRING -> DECIMAL(2,0)]");
+
+            // getRowWithTimestampWithConverter: unpositioned ImplicitCastException gets timestampFunctionPosition.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2300-01-03T00:00:00.000001Z"));
+            assertQuery("INSERT INTO tab VALUES ($1)")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: 10413964800000001 [TIMESTAMP -> TIMESTAMP_NS]");
+
+            // getRowWithTimestampWithConverter: already-positioned inner ImplicitCastException keeps its inner position.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "999");
+            assertQuery("INSERT INTO tab VALUES (dateadd('s', cast($1 as decimal(2, 0))::int, '2020-01-01'::timestamp))")
+                    .noLeakCheck()
+                    .fails(42, "inconvertible value: `999` [STRING -> DECIMAL(2,0)]");
+
+            // Table remains clean and writable after every failed insert.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-01T00:00:00.000000000");
+            execute("INSERT INTO tab VALUES ($1)");
+            assertReaderCheckWal("""
+                    t1
+                    2024-01-01T00:00:00.000000000Z
+                    """, "tab");
+        });
+    }
+
+    @Test
     public void testInsertTimestampNSOverflowException() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table tab (t1 timestamp_ns) timestamp(t1) partition by day;");
-            assertQuery("insert into tab values ('2300-01-03T00:00:00.000001123')")
-                    .fails(24, "timestamp_ns before 1970-01-01 and beyond 2261-12-31 23:59:59.999999999 is not allowed");
+            execute("CREATE TABLE tab (t1 TIMESTAMP_NS) TIMESTAMP(t1) PARTITION BY DAY");
+
+            // Representable TIMESTAMP_NS values outside designated bounds [1970-01-01, 2261-12-31 23:59:59.999999999]
+            // reach validateBounds() and fail with CairoException at the value literal.
+            final String outOfDesignatedBounds =
+                    "designated timestamp_ns before 1970-01-01 and beyond 2261-12-31 23:59:59.999999999 is not allowed";
+            assertQuery("INSERT INTO tab VALUES ('1677-09-21T00:12:43.145224193')")
+                    .noLeakCheck()
+                    .fails(24, outOfDesignatedBounds);
+            assertQuery("INSERT INTO tab VALUES ('1969-12-31T23:59:59.999999999')")
+                    .noLeakCheck()
+                    .fails(24, outOfDesignatedBounds);
+            assertQuery("INSERT INTO tab VALUES ('2262-01-01T00:00:00.000000000')")
+                    .noLeakCheck()
+                    .fails(24, outOfDesignatedBounds);
+            assertQuery("INSERT INTO tab VALUES ('2262-01-03T00:00:00.000001123')")
+                    .noLeakCheck()
+                    .fails(24, outOfDesignatedBounds);
+            assertQuery("INSERT INTO tab VALUES ('2262-04-11T23:47:16.854775807')")
+                    .noLeakCheck()
+                    .fails(24, outOfDesignatedBounds);
+
+            // Values outside signed 64-bit nanosecond range fail parsing with ImplicitCastException at the literal.
+            assertQuery("INSERT INTO tab VALUES ('1676-01-01T00:00:00.000000000')")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: `1676-01-01T00:00:00.000000000` [STRING -> TIMESTAMP_NS] tuple: 0");
+            assertQuery("INSERT INTO tab VALUES ('1677-09-21T00:12:43.145224192')")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: `1677-09-21T00:12:43.145224192` [STRING -> TIMESTAMP_NS] tuple: 0");
+            assertQuery("INSERT INTO tab VALUES ('2262-04-11T23:47:16.854775808')")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: `2262-04-11T23:47:16.854775808` [STRING -> TIMESTAMP_NS] tuple: 0");
+            assertQuery("INSERT INTO tab VALUES ('2300-01-03T00:00:00.000001123')")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: `2300-01-03T00:00:00.000001123` [STRING -> TIMESTAMP_NS] tuple: 0");
+            assertQuery("INSERT INTO tab VALUES ('2600-01-03T00:00:00.000001123')")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible value: `2600-01-03T00:00:00.000001123` [STRING -> TIMESTAMP_NS] tuple: 0");
+            assertQuery("INSERT INTO tab VALUES ('2300-01-03T00:00:00.000001123'::varchar)")
+                    .noLeakCheck()
+                    .fails(55, "inconvertible value: `2300-01-03T00:00:00.000001123` [VARCHAR -> TIMESTAMP_NS] tuple: 0");
+            assertQuery("INSERT INTO tab VALUES ('2300-01-03T00:00:00.000001'::timestamp)")
+                    .noLeakCheck()
+                    .fails(52, "inconvertible value: 10413964800000001 [TIMESTAMP -> TIMESTAMP_NS]");
+
+            // Multi-row VALUES rolls back earlier tuples and points at the failing tuple's literal.
+            assertQuery("INSERT INTO tab VALUES ('2020-01-01T00:00:00.000000000'), ('2300-01-03T00:00:00.000001123')")
+                    .noLeakCheck()
+                    .fails(59, "inconvertible value: `2300-01-03T00:00:00.000001123` [STRING -> TIMESTAMP_NS] tuple: 1");
+
+            // Table stays empty and accepts the inclusive upper bound after rejected inserts.
+            execute("INSERT INTO tab VALUES ('2261-12-31T23:59:59.999999999')");
+            assertReaderCheckWal("""
+                    t1
+                    2261-12-31T23:59:59.999999999Z
+                    """, "tab");
+
+            // Non-designated TIMESTAMP_NS columns also reject unrepresentable years instead of wrapping.
+            execute("CREATE TABLE tab_nd (t1 TIMESTAMP_NS)");
+            assertQuery("INSERT INTO tab_nd VALUES ('2300-01-03T00:00:00.000001123')")
+                    .noLeakCheck()
+                    .fails(0, "inconvertible value: `2300-01-03T00:00:00.000001123` [STRING -> TIMESTAMP_NS]");
+            assertQuery("INSERT INTO tab_nd VALUES ('2600-01-03T00:00:00.000001123')")
+                    .noLeakCheck()
+                    .fails(0, "inconvertible value: `2600-01-03T00:00:00.000001123` [STRING -> TIMESTAMP_NS]");
+            execute("INSERT INTO tab_nd VALUES ('1677-09-21T00:12:43.145224193'), ('2262-04-11T23:47:16.854775807')");
+            assertReaderCheckWal("""
+                    t1
+                    1677-09-21T00:12:43.145224193Z
+                    2262-04-11T23:47:16.854775807Z
+                    """, "tab_nd");
         });
     }
 

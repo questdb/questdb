@@ -113,6 +113,7 @@ import io.questdb.griffin.model.ExportModel;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.InsertModel;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelWrapper;
@@ -5843,6 +5844,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             throw CairoException.viewDoesNotExist(viewToken.getTableName());
         }
 
+        compileViewContext.initNow();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compiler.generateExecutionModel(viewDefinition.getViewSql(), compileViewContext);
         } catch (SqlException | CairoException e) {
@@ -6240,11 +6242,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             // as a metadata probe, so that an audited view in the SELECT does not
                             // record a read that never happened.
                             final boolean wasMetadataProbe = executionContext.isMetadataProbe();
+                            final boolean wasCompileProbe = executionContext.isCompileProbe();
                             executionContext.setMetadataProbe(true);
+                            executionContext.setCompileProbe(true);
                             try {
                                 newCursor = newFactory.getCursor(executionContext);
                             } finally {
                                 executionContext.setMetadataProbe(wasMetadataProbe);
+                                executionContext.setCompileProbe(wasCompileProbe);
                             }
                             final RecordMetadata metadata = newFactory.getMetadata();
                             try (TableReader baseReader = engine.getReader(createMatViewOp.getBaseTableName())) {
@@ -8265,12 +8270,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Nobody is handed a row, so the open is flagged as a metadata probe: an audited view the
                 // probe reads must not record a read.
                 final boolean wasMetadataProbe = executionContext.isMetadataProbe();
+                final boolean wasCompileProbe = executionContext.isCompileProbe();
                 executionContext.setMetadataProbe(true);
+                executionContext.setCompileProbe(true);
                 final RecordCursor cursor;
                 try {
                     cursor = factory.getCursor(executionContext);
                 } finally {
                     executionContext.setMetadataProbe(wasMetadataProbe);
+                    executionContext.setCompileProbe(wasCompileProbe);
                 }
                 //noinspection EmptyTryBlock
                 try (cursor) {
@@ -9118,7 +9126,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (function == null || !ColumnType.isBoolean(function.getType())) {
                 throw SqlException.$(lexer.lastTokenPosition(), "boolean expression expected");
             }
-            function.init(null, executionContext);
+            // WAL client compile (not WAL apply) and /api/v1/sql/validate probe the filter at a
+            // clock that may precede the execution or WAL commit clock (for example PG Parse or
+            // /api/v1/sql/validate), so they defer only TICK_CHECK_RANGE_ORDER while still
+            // rejecting malformed, empty, invalid-timezone, and over-limit runtime constants.
+            // Both non-WAL execution and WAL apply run filterPartitions() immediately and stay
+            // strict so a bad predicate never turns NOT IN into match-all.
+            final byte tickMode = (tableMetadata.isWalEnabled() && !executionContext.isWalApplication())
+                    || executionContext.isValidationOnly()
+                    ? IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER
+                    : IntervalUtils.TICK_EVAL_STRICT;
+            final byte prevTickMode = executionContext.getTickEvaluationMode();
+            executionContext.setTickEvaluationMode(tickMode);
+            try {
+                function.init(null, executionContext);
+            } finally {
+                executionContext.setTickEvaluationMode(prevTickMode);
+            }
             return function;
         } catch (Throwable th) {
             Misc.free(function);

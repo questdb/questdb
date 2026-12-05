@@ -24,26 +24,47 @@
 
 package io.questdb.test.griffin.model;
 
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.FactoryProvider;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TickCalendarService;
+import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.CompiledTickExpression;
+import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.DateVariableExpr;
+import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Chars;
+import io.questdb.std.Interval;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.DateLocale;
+import io.questdb.std.datetime.TimeZoneRuleFactory;
+import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
+import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.cairo.TestTickCalendarService;
+import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -51,27 +72,182 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.lang.reflect.Proxy;
+import java.math.BigInteger;
+import java.text.DateFormatSymbols;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.Month;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.temporal.TemporalAdjusters;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneRules;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static io.questdb.test.griffin.GriffinParserTestUtils.intervalToString;
 
 @RunWith(Parameterized.class)
 public class TickExprTest {
+    // the end of a range of business days, which holds no day when the range starts on a weekend
+    static final String FUZZ_BUSINESS_DAY_RANGE_END = "$today + 0bd";
+    // timezones of an element that do not parse, which the parser and the compiled form reject
+    // alike, see DateVariableDetectionChecker
+    static final String[] FUZZ_MALFORMED_ELEMENT_ZONES = {"@Bogus/Zone", "@+25:00"};
+    // "now" on different days, weekdays and times of day, and on days when the clocks change
+    static final String[] FUZZ_NOWS = {
+            "2024-01-02T10:00:00.000000Z", // a Tuesday
+            "2024-01-02T15:00:00.000000Z",
+            "2024-01-03T10:00:00.000000Z", // a Wednesday
+            "2024-01-06T10:00:00.000000Z", // a Saturday
+            "2024-02-29T23:59:00.000000Z", // the last minute of a leap day
+            "2024-03-31T00:30:00.000000Z", // London springs forward at 01:00Z
+            "2024-11-03T05:30:00.000000Z" // New York falls back at 06:00Z
+    };
+    // a day filter of an element that does not parse, which the parser and the compiled form reject
+    // alike, see DateVariableDetectionChecker
+    static final String FUZZ_UNKNOWN_DAY_FILTER = "#Xyz";
+    // durations with a unit that the timestamp drivers do not add, which the parser and the compiled
+    // form reject where the parser applies the duration
+    static final String[] FUZZ_UNKNOWN_UNIT_DURATIONS = {";1x", ";1H", ";2D", ";1h1x", ";1-"};
+    // date variable shifts and range ends with a unit that the timestamp drivers do not add, which
+    // the parser and the compiled form reject alike
+    static final String[] FUZZ_UNKNOWN_UNIT_RANGE_ENDS = {
+            "$today + 1x", "$now - 1H", "$tomorrow + 2Y", "$yesterday - 0S"
+    };
+    static final String[] FUZZ_UNKNOWN_UNIT_SHIFTS = {" + 1H", "-1x", " + 2Y", "-0S", "+1W"};
+    // day filters in every form, with the days that each holds
+    private static final DayFilter[] DAY_FILTERS = {
+            new DayFilter("Mon", EnumSet.of(DayOfWeek.MONDAY)),
+            new DayFilter("Tue", EnumSet.of(DayOfWeek.TUESDAY)),
+            new DayFilter("Wed", EnumSet.of(DayOfWeek.WEDNESDAY)),
+            new DayFilter("Thu", EnumSet.of(DayOfWeek.THURSDAY)),
+            new DayFilter("Fri", EnumSet.of(DayOfWeek.FRIDAY)),
+            new DayFilter("Sat", EnumSet.of(DayOfWeek.SATURDAY)),
+            new DayFilter("Sun", EnumSet.of(DayOfWeek.SUNDAY)),
+            new DayFilter("Monday", EnumSet.of(DayOfWeek.MONDAY)),
+            new DayFilter("Tuesday", EnumSet.of(DayOfWeek.TUESDAY)),
+            new DayFilter("Wednesday", EnumSet.of(DayOfWeek.WEDNESDAY)),
+            new DayFilter("Thursday", EnumSet.of(DayOfWeek.THURSDAY)),
+            new DayFilter("Friday", EnumSet.of(DayOfWeek.FRIDAY)),
+            new DayFilter("Saturday", EnumSet.of(DayOfWeek.SATURDAY)),
+            new DayFilter("Sunday", EnumSet.of(DayOfWeek.SUNDAY)),
+            new DayFilter("MON", EnumSet.of(DayOfWeek.MONDAY)),
+            new DayFilter("mon", EnumSet.of(DayOfWeek.MONDAY)),
+            new DayFilter("wd", EnumSet.range(DayOfWeek.MONDAY, DayOfWeek.FRIDAY)),
+            new DayFilter("workday", EnumSet.range(DayOfWeek.MONDAY, DayOfWeek.FRIDAY)),
+            new DayFilter("weekend", EnumSet.of(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY)),
+            new DayFilter("WEEKEND", EnumSet.of(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY))
+    };
+    private static final String[] FUZZ_DAY_FILTERS = {"", "#Tue", "#workday", "#weekend"};
+    private static final String[] FUZZ_DURATIONS = {"", ";1h", ";30m"};
+    // day filters of an element after a timezone of the element
+    private static final String[] FUZZ_ELEMENT_DAY_FILTERS = {"#Tue", "#workday", "#weekend", FUZZ_UNKNOWN_DAY_FILTER};
+    // timezones of an element before a day filter of the element: those of the list, and offsets
+    // that a timezone running on into the day filter took for UTC, or failed on
+    private static final String[] FUZZ_ELEMENT_ZONES_BEFORE_DAY_FILTER = {"", "@+02:00", "@Europe/London", "@America/New_York", "@UTC+05", "@Z", "@+05"};
+    // the suffixes of the long date ranges of testCompiledDateRangeMergeFuzz(): durations of none,
+    // zero, which makes each interval end before it starts, less than a day back, and more than a
+    // day, time slots in any order, and a timezone with days when the clocks change
+    private static final String[] FUZZ_LONG_RANGE_DAY_FILTERS = {"", "", "#Sat", "#workday"};
+    private static final String[] FUZZ_LONG_RANGE_DURATIONS = {"", ";1h", ";0h", ";-23h", ";25h", ";30m"};
+    private static final String[] FUZZ_LONG_RANGE_TIMES = {"", "T09:00", "T01:30", "T[15:00,09:00]", "T[09:00,14:30,01:30]"};
+    private static final String[] FUZZ_LONG_RANGE_ZONES = {"", "@Europe/London", "@+02:00"};
+    // time parts that the grammar rejects
+    private static final String[] FUZZ_MALFORMED_TIMES = {"T[25:00]", "T25:00", "t09:00", "t[09:00]", "T[", "T"};
+    private static final String[] FUZZ_RANGE_ENDS = {"$tomorrow", "$today + 3d", "$now", "$NOW + 1h", "$yesterday", "2024-01-09", FUZZ_BUSINESS_DAY_RANGE_END};
+    // texts after the first ';' that the parser rejects after every element, and the compiled form
+    // as well: one more ';', too many, a period or count that is not a number, a count below 1, and
+    // a period with a unit that does not repeat
+    private static final String[] FUZZ_REJECTED_SUFFIXES = {";1h;1d", ";1h;1d;3;4", ";1h;xd;3", ";1h;1d;0", ";1h;1x;3"};
+    // the repeating interval of the parser, a duration, a period and a count, which the compiled form
+    // parses on every evaluation, see DateVariableDetectionChecker
+    private static final String FUZZ_REPEATING_SUFFIX = ";1h;1d;3";
+    private static final String[] FUZZ_SHIFTS = {" + 1d", "+2h", " - 1bd", "-30m", "+1w", " - 1M", "+90s"};
+    private static final String[] FUZZ_STATIC_ELEMENTS = {"2024-01-05", "2024-01-05T10:00", "2024-01", "2024-01-0[1..3]"};
+    private static final String[] FUZZ_TIMES = {
+            "", "T09:00", "T09", "T09:00:30", "T[09:00]", "T[09:00,14:30]", "T[09..10]:30", "T[01,02]:30",
+            "T[10:30@+02:00]", "T[09:00,10:00]:[15,45]"
+    };
+    private static final String[] FUZZ_VARIABLES = {"$now", "$today", "$yesterday", "$tomorrow", "$NOW", "$TODAY", "$Tomorrow", "$YESTERDAY"};
+    private static final String[] FUZZ_ZONES = {"", "@+02:00", "@Europe/London", "@America/New_York"};
     private static final Log LOG = LogFactory.getLog(TickExprTest.class);
+    private static final String NINE_TO_TEN = "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]";
+    // date variable ranges that add no interval at their "now": ranges that start after they end,
+    // and ranges of business days that hold no business day, with the first day of a range of
+    // days, and a range of the same kind that adds intervals at 2024-01-02T10:00Z, a Tuesday
+    private static final NoIntervalRange[] NO_INTERVAL_RANGES = {
+            new NoIntervalRange("$tomorrow..$today", "2024-01-02T10:00:00.000000Z", "2024-01-03", true, "$today..$tomorrow"),
+            // before 1970, after a leap day, on the day London springs forward, and at the end of
+            // a century
+            new NoIntervalRange("$tomorrow..$today", "1969-12-31T23:30:00.000000Z", "1970-01-01", true, "$today..$tomorrow"),
+            new NoIntervalRange("$tomorrow..$today", "2024-02-29T23:59:00.000000Z", "2024-03-01", true, "$today..$tomorrow"),
+            new NoIntervalRange("$tomorrow..$today", "2024-03-31T00:30:00.000000Z", "2024-04-01", true, "$today..$tomorrow"),
+            new NoIntervalRange("$tomorrow..$today", "2099-12-31T23:59:00.000000Z", "2100-01-01", true, "$today..$tomorrow"),
+            // from a day to a point in time, which starts after it ends before 04:00
+            new NoIntervalRange("$today..$now - 4h", "2024-01-02T03:00:00.000000Z", "2024-01-02", true, "$today..$now"),
+            new NoIntervalRange("$today..$now - 4h", "1969-12-31T03:00:00.000000Z", "1969-12-31", true, "$today..$now"),
+            // from a point in time to a day, which starts after it ends from 22:00 on
+            new NoIntervalRange("$now + 2h..$today", "2024-01-02T23:00:00.000000Z", "2024-01-03", true, "$now..$tomorrow"),
+            // between two points in time
+            new NoIntervalRange("$now..$now - 1h", "2024-01-02T10:00:00.000000Z", null, true, "$now - 1h..$now"),
+            new NoIntervalRange("$today + 570m..$now", "2024-01-02T03:00:00.000000Z", null, true, "$now - 1h..$now"),
+            // business days on a Saturday, on a Sunday, over a weekend, and on the Saturday after
+            // a Friday
+            new NoIntervalRange("$today..$today + 0bd", "2024-01-06T10:00:00.000000Z", "2024-01-06", false, "$today..$today + 0bd"),
+            new NoIntervalRange("$today..$today + 0bd", "2024-01-07T10:00:00.000000Z", "2024-01-07", false, "$today..$today + 0bd"),
+            new NoIntervalRange("$today..$tomorrow + 0bd", "2024-01-06T10:00:00.000000Z", "2024-01-06", false, "$today..$today + 0bd"),
+            new NoIntervalRange("$tomorrow..$tomorrow + 0bd", "2024-01-05T10:00:00.000000Z", "2024-01-06", false, "$today..$today + 0bd")
+    };
+    // ranges between two points in time, each a single interval, with the intervals that they select
+    // at 2024-01-02T10:00Z, a Tuesday; ? stands for the text after the first ';' of the expression
+    private static final PointInTimeRange[] POINT_IN_TIME_RANGES = {
+            new PointInTimeRange("$now - 1h..$now;?", NINE_TO_TEN, true),
+            new PointInTimeRange("[$now - 1h..$now];?", NINE_TO_TEN, true),
+            new PointInTimeRange("$today + 2h..$now;?", "[{lo=2024-01-02T02:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", true),
+            new PointInTimeRange("$now..$now;?", "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", true),
+            new PointInTimeRange("[$NOW - 1h..$Now + 1h];?", "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T11:00:00.000000Z}]", true),
+            new PointInTimeRange("[$yesterday + 30m..$now];?", "[{lo=2024-01-01T00:30:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", true),
+            new PointInTimeRange(
+                    "[$now - 1h..$now, $now - 3h..$now - 2h];?",
+                    "[{lo=2024-01-02T07:00:00.000000Z, hi=2024-01-02T08:00:00.000000Z},{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]",
+                    true
+            ),
+            // 09:00 to 10:00 at +02:00
+            new PointInTimeRange("[$now - 1h..$now]@+02:00;?", "[{lo=2024-01-02T07:00:00.000000Z, hi=2024-01-02T08:00:00.000000Z}]", true),
+            // London keeps UTC in January
+            new PointInTimeRange("[$now - 1h..$now]@Europe/London;?", NINE_TO_TEN, true),
+            new PointInTimeRange("$now - 1h..$now#Tue;?", NINE_TO_TEN, true),
+            // the day filter drops the range
+            new PointInTimeRange("$now - 1h..$now#Mon;?", "[]", true),
+            // the range ignores the time part; the IR represents neither an element with its own
+            // timezone nor numeric brackets in the time, so those parse on every evaluation
+            new PointInTimeRange("[$now - 1h..$now@+00:00];?", NINE_TO_TEN, false),
+            new PointInTimeRange("[$now - 1h..$now]T09:00;?", NINE_TO_TEN, true),
+            new PointInTimeRange("[$now - 1h..$now]T[09:00,10:00];?", NINE_TO_TEN, true),
+            new PointInTimeRange("[$now - 1h..$now]T[09..10]:30;?", NINE_TO_TEN, false),
+            new PointInTimeRange("  $now - 1h ..  $now ;?", NINE_TO_TEN, true)
+    };
+    private static final String RANGE_ORDER_ERROR = "Invalid date range: start is after end";
+    private static final int[] TICK_CHECK_LEVELS = {IntervalUtils.TICK_CHECK_ALL, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0};
     // 2024-01-08T01:00, a Monday
     private static final long MONDAY_NOW_MICROS = Micros.toMicros(2024, 1, 8, 1, 0);
     private static final CairoConfiguration configuration = new DefaultCairoConfiguration(".");
@@ -105,6 +281,8 @@ public class TickExprTest {
     private final LongList b = new LongList();
     private final LongList out = new LongList();
     private final TestTimestampType timestampType;
+    // the pooled objects that the tick expressions of this thread held when the test started
+    private int pooledObjectsInUse;
 
     public TickExprTest(TestTimestampType timestampType) {
         this.timestampType = timestampType;
@@ -151,6 +329,14 @@ public class TickExprTest {
         a.clear();
         b.clear();
         out.clear();
+        pooledObjectsInUse = IntervalUtils.getPooledObjectsInUseCountForTesting();
+    }
+
+    @After
+    public void tearDown() {
+        // every parse, compile and evaluation of the test returned the pooled objects it took, also
+        // those that failed
+        Assert.assertEquals("pooled objects in use", pooledObjectsInUse, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test
@@ -413,7 +599,12 @@ public class TickExprTest {
         Assert.assertEquals("201 non-adjacent year intervals", 201, out.size() / 2);
 
         // Test 3: Max interval limit (1024) enforced
-        assertBracketIntervalError("[1000..3000]-01-01", "too many intervals");
+        if (ColumnType.isTimestampNano(timestampType.getTimestampType())) {
+            assertBracketIntervalError("[1970..2170]-[01,03,05,07,09,11]-01", "too many intervals");
+            assertBracketIntervalError("[1000..3000]-01-01", "Invalid date");
+        } else {
+            assertBracketIntervalError("[1000..3000]-01-01", "too many intervals");
+        }
 
         // Test 4: 12 months × 28 days merge to 12 intervals (one per month)
         out.clear();
@@ -567,6 +758,21 @@ public class TickExprTest {
     }
 
     @Test
+    public void testBracketExpansionWithDenseTimeSuffixAndDayFilter() throws SqlException {
+        // T[00..23]:[00..59] expands the two days to 2880 minutes, beyond the incremental merge
+        // threshold (256 intervals). The day filter must still judge each minute by its own day,
+        // not by the day of a merged interval: 2024-01-05 is a Friday, 2024-01-06 a Saturday.
+        assertBracketInterval(
+                "[{lo=2024-01-05T00:00:00.000000Z, hi=2024-01-05T23:59:59.999999Z}]",
+                "2024-01-[05..06]T[00..23]:[00..59]#workday"
+        );
+        assertBracketInterval(
+                "[{lo=2024-01-05T00:00:00.000000Z, hi=2024-01-05T23:59:59.999999Z}]",
+                "[2024-01-[05..06]]T[00..23]:[00..59]#workday"
+        );
+    }
+
+    @Test
     public void testBracketExpansionWithDuration() throws SqlException {
         // 10:30 is minute-level, so hi = 10:30:59.999999, then +1h = 11:30:59.999999
         assertBracketInterval(
@@ -716,6 +922,1373 @@ public class TickExprTest {
                 "[{lo=2018-05-01T00:00:00.000000Z, hi=2018-05-31T23:59:59.999999Z}]",
                 "2018-[5]"
         );
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeAtMaxIntervalsBeforeTail() throws SqlException {
+        // When preceding static dates fill the list to maxIntervals (1,024), nextRangeMergeSize()
+        // returns mergedEnd + 2. A following contiguous range that lands before the merged tail
+        // must defer its single joining unmerged interval so emitRangeUntilMerge() coalesces
+        // subsequent days in O(1) instead of running per-day binary-search merges.
+        final TimestampDriver driver = timestampType.getDriver();
+        // 2026-06-01 is a Monday
+        final long now = driver.parseFloorLiteral("2026-06-01T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2026, 6, 1);
+        final long dayTicks = driver.fromDays(1);
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final StringSink parseSink = new StringSink();
+        final LongList expected = new LongList();
+        final LongList parsed = new LongList();
+
+        // 1. 1,023 disjoint dates from 2200-01-01 + $today..$today+10000d (range lands before merged tail)
+        final StringBuilder sb = new StringBuilder("[");
+        final LongList futureDates = new LongList();
+        for (LocalDate d = LocalDate.of(2200, 1, 1); futureDates.size() < 2 * 1_023; d = d.plusDays(2)) {
+            if (futureDates.size() > 0) {
+                sb.append(',');
+            }
+            sb.append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            futureDates.add(ds, ds + dayTicks - 1);
+        }
+        final String beforeTail1023 = sb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates);
+        assertDateRangeMergeCount(configuration, beforeTail1023, now, expected, 1_024);
+
+        long parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, beforeTail1023, 0, beforeTail1023.length(), 0, parsed, parseSink, now);
+        long parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded parse merge ops, got " + parseOps, parseOps <= 1_100);
+
+        // 2. Range landing in the middle of merged (exercises both binary-search branches of findIntervalIndex)
+        final StringBuilder midSb = new StringBuilder("[");
+        final LongList pastDates500 = new LongList();
+        for (LocalDate d = LocalDate.of(2000, 1, 1); pastDates500.size() < 2 * 500; d = d.plusDays(2)) {
+            if (pastDates500.size() > 0) {
+                midSb.append(',');
+            }
+            midSb.append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            pastDates500.add(ds, ds + dayTicks - 1);
+        }
+        final LongList futureDates523 = new LongList();
+        for (LocalDate d = LocalDate.of(2200, 1, 1); futureDates523.size() < 2 * 523; d = d.plusDays(2)) {
+            midSb.append(',').append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            futureDates523.add(ds, ds + dayTicks - 1);
+        }
+        final String middle1023 = midSb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.addAll(pastDates500);
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates523);
+        assertDateRangeMergeCount(configuration, middle1023, now, expected, 1_024);
+
+        // 3. Control: 1,023 disjoint dates from 2000-01-01 (range lands at tail)
+        final StringBuilder tailSb = new StringBuilder("[");
+        final LongList pastDates = new LongList();
+        for (LocalDate d = LocalDate.of(2000, 1, 1); pastDates.size() < 2 * 1_023; d = d.plusDays(2)) {
+            if (pastDates.size() > 0) {
+                tailSb.append(',');
+            }
+            tailSb.append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            pastDates.add(ds, ds + dayTicks - 1);
+        }
+        final String afterTail1023 = tailSb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.addAll(pastDates);
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        assertDateRangeMergeCount(configuration, afterTail1023, now, expected, 1_024);
+        parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, afterTail1023, 0, afterTail1023.length(), 0, parsed, parseSink, now);
+        parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded tail parse merge ops, got " + parseOps, parseOps <= 300);
+
+        // 4. 1,024 static dates where Day 0 overlaps the earliest date (stays at maxIntervals)
+        final String overlap1024 = "[2026-06-01," + beforeTail1023.substring(1);
+        expected.clear();
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates);
+        assertDateRangeMergeCount(configuration, overlap1024, now, expected, 1_025);
+        parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, overlap1024, 0, overlap1024.length(), 0, parsed, parseSink, now);
+        parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded overlap parse merge ops, got " + parseOps, parseOps <= 100);
+
+        // 5. Upper-neighbor collision: deferred unmerged interval crosses 2026-06-05 without
+        // corrupting the merged prefix [outStart, mergedEnd)
+        final StringBuilder neighborSb = new StringBuilder("[2026-06-05");
+        final LongList futureDates1022 = new LongList();
+        for (LocalDate d = LocalDate.of(2200, 1, 1); futureDates1022.size() < 2 * 1_022; d = d.plusDays(2)) {
+            neighborSb.append(',').append(d);
+            final long ds = driver.fromDays((int) d.toEpochDay());
+            futureDates1022.add(ds, ds + dayTicks - 1);
+        }
+        final String neighborExpr = neighborSb + ",$today..$today+10000d]";
+        expected.clear();
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(futureDates1022);
+        assertDateRangeMergeCount(configuration, neighborExpr, now, expected, 1_024);
+        parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, neighborExpr, 0, neighborExpr.length(), 0, parsed, parseSink, now);
+        parseOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseBefore;
+        Assert.assertEquals(expected, parsed);
+        Assert.assertTrue("expected bounded neighbor parse merge ops, got " + parseOps, parseOps <= 1_100);
+
+        // 6. Overlapping durations (;25h, ;-25h), named DST zone (@America/New_York), and clipped range
+        final String[] variantExprs = {
+                beforeTail1023 + ";25h",
+                beforeTail1023 + ";-25h",
+                beforeTail1023 + "@America/New_York",
+                sb + ",$now..$today+10000d]"
+        };
+        for (String expr : variantExprs) {
+            final LongList oracle = new LongList();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, parseSink, now);
+            assertDateRangeMergeCount(configuration, expr, now, oracle, 1_024);
+        }
+
+        // 7. Non-zero outStart prefix remains untouched across deferred merge
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, beforeTail1023, 0, beforeTail1023.length(), 0)) {
+            out.clear();
+            out.add(10L, 20L);
+            final long mBefore = compiled.getRangeMergeIntervalCountForTesting();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(1_024, compiled.getRangeMergeIntervalCountForTesting() - mBefore);
+            Assert.assertEquals(10L, out.getQuick(0));
+            Assert.assertEquals(20L, out.getQuick(1));
+            Assert.assertEquals(2 + 2 * 1_024, out.size());
+        }
+
+        // 8. Exact-day failure parity: 1,024 disjoint dates from 2200-01-01 + $today..$today+65000d
+        // (would bridge 2200-01-01 if Day 0 were buffered) must fail immediately on Day 0
+        final String overCapBridge = sb + ",2206-01-01,$today..$today+65000d]";
+        final String max1024Error = "Date range expansion produces too many intervals (max 1024)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, overCapBridge, 0, overCapBridge.length(), 9)) {
+            out.clear();
+            out.add(10L, 20L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected maxIntervals error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(max1024Error, e.getFlyweightMessage());
+                Assert.assertEquals(9, e.getPosition());
+            }
+            // evaluate() rolls back to outStart on failure
+            Assert.assertEquals(2, out.size());
+        }
+        parsed.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, overCapBridge, 0, overCapBridge.length(), 9, parsed, parseSink, now);
+            Assert.fail("Expected SqlException for overCapBridge");
+        } catch (SqlException e) {
+            TestUtils.assertEquals(max1024Error, e.getFlyweightMessage());
+            Assert.assertEquals(9, e.getPosition());
+        }
+        Assert.assertEquals(0, parsed.size());
+
+        // 9. Small-limit edge cases (threshold=4, max=8): deferred slot on last day, filtered
+        // weekend days (bridged vs failing on Monday), second range, and trailing static element
+        final CairoConfiguration thr4Max8 = intervalLimitConfiguration(4, 8);
+        // 7 disjoint Mondays (survive #workday and stay disjoint even under ;72h)
+        final String sevenFuture = "2200-01-06,2200-01-13,2200-01-20,2200-01-27,2200-02-03,2200-02-10,2200-02-17";
+        final String[] smallValidExprs = {
+                "[" + sevenFuture + ",$today..$today+1d]",
+                "[" + sevenFuture + ",$today..$today+20d]#workday;72h",
+                "[" + sevenFuture + ",$today..$today+10d,$today+11d..$today+20d]",
+                "[" + sevenFuture + ",$today..$today+10d,$today+5d]"
+        };
+        for (String expr : smallValidExprs) {
+            final LongList oracle = new LongList();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, parseSink, now);
+            parsed.clear();
+            IntervalUtils.parseTickExpr(driver, thr4Max8, expr, 0, expr.length(), 0, parsed, parseSink, now);
+            Assert.assertEquals(expr, oracle, parsed);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr4Max8, expr, 0, expr.length(), 0)) {
+                out.clear();
+                compiled.evaluate(out, now);
+                Assert.assertEquals(expr, oracle, out);
+            }
+        }
+
+        // Weekend gap after deferred Mon..Fri must fail on Monday with "Date range expansion";
+        // disjoint 1h slots landing before tail and at tail exercise both joinsInterval=false and
+        // coalesceIdx+2==mergedEnd paths on Day 1
+        final String sevenPast = "2000-01-03,2000-01-10,2000-01-17,2000-01-24,2000-01-31,2000-02-07,2000-02-14";
+        final String[][] smallErrorCases = {
+                {"[" + sevenFuture + ",$today..$today+20d]#workday", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenFuture + ",$today..$today+10d]T09:00;1h", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenPast + ",$today..$today+10d]T09:00;1h", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenFuture + ",$today..$today+10d,$today+50d..$today+60d]", "Date range expansion produces too many intervals (max 8)"},
+                {"[" + sevenFuture + ",$today..$today+10d,2099-01-01]", "Bracket expansion produces too many intervals (max 8)"}
+        };
+        for (String[] tc : smallErrorCases) {
+            final String expr = tc[0];
+            final String expectedErr = tc[1];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr4Max8, expr, 0, expr.length(), 3)) {
+                out.clear();
+                try {
+                    compiled.evaluate(out, now);
+                    Assert.fail(expr);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(expr, expectedErr, e.getFlyweightMessage());
+                    Assert.assertEquals(3, e.getPosition());
+                }
+            }
+            parsed.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, thr4Max8, expr, 0, expr.length(), 3, parsed, parseSink, now);
+                Assert.fail(expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, expectedErr, e.getFlyweightMessage());
+                Assert.assertEquals(3, e.getPosition());
+            }
+        }
+
+        // 10. Regression for expandDateList error parity when a range exits near maxIntervals
+        // before a single variable and a second range
+        final CairoConfiguration thr8Max64 = intervalLimitConfiguration(8, 64);
+        final long jan24 = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final String fuzzParityExpr = "[$today + 10d..$today + 453d, $today - 73d, $today - 925d..$today - 407d]T09:00#workday;25h";
+        final String max64RangeErr = "Date range expansion produces too many intervals (max 64)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max64, fuzzParityExpr, 0, fuzzParityExpr.length(), 0)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, jan24);
+                Assert.fail(fuzzParityExpr);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(max64RangeErr, e.getFlyweightMessage());
+            }
+        }
+        parsed.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, thr8Max64, fuzzParityExpr, 0, fuzzParityExpr.length(), 0, parsed, parseSink, jan24);
+            Assert.fail(fuzzParityExpr);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(max64RangeErr, e.getFlyweightMessage());
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeCount() throws SqlException {
+        // Once a compiled date range holds as many intervals as the merge threshold, it merges them,
+        // and then merges the new intervals into the merged ones once they are as many as the merged
+        // ones, or where both together exceed the interval limit. The days of a range come in order,
+        // so they land after every merged interval: the merge sorts the new intervals, compares the
+        // first with the last merged one, and merges them with it, and never sorts the merged ones
+        // again. The count is of the intervals that the days sort for a merge, and that the merges
+        // sort, merge with, move and compare with; the first merge of an evaluation is a union of all
+        // intervals, and the intervals after the last merge meet only in the final union, which the
+        // count leaves out. 2025-01-24 is a Friday.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2025, 1, 24);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final long minute = driver.fromMinutes(1);
+        final LongList expected = new LongList();
+
+        // 1,001 days from 2022-04-30, with 2024-02-29: a union of the first 256, then the next 256
+        // merge with the last merged one, after one comparison; the 489 days after them would merge
+        // only with 512 new ones
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + hour - 1);
+        assertDateRangeMergeCount(configuration, "[$today-1000d..$today]T09:00;1h", now, expected, 256 + (256 + 1 + 1));
+
+        // 1,000 Saturdays in 7,001 days: the other days add no interval and merge nothing, so the
+        // merges come with the 256th and the 512th Saturday
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(7000), today, day -> day.getDayOfWeek() == DayOfWeek.SATURDAY, nine, nine + hour - 1);
+        assertDateRangeMergeCount(configuration, "[$today-7000d..$today]T09:00#Sat;1h", now, expected, 256 + (256 + 1 + 1));
+
+        // two intervals a day, in reverse order: from the 128th day on, the list holds 256 intervals,
+        // and each of the 374 days to the end sorts its two, so the 256 new intervals of the merge
+        // after the 256th day come in order
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(500), today, null, nine, nine + hour - 1, nine + 6 * hour, nine + 7 * hour - 1);
+        assertDateRangeMergeCount(configuration, "[$today-500d..$today]T[15:00,09:00];1h", now, expected, 256 + 374 * 2 + (256 + 1 + 1));
+        // only the union after the 128th day finds its intervals out of order, those of the days
+        // before the threshold, which append them as they come: the merge after the 256th day and
+        // the final union find the days after it in order
+        assertDateRangeUnsortedMergeCount(configuration, "[$today-500d..$today]T[15:00,09:00];1h", now, 1);
+        assertDateRangeUnsortedMergeCount(configuration, "[$today-1000d..$today]T09:00;1h", now, 0);
+
+        // 401 business days from Friday 2023-07-14: a range whose end is in business days skips the
+        // weekends before the merge, which comes once, with the 256th
+        expected.clear();
+        addDayIntervals(
+                expected,
+                today.minusDays(560),
+                today,
+                day -> day.getDayOfWeek() != DayOfWeek.SATURDAY && day.getDayOfWeek() != DayOfWeek.SUNDAY,
+                nine,
+                nine + minute - 1
+        );
+        assertDateRangeMergeCount(configuration, "[$today-560d..$today+0bd]T09:00", now, expected, 256);
+
+        // days of 3 days that overlap: from the 256th day on, each day extends the interval of the
+        // day before it, so the list keeps 255 intervals, which meet only in the final union
+        expected.clear();
+        expected.add(driver.fromDays((int) today.minusDays(1000).toEpochDay()) + nine, driver.fromDays((int) today.plusDays(3).toEpochDay()) + nine - 1);
+        assertDateRangeMergeCount(configuration, "[$today-1000d..$today]T09:00;3d", now, expected, 0);
+
+        // fewer intervals than the threshold merge only in the final union
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(100), today, null, nine, nine + hour - 1);
+        assertDateRangeMergeCount(configuration, "[$today-100d..$today]T09:00;1h", now, expected, 0);
+
+        // 255, 256 and 257 days: the first merge comes with the 256th, and the 257th waits for 255
+        // more
+        for (int days = 255; days <= 257; days++) {
+            expected.clear();
+            addDayIntervals(expected, today.minusDays(days - 1), today, null, nine, nine + hour - 1);
+            assertDateRangeMergeCount(
+                    configuration,
+                    "[$today-" + (days - 1) + "d..$today]T09:00;1h",
+                    now,
+                    expected,
+                    days < 256 ? 0 : 256
+            );
+        }
+
+        // a threshold of 8 and a limit of 16: a union of the first 8, then a merge of the next 8,
+        // which do not exceed the limit together with them
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(15), today, null, nine, nine + minute - 1);
+        assertDateRangeMergeCount(intervalLimitConfiguration(8, 16), "[$today-15d..$today]T09:00", now, expected, 8 + (8 + 1 + 1));
+
+        // a threshold of 1: the first day is the first interval of the list, and merges alone, then
+        // each whole day starts right after the merged one, and extends it
+        expected.clear();
+        expected.add(driver.fromDays((int) today.minusDays(10).toEpochDay()), driver.fromDays((int) today.plusDays(1).toEpochDay()) - 1);
+        assertDateRangeMergeCount(intervalLimitConfiguration(1, 64), "[$today-10d..$today]", now, expected, 1);
+
+        // a threshold that no range reaches: one union at the end, of the same intervals
+        final CairoConfiguration noMerge = intervalLimitConfiguration(1_000_000, 2_000_000);
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + hour - 1);
+        assertDateRangeMergeCount(noMerge, "[$today-1000d..$today]T09:00;1h", now, expected, 0);
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(500), today.plusDays(500), null, nine, nine + hour - 1);
+        assertDateRangeMergeCount(noMerge, "[$today+1d..$today+500d, $today-500d..$today]T09:00;1h", now, expected, 0);
+
+        // before 1970, across 1968-02-29, and in 2200
+        for (String day : new String[]{"1969-01-15", "2200-01-01"}) {
+            final LocalDate otherToday = LocalDate.parse(day);
+            expected.clear();
+            addDayIntervals(expected, otherToday.minusDays(400), otherToday, null, nine, nine + hour - 1);
+            assertDateRangeMergeCount(
+                    configuration,
+                    "[$today-400d..$today]T09:00;1h",
+                    driver.parseFloorLiteral(day + "T12:00:00.000000Z"),
+                    expected,
+                    256
+            );
+        }
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeCountAcrossDstChange() throws SqlException {
+        // 01:30 to 02:30 in London, on the 401 days to 2024-12-01: on the days the clocks go back,
+        // 2023-10-29 and 2024-10-27, 01:30 to 02:00 comes twice and the day has two intervals, the
+        // second time after the first merge; on 2024-03-31 the day starts at the change, at 01:00Z
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2024-12-01T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2024, 12, 1);
+        final long hour = driver.fromHours(1);
+        final long halfHour = driver.fromMinutes(30);
+        final LocalDate springForward = LocalDate.of(2024, 3, 31);
+        final LocalDate[] fallBacks = {LocalDate.of(2023, 10, 29), LocalDate.of(2024, 10, 27)};
+        final LongList expected = new LongList();
+        for (LocalDate day = today.minusDays(400); !day.isAfter(today); day = day.plusDays(1)) {
+            final long dayStart = driver.fromDays((int) day.toEpochDay());
+            if (day.equals(fallBacks[0]) || day.equals(fallBacks[1])) {
+                expected.add(dayStart + halfHour, dayStart + hour - 1);
+                expected.add(dayStart + hour + halfHour, dayStart + 2 * hour + halfHour - 1);
+            } else if (day.equals(springForward)) {
+                expected.add(dayStart + hour, dayStart + hour + halfHour - 1);
+            } else if (day.isBefore(fallBacks[0]) || (day.isAfter(springForward) && day.isBefore(fallBacks[1]))) {
+                // British Summer Time, UTC+1
+                expected.add(dayStart + halfHour, dayStart + hour + halfHour - 1);
+            } else {
+                expected.add(dayStart + hour + halfHour, dayStart + 2 * hour + halfHour - 1);
+            }
+        }
+        Assert.assertEquals(2 * 403, expected.size());
+        // a union of the first 256 intervals after 255 days, to 2024-07-08, then 2024-10-27 sorts its
+        // two intervals, and the 147 intervals of the last 146 days meet only in the final union
+        assertDateRangeMergeCount(configuration, "[$today-400d..$today]T01:30@Europe/London;1h", now, expected, 256 + 2);
+    }
+
+    @Test
+    public void testCompiledDateRangeFixedZoneDstReuseAndDayFilterCompaction() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final StringSink sink = new StringSink();
+        final LongList compiledOut = new LongList();
+        final LongList parsedOut = new LongList();
+
+        // Re-evaluate the same compiled DST expression across forward and backward "now" jumps
+        // so the per-instance DST transition cache hits, misses, and crosses spring/autumn shifts.
+        final String dstExpr = "[$today-200d..$today]T01:30@Europe/London;1h";
+        final long[] nowValues = {
+                driver.parseFloorLiteral("2024-12-01T12:00:00.000000Z"),
+                driver.parseFloorLiteral("2024-05-01T12:00:00.000000Z"),
+                driver.parseFloorLiteral("2025-04-15T12:00:00.000000Z"),
+                driver.parseFloorLiteral("2024-01-15T12:00:00.000000Z")
+        };
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dstExpr, 0, dstExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            for (long now : nowValues) {
+                compiledOut.clear();
+                parsedOut.clear();
+                compiled.evaluate(compiledOut, now);
+                IntervalUtils.parseTickExpr(driver, configuration, dstExpr, 0, dstExpr.length(), 0, parsedOut, sink, now);
+                Assert.assertEquals(parsedOut, compiledOut);
+            }
+        }
+
+        // Fixed-offset named zones take the fixed-offset fast path and agree with the parser.
+        final long friday = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        for (String fixedExpr : new String[]{
+                "[$today-300d..$today]T09:00@UTC;1h",
+                "[$today-300d..$today]T09:00@Etc/GMT+5;1h"
+        }) {
+            compiledOut.clear();
+            parsedOut.clear();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, fixedExpr, 0, fixedExpr.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                compiled.evaluate(compiledOut, friday);
+            }
+            IntervalUtils.parseTickExpr(driver, configuration, fixedExpr, 0, fixedExpr.length(), 0, parsedOut, sink, friday);
+            Assert.assertEquals(parsedOut, compiledOut);
+        }
+
+        // Day filter in-place compaction: on each Friday slot 1 (00:30;-2h -> Thursday 22:30) drops
+        // and slot 2 (12:00;-2h -> Friday 10:00) shifts down in place; on each Saturday slot 1
+        // (Friday 22:30) stays at writeIdx == readIdx and slot 2 drops.
+        final String compactExpr = "[$today-14d..$today]T[00:30,12:00]#Fri;-2h";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, compactExpr, 0, compactExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, friday);
+        }
+        IntervalUtils.parseTickExpr(driver, configuration, compactExpr, 0, compactExpr.length(), 0, parsedOut, sink, friday);
+        Assert.assertEquals(parsedOut, compiledOut);
+        Assert.assertEquals(10, compiledOut.size()); // 3 Friday 10:00 slots + 2 Saturday->Friday 22:30 slots
+    }
+
+    @Test
+    public void testCompiledDateRangeBetweenStaticElementsEvaluatesIr() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final StringSink parseSink = new StringSink();
+        final LongList compiledOut = new LongList();
+        final LongList parsedOut = new LongList();
+
+        // 1,000-day range between fixed dates keeps its compiled IR and merges in growing batches
+        // rather than re-parsing on every evaluation.
+        final long jun15 = driver.parseFloorLiteral("2025-06-15T12:34:56.789000Z");
+        final LocalDate jun15Date = LocalDate.of(2025, 6, 15);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final String between1000 = "[2024-01-01, $today - 1000d..$today, 2030-01-01]T09:00;1h";
+        final LongList expected1000 = new LongList();
+        addDayIntervals(expected1000, jun15Date.minusDays(1_000), jun15Date, null, nine, nine + hour - 1);
+        addDayIntervals(expected1000, LocalDate.of(2030, 1, 1), LocalDate.of(2030, 1, 1), null, nine, nine + hour - 1);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, between1000, 0, between1000.length(), 0)) {
+            Assert.assertFalse(between1000, compiled.isParsedOnEvaluation());
+            Assert.assertEquals(3, compiled.getElementCount());
+            final long mergeBefore = compiled.getRangeMergeIntervalCountForTesting();
+            compiled.evaluate(compiledOut, jun15);
+            final long mergeDelta = compiled.getRangeMergeIntervalCountForTesting() - mergeBefore;
+            Assert.assertEquals(expected1000, compiledOut);
+            Assert.assertEquals(1_002, compiledOut.size() / 2);
+            // Two growing-batch merges during the range (256 + 256 intervals), not quadratic per-day merges.
+            Assert.assertTrue("expected bounded batch merges, got " + mergeDelta, mergeDelta < 600);
+        }
+        IntervalUtils.parseTickExpr(driver, configuration, between1000, 0, between1000.length(), 0, parsedOut, parseSink, jun15);
+        Assert.assertEquals(parsedOut, compiledOut);
+
+        // Trailing covering static months must NOT be hoisted ahead of a business-day range:
+        // hoisting would absorb the ~18 weekly runs into 2 intervals while the parser fails at max 16.
+        final CairoConfiguration smallLimits = intervalLimitConfiguration(8, 16);
+        final long jan20 = driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z");
+        final String coveringTail = "[2024-01-01, $today-120d..$today+0bd, 2024-09, 2024-10, 2024-11, 2024-12, 2025-01]";
+        final String dateRangeError = "Date range expansion produces too many intervals (max 16)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, coveringTail, 0, coveringTail.length(), 5)) {
+            Assert.assertFalse(coveringTail, compiled.isParsedOnEvaluation());
+            compiledOut.clear();
+            try {
+                compiled.evaluate(compiledOut, jan20);
+                Assert.fail(coveringTail);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(dateRangeError, e.getFlyweightMessage());
+                Assert.assertEquals(5, e.getPosition());
+            }
+        }
+        parsedOut.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, smallLimits, coveringTail, 0, coveringTail.length(), 5, parsedOut, parseSink, jan20);
+            Assert.fail(coveringTail);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(dateRangeError, e.getFlyweightMessage());
+            Assert.assertEquals(5, e.getPosition());
+        }
+
+        // Multiple ranges, trailing static earlier than the range, SINGLE_VAR before a range,
+        // day-filtered empty static before a range, and deduplicated repeated ranges all stay in IR.
+        final String[] irParityExprs = {
+                "[2024-01-01, $today-5d..$today-3d, 2024-06-01, $yesterday..$today, 2030-01-01]T09:00;1h",
+                "[2024-06-01, $today-5d..$today, 2020-01-01]T09:00;1h",
+                "[2024-01-01, $tomorrow, 2024-01-02, $today-5d..$today, 2030-01-01]",
+                "[2024-01-02, $today-2d..$today, 2024-01-01]#Mon",
+                "[2024-01-01, $today-2d..$today, 2024-06-01, $today-2d..$today, 2030-01-01]",
+                "[2024-01-01, $now-1h..$now, 2030-01-01]"
+        };
+        for (String expr : irParityExprs) {
+            compiledOut.clear();
+            parsedOut.clear();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                compiled.evaluate(compiledOut, jun15);
+            }
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, parsedOut, parseSink, jun15);
+            Assert.assertEquals(expr, parsedOut, compiledOut);
+        }
+
+        // Trailing static segment that unions down to fit the cumulative cap stays in IR:
+        // 10 non-adjacent days before the range (stays 10 past mergeThreshold = 8) + 7 adjacent
+        // days after (17 > 16) union the trailing segment to 10 + 1 = 11 <= 16.
+        final String shrinksToFit = "[2024-01-[01,03,05,07,09,11,13,15,17,19], $today..$today, 2024-02-[01..07]]";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, shrinksToFit, 0, shrinksToFit.length(), 0)) {
+            Assert.assertFalse(shrinksToFit, compiled.isParsedOnEvaluation());
+            // 10 leading STATIC entries + 1 RANGE + 1 unioned trailing STATIC entry
+            Assert.assertEquals(12, compiled.getElementCount());
+            compiled.evaluate(compiledOut, jan20);
+        }
+        IntervalUtils.parseTickExpr(driver, smallLimits, shrinksToFit, 0, shrinksToFit.length(), 0, parsedOut, parseSink, jan20);
+        Assert.assertEquals(shrinksToFit, parsedOut, compiledOut);
+        Assert.assertEquals(12, compiledOut.size() / 2);
+
+        // Multi-segment static cap overflow falls back to parse-on-evaluation so the IR stays
+        // bounded by maxIntervalsAfterMerge while overlapping or range-absorbed segments still work.
+        final String overlappingSegments = "[2024-01-[01..10]T09:00, $today..$today, 2024-01-[01..10]T09:00]";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, overlappingSegments, 0, overlappingSegments.length(), 0)) {
+            Assert.assertTrue(overlappingSegments, compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, jan20);
+        }
+        IntervalUtils.parseTickExpr(driver, smallLimits, overlappingSegments, 0, overlappingSegments.length(), 0, parsedOut, parseSink, jan20);
+        Assert.assertEquals(overlappingSegments, parsedOut, compiledOut);
+        Assert.assertEquals(11, compiledOut.size() / 2);
+
+        final long jan10 = driver.parseFloorLiteral("2025-01-10T12:00:00.000000Z");
+        final String absorbedSegments = "[2025-01-10T[00..08]:00, $today-9d..$today, 2025-01-10T[09..17]:00]";
+        final String bracketError = "Bracket expansion produces too many intervals (max 16)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, absorbedSegments, 0, absorbedSegments.length(), 3)) {
+            Assert.assertTrue(absorbedSegments, compiled.isParsedOnEvaluation());
+            compiledOut.clear();
+            parsedOut.clear();
+            compiled.evaluate(compiledOut, jan10);
+            IntervalUtils.parseTickExpr(driver, smallLimits, absorbedSegments, 0, absorbedSegments.length(), 3, parsedOut, parseSink, jan10);
+            Assert.assertEquals(absorbedSegments, parsedOut, compiledOut);
+            Assert.assertEquals(1, compiledOut.size() / 2);
+
+            compiledOut.clear();
+            try {
+                compiled.evaluate(compiledOut, jan20);
+                Assert.fail(absorbedSegments + " at jan20");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(bracketError, e.getFlyweightMessage());
+                Assert.assertEquals(3, e.getPosition());
+            }
+        }
+
+        // Single-interval trailing segment (size == 2) tripping the cumulative cap also falls back:
+        // on 2024-01-01, $today covers the 16 minutes so both parser and compiled form succeed with
+        // 2 intervals; on 2025-01-20, $today is the 17th interval and fails with dateRangeError.
+        final long jan1_2024 = driver.parseFloorLiteral("2024-01-01T12:00:00.000000Z");
+        final String singleTailOverflow = "[2024-01-01T[00..15]:00, $today..$today, 2024-02-01]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, singleTailOverflow, 0, singleTailOverflow.length(), 4)) {
+            Assert.assertTrue(singleTailOverflow, compiled.isParsedOnEvaluation());
+            compiledOut.clear();
+            parsedOut.clear();
+            compiled.evaluate(compiledOut, jan1_2024);
+            IntervalUtils.parseTickExpr(driver, smallLimits, singleTailOverflow, 0, singleTailOverflow.length(), 4, parsedOut, parseSink, jan1_2024);
+            Assert.assertEquals(singleTailOverflow, parsedOut, compiledOut);
+            Assert.assertEquals(2, compiledOut.size() / 2);
+
+            try {
+                compiled.validate(jan20);
+                Assert.fail(singleTailOverflow);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(dateRangeError, e.getFlyweightMessage());
+                Assert.assertEquals(4, e.getPosition());
+            }
+        }
+
+        // Compile-time errors after a multi-segment overflow still fail during compileTickExpr().
+        final String badAfterOverflow = "[2024-01-[01..10]T09:00, $today..$today, 2024-02-[01..10]T09:00, $yesterday..$yesterday, 2024-03-99]";
+        try (CompiledTickExpression ignore = IntervalUtils.compileTickExpr(driver, smallLimits, badAfterOverflow, 0, badAfterOverflow.length(), 0)) {
+            Assert.fail(badAfterOverflow);
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Invalid date: 2024-03-99", e.getFlyweightMessage());
+        }
+
+        // Subsequent valid segment after an earlier multi-segment overflow stays bounded and parses on eval.
+        final String threeSegmentsOverflow = "[2024-01-[01..10]T09:00, $today..$today, 2024-01-[01..10]T09:00, $yesterday..$yesterday, 2024-01-01T09:00]";
+        compiledOut.clear();
+        parsedOut.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallLimits, threeSegmentsOverflow, 0, threeSegmentsOverflow.length(), 0)) {
+            Assert.assertTrue(threeSegmentsOverflow, compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, jan20);
+        }
+        IntervalUtils.parseTickExpr(driver, smallLimits, threeSegmentsOverflow, 0, threeSegmentsOverflow.length(), 0, parsedOut, parseSink, jan20);
+        Assert.assertEquals(threeSegmentsOverflow, parsedOut, compiledOut);
+    }
+
+    @Test
+    public void testGetLeanIntervalCount() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isMicros = timestampType.getTimestampType() == ColumnType.TIMESTAMP_MICRO;
+
+        // No IR or non-contiguous / business-day range -> unbounded (-1) and no lean reduction.
+        final String[] unboundExprs = {
+                "[$today#Mon]",
+                "[$today]T[09..10]:00",
+                "$today-5d..$today+0bd",
+                "[$today-5d..$today]T09:00",
+                "[$today-5d..$today]#workday",
+                "[$today-5d..$today]@Europe/London",
+                "[$today-5d..$today];1h"
+        };
+        for (String expr : unboundExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertEquals(expr, -1, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(expr, -1, compiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(expr, 2, compiled.getLeanIntervalCount(2));
+            }
+        }
+
+        // Single-interval normal cases (DST splits, adjacent/overlapping fixed elements, partial
+        // day filters without DST inflation, variable offsets/durations without DST inflation,
+        // mixed anchors without DST inflation, bridgeable statics without DST inflation, mixed
+        // named DST per-slot zones without DST inflation, zero duration in named zones, and
+        // overflow fallback) -> lean count 1.
+        final String[] singleLeanExprs = {
+                "$todayT01:30@Europe/London",
+                "$todayT02:30@Europe/London;84d",
+                "$today@America/St_Johns",
+                "$now@Europe/London",
+                "$now - 1h@Europe/London;1h",
+                "[$today]T[01:30@Europe/London]",
+                "[$yesterday, $today]",
+                "[$today, $tomorrow]",
+                "[$today + 0d, $today]",
+                "[$today - 2d, $today];48h",
+                "[$yesterday, $today]T09:00;24h",
+                "[$today]T[09:00,09:00]",
+                "[$today]T[09:00,09:01]",
+                "[$today]T[01:00,01:01]@Europe/London",
+                "[$today]T[09:00,09:30];1h",
+                "[$today]T[09:00,14:00];-5h",
+                "[$today]T[09:00,14:00]@Europe/London;0m",
+                "[$today]T[09:00,14:00];1M",
+                "[$today]T[09:00,14:00]#workday",
+                "[$today - 2d, $today]#Mon",
+                "[$today - 1bd, $today]",
+                "[$today - 1M, $today - 30d]",
+                "[$today - 1y, $today - 365d]",
+                "[$now, $today]",
+                "[$now - 1h, $now];1h",
+                "[$today + 2h, $today + 4h];2h",
+                "[$today..$today+5d, $today+6d]",
+                "[$today+2d..$today, $today]",
+                "[$now-1h..$now, $now]",
+                "[$now-1h..$today, $today]",
+                "[$today..$now, $today]",
+                "[$today-1M..$today, $today+2d]",
+                "[$today..$today+1M, $today+40d]",
+                "[$today, 2024-10-28]",
+                "[2024-01-01, 2024-01-03, $today]",
+                "[2024-01-01T00:00, 2024-01-01T18:00, 2024-01-02T12:00, $today, $yesterday]",
+                "[2024-01-01, 2024-01-04, $today]@Europe/London",
+                "[2024-01-01, 2024-06-01, $today..$today+5d]",
+                "[2024-01-01, 2024-06-01, $today];1h",
+                "[2024-01-01, 2024-06-01, $today];0m",
+                "[$today]T[09:00@+00:00,10:00@+01:00]",
+                "[$today]T[09:00@+01:00,08:00]",
+                "[$today]T[09:00@+01:00,10:00]@+02:00",
+                "[$today]T[09:00@UTC,10:00@Etc/GMT+5];0m",
+                "[$today]T[09:00@Europe/London,10:00@America/New_York]",
+                "[$today]T[01:30@+00:00,10:00]@Europe/London",
+                "[$today]T[09:00@Europe/London,10:00@UTC]",
+                "[$today - 200000000d, $today]"
+        };
+        for (String expr : singleLeanExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                final int max = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                Assert.assertTrue(expr + " max=" + max, max >= 1);
+                Assert.assertEquals(expr, 1, compiled.getLeanIntervalCount(max));
+            }
+        }
+
+        // Structurally multi-interval expressions with NO DST inflation or merges: lean == max
+        // (skip dead lean compilation).
+        final String[] noLeanMultiExprs = {
+                "[$today]T[09:00,10:00,11:00,12:00]@Europe/London",
+                "[$today]T[09:00,14:00]",
+                "[$today]T[09:30,14:30];1h",
+                "[$today]T[09:00,14:00];-4h",
+                "[$today]T[09:00,14:00];0m",
+                "[$today]T[09:00,14:00]#Mon,Tue,Wed,Thu,Fri,Sat,Sun",
+                "[$today - 2d, $today]",
+                "[$today - 2D, $today]",
+                "[$today - 1w, $today]",
+                "[$yesterday, $today]T09:00",
+                "[$yesterday + 9h, $today + 9h]@America/New_York;1h",
+                "[$now - 2h, $now]",
+                "[$today + 2h, $today + 4h]",
+                "[$today..$today+5d, $today+7d]",
+                "[$now-2h..$now-1h, $now]",
+                "[$today..$today+1h, $today+3h]",
+                "[$today, 2020-01]#workday",
+                "[$today, 2020-01-[01..10]]#workday",
+                "[2024-01-01T00:00, 2024-01-02T12:00, $today]",
+                "[2024-01-01T00:00, 2024-01-01T18:00, 2024-01-02T12:00, $today]",
+                "[2024-01-01, 2024-01-05, $today]@Europe/London",
+                "[2024-01-01, 2024-01-04, $today]@UTC",
+                "[$today]T[09:00@+00:00,10:00@-05:00]",
+                "[$today]T[09:00@+01:00,10:00]",
+                "[$today]T[09:00@+01:00,10:00]@UTC",
+                "[$today]T[09:00@UTC,10:00@Etc/GMT+5]",
+                "[$today]T[09:00@Europe/London,10:00]@Europe/London"
+        };
+        final LongList evalOut = new LongList();
+        final long normalNoon = driver.parseFloorLiteral("2024-06-15T12:00:00.000000Z");
+        for (String expr : noLeanMultiExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                final int max = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                final int normal = compiled.getNormalIntervalCount(Integer.MAX_VALUE);
+                Assert.assertTrue(expr + " bound", max > 1);
+                Assert.assertEquals(expr + " normal==max", max, normal);
+                Assert.assertEquals(expr + " lean==max", max, compiled.getLeanIntervalCount(max));
+                evalOut.clear();
+                compiled.evaluate(evalOut, normalNoon);
+                Assert.assertTrue(expr + " intervals=" + (evalOut.size() / 2), evalOut.size() / 2 >= 2);
+            }
+        }
+
+        // Multi-interval expressions whose maxIntervalCount exceeds their normal-day count (DST
+        // repeat doubling, partial merge, or static + DST-doubled var) -> exact lean count k < max.
+        final Object[][] multiLeanCases = {
+                // expr, expectedNormal, expectedMax, expectedLean
+                {"[$today]T[01:10,01:20,01:30,01:40]@Europe/London", 4, 8, 4},
+                {"[$today]T[01:10,01:20,01:30,01:40,01:50]@Europe/London", 5, 10, 5},
+                {"[$today]T[01:05,01:15,01:25,01:35,01:45,01:55]@Europe/London", 6, 12, 6},
+                {"[$yesterday, $today]T01:30@Europe/London", 2, 4, 2},
+                {"[$now - 2h, $now - 1h]@Europe/London;30m", 2, 4, 2},
+                {"[$today]T[00:30,00:40,00:50,01:00]@Asia/Tokyo", 4, 7, 4},
+                {"[$yesterday, $today]T12:00@America/New_York", 2, 4, 2},
+                {"[$today]T[09:00,10:00,11:00,12:00]@America/Juneau", 4, 8, 4},
+                {"[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix", 4, 8, 4},
+                {"[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", 4, 8, 4},
+                // Partial weekday filter + DST doubling cuts at 4 (not 1) so weekdays stay lean.
+                {"[$today]T[01:10,01:20,01:30,01:40]@Europe/London#workday", 4, 8, 4},
+                // Variable offset / mixed $now+day / mixed DST per-slot zones with DST doubling.
+                {"[$today - 1M, $today]T01:30@Europe/London", 2, 4, 2},
+                {"[$now - 1h, $today + 9h]@Europe/London", 2, 3, 2},
+                {"[$today]T[01:30@Europe/London,01:30@America/New_York]", 2, 4, 2},
+                {"[$today]T[01:30@Europe/London,09:00@UTC]", 2, 3, 2},
+                // Static + DST-doubled dynamic var cuts at staticCount + 1 (not 1).
+                {"[2024-01-01, 2024-06-01, $today + 90m]@Europe/London", 3, 4, 3},
+                {"[2024-01-01, 2024-06-01, $today]@America/Phoenix", 3, 4, 3},
+                // Fixed-anchor partial merge: 3 elements merge into 2 disjoint intervals on every day.
+                {"[$yesterday, $today, $today + 2d]", 3, 3, 2},
+                // Reversed range drops to 0, leaving 2 disjoint days.
+                {"[$today+2d..$today, $today-2d, $today]", 3, 3, 2}
+        };
+        for (Object[] tc : multiLeanCases) {
+            final String expr = (String) tc[0];
+            final int expectedNormal = (Integer) tc[1];
+            final int expectedMax = (Integer) tc[2];
+            final int expectedLean = (Integer) tc[3];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertEquals(expr + " normal", expectedNormal, compiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(expr + " normal cap", -1, compiled.getNormalIntervalCount(expectedNormal - 1));
+                Assert.assertEquals(expr + " max", expectedMax, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(expr + " lean", expectedLean, compiled.getLeanIntervalCount(expectedMax));
+                evalOut.clear();
+                if (expr.contains("$today+2d..$today")) {
+                    try {
+                        compiled.evaluate(evalOut, normalNoon);
+                        Assert.fail("expected reversed range to fail: " + expr);
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date range: start is after end");
+                    }
+                } else {
+                    compiled.evaluate(evalOut, normalNoon);
+                    Assert.assertTrue(
+                            expr + " normal eval=" + (evalOut.size() / 2) + " > lean=" + expectedLean,
+                            evalOut.size() / 2 <= expectedLean
+                    );
+                }
+            }
+        }
+
+        // Sub-microsecond offset collapses to 0 in MICRO (lean 1) and stays distinct in NANO (no lean).
+        final String subMicroExpr = "[$now - 500n, $now]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, subMicroExpr, 0, subMicroExpr.length(), 0)) {
+            Assert.assertEquals(subMicroExpr, isMicros ? 1 : 2, compiled.getLeanIntervalCount(2));
+            evalOut.clear();
+            compiled.evaluate(evalOut, normalNoon);
+            Assert.assertEquals(subMicroExpr, isMicros ? 1 : 2, evalOut.size() / 2);
+        }
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeCountExactlyWhereLimitCanBeExceeded() throws SqlException {
+        // A range merges on each day where the merged and the new intervals together exceed the
+        // limit, as only there can their union exceed it. It fails on the first day whose union
+        // does, with the error of the parser, which merges after every day, rather than in the
+        // final union, whose error differs.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2025, 1, 24);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final CairoConfiguration limit300 = intervalLimitConfiguration(256, 300);
+        final LongList expected = new LongList();
+        addDayIntervals(expected, today.minusDays(299), today, null, nine, nine + hour - 1);
+
+        // 300 days: a union of the first 256, and the other 44 do not exceed the limit with them
+        assertDateRangeMergeCount(limit300, "[$today-299d..$today]T09:00;1h", now, expected, 256);
+
+        // then a day that joins a merged day, though not the day before it: as the 45th new interval
+        // it merges with the others, and the union of 300 stays within the limit
+        assertDateRangeMergeCount(limit300, "[$today-299d..$today, $yesterday..$yesterday]T09:00;1h", now, expected, 256 + (45 + 1 + 1));
+
+        // 301 days: the merge after the 301st day fails, in the compiled form and in the parser
+        final String overLimit = "[$today-300d..$today]T09:00;1h";
+        final String limitError = "Date range expansion produces too many intervals (max 300)";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, limit300, overLimit, 0, overLimit.length(), 7)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail(overLimit);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(limitError, e.getFlyweightMessage());
+                Assert.assertEquals(7, e.getPosition());
+            }
+        }
+        out.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, limit300, overLimit, 0, overLimit.length(), 7, out, new StringSink(), now);
+            Assert.fail(overLimit);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(limitError, e.getFlyweightMessage());
+            Assert.assertEquals(7, e.getPosition());
+        }
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeCountKeepsMergedIntervalsAcrossRanges() throws SqlException {
+        // The merged intervals of a range stay merged for the next range of the list, also across a
+        // range that starts after it ends, which adds no interval without the range order check, and
+        // across a range between two points in time, which adds its interval without a merge. The
+        // next range then counts the new intervals of the ranges before it towards its next merge,
+        // as in one range.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2025, 1, 24);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final LongList expected = new LongList();
+        addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + hour - 1);
+        // 501 days, then 500 days that come after them: a union of the first 256, then the other 245
+        // days of the first range and the first 11 of the second merge with the last merged one
+        assertDateRangeMergeCount(configuration, "[$today-1000d..$today-500d, $today-499d..$today]T09:00;1h", now, expected, 256 + (256 + 1 + 1));
+
+        final String reversed = "[$today-1000d..$today-500d, $today..$yesterday, $today-499d..$today]T09:00;1h";
+        final String pointInTime = "[$today-1000d..$today-500d, $now-1h..$now, $today-499d..$today]T09:00;1h";
+        try (
+                CompiledTickExpression reversedRange = IntervalUtils.compileTickExpr(driver, configuration, reversed, 0, reversed.length(), 7);
+                CompiledTickExpression pointInTimeRange = IntervalUtils.compileTickExpr(driver, configuration, pointInTime, 0, pointInTime.length(), 7)
+        ) {
+            // validate() checks only the interval limit, so the range that starts after it ends adds no
+            // interval there
+            long countBefore = reversedRange.getRangeMergeIntervalCountForTesting();
+            reversedRange.validate(now);
+            Assert.assertEquals(256 + (256 + 1 + 1), reversedRange.getRangeMergeIntervalCountForTesting() - countBefore);
+            out.clear();
+            try {
+                reversedRange.evaluate(out, now);
+                Assert.fail(reversed);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(RANGE_ORDER_ERROR, e.getFlyweightMessage());
+                Assert.assertEquals(7, e.getPosition());
+            }
+
+            // the interval from 11:00 to 12:00 waits with the other 245 days of the first range for
+            // the next merge, which comes after 10 days of the last range: it sorts the 256 new
+            // intervals, 11:00 to 12:00 last, which all land after the merged ones
+            final long expectedCount = 256 + (256 + 1 + 1);
+            countBefore = pointInTimeRange.getRangeMergeIntervalCountForTesting();
+            pointInTimeRange.validate(now);
+            Assert.assertEquals(expectedCount, pointInTimeRange.getRangeMergeIntervalCountForTesting() - countBefore);
+            final long todayStart = driver.fromDays((int) today.toEpochDay());
+            expected.add(todayStart + 11 * hour, todayStart + 12 * hour);
+            assertDateRangeMergeCount(pointInTimeRange, pointInTime, now, expected, expectedCount);
+        }
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeCountWithElementsLaterInTimeFirst() throws SqlException {
+        // Merged intervals of the elements before a range can lie later in time than the days of the
+        // range, which then land in front of them. A merge finds the place of its first new interval
+        // by a binary search, merges the new ones with the merged interval before that place and with
+        // those they reach, and moves the merged intervals after them once their number before them
+        // changes. No merged interval sorts again, and as a merge waits until the new intervals are as
+        // many as the merged ones, the days do not move the merged intervals one day at a time.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2025, 1, 24);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final long minute = driver.fromMinutes(1);
+        final LongList expected = new LongList();
+
+        // 500 later days, then 501 days before them: a union of the first 256 later days, then the
+        // other 244 later days and the first 12 earlier ones sort, the earliest lands before all 256
+        // merged ones, as a binary search of 8 steps finds after one comparison, and all of them
+        // merge; the last 489 days meet only in the final union
+        final long reachBackCount = 256 + (256 + 256 + 1 + 8);
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(500), today.plusDays(500), null, nine, nine + hour - 1);
+        assertDateRangeMergeCount(configuration, "[$today+1d..$today+500d, $today-500d..$today]T09:00;1h", now, expected, reachBackCount);
+        // the second merge sorts the earlier days before the later ones; the days after it come in
+        // order, and the final union merges them where they land
+        assertDateRangeUnsortedMergeCount(configuration, "[$today+1d..$today+500d, $today-500d..$today]T09:00;1h", now, 1);
+        // a duration of 0 makes each interval end right before it starts, and changes no merge
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(500), today.plusDays(500), null, nine, nine - 1);
+        assertDateRangeMergeCount(configuration, "[$today+1d..$today+500d, $today-500d..$today]T09:00;0h", now, expected, reachBackCount);
+
+        // 1,000 static dates from 2200, then 10,001 days from today that merge into one interval: a
+        // union of all 1,001 intervals after the first day; the second day starts before the last
+        // static date, so it waits for the next merge, and each day after it extends it, so that
+        // merge never comes
+        final StringBuilder hostile = new StringBuilder("[");
+        final LongList staticDays = new LongList();
+        for (LocalDate day = LocalDate.of(2200, 1, 1), last = day.plusDays(1998); !day.isAfter(last); day = day.plusDays(2)) {
+            hostile.append(day).append(", ");
+            final long dayStart = driver.fromDays((int) day.toEpochDay());
+            staticDays.add(dayStart, dayStart + driver.fromDays(1) - 1);
+        }
+        hostile.append("$today..$today+10000d]");
+        Assert.assertEquals(2000, staticDays.size());
+        expected.clear();
+        expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
+        expected.addAll(staticDays);
+        assertDateRangeMergeCount(configuration, hostile.toString(), now, expected, 1001);
+
+        // a later day first: a union of it and the first 255 days, then the next 256 days land before
+        // it, as a binary search of 8 steps finds after one comparison, merge with the merged day
+        // before them, and move it; the last 490 days meet only in the final union
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + minute - 1);
+        addDayIntervals(expected, today.plusDays(5), today.plusDays(5), null, nine, nine + minute - 1);
+        assertDateRangeMergeCount(configuration, "[$today+5d, $today-1000d..$today]T09:00", now, expected, 256 + (256 + 1 + 1 + 1 + 8));
+
+        // 11 later days first: a union of them and the first 245 days, then the next 256 days land
+        // before them, as a binary search of 8 steps finds after one comparison, merge with the merged
+        // day before them, and move them; the last 489 days meet only in the final union
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(1000), today, null, nine, nine + minute - 1);
+        assertDateRangeMergeCount(configuration, "[$today-10d..$today, $today-1000d..$today-11d]T09:00", now, expected, 256 + (256 + 1 + 11 + 1 + 8));
+
+        // an earlier day after a merged range: a union of the first 256 days, then the other 245 days
+        // of the range, the earlier day and the 5 days after them, 251 intervals, meet only in the
+        // final union
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(1000), today.minusDays(1000), null, nine, nine + hour - 1);
+        addDayIntervals(expected, today.minusDays(500), today.plusDays(5), null, nine, nine + hour - 1);
+        assertDateRangeMergeCount(
+                configuration,
+                "[$today-500d..$today, $today-1000d, $today+1d..$today+5d]T09:00;1h",
+                now,
+                expected,
+                256
+        );
+
+        // a limit of 10,000: 2,000 later days, then 2,001 days before them. A union of the first 256,
+        // then merges of the next 256 and 512, after the last merged one. The last 976 later days and
+        // the first 48 earlier ones then sort, the earliest lands before all 1,024 merged ones, as a
+        // binary search of 10 steps finds after one comparison, and all of them merge; the last 1,953
+        // days meet only in the final union. Moving the 2,000 later days for each of the earlier days
+        // would take 4 million moves.
+        expected.clear();
+        addDayIntervals(expected, today.minusDays(2000), today.plusDays(2000), null, nine, nine + hour - 1);
+        assertDateRangeMergeCount(
+                intervalLimitConfiguration(256, 10_000),
+                "[$today+1d..$today+2000d, $today-2000d..$today]T09:00;1h",
+                now,
+                expected,
+                256 + (256 + 1 + 1) + (512 + 1 + 1) + (1024 + 1024 + 1 + 10)
+        );
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeFuzz() throws SqlException {
+        // Long date ranges next to ranges, days, static dates and points in time that lie earlier or
+        // later, in any order, with time slots in any order, durations, day filters and timezones. The
+        // compiled form must evaluate to what the parser parses, a union of all intervals after each
+        // day, or fail with the parser's error. questdb.fuzz.tickExpressions sets the number of
+        // expressions for each configuration; the parser merges all intervals after each day, which
+        // makes a run of 10,000 take about a minute.
+        final int expressionCount = Integer.getInteger("questdb.fuzz.tickExpressions", 1_000);
+        final TimestampDriver driver = timestampType.getDriver();
+        final LocalDate today = LocalDate.of(2025, 1, 24);
+        final long[] nows = {driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z"), driver.parseFloorLiteral("2024-10-27T00:30:00.000000Z")};
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final StringSink expression = new StringSink();
+        final StringSink parseSink = new StringSink();
+        final LongList parsed = new LongList();
+        final LongList compiled = new LongList();
+        for (int[] limits : new int[][]{{256, 1024}, {8, 64}}) {
+            final CairoConfiguration limitConfiguration = intervalLimitConfiguration(limits[0], limits[1]);
+            final LongRangeShapes shapes = new LongRangeShapes();
+            int irCount = 0;
+            int limitErrorCount = 0;
+            for (int i = 0; i < expressionCount; i++) {
+                expression.clear();
+                appendRandomLongRangeTickExpr(rnd, expression, today, limits[0], shapes);
+                final String text = expression.toString();
+                try (CompiledTickExpression compiledExpr = IntervalUtils.compileTickExpr(driver, limitConfiguration, text, 0, text.length(), 0)) {
+                    irCount += compiledExpr.isParsedOnEvaluation() ? 0 : 1;
+                    for (long now : nows) {
+                        parsed.clear();
+                        String parsedText;
+                        try {
+                            IntervalUtils.parseTickExpr(driver, limitConfiguration, text, 0, text.length(), 0, parsed, parseSink, now);
+                            parsedText = intervalToString(driver, parsed).toString();
+                        } catch (SqlException e) {
+                            parsedText = "error: " + e.getFlyweightMessage();
+                        }
+                        compiled.clear();
+                        String compiledText;
+                        try {
+                            compiledExpr.evaluate(compiled, now);
+                            compiledText = intervalToString(driver, compiled).toString();
+                        } catch (CairoException e) {
+                            compiledText = "error: " + e.getFlyweightMessage();
+                            if (Chars.startsWith(e.getFlyweightMessage(), "Date range expansion produces too many intervals")) {
+                                limitErrorCount++;
+                            }
+                        }
+                        if (!parsedText.equals(compiledText)) {
+                            sink.clear();
+                            driver.append(sink, now);
+                            Assert.fail(text + " at " + sink + " [mergeThreshold=" + limits[0] + ", maxIntervals=" + limits[1]
+                                    + "]\nparsed:   " + parsedText + "\ncompiled: " + compiledText);
+                        }
+                    }
+                } catch (SqlException e) {
+                    Assert.fail(text + " does not compile: " + e.getFlyweightMessage());
+                }
+            }
+            LOG.info().$("long date range fuzz [mergeThreshold=").$(limits[0])
+                    .$(", maxIntervals=").$(limits[1])
+                    .$(", expressions=").$(expressionCount)
+                    .$(", ir=").$(irCount)
+                    .$(", limitErrors=").$(limitErrorCount)
+                    .$(", laterElementBeforeRange=").$(shapes.laterElementBeforeRangeCount)
+                    .$(", earlierElementAfterMergedRange=").$(shapes.earlierElementAfterMergedRangeCount)
+                    .$(", emptyDaysAfterFirstMerge=").$(shapes.emptyDaysAfterFirstMergeCount)
+                    .$(", dstSplitAfterFirstMerge=").$(shapes.dstSplitAfterFirstMergeCount)
+                    .I$();
+            if (expressionCount >= 1_000) {
+                Assert.assertTrue(irCount > 0);
+                Assert.assertTrue(limitErrorCount > 0);
+                Assert.assertTrue(shapes.laterElementBeforeRangeCount > 0);
+                Assert.assertTrue(shapes.earlierElementAfterMergedRangeCount > 0);
+                Assert.assertTrue(shapes.emptyDaysAfterFirstMergeCount > 0);
+                Assert.assertTrue(shapes.dstSplitAfterFirstMergeCount > 0);
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledDateRangeMergeKeepsLimitError() throws SqlException {
+        // A merge after a day of a date range fails on more merged intervals than the limit, after
+        // the same day as a union of all intervals, and leaves the intervals that the list held
+        // before the expression. Nothing of the failed evaluation stays for the next one.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final LocalDate today = LocalDate.of(2025, 1, 24);
+        final long nine = driver.fromHours(9);
+        final long hour = driver.fromHours(1);
+        final CairoConfiguration limit16 = intervalLimitConfiguration(8, 16);
+        // 10 later days, then 6 days before them: 16 intervals, the limit; one more day fails
+        assertDateRangeLimit(
+                limit16,
+                "[$today+1d..$today+10d, $today-5d..$today]T09:00;1h",
+                "[$today+1d..$today+10d, $today-6d..$today]T09:00;1h",
+                now,
+                today.minusDays(5),
+                today.plusDays(10),
+                nine,
+                nine + hour - 1,
+                "Date range expansion produces too many intervals (max 16)"
+        );
+        // a merge after 2 intervals and a limit of 3: the first merge is of all intervals
+        assertDateRangeLimit(
+                intervalLimitConfiguration(2, 3),
+                "[$today+1d..$today+1d, $today-1d..$today]T09:00;1h",
+                "[$today+1d..$today+1d, $today-2d..$today]T09:00;1h",
+                now,
+                today.minusDays(1),
+                today.plusDays(1),
+                nine,
+                nine + hour - 1,
+                "Date range expansion produces too many intervals (max 3)"
+        );
+        // a merge after every day and a limit of 2
+        assertDateRangeLimit(
+                intervalLimitConfiguration(1, 2),
+                "[$today+1d..$today+1d, $today..$today]T09:00;1h",
+                "[$today+1d..$today+1d, $today-1d..$today]T09:00;1h",
+                now,
+                today,
+                today.plusDays(1),
+                nine,
+                nine + hour - 1,
+                "Date range expansion produces too many intervals (max 2)"
+        );
+        // the default limit of 1,024
+        assertDateRangeLimit(
+                configuration,
+                "[$today-1023d..$today]T09:00",
+                "[$today-1024d..$today]T09:00",
+                now,
+                today.minusDays(1023),
+                today,
+                nine,
+                nine + driver.fromMinutes(1) - 1,
+                "Date range expansion produces too many intervals (max 1024)"
+        );
+    }
+
+    @Test
+    public void testCompiledDateRangeWithNonPositiveMergeThreshold() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long fridayNoon = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturdayNoon = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+
+        // unionBracketExpandedIntervals() leaves empty (fresh or reused) and single-interval slices untouched
+        final LongList unionList = new LongList();
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(unionList, 0);
+        Assert.assertEquals(0, unionList.size());
+        unionList.add(100L, 200L);
+        unionList.add(300L, 400L);
+        unionList.clear();
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(unionList, 0);
+        Assert.assertEquals(0, unionList.size());
+        unionList.add(500L, 600L);
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(unionList, 0);
+        Assert.assertEquals(2, unionList.size());
+        Assert.assertEquals(500L, unionList.getQuick(0));
+        Assert.assertEquals(600L, unionList.getQuick(1));
+
+        final LongList expectedWorkdays = new LongList();
+        for (int day = 27; day <= 30; day++) {
+            addLocalBlock(expectedWorkdays, LocalDateTime.of(2025, 1, day, 0, 0), ZoneOffset.UTC, 8 * Micros.HOUR_MICROS);
+        }
+        final String expectedWorkdaysStr = intervalToString(timestampDriver, expectedWorkdays).toString();
+
+        final LongList expectedClipped = new LongList();
+        for (int day = 25; day <= 26; day++) {
+            addLocalBlock(expectedClipped, LocalDateTime.of(2025, 1, day, 9, 0), ZoneOffset.UTC, Micros.HOUR_MICROS);
+        }
+        final String expectedClippedStr = intervalToString(timestampDriver, expectedClipped).toString();
+
+        final LongList expectedBracketDays = new LongList();
+        addLocalBlock(expectedBracketDays, LocalDateTime.of(2025, 1, 21, 0, 0), ZoneOffset.UTC, 3 * Micros.DAY_MICROS);
+        final String expectedBracketDaysStr = intervalToString(timestampDriver, expectedBracketDays).toString();
+
+        final LongList expectedBracketSingleDay = new LongList();
+        addLocalBlock(expectedBracketSingleDay, LocalDateTime.of(2025, 1, 21, 0, 0), ZoneOffset.UTC, Micros.DAY_MICROS);
+        final String expectedBracketSingleDayStr = intervalToString(timestampDriver, expectedBracketSingleDay).toString();
+
+        final LongList expectedDateListTwoDays = new LongList();
+        addLocalBlock(expectedDateListTwoDays, LocalDateTime.of(2025, 1, 21, 0, 0), ZoneOffset.UTC, 2 * Micros.DAY_MICROS);
+        final String expectedDateListTwoDaysStr = intervalToString(timestampDriver, expectedDateListTwoDays).toString();
+
+        final LongList expectedTimeSlots = new LongList();
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 9, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 9, 0, 30), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 10, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 10, 0, 30), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        final String expectedTimeSlotsStr = intervalToString(timestampDriver, expectedTimeSlots).toString();
+
+        final LongList expectedTwoTimeSlots = new LongList();
+        addLocalBlock(expectedTwoTimeSlots, LocalDateTime.of(2025, 1, 24, 9, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTwoTimeSlots, LocalDateTime.of(2025, 1, 24, 10, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        final String expectedTwoTimeSlotsStr = intervalToString(timestampDriver, expectedTwoTimeSlots).toString();
+
+        final int[][] configs = {
+                {0, 1_024},
+                {-1, 1_024},
+                {Integer.MIN_VALUE, 1_024},
+                {0, 1},
+                {1, 1_024},
+                {2, 1_024}
+        };
+        final LongList reused = new LongList();
+        for (int[] cfgPair : configs) {
+            final int threshold = cfgPair[0];
+            final int maxIntervals = cfgPair[1];
+            final CairoConfiguration customCfg = intervalLimitConfiguration(threshold, maxIntervals);
+
+            // 1. All days dropped by day filter: fresh list, reused list with stale data, and non-empty prefix
+            final String satExpr = "[$today-3d..$today]#Sat";
+            try (CompiledTickExpression compiledSat = IntervalUtils.compileTickExpr(timestampDriver, customCfg, satExpr, 0, satExpr.length(), 0)) {
+                Assert.assertNotNull(compiledSat);
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, satExpr, 0, satExpr.length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(0, out.size());
+                a.clear();
+                compiledSat.evaluate(a, fridayNoon);
+                Assert.assertEquals(0, a.size());
+
+                reused.clear();
+                reused.add(111L, 222L);
+                reused.add(333L, 444L);
+                reused.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, satExpr, 0, satExpr.length(), 0, reused, sink, fridayNoon);
+                Assert.assertEquals(0, reused.size());
+                reused.add(555L, 666L);
+                reused.clear();
+                compiledSat.evaluate(reused, fridayNoon);
+                Assert.assertEquals(0, reused.size());
+
+                // Non-empty prefix (outStart > 0, simulating OR branches)
+                b.clear();
+                b.add(1_000L, 2_000L);
+                compiledSat.evaluate(b, fridayNoon);
+                Assert.assertEquals(2, b.size());
+                Assert.assertEquals(1_000L, b.getQuick(0));
+                Assert.assertEquals(2_000L, b.getQuick(1));
+            }
+
+            // 2. First days dropped by day filter, subsequent days emit intervals (re-run on reused list)
+            final String workExpr = "[$today..$today+5d]#workday;8h";
+            if (maxIntervals >= 4) {
+                try (CompiledTickExpression compiledWork = IntervalUtils.compileTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0)) {
+                    Assert.assertNotNull(compiledWork);
+                    reused.clear();
+                    for (int run = 0; run < 2; run++) {
+                        reused.clear();
+                        IntervalUtils.parseTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0, reused, sink, saturdayNoon);
+                        Assert.assertEquals(expectedWorkdaysStr, intervalToString(timestampDriver, reused).toString());
+                    }
+                    reused.clear();
+                    for (int run = 0; run < 2; run++) {
+                        reused.clear();
+                        compiledWork.evaluate(reused, saturdayNoon);
+                        Assert.assertEquals(expectedWorkdaysStr, intervalToString(timestampDriver, reused).toString());
+                    }
+                }
+
+                // 3. First day dropped by point-in-time clip
+                final String clipExpr = "[$now..$today+2d]T09:00;1h";
+                try (CompiledTickExpression compiledClip = IntervalUtils.compileTickExpr(timestampDriver, customCfg, clipExpr, 0, clipExpr.length(), 0)) {
+                    Assert.assertNotNull(compiledClip);
+                    out.clear();
+                    IntervalUtils.parseTickExpr(timestampDriver, customCfg, clipExpr, 0, clipExpr.length(), 0, out, sink, fridayNoon);
+                    Assert.assertEquals(expectedClippedStr, intervalToString(timestampDriver, out).toString());
+                    a.clear();
+                    compiledClip.evaluate(a, fridayNoon);
+                    Assert.assertEquals(expectedClippedStr, intervalToString(timestampDriver, a).toString());
+                }
+
+                // 4. Static date list, bracket expansion, and time list with suffix brackets
+                final String staticEmptyList = "[2025-01-21,2025-01-22,2025-01-24,$today]#Sat";
+                try (CompiledTickExpression compiledStatic = IntervalUtils.compileTickExpr(timestampDriver, customCfg, staticEmptyList, 0, staticEmptyList.length(), 0)) {
+                    Assert.assertNotNull(compiledStatic);
+                    out.clear();
+                    IntervalUtils.parseTickExpr(timestampDriver, customCfg, staticEmptyList, 0, staticEmptyList.length(), 0, out, sink, fridayNoon);
+                    Assert.assertEquals(0, out.size());
+                    a.clear();
+                    compiledStatic.evaluate(a, fridayNoon);
+                    Assert.assertEquals(0, a.size());
+                }
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-[21..24]#Sat", 0, "2025-01-[21..24]#Sat".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(0, out.size());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-[21]", 0, "2025-01-[21]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedBracketSingleDayStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-[21..23]", 0, "2025-01-[21..23]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedBracketDaysStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "[2025-01-21,2025-01-22]", 0, "[2025-01-21,2025-01-22]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedDateListTwoDaysStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00,30]#Sat", 0, "2025-01-24T[09:00,10:00]:[00,30]#Sat".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(0, out.size());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00,30]", 0, "2025-01-24T[09:00,10:00]:[00,30]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedTimeSlotsStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00]", 0, "2025-01-24T[09:00,10:00]:[00]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedTwoTimeSlotsStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00]@+00:00", 0, "2025-01-24T[09:00,10:00]:[00]@+00:00".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedTwoTimeSlotsStr, intervalToString(timestampDriver, out).toString());
+            } else {
+                // maxIntervals == 1 with threshold == 0: dropped weekend days do not crash, and the 2nd workday hits the cap
+                try {
+                    out.clear();
+                    IntervalUtils.parseTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0, out, sink, saturdayNoon);
+                    Assert.fail("Expected SqlException for " + workExpr + " at maxIntervals=1");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1)");
+                }
+                try (CompiledTickExpression compiledWork = IntervalUtils.compileTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0)) {
+                    Assert.assertNotNull(compiledWork);
+                    a.clear();
+                    compiledWork.evaluate(a, saturdayNoon);
+                    Assert.fail("Expected CairoException for " + workExpr + " at maxIntervals=1");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1)");
+                }
+            }
+        }
     }
 
     @Test
@@ -898,7 +2471,13 @@ public class TickExprTest {
                 if (bound > 0) {
                     for (long now = start; now < end; now += step) {
                         intervals.clear();
-                        compiled.evaluate(intervals, now);
+                        try {
+                            compiled.evaluate(intervals, now);
+                        } catch (CairoException ex) {
+                            // the evaluation stops where the parser stops, on the interval cap, see below
+                            TestUtils.assertContains(ex.getFlyweightMessage(), "too many intervals");
+                            continue;
+                        }
                         if (intervals.size() / 2 > bound) {
                             Assert.fail(tick + " yields " + intervals.size() / 2 + " intervals, above its bound of " + bound
                                     + ", at " + timestampDriver.toMSecString(now));
@@ -908,7 +2487,13 @@ public class TickExprTest {
                 final long seededNow = start + timestampDriver.fromSeconds(rnd.nextInt(366 * 24 * 3_600));
                 for (long now : new long[]{mondayNow(), saturdayNoon, seededNow}) {
                     intervals.clear();
-                    compiled.evaluate(intervals, now);
+                    String evaluationError = null;
+                    try {
+                        compiled.evaluate(intervals, now);
+                    } catch (CairoException ex) {
+                        evaluationError = ex.getFlyweightMessage().toString();
+                        TestUtils.assertContains(evaluationError, "too many intervals");
+                    }
                     parsed.clear();
                     try {
                         IntervalUtils.parseTickExpr(timestampDriver, cfg, tick, 0, tick.length(), 0, parsed, new StringSink(), now);
@@ -916,6 +2501,8 @@ public class TickExprTest {
                         TestUtils.assertContains(ex.getFlyweightMessage(), "too many intervals");
                         continue;
                     }
+                    // the evaluation fails on the interval cap only where the parser fails
+                    Assert.assertNull(tick + " at " + timestampDriver.toMSecString(now), evaluationError);
                     Assert.assertEquals(
                             tick + " at " + timestampDriver.toMSecString(now),
                             intervalToString(timestampDriver, parsed).toString(),
@@ -1145,6 +2732,74 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledImpreciseDateWithTimeNegativeDurationDayFilter() throws SqlException {
+        // Negative durations can shift an interval's lo to an earlier weekday (e.g. Saturday
+        // T00:30;-2h starts on Friday 22:30). compileImpreciseDateWithTime() must skip the
+        // pre-duration anchor-day filter whenever the duration contains '-' and let
+        // finishStaticIntervals() filter once on the post-duration lo, matching parseTickExpr().
+        final TimestampDriver driver = timestampType.getDriver();
+        final String mondayNow = "2026-06-15T12:00:00.000000Z";
+        final String fridayNow = "2026-06-12T12:00:00.000000Z";
+        final String saturdayNow = "2026-06-13T12:00:00.000000Z";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Single-day filter crossing midnight: 4 Saturdays in Jan 2025 shift to Friday 22:30
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-2h", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-2h", fridayNow, 4);
+        // When $today is Saturday, $today also lands on Friday 22:30 -> 5 intervals
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-2h", saturdayNow, 5);
+
+        // Full-day backward shift and 1-minute shift crossing vs not crossing midnight
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Mon;-24h", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:00#Fri;-1m", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-1m", mondayNow, 5);
+
+        // Multi-day masks must not drop Saturday-anchored Friday windows
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#workday;-2h", mondayNow, 23);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Thu,Fri;-2h", mondayNow, 9);
+        assertCompiledImpreciseMatchesParsed("[$today, 2024-01]T00:00#sun;-6d", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2024-01]T00:00#weekend;-6d", mondayNow, 1);
+
+        // Compound signed durations (not starting with '-', and date-dependent calendar sign)
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;1h-3h", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;+30m-2h30m", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30#Fri;-1M+30d", mondayNow, 4);
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-03]T00:30#Fri;-1M+30d", mondayNow, 4);
+
+        // Named timezone (including DST spring-forward in Mar and fall-back in Nov)
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T00:30@America/New_York#Fri;-2h", mondayNow, 4);
+        // 5 Mondays in Mar 2025 + Monday $today -> 6 Sunday-evening intervals
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-03]T00:30@America/New_York#Sun;-2h", mondayNow, 6);
+        // 4 Mondays in Nov 2025 + Monday $today -> 5 Sunday-evening intervals
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-11]T01:30@America/New_York#Sun;-2h", mondayNow, 5);
+        // 5 Sundays in Nov 2025 shift to Saturday 23:30..Sunday 01:29; Nov 2 ends inside the repeated
+        // fall-back hour (01:00..02:00), splitting into two UTC intervals -> 5 + 1 = 6
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-11]T01:30@America/New_York#Sat;-2h", mondayNow, 6);
+
+        // Positive duration crossing midnight stays on the pre-filter fast path
+        assertCompiledImpreciseMatchesParsed("[$today, 2025-01]T23:30#Fri;2h", mondayNow, 5);
+
+        // Year-level imprecise date yields the 52 exact 2-hour Friday-night windows of 2025
+        final LongList expected2025 = new LongList();
+        for (LocalDate sat = LocalDate.of(2025, 1, 4); sat.getYear() == 2025; sat = sat.plusWeeks(1)) {
+            addLocalBlock(expected2025, sat.minusDays(1).atTime(22, 30), ZoneOffset.UTC, 2 * Micros.HOUR_MICROS);
+        }
+        Assert.assertEquals(2 * 52, expected2025.size());
+        final String yearExpr = "[$today, 2025]T00:30#Fri;-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, yearExpr, 0, yearExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, driver.parseFloorLiteral(mondayNow));
+        }
+        Assert.assertEquals(intervalToString(driver, expected2025).toString(), intervalToString(driver, out).toString());
+
+        // Large over-cap range streams days directly and stops at the interval cap without dropping all days
+        // (stays within TIMESTAMP_NS representable range 1678..2262)
+        assertCompiledOverMaxIntervals(configuration, "[$today,[1970..2200]]T00:30#Fri;-2h");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testCompiledImpreciseDateWithTimeOverMaxIntervals() throws SqlException {
         // compileImpreciseDateWithTime turns a month or a year with a time into one interval per day,
         // and the list keeps at most the cap (1,024) of static intervals. The 31,280 days of the odd
@@ -1195,18 +2850,23 @@ public class TickExprTest {
         addLocalBlock(mondayMinutes, LocalDateTime.of(2024, 1, 8, 9, 0), ZoneOffset.UTC, Micros.MINUTE_MICROS);
         assertCompiledTickExprIntervals("[$today,20[00..18]-[01..12],20[00..18]-[01..12]]T09:00#mon", 993, 993, mondayMinutes);
 
-        // A negative duration starts the interval of a weekend day D at D - 6d, and evaluate() keeps
-        // each interval by the weekday of its start, so only those of the Saturdays stay, and they
-        // never touch: the 783 of 2000-2014 stay within the cap, the 1,305 of 2000-2024 do not. The
-        // interval of $today starts on a Tuesday and goes. parseTickExpr judges these intervals by
-        // another day, so it gives no reference here.
+        // A negative duration starts the interval of day D at D - 6d, and the day filter keeps each
+        // interval by the weekday of its start: under #sun, only Saturdays D stay ([Sun, Sat)), so
+        // consecutive weeks leave a 1-day gap and never touch — the 783 of 2000-2014 stay within the
+        // cap, the 1,305 of 2000-2024 do not. Under #weekend, both Fridays ([Sat, Fri)) and Saturdays
+        // ([Sun, Sat)) stay and merge across all 15 years into a single contiguous run. The interval
+        // of $today (Monday) starts on Tuesday and is dropped by both.
         final LongList saturdayWeeks = new LongList();
         for (LocalDate day = LocalDate.of(2000, 1, 1); day.getYear() < 2015; day = day.plusWeeks(1)) {
             addLocalDays(saturdayWeeks, day.minusDays(6), day, ZoneOffset.UTC);
         }
         Assert.assertEquals(2 * 783, saturdayWeeks.size());
-        assertCompiledTickExprIntervals("[$today,[2000..2014]]T00:00#weekend;-6d", 784, 784, saturdayWeeks);
-        assertCompiledOverMaxIntervals(configuration, "[$today,[2000..2024]]T00:00#weekend;-6d");
+        assertCompiledTickExprIntervals("[$today,[2000..2014]]T00:00#sun;-6d", 784, 784, saturdayWeeks);
+        assertCompiledOverMaxIntervals(configuration, "[$today,[2000..2024]]T00:00#sun;-6d");
+
+        final LongList mergedWeekendSpan = new LongList();
+        addLocalDays(mergedWeekendSpan, LocalDate.of(1999, 12, 26), LocalDate.of(2014, 12, 27), ZoneOffset.UTC);
+        assertCompiledTickExprIntervals("[$today,[2000..2014]]T00:00#weekend;-6d", 286, 2, mergedWeekendSpan);
     }
 
     @Test
@@ -1265,6 +2925,161 @@ public class TickExprTest {
         addZonedLocalDay(days, LocalDate.of(2024, 1, 8), santiago);
         addZonedLocalDay(days, LocalDate.of(2024, 1, 15), santiago);
         assertCompiledTickExprIntervals("[$today,2024-01-15]@America/Santiago", 2, 2, days);
+    }
+
+    @Test
+    public void testCompiledScratchCapacityBoundedOnAllExits() throws SqlException {
+        // compileTickExpr() and compileBracketListElements() must release oversized tlCompileTmp
+        // and tlCompileStaticIntervals scratch buffers on every exit: SqlException, parse-on-eval
+        // fallback, bare-var time-override validation, and normal IR compilation.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-02-10T10:00:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Error exits (SqlException in compileBracketListElements): 200 disjoint slots expand
+        //    across 31 days to 6,200 intervals (capacity 16,384 longs); 4,500 disjoint slots expand
+        //    to 139,500 intervals (capacity 524,288 longs = 4 MiB each).
+        for (int disjointCount : new int[]{200, 4_500}) {
+            final StringBuilder sb = new StringBuilder("[$today, 2024-01T[");
+            for (int i = 0; i < disjointCount; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                final int sec = i * 2;
+                sb.append(String.format("%02d:%02d:%02d", sec / 3_600, (sec / 60) % 60, sec % 60));
+            }
+            sb.append("]]");
+            final String expr = sb.toString();
+            try {
+                IntervalUtils.compileTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 11);
+                Assert.fail("Expected interval cap error for " + disjointCount + " disjoint slots");
+            } catch (SqlException e) {
+                Assert.assertEquals(11, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), limitError);
+            }
+            Assert.assertTrue("tlCompileTmp retained after error (" + disjointCount + ")", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue("tlCompileStaticIntervals retained after error (" + disjointCount + ")", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 2. Fallback exit (elemCount < 0) on valid succeeding SQL: each segment expands 4,500
+        //    slots across 31 days (524,288 longs) and unions to 620 intervals (20 disjoint slots *
+        //    31 days); two segments split by $today..$today+1d total 1,240 > 1,024 at compile time
+        //    and fall back to parse-on-evaluation, where they union together to 621 intervals.
+        final StringBuilder collapsingSeg = new StringBuilder("2024-01T[");
+        for (int i = 0; i < 4_500; i++) {
+            if (i > 0) {
+                collapsingSeg.append(',');
+            }
+            final int slot = i < 20 ? i : 0;
+            collapsingSeg.append(String.format("%02d:%02d", slot / 2, (slot % 2) * 30));
+        }
+        collapsingSeg.append(']');
+        final String seg = collapsingSeg.toString();
+        final String fallbackExpr = "[" + seg + ", $today..$today+1d, " + seg + "]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, fallbackExpr, 0, fallbackExpr.length(), 0
+        )) {
+            Assert.assertEquals(0, compiled.getElementCount());
+            Assert.assertTrue("tlCompileTmp retained after fallback", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue("tlCompileStaticIntervals retained after fallback", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, fallbackExpr, 0, fallbackExpr.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(621, compiledOut.size() / 2);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        // 3. Normal IR-compiled success on an oversized collapsing static literal must trim both
+        //    tlCompileTmp and tlCompileStaticIntervals.
+        final String irSuccessExpr = "[$today, " + seg + "]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, irSuccessExpr, 0, irSuccessExpr.length(), 0
+        )) {
+            Assert.assertTrue(compiled.getElementCount() > 0);
+            Assert.assertTrue("tlCompileTmp retained after IR success", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue("tlCompileStaticIntervals retained after IR success", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, irSuccessExpr, 0, irSuccessExpr.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        // 4. Bare-var oversized time-override paths (> 2,048 slots -> tmp capacity 8,192 longs):
+        //    error exit, duration-overflow fallback exit, and collapsing IR success.
+        final StringBuilder bareDisjoint = new StringBuilder("$todayT[");
+        final StringBuilder bareCollapsing = new StringBuilder("$todayT[");
+        for (int i = 0; i < 2_100; i++) {
+            if (i > 0) {
+                bareDisjoint.append(',');
+                bareCollapsing.append(',');
+            }
+            final int sec = i * 2;
+            bareDisjoint.append(String.format("%02d:%02d:%02d", sec / 3_600, (sec / 60) % 60, sec % 60));
+            bareCollapsing.append("09:00");
+        }
+        bareDisjoint.append(']');
+        bareCollapsing.append(']');
+
+        try {
+            IntervalUtils.compileTickExpr(timestampDriver, configuration, bareDisjoint, 0, bareDisjoint.length(), 5);
+            Assert.fail("Expected interval cap error for bare var with 2,100 disjoint time overrides");
+        } catch (SqlException e) {
+            Assert.assertEquals(5, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), limitError);
+        }
+        Assert.assertTrue("tlCompileTmp retained after bare-var cap error", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+
+        final StringBuilder bareOverflow = new StringBuilder("$todayT[");
+        for (int i = 0; i < 2_100; i++) {
+            if (i > 0) {
+                bareOverflow.append(',');
+            }
+            bareOverflow.append(i < 2_099 ? "00:00" : "23:00");
+        }
+        bareOverflow.append(']');
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        bareOverflow.append(isNano ? ";106751d23h" : ";106751991d");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, bareOverflow, 0, bareOverflow.length(), 0
+        )) {
+            Assert.assertEquals(0, compiled.getElementCount());
+            Assert.assertTrue("tlCompileTmp retained after bare-var overflow fallback", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, bareCollapsing, 0, bareCollapsing.length(), 0
+        )) {
+            Assert.assertEquals(1, compiled.getElementCount());
+            Assert.assertTrue("tlCompileTmp retained after bare-var collapsing IR success", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, bareCollapsing, 0, bareCollapsing.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(1, compiledOut.size() / 2);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        // 5. Subsequent small compiles reuse scratch buffers cleanly without retaining oversized arrays.
+        final String smallExpr = "[$today, 2024-01-15]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, smallExpr, 0, smallExpr.length(), 0
+        )) {
+            Assert.assertTrue(compiled.getElementCount() > 0);
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, smallExpr, 0, smallExpr.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test
@@ -1441,26 +3256,26 @@ public class TickExprTest {
     public void testCompiledListStaticIntervalsZoned() throws SqlException {
         // The list converts each static interval to UTC on its own, as evaluate() converts the date
         // variables, before it unions them. America/Santiago and Asia/Beirut go back from 00:00 to
-        // 23:00 at the end of a Saturday, so that Saturday ends an hour before the Sunday starts in
-        // UTC: in America/Santiago, [2024-04-06T03:00Z, 2024-04-07T02:59:59.999999Z] and
-        // [2024-04-07T04:00Z, 2024-04-08T03:59:59.999999Z]. A union in local time would join them
-        // across the repeated hour. The 1,774 weekend days of 2008-2024 exceed the cap (1,024), and
-        // their union does not. $today, the Monday 2024-01-08, fails the filter.
+        // 23:00 at the end of a Saturday, and that Saturday covers both occurrences of its repeated
+        // hour, so it ends where the Sunday starts in UTC: in America/Santiago,
+        // [2024-04-06T03:00Z, 2024-04-07T03:59:59.999999Z] and [2024-04-07T04:00Z, ...]. The 1,774
+        // weekend days of 2008-2024 exceed the cap (1,024), and their union, a run for each of the
+        // 887 weekends, does not. $today, the Monday 2024-01-08, fails the filter.
         final ZoneId santiago = ZoneId.of("America/Santiago");
         final LongList santiagoWeekends = unionOfZonedWeekendDays(santiago, 2008, 2024);
-        Assert.assertEquals(2 * 903, santiagoWeekends.size());
-        assertCompiledTickExprIntervals("[$today,[2008..2024]]@America/Santiago#weekend", 904, 904, santiagoWeekends);
+        Assert.assertEquals(2 * 887, santiagoWeekends.size());
+        assertCompiledTickExprIntervals("[$today,[2008..2024]]@America/Santiago#weekend", 888, 888, santiagoWeekends);
         assertTickExprIntervals(configuration, santiagoWeekends, "[2024-01-08,[2008..2024]]@America/Santiago#weekend");
         assertCompiledTickExpr("[$today,[2008..2024]]@America/Santiago#weekend");
         final LongList beirutWeekends = unionOfZonedWeekendDays(ZoneId.of("Asia/Beirut"), 2008, 2024);
-        Assert.assertEquals(2 * 904, beirutWeekends.size());
-        assertCompiledTickExprIntervals("[$today,[2008..2024]]@Asia/Beirut#weekend", 905, 905, beirutWeekends);
+        Assert.assertEquals(2 * 887, beirutWeekends.size());
+        assertCompiledTickExprIntervals("[$today,[2008..2024]]@Asia/Beirut#weekend", 888, 888, beirutWeekends);
         assertTickExprIntervals(configuration, beirutWeekends, "[2024-01-08,[2008..2024]]@Asia/Beirut#weekend");
         assertCompiledTickExpr("[$today,[2008..2024]]@Asia/Beirut#weekend");
 
         // Across elements: 12 copies of the days 1-28 of May to August 2023, which keep one offset in
         // America/Santiago, take the list past the cap and the threshold (256), so the list unions
-        // its intervals in UTC, where the days 2024-04-01 to 04-06 and 04-07 to 04-10 stay apart.
+        // its intervals in UTC, where the days 2024-04-01 to 04-10 form one run across the clock change.
         final String summerDays = repeatedValues("2023-[05..08]-[01..28]", 12);
         final LongList summerAndToday = new LongList();
         addZonedLocalDay(summerAndToday, LocalDate.of(2024, 1, 8), santiago);
@@ -1475,24 +3290,18 @@ public class TickExprTest {
             addZonedLocalDay(aprilDays, LocalDate.of(2024, 4, day), santiago);
         }
         final LongList april = unionOf(aprilDays);
-        Assert.assertEquals(2 * 7, april.size());
+        Assert.assertEquals(2 * 6, april.size());
         final String aprilList = "[$today,2024-04-[01..10]," + summerDays + "]@America/Santiago";
-        assertCompiledTickExprIntervals(aprilList, 7, 7, april);
+        assertCompiledTickExprIntervals(aprilList, 6, 6, april);
         assertCompiledTickExpr(aprilList);
 
         // The minutes 00:30 to 00:59 of 2024-09-08 lie in the gap of America/Santiago, which jumps from
-        // 00:00 to 01:00. The conversion moves both ends of such a minute by its distance from the
-        // start of the gap, so the minute 00:(30 + k) becomes 01:(2k) at -03:00: 30 minutes apart,
-        // which a union in local time would join into one block before the conversion.
-        final LongList gapDays = new LongList();
-        gapDays.add(summerAndToday);
-        for (int k = 0; k < 30; k++) {
-            addLocalBlock(gapDays, LocalDateTime.of(2024, 9, 8, 1, 2 * k), ZoneOffset.ofHours(-3), Micros.MINUTE_MICROS);
-        }
-        final LongList gap = unionOf(gapDays);
-        Assert.assertEquals(2 * 35, gap.size());
+        // 00:00 to 01:00, so no instant has their local times, and the list drops them: it keeps
+        // $today and the four runs of the summer days.
+        final LongList gap = unionOf(summerAndToday);
+        Assert.assertEquals(2 * 5, gap.size());
         final String gapList = "[$today,2024-09-08T00:[30..59]," + summerDays + "]@America/Santiago";
-        assertCompiledTickExprIntervals(gapList, 35, 35, gap);
+        assertCompiledTickExprIntervals(gapList, 5, 5, gap);
         assertCompiledTickExpr(gapList);
 
         // America/New_York jumps from 02:00 to 03:00 on 2024-03-10, so the minute 01:59 with a duration
@@ -1525,18 +3334,10 @@ public class TickExprTest {
 
     @Test
     public void testCompiledRangeReversed() throws SqlException {
-        final TimestampDriver driver = timestampType.getDriver();
-        final String expression = "$now..$now-1h";
-        final long now = driver.parseFloorLiteral("2026-03-15T12:00:00.000000Z");
-        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                driver, configuration, expression, 0, expression.length(), 0)) {
-            // An empty range must preserve intervals already in the output.
-            out.add(1L, 2L);
-            compiled.evaluate(out, now);
-            Assert.assertEquals(2, out.size());
-            Assert.assertEquals(1, out.getQuick(0));
-            Assert.assertEquals(2, out.getQuick(1));
-        }
+        // A range between two points in time that starts after it ends fails in a user's query, in
+        // the compiled form as in the parser. An engine job adds no interval for it, and keeps the
+        // intervals already in the output, see TickExprEngineJobTest#testInvertedRangeAddsNoInterval.
+        assertParsedAndCompiledErrorWithNow("$now..$now-1h", "2026-03-15T12:00:00.000000Z", "Invalid date range: start is after end");
     }
 
     @Test
@@ -1746,14 +3547,27 @@ public class TickExprTest {
                 Assert.assertTrue(tick, bound > 0);
                 for (long now = start; now < end; now += step) {
                     intervals.clear();
-                    compiled.evaluate(intervals, now);
+                    try {
+                        compiled.evaluate(intervals, now);
+                    } catch (CairoException e) {
+                        // the evaluation stops where the parser stops, on the interval cap, see below
+                        TestUtils.assertContains(e.getFlyweightMessage(), overCapError);
+                        continue;
+                    }
                     if (intervals.size() / 2 > bound) {
                         Assert.fail(tick + " yields " + intervals.size() / 2 + " intervals, above its bound of " + bound
                                 + ", at " + timestampDriver.toMSecString(now));
                     }
                 }
                 intervals.clear();
-                compiled.evaluate(intervals, mondayNow());
+                try {
+                    compiled.evaluate(intervals, mondayNow());
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), overCapError);
+                    // the static equivalent fails as the evaluation does
+                    assertTickExprErrorAtMonday(staticEquivalent, overCapError);
+                    continue;
+                }
             }
             parsed.clear();
             boolean isParsed = true;
@@ -1773,6 +3587,164 @@ public class TickExprTest {
         Assert.assertTrue("such a list whose union in a zone crosses a clock change at local midnight", hasZonedUnionAcrossFallBack);
         Assert.assertTrue("a list that fails on an element above the cap", hasElementOverCap);
         Assert.assertTrue("a list that fails on elements within the cap", hasElementsWithinCapOverCap);
+    }
+
+    @Test
+    public void testCompiledStaticNestedTimeListTimezoneAndDayFilter() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final String fridayNoonStr = "2025-01-24T12:00:00.000000Z";
+        final long fridayNoon = driver.parseFloorLiteral(fridayNoonStr);
+        final long oneMinuteMinusOne = driver.fromMinutes(1) - 1;
+        final long oneHourMinusOne = driver.fromHours(1) - 1;
+        final long oneDayMinusOne = driver.fromDays(1) - 1;
+
+        // 2024-01-01T09:00@America/New_York is 2024-01-01T14:00Z (EST = UTC-5), and $today
+        // (2025-01-24) @Asia/Tokyo (JST = UTC+9) is 2025-01-23T15:00Z..2025-01-24T14:59:59.999999[999]Z.
+        // The nested per-slot timezone must not be converted a second time by the outer @Asia/Tokyo.
+        final long ny0900 = driver.parseFloorLiteral("2024-01-01T14:00:00.000000Z");
+        final long tokyo1000 = driver.parseFloorLiteral("2024-01-01T01:00:00.000000Z");
+        final long tokyo0900 = driver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        final long todayTokyo = driver.parseFloorLiteral("2025-01-23T15:00:00.000000Z");
+        final long todayNy = driver.parseFloorLiteral("2025-01-24T05:00:00.000000Z");
+
+        final LongList expectedTokyoAndNySlot = new LongList();
+        expectedTokyoAndNySlot.add(ny0900, ny0900 + oneMinuteMinusOne);
+        expectedTokyoAndNySlot.add(todayTokyo, todayTokyo + oneDayMinusOne);
+
+        // Mixed date lists with nested static per-slot timezones stay compiled into IR (not COMPILE_NONE)
+        // and preserve exact JIT interval bounds.
+        final String claimedExpr = "[$today, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, claimedExpr, 0, claimedExpr.length(), 0)) {
+            Assert.assertFalse(claimedExpr, compiled.isParsedOnEvaluation());
+            Assert.assertEquals(2, compiled.getElementCount());
+            Assert.assertEquals(2, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedTokyoAndNySlot).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(claimedExpr, fridayNoonStr);
+
+        // Same outer zone as inner zone must convert once (+5h to 14:00Z, not +10h to 19:00Z).
+        final LongList expectedSameZone = new LongList();
+        expectedSameZone.add(ny0900, ny0900 + oneMinuteMinusOne);
+        expectedSameZone.add(todayNy, todayNy + oneDayMinusOne);
+        final String sameZoneExpr = "[$today, 2024-01-01T[09:00@America/New_York]]@America/New_York";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, sameZoneExpr, 0, sameZoneExpr.length(), 0)) {
+            Assert.assertFalse(sameZoneExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedSameZone).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(sameZoneExpr, fridayNoonStr);
+
+        // Numeric per-slot and outer offsets.
+        final String numericOffsetExpr = "[$today, 2024-01-01T[09:00@-05:00]]@+09:00";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, numericOffsetExpr, 0, numericOffsetExpr.length(), 0)) {
+            Assert.assertFalse(numericOffsetExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedTokyoAndNySlot).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(numericOffsetExpr, fridayNoonStr);
+
+        // Mixed slots: one carries its own @tz (14:00Z), the other inherits outer @Asia/Tokyo (01:00Z).
+        final LongList expectedMixedSlots = new LongList();
+        expectedMixedSlots.add(tokyo1000, tokyo1000 + oneMinuteMinusOne);
+        expectedMixedSlots.add(ny0900, ny0900 + oneMinuteMinusOne);
+        expectedMixedSlots.add(todayTokyo, todayTokyo + oneDayMinusOne);
+        final String mixedSlotsExpr = "[$today, 2024-01-01T[09:00@America/New_York, 10:00]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, mixedSlotsExpr, 0, mixedSlotsExpr.length(), 0)) {
+            Assert.assertFalse(mixedSlotsExpr, compiled.isParsedOnEvaluation());
+            Assert.assertEquals(3, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedMixedSlots).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(mixedSlotsExpr, fridayNoonStr);
+
+        // Nested time list without per-slot @tz still inherits outer @Asia/Tokyo once (00:00Z).
+        final LongList expectedNoSlotTz = new LongList();
+        expectedNoSlotTz.add(tokyo0900, tokyo0900 + oneMinuteMinusOne);
+        expectedNoSlotTz.add(todayTokyo, todayTokyo + oneDayMinusOne);
+        final String noSlotTzExpr = "[$today, 2024-01-01T[09:00]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, noSlotTzExpr, 0, noSlotTzExpr.length(), 0)) {
+            Assert.assertFalse(noSlotTzExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedNoSlotTz).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(noSlotTzExpr, fridayNoonStr);
+
+        // List duration (without calendar) extends 14:00Z by 1h without shifting by -9h.
+        final LongList expectedWithDuration = new LongList();
+        expectedWithDuration.add(ny0900, ny0900 + oneHourMinusOne);
+        expectedWithDuration.add(todayTokyo, todayTokyo + oneHourMinusOne);
+        final String withDurationExpr = "[$today, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, withDurationExpr, 0, withDurationExpr.length(), 0)) {
+            Assert.assertFalse(withDurationExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedWithDuration).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(withDurationExpr, fridayNoonStr);
+
+        // Global #dayFilter without global @tz: 2024-01-01 is Monday in NY, 22:00 EST is Tuesday
+        // 2024-01-02T03:00Z in UTC. Must be kept (day-filtered in local time once, not again in UTC).
+        final long nyMon2200 = driver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        final LongList expectedMonOnly = new LongList();
+        expectedMonOnly.add(nyMon2200, nyMon2200 + oneMinuteMinusOne);
+        for (String dayFilterExpr : new String[]{
+                "[$today, 2024-01-01T[22:00@America/New_York]]#Mon",
+                "[$today, 2024-01-01T[22:00@America/New_York]]@Asia/Tokyo#Mon",
+                "[$today, 2024-01-01T[22:00]]@America/New_York#Mon"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dayFilterExpr, 0, dayFilterExpr.length(), 0)) {
+                Assert.assertFalse(dayFilterExpr, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, fridayNoon);
+                TestUtils.assertEquals(dayFilterExpr, intervalToString(driver, expectedMonOnly).toString(), intervalToString(driver, out));
+            }
+            assertCompiledTickExprWithNow(dayFilterExpr, fridayNoonStr);
+        }
+
+        // DST fall-back repeated hour in per-slot timezone produces both UTC occurrences (05:30Z
+        // EDT and 06:30Z EST) without shifting them by outer @Asia/Tokyo.
+        final long fbFirst = driver.parseFloorLiteral("2024-11-03T05:30:00.000000Z");
+        final long fbSecond = driver.parseFloorLiteral("2024-11-03T06:30:00.000000Z");
+        final LongList expectedFallBack = new LongList();
+        expectedFallBack.add(fbFirst, fbFirst + oneMinuteMinusOne);
+        expectedFallBack.add(fbSecond, fbSecond + oneMinuteMinusOne);
+        expectedFallBack.add(todayTokyo, todayTokyo + oneDayMinusOne);
+        final String fallBackExpr = "[$today, 2024-11-03T[01:30@America/New_York]]@Asia/Tokyo";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, fallBackExpr, 0, fallBackExpr.length(), 0)) {
+            Assert.assertFalse(fallBackExpr, compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, fridayNoon);
+            TestUtils.assertEquals(intervalToString(driver, expectedFallBack).toString(), intervalToString(driver, out));
+        }
+        assertCompiledTickExprWithNow(fallBackExpr, fridayNoonStr);
+
+        // Additional shapes: element duration, suffix brackets, wrapping numeric brackets, imprecise
+        // month date, date-variable range, negative duration under day filter, and DST spring-forward gaps.
+        for (String expr : new String[]{
+                "[$today, 2024-01-01T[09:00@America/New_York];1h]@Asia/Tokyo",
+                "[$today, 2024-01-01T[09:00@America/New_York, 10:00]:[00,30]]@Asia/Tokyo",
+                "[$today, 2024-01-[01..02]T[09:00@America/New_York, 10:00]]@Asia/Tokyo",
+                "[$today, 2024-01T[09:00@America/New_York]]@Asia/Tokyo",
+                "[$today..$today+1d, 2024-01-01T[09:00@America/New_York]]@Asia/Tokyo",
+                "[$today, 2024-01-02T[00:30@America/New_York]]#Tue;-1h",
+                "[$today, 2024-03-10T[02:30@America/New_York]]@Asia/Tokyo",
+                "[$today, 2024-03-10T[02:30]]@America/New_York"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+            }
+            assertCompiledTickExprWithNow(expr, fridayNoonStr);
+        }
+
+        // Invalid outer or per-slot timezones still fail at compile time.
+        assertCompileTickExprError("[$today, 2024-01-01T[09:00@America/New_York]]@Bogus/Zone", "invalid timezone: Bogus/Zone");
+        assertCompileTickExprError("[$today, 2024-01-01T[09:00@Bogus/Zone]]@Asia/Tokyo", "invalid timezone: Bogus/Zone");
     }
 
     @Test
@@ -1853,9 +3825,13 @@ public class TickExprTest {
 
     @Test
     public void testCompiledTickExprDstFallBack() throws SqlException {
-        // Nov 3, 2024 in America/New_York: clocks fall back at 2:00 AM EDT
-        // T01:30 occurs twice (overlap) — code uses daylight time offset
-        assertCompiledTickExprWithNow("$todayT01:30@America/New_York", "2024-11-03T12:00:00.000000Z");
+        // Nov 3, 2024 in America/New_York: clocks fall back at 2:00 AM EDT, so 01:30 happens twice,
+        // at 05:30Z and at 06:30Z, and the expression covers both
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-11-03T05:30:00.000000Z, hi=2024-11-03T05:30:59.999999Z},{lo=2024-11-03T06:30:00.000000Z, hi=2024-11-03T06:30:59.999999Z}]",
+                "$todayT01:30@America/New_York",
+                "2024-11-03T12:00:00.000000Z"
+        );
     }
 
     @Test
@@ -1945,6 +3921,34 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprOver255Elements() throws SqlException {
+        // 300 date variables, more elements than the compiled expression could once count
+        final StringBuilder expression = new StringBuilder("[$today");
+        for (int day = 1; day < 300; day++) {
+            expression.append(",$today+").append(day).append('d');
+        }
+        expression.append(']');
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-01T00:00:00.000000Z, hi=2024-12-25T23:59:59.999999Z}]",
+                expression.toString(),
+                "2024-03-01T12:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testCompiledTickExprOver255StaticIntervals() throws SqlException {
+        // The static element expands to 480 half-hourly intervals that do not merge, more
+        // elements than the compiled expression could once count
+        final String expression = "[$today,2024-01-[01..10]T[00..23]:[00,30]]";
+        final String now = "2024-03-01T12:00:00.000000Z";
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        out.clear();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out, timestampDriver.parseFloorLiteral(now));
+        Assert.assertEquals(481, out.size() / 2);
+        assertCompiledTickExprWithNow(expression, now);
+    }
+
+    @Test
     public void testCompiledTickExprPositiveDurationExplicitSign() throws SqlException {
         assertCompiledTickExpr("$today;+3d");
     }
@@ -1952,6 +3956,16 @@ public class TickExprTest {
     @Test
     public void testCompiledTickExprZeroDuration() throws SqlException {
         assertCompiledTickExpr("$today;0d");
+    }
+
+    @Test
+    public void testCompiledTickExprDurationOver255Parts() throws SqlException {
+        // 260 duration parts of 1s each, more than the compiled expression could once count
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-01T09:00:00.000000Z, hi=2024-03-01T09:04:19.999999Z}]",
+                "[$today]T09:00;" + "1s".repeat(260),
+                "2024-03-01T12:00:00.000000Z"
+        );
     }
 
     @Test
@@ -2055,6 +4069,65 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprIntervalLimit() throws SqlException {
+        // A literal with a date variable evaluates through its IR, which must stop at the
+        // interval limit where the parser stops, with the same error. The parser checks the
+        // merged intervals after each day of a date variable range, and the final result.
+        final String now = "2024-01-02T10:30:00.000000Z";
+        assertParsedAndCompiledErrorWithNow("[$today..$today + 2000d]T09:00", now, "Date range expansion produces too many intervals (max 1024)");
+        assertParsedAndCompiledErrorWithNow("[$today - 2000d..$now]T09:30;1h", now, "Date range expansion produces too many intervals (max 1024)");
+        assertParsedAndCompiledErrorWithNow("$today..$today + 600dT[09:00,15:00]", now, "Date range expansion produces too many intervals (max 1024)");
+        // a single day with 1,100 separate seconds reaches the limit only in the final result
+        assertParsedAndCompiledErrorWithNow("[$today]T[00:00:00,00:00:02,00:00:04,00:00:06,00:00:08,00:00:10,00:00:12,00:00:14,00:00:16,00:00:18,00:00:20,00:00:22,00:00:24,00:00:26,00:00:28,00:00:30,00:00:32,00:00:34,00:00:36,00:00:38,00:00:40,00:00:42,00:00:44,00:00:46,00:00:48,00:00:50,00:00:52,00:00:54,00:00:56,00:00:58,00:01:00,00:01:02,00:01:04,00:01:06,00:01:08,00:01:10,00:01:12,00:01:14,00:01:16,00:01:18,00:01:20,00:01:22,00:01:24,00:01:26,00:01:28,00:01:30,00:01:32,00:01:34,00:01:36,00:01:38,00:01:40,00:01:42,00:01:44,00:01:46,00:01:48,00:01:50,00:01:52,00:01:54,00:01:56,00:01:58,00:02:00,00:02:02,00:02:04,00:02:06,00:02:08,00:02:10,00:02:12,00:02:14,00:02:16,00:02:18,00:02:20,00:02:22,00:02:24,00:02:26,00:02:28,00:02:30,00:02:32,00:02:34,00:02:36,00:02:38,00:02:40,00:02:42,00:02:44,00:02:46,00:02:48,00:02:50,00:02:52,00:02:54,00:02:56,00:02:58,00:03:00,00:03:02,00:03:04,00:03:06,00:03:08,00:03:10,00:03:12,00:03:14,00:03:16,00:03:18,00:03:20,00:03:22,00:03:24,00:03:26,00:03:28,00:03:30,00:03:32,00:03:34,00:03:36,00:03:38,00:03:40,00:03:42,00:03:44,00:03:46,00:03:48,00:03:50,00:03:52,00:03:54,00:03:56,00:03:58,00:04:00,00:04:02,00:04:04,00:04:06,00:04:08,00:04:10,00:04:12,00:04:14,00:04:16,00:04:18,00:04:20,00:04:22,00:04:24,00:04:26,00:04:28,00:04:30,00:04:32,00:04:34,00:04:36,00:04:38,00:04:40,00:04:42,00:04:44,00:04:46,00:04:48,00:04:50,00:04:52,00:04:54,00:04:56,00:04:58,00:05:00,00:05:02,00:05:04,00:05:06,00:05:08,00:05:10,00:05:12,00:05:14,00:05:16,00:05:18,00:05:20,00:05:22,00:05:24,00:05:26,00:05:28,00:05:30,00:05:32,00:05:34,00:05:36,00:05:38,00:05:40,00:05:42,00:05:44,00:05:46,00:05:48,00:05:50,00:05:52,00:05:54,00:05:56,00:05:58,00:06:00,00:06:02,00:06:04,00:06:06,00:06:08,00:06:10,00:06:12,00:06:14,00:06:16,00:06:18,00:06:20,00:06:22,00:06:24,00:06:26,00:06:28,00:06:30,00:06:32,00:06:34,00:06:36,00:06:38,00:06:40,00:06:42,00:06:44,00:06:46,00:06:48,00:06:50,00:06:52,00:06:54,00:06:56,00:06:58,00:07:00,00:07:02,00:07:04,00:07:06,00:07:08,00:07:10,00:07:12,00:07:14,00:07:16,00:07:18,00:07:20,00:07:22,00:07:24,00:07:26,00:07:28,00:07:30,00:07:32,00:07:34,00:07:36,00:07:38,00:07:40,00:07:42,00:07:44,00:07:46,00:07:48,00:07:50,00:07:52,00:07:54,00:07:56,00:07:58,00:08:00,00:08:02,00:08:04,00:08:06,00:08:08,00:08:10,00:08:12,00:08:14,00:08:16,00:08:18,00:08:20,00:08:22,00:08:24,00:08:26,00:08:28,00:08:30,00:08:32,00:08:34,00:08:36,00:08:38,00:08:40,00:08:42,00:08:44,00:08:46,00:08:48,00:08:50,00:08:52,00:08:54,00:08:56,00:08:58,00:09:00,00:09:02,00:09:04,00:09:06,00:09:08,00:09:10,00:09:12,00:09:14,00:09:16,00:09:18,00:09:20,00:09:22,00:09:24,00:09:26,00:09:28,00:09:30,00:09:32,00:09:34,00:09:36,00:09:38,00:09:40,00:09:42,00:09:44,00:09:46,00:09:48,00:09:50,00:09:52,00:09:54,00:09:56,00:09:58,00:10:00,00:10:02,00:10:04,00:10:06,00:10:08,00:10:10,00:10:12,00:10:14,00:10:16,00:10:18,00:10:20,00:10:22,00:10:24,00:10:26,00:10:28,00:10:30,00:10:32,00:10:34,00:10:36,00:10:38,00:10:40,00:10:42,00:10:44,00:10:46,00:10:48,00:10:50,00:10:52,00:10:54,00:10:56,00:10:58,00:11:00,00:11:02,00:11:04,00:11:06,00:11:08,00:11:10,00:11:12,00:11:14,00:11:16,00:11:18,00:11:20,00:11:22,00:11:24,00:11:26,00:11:28,00:11:30,00:11:32,00:11:34,00:11:36,00:11:38,00:11:40,00:11:42,00:11:44,00:11:46,00:11:48,00:11:50,00:11:52,00:11:54,00:11:56,00:11:58,00:12:00,00:12:02,00:12:04,00:12:06,00:12:08,00:12:10,00:12:12,00:12:14,00:12:16,00:12:18,00:12:20,00:12:22,00:12:24,00:12:26,00:12:28,00:12:30,00:12:32,00:12:34,00:12:36,00:12:38,00:12:40,00:12:42,00:12:44,00:12:46,00:12:48,00:12:50,00:12:52,00:12:54,00:12:56,00:12:58,00:13:00,00:13:02,00:13:04,00:13:06,00:13:08,00:13:10,00:13:12,00:13:14,00:13:16,00:13:18,00:13:20,00:13:22,00:13:24,00:13:26,00:13:28,00:13:30,00:13:32,00:13:34,00:13:36,00:13:38,00:13:40,00:13:42,00:13:44,00:13:46,00:13:48,00:13:50,00:13:52,00:13:54,00:13:56,00:13:58,00:14:00,00:14:02,00:14:04,00:14:06,00:14:08,00:14:10,00:14:12,00:14:14,00:14:16,00:14:18,00:14:20,00:14:22,00:14:24,00:14:26,00:14:28,00:14:30,00:14:32,00:14:34,00:14:36,00:14:38,00:14:40,00:14:42,00:14:44,00:14:46,00:14:48,00:14:50,00:14:52,00:14:54,00:14:56,00:14:58,00:15:00,00:15:02,00:15:04,00:15:06,00:15:08,00:15:10,00:15:12,00:15:14,00:15:16,00:15:18,00:15:20,00:15:22,00:15:24,00:15:26,00:15:28,00:15:30,00:15:32,00:15:34,00:15:36,00:15:38,00:15:40,00:15:42,00:15:44,00:15:46,00:15:48,00:15:50,00:15:52,00:15:54,00:15:56,00:15:58,00:16:00,00:16:02,00:16:04,00:16:06,00:16:08,00:16:10,00:16:12,00:16:14,00:16:16,00:16:18,00:16:20,00:16:22,00:16:24,00:16:26,00:16:28,00:16:30,00:16:32,00:16:34,00:16:36,00:16:38,00:16:40,00:16:42,00:16:44,00:16:46,00:16:48,00:16:50,00:16:52,00:16:54,00:16:56,00:16:58,00:17:00,00:17:02,00:17:04,00:17:06,00:17:08,00:17:10,00:17:12,00:17:14,00:17:16,00:17:18,00:17:20,00:17:22,00:17:24,00:17:26,00:17:28,00:17:30,00:17:32,00:17:34,00:17:36,00:17:38,00:17:40,00:17:42,00:17:44,00:17:46,00:17:48,00:17:50,00:17:52,00:17:54,00:17:56,00:17:58,00:18:00,00:18:02,00:18:04,00:18:06,00:18:08,00:18:10,00:18:12,00:18:14,00:18:16,00:18:18,00:18:20,00:18:22,00:18:24,00:18:26,00:18:28,00:18:30,00:18:32,00:18:34,00:18:36,00:18:38,00:18:40,00:18:42,00:18:44,00:18:46,00:18:48,00:18:50,00:18:52,00:18:54,00:18:56,00:18:58,00:19:00,00:19:02,00:19:04,00:19:06,00:19:08,00:19:10,00:19:12,00:19:14,00:19:16,00:19:18,00:19:20,00:19:22,00:19:24,00:19:26,00:19:28,00:19:30,00:19:32,00:19:34,00:19:36,00:19:38,00:19:40,00:19:42,00:19:44,00:19:46,00:19:48,00:19:50,00:19:52,00:19:54,00:19:56,00:19:58,00:20:00,00:20:02,00:20:04,00:20:06,00:20:08,00:20:10,00:20:12,00:20:14,00:20:16,00:20:18,00:20:20,00:20:22,00:20:24,00:20:26,00:20:28,00:20:30,00:20:32,00:20:34,00:20:36,00:20:38,00:20:40,00:20:42,00:20:44,00:20:46,00:20:48,00:20:50,00:20:52,00:20:54,00:20:56,00:20:58,00:21:00,00:21:02,00:21:04,00:21:06,00:21:08,00:21:10,00:21:12,00:21:14,00:21:16,00:21:18,00:21:20,00:21:22,00:21:24,00:21:26,00:21:28,00:21:30,00:21:32,00:21:34,00:21:36,00:21:38,00:21:40,00:21:42,00:21:44,00:21:46,00:21:48,00:21:50,00:21:52,00:21:54,00:21:56,00:21:58,00:22:00,00:22:02,00:22:04,00:22:06,00:22:08,00:22:10,00:22:12,00:22:14,00:22:16,00:22:18,00:22:20,00:22:22,00:22:24,00:22:26,00:22:28,00:22:30,00:22:32,00:22:34,00:22:36,00:22:38,00:22:40,00:22:42,00:22:44,00:22:46,00:22:48,00:22:50,00:22:52,00:22:54,00:22:56,00:22:58,00:23:00,00:23:02,00:23:04,00:23:06,00:23:08,00:23:10,00:23:12,00:23:14,00:23:16,00:23:18,00:23:20,00:23:22,00:23:24,00:23:26,00:23:28,00:23:30,00:23:32,00:23:34,00:23:36,00:23:38,00:23:40,00:23:42,00:23:44,00:23:46,00:23:48,00:23:50,00:23:52,00:23:54,00:23:56,00:23:58,00:24:00,00:24:02,00:24:04,00:24:06,00:24:08,00:24:10,00:24:12,00:24:14,00:24:16,00:24:18,00:24:20,00:24:22,00:24:24,00:24:26,00:24:28,00:24:30,00:24:32,00:24:34,00:24:36,00:24:38,00:24:40,00:24:42,00:24:44,00:24:46,00:24:48,00:24:50,00:24:52,00:24:54,00:24:56,00:24:58,00:25:00,00:25:02,00:25:04,00:25:06,00:25:08,00:25:10,00:25:12,00:25:14,00:25:16,00:25:18,00:25:20,00:25:22,00:25:24,00:25:26,00:25:28,00:25:30,00:25:32,00:25:34,00:25:36,00:25:38,00:25:40,00:25:42,00:25:44,00:25:46,00:25:48,00:25:50,00:25:52,00:25:54,00:25:56,00:25:58,00:26:00,00:26:02,00:26:04,00:26:06,00:26:08,00:26:10,00:26:12,00:26:14,00:26:16,00:26:18,00:26:20,00:26:22,00:26:24,00:26:26,00:26:28,00:26:30,00:26:32,00:26:34,00:26:36,00:26:38,00:26:40,00:26:42,00:26:44,00:26:46,00:26:48,00:26:50,00:26:52,00:26:54,00:26:56,00:26:58,00:27:00,00:27:02,00:27:04,00:27:06,00:27:08,00:27:10,00:27:12,00:27:14,00:27:16,00:27:18,00:27:20,00:27:22,00:27:24,00:27:26,00:27:28,00:27:30,00:27:32,00:27:34,00:27:36,00:27:38,00:27:40,00:27:42,00:27:44,00:27:46,00:27:48,00:27:50,00:27:52,00:27:54,00:27:56,00:27:58,00:28:00,00:28:02,00:28:04,00:28:06,00:28:08,00:28:10,00:28:12,00:28:14,00:28:16,00:28:18,00:28:20,00:28:22,00:28:24,00:28:26,00:28:28,00:28:30,00:28:32,00:28:34,00:28:36,00:28:38,00:28:40,00:28:42,00:28:44,00:28:46,00:28:48,00:28:50,00:28:52,00:28:54,00:28:56,00:28:58,00:29:00,00:29:02,00:29:04,00:29:06,00:29:08,00:29:10,00:29:12,00:29:14,00:29:16,00:29:18,00:29:20,00:29:22,00:29:24,00:29:26,00:29:28,00:29:30,00:29:32,00:29:34,00:29:36,00:29:38,00:29:40,00:29:42,00:29:44,00:29:46,00:29:48,00:29:50,00:29:52,00:29:54,00:29:56,00:29:58,00:30:00,00:30:02,00:30:04,00:30:06,00:30:08,00:30:10,00:30:12,00:30:14,00:30:16,00:30:18,00:30:20,00:30:22,00:30:24,00:30:26,00:30:28,00:30:30,00:30:32,00:30:34,00:30:36,00:30:38,00:30:40,00:30:42,00:30:44,00:30:46,00:30:48,00:30:50,00:30:52,00:30:54,00:30:56,00:30:58,00:31:00,00:31:02,00:31:04,00:31:06,00:31:08,00:31:10,00:31:12,00:31:14,00:31:16,00:31:18,00:31:20,00:31:22,00:31:24,00:31:26,00:31:28,00:31:30,00:31:32,00:31:34,00:31:36,00:31:38,00:31:40,00:31:42,00:31:44,00:31:46,00:31:48,00:31:50,00:31:52,00:31:54,00:31:56,00:31:58,00:32:00,00:32:02,00:32:04,00:32:06,00:32:08,00:32:10,00:32:12,00:32:14,00:32:16,00:32:18,00:32:20,00:32:22,00:32:24,00:32:26,00:32:28,00:32:30,00:32:32,00:32:34,00:32:36,00:32:38,00:32:40,00:32:42,00:32:44,00:32:46,00:32:48,00:32:50,00:32:52,00:32:54,00:32:56,00:32:58,00:33:00,00:33:02,00:33:04,00:33:06,00:33:08,00:33:10,00:33:12,00:33:14,00:33:16,00:33:18,00:33:20,00:33:22,00:33:24,00:33:26,00:33:28,00:33:30,00:33:32,00:33:34,00:33:36,00:33:38,00:33:40,00:33:42,00:33:44,00:33:46,00:33:48,00:33:50,00:33:52,00:33:54,00:33:56,00:33:58,00:34:00,00:34:02,00:34:04,00:34:06,00:34:08,00:34:10,00:34:12,00:34:14,00:34:16,00:34:18,00:34:20,00:34:22,00:34:24,00:34:26,00:34:28,00:34:30,00:34:32,00:34:34,00:34:36,00:34:38,00:34:40,00:34:42,00:34:44,00:34:46,00:34:48,00:34:50,00:34:52,00:34:54,00:34:56,00:34:58,00:35:00,00:35:02,00:35:04,00:35:06,00:35:08,00:35:10,00:35:12,00:35:14,00:35:16,00:35:18,00:35:20,00:35:22,00:35:24,00:35:26,00:35:28,00:35:30,00:35:32,00:35:34,00:35:36,00:35:38,00:35:40,00:35:42,00:35:44,00:35:46,00:35:48,00:35:50,00:35:52,00:35:54,00:35:56,00:35:58,00:36:00,00:36:02,00:36:04,00:36:06,00:36:08,00:36:10,00:36:12,00:36:14,00:36:16,00:36:18,00:36:20,00:36:22,00:36:24,00:36:26,00:36:28,00:36:30,00:36:32,00:36:34,00:36:36,00:36:38]", now, "Bracket expansion produces too many intervals (max 1024)");
+        // a range that merges below the limit is fine
+        assertCompiledTickExprWithNow("[$today..$today + 2000d]", now);
+        assertCompiledTickExprWithNow("[$today..$today + 500d]T[09:00,15:00]", now);
+    }
+
+    @Test
+    public void testCompiledTickExprInvalidDateRange() throws SqlException {
+        // A literal fails on a range that starts after it ends, the way a bind variable does
+        final String now = "2024-01-02T10:30:00.000000Z";
+        final String error = "Invalid date range: start is after end";
+        assertParsedAndCompiledErrorWithNow("[$tomorrow..$today]", now, error);
+        assertParsedAndCompiledErrorWithNow("$tomorrow..$today", now, error);
+        assertParsedAndCompiledErrorWithNow("[$now..$now - 1h]", now, error);
+        assertParsedAndCompiledErrorWithNow("[$today..$now - 2d]T09:00", now, error);
+        assertParsedAndCompiledErrorWithNow("[$today + 3bd..$today, $today]", now, error);
+        // a range within one day is fine
+        assertCompiledTickExprWithNow("[$today..$now]", now);
+        assertCompiledTickExprWithNow("[$now..$today]", now);
+    }
+
+    @Test
+    public void testCompiledTickExprInvalidDurationUnit() {
+        // The parser rejects a duration with an invalid unit. The compiled form, which SQL uses for a
+        // literal with a date variable, must reject it too, rather than evaluate it to an interval
+        // that starts at the beginning of time, such as everything before now for $now;1x.
+        final String now = "2024-01-02T10:00:00.000000Z";
+        assertParsedAndCompiledRejectedWithNow("$now;1x", now, "Invalid duration unit: x");
+        assertParsedAndCompiledRejectedWithNow("$today;1x", now, "Invalid duration unit: x");
+        assertParsedAndCompiledRejectedWithNow("[$now];1x", now, "Invalid duration unit: x");
+        assertParsedAndCompiledRejectedWithNow("$now;1h1x", now, "Invalid duration unit: x");
+        assertParsedAndCompiledRejectedWithNow("$today..$tomorrow;1x", now, "Invalid duration unit: x");
+        assertParsedAndCompiledRejectedWithNow("[$today, $tomorrow]T09:00;1h1x", now, "Invalid duration unit: x");
+    }
+
+    @Test
+    public void testCompiledTickExprInvalidOffsetUnit() {
+        // The parser rejects a date variable offset with an unknown unit. The compiled form, which SQL
+        // uses for a literal with a date variable, must reject it too, rather than evaluate it to
+        // [LONG_NULL, LONG_NULL] and match NULL rows.
+        final String now = "2024-01-02T10:00:00.000000Z";
+        assertParsedAndCompiledRejectedWithNow("$now - 1H", now, "Invalid time unit: H");
+        assertParsedAndCompiledRejectedWithNow("$today + 1Y", now, "Invalid time unit: Y");
+        assertParsedAndCompiledRejectedWithNow("[$now - 1S]", now, "Invalid time unit: S");
+        assertParsedAndCompiledRejectedWithNow("$today - 1W..$tomorrow", now, "Invalid time unit: W");
+        assertParsedAndCompiledRejectedWithNow("$today..$tomorrow + 1x", now, "Invalid time unit: x");
+        assertParsedAndCompiledRejectedWithNow("[$today, $now - 1H]T09:00;1h", now, "Invalid time unit: H");
+    }
+
+    @Test
     public void testCompiledTickExprInvalidSingleTimeOverride() {
         assertCompileTickExprError("[$today]Tabc", "Invalid time override");
     }
@@ -2078,11 +4151,192 @@ public class TickExprTest {
         RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
         builder.of(timestampType.getTimestampType(), 0, configuration);
         try {
-            builder.intersectIntervals("$garbage", 0, 8, 42);
+            builder.intersectIntervals("$garbage", 0, 8, 42, false);
             Assert.fail("Should throw SqlException at compile time");
         } catch (SqlException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), "Unknown date variable");
             Assert.assertEquals(42, e.getPosition());
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprIsoWeekElementBracketedTimeAgreesWithBindVariable() throws SqlException {
+        // The parser takes an ISO week with a time part of its own that starts with a bracket, under
+        // a time of the list. The literal parses the expression on every evaluation, so it evaluates
+        // to what the bind variable parses to.
+        final String expression = "[2024-W01T[09:00], $today]T10:00";
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        out.clear();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 7, out, now);
+        final String parsed = intervalToString(timestampDriver, out).toString();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            Assert.assertTrue(expression, compiled.isParsedOnEvaluation());
+            compiled.validate(now);
+            out.clear();
+            compiled.evaluate(out, now);
+            TestUtils.assertEquals(expression, parsed, intervalToString(timestampDriver, out));
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprKnownDurationUnitsMatchBindVariable() throws SqlException {
+        // The timestamp drivers add the duration units y M w d h m s T u n. The compiled form keeps
+        // its IR for a duration of them, and evaluates it to the intervals of the parser, which SQL
+        // uses for a bind variable. $today is 2024-01-02, and $now is 10:00 on that day. A duration
+        // covers the time from its instant up to the instant it ends at, a negative one the time
+        // before its instant. Each case gives the first and the last microsecond of the interval,
+        // which ends 999 nanoseconds into its last microsecond on a nanosecond timestamp.
+        final String[][] cases = {
+                {"$today;1u", "2024-01-02T00:00:00.000000Z", "2024-01-02T00:00:00.000000Z"},
+                {"$today;-1u", "2024-01-01T23:59:59.999999Z", "2024-01-01T23:59:59.999999Z"},
+                {"$today;1T", "2024-01-02T00:00:00.000000Z", "2024-01-02T00:00:00.000999Z"},
+                {"$today;-1T", "2024-01-01T23:59:59.999000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$today;1s", "2024-01-02T00:00:00.000000Z", "2024-01-02T00:00:00.999999Z"},
+                {"$today;-1s", "2024-01-01T23:59:59.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$today;1m", "2024-01-02T00:00:00.000000Z", "2024-01-02T00:00:59.999999Z"},
+                {"$today;-1m", "2024-01-01T23:59:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$today;1h", "2024-01-02T00:00:00.000000Z", "2024-01-02T00:59:59.999999Z"},
+                {"$today;-1h", "2024-01-01T23:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$today;1d", "2024-01-02T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"},
+                {"$today;-1d", "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$today;1w", "2024-01-02T00:00:00.000000Z", "2024-01-08T23:59:59.999999Z"},
+                {"$today;-1w", "2023-12-26T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                // M is months, and m minutes
+                {"$today;1M", "2024-01-02T00:00:00.000000Z", "2024-02-01T23:59:59.999999Z"},
+                {"$today;-1M", "2023-12-02T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$today;1y", "2024-01-02T00:00:00.000000Z", "2025-01-01T23:59:59.999999Z"},
+                {"$today;-1y", "2023-01-02T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$now;1u", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000Z"},
+                {"$now;-1u", "2024-01-02T09:59:59.999999Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1T", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000999Z"},
+                {"$now;-1T", "2024-01-02T09:59:59.999000Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1s", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.999999Z"},
+                {"$now;-1s", "2024-01-02T09:59:59.000000Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1m", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:59.999999Z"},
+                {"$now;-1m", "2024-01-02T09:59:00.000000Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1h", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:59:59.999999Z"},
+                {"$now;-1h", "2024-01-02T09:00:00.000000Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1d", "2024-01-02T10:00:00.000000Z", "2024-01-03T09:59:59.999999Z"},
+                {"$now;-1d", "2024-01-01T10:00:00.000000Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1w", "2024-01-02T10:00:00.000000Z", "2024-01-09T09:59:59.999999Z"},
+                {"$now;-1w", "2023-12-26T10:00:00.000000Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1M", "2024-01-02T10:00:00.000000Z", "2024-02-02T09:59:59.999999Z"},
+                {"$now;-1M", "2023-12-02T10:00:00.000000Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now;1y", "2024-01-02T10:00:00.000000Z", "2025-01-02T09:59:59.999999Z"},
+                {"$now;-1y", "2023-01-02T10:00:00.000000Z", "2024-01-02T09:59:59.999999Z"},
+                // several units add up
+                {"$today;1h30m", "2024-01-02T00:00:00.000000Z", "2024-01-02T01:29:59.999999Z"},
+                {"$today;1d1h1m1s1T1u", "2024-01-02T00:00:00.000000Z", "2024-01-03T01:01:01.001000Z"},
+                // inside the nanosecond range, which starts on 1677-09-21
+                {"$today;-300y", "1724-01-02T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"}
+        };
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        for (String[] c : cases) {
+            assertCompiledIrWithNow(
+                    c[0],
+                    "2024-01-02T10:00:00.000000Z",
+                    isNano ? c[1].replace("Z", "000Z") : c[1],
+                    isNano ? c[2].replace("Z", "999Z") : c[2]
+            );
+        }
+        // nanoseconds, which a microsecond timestamp adds in whole microseconds
+        if (isNano) {
+            assertCompiledIrWithNow("$today;1n", "2024-01-02T10:00:00.000000Z", "2024-01-02T00:00:00.000000000Z", "2024-01-02T00:00:00.000000000Z");
+            assertCompiledIrWithNow("$today;-1n", "2024-01-02T10:00:00.000000Z", "2024-01-01T23:59:59.999999999Z", "2024-01-01T23:59:59.999999999Z");
+            assertCompiledIrWithNow("$now;1n", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000000Z", "2024-01-02T10:00:00.000000000Z");
+            assertCompiledIrWithNow("$now;-1n", "2024-01-02T10:00:00.000000Z", "2024-01-02T09:59:59.999999999Z", "2024-01-02T09:59:59.999999999Z");
+        } else {
+            assertCompiledIrWithNow("$today;1000n", "2024-01-02T10:00:00.000000Z", "2024-01-02T00:00:00.000000Z", "2024-01-02T00:00:00.000000Z");
+            assertCompiledIrWithNow("$today;-1000n", "2024-01-02T10:00:00.000000Z", "2024-01-01T23:59:59.999999Z", "2024-01-01T23:59:59.999999Z");
+            assertCompiledIrWithNow("$now;1000n", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000Z");
+            assertCompiledIrWithNow("$now;-1000n", "2024-01-02T10:00:00.000000Z", "2024-01-02T09:59:59.999999Z", "2024-01-02T09:59:59.999999Z");
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprKnownOffsetUnitsMatchBindVariable() throws SqlException {
+        // Date variable offsets accept the units u T s m h d D bd w M y n (with bd case-insensitive)
+        // and bare variables without an offset. The compiled form keeps its IR for all of them and
+        // evaluates each to the interval of the parser, which SQL uses for a bind variable. $today is
+        // Tuesday 2024-01-02, and $now is 10:00 on that day.
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String[][] cases = {
+                {"$now", "2024-01-02T10:00:00.000000Z", "2024-01-02T10:00:00.000000Z"},
+                {"$today", "2024-01-02T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"},
+                {"$yesterday", "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                {"$tomorrow", "2024-01-03T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$now + 1u", "2024-01-02T10:00:00.000001Z", "2024-01-02T10:00:00.000001Z"},
+                {"$now - 1u", "2024-01-02T09:59:59.999999Z", "2024-01-02T09:59:59.999999Z"},
+                {"$now + 1T", "2024-01-02T10:00:00.001000Z", "2024-01-02T10:00:00.001000Z"},
+                {"$now - 1T", "2024-01-02T09:59:59.999000Z", "2024-01-02T09:59:59.999000Z"},
+                {"$now + 1s", "2024-01-02T10:00:01.000000Z", "2024-01-02T10:00:01.000000Z"},
+                {"$now - 1s", "2024-01-02T09:59:59.000000Z", "2024-01-02T09:59:59.000000Z"},
+                {"$now + 1m", "2024-01-02T10:01:00.000000Z", "2024-01-02T10:01:00.000000Z"},
+                {"$now - 1m", "2024-01-02T09:59:00.000000Z", "2024-01-02T09:59:00.000000Z"},
+                {"$now + 1h", "2024-01-02T11:00:00.000000Z", "2024-01-02T11:00:00.000000Z"},
+                {"$now - 1h", "2024-01-02T09:00:00.000000Z", "2024-01-02T09:00:00.000000Z"},
+                {"$now + 1_000h", "2024-02-13T02:00:00.000000Z", "2024-02-13T02:00:00.000000Z"},
+                {"$today + 0d", "2024-01-02T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"},
+                {"$today + 1d", "2024-01-03T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$today - 1d", "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                // D is days, as d is
+                {"$today + 1D", "2024-01-03T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$today - 1D", "2024-01-01T00:00:00.000000Z", "2024-01-01T23:59:59.999999Z"},
+                // bd is case-insensitive: Tuesday - 2bd skips the weekend to Friday 2023-12-29
+                {"$today - 2bd", "2023-12-29T00:00:00.000000Z", "2023-12-29T23:59:59.999999Z"},
+                {"$today - 2BD", "2023-12-29T00:00:00.000000Z", "2023-12-29T23:59:59.999999Z"},
+                {"$today + 4Bd", "2024-01-08T00:00:00.000000Z", "2024-01-08T23:59:59.999999Z"},
+                {"$today + 0bD", "2024-01-02T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"},
+                {"$today + 1w", "2024-01-09T00:00:00.000000Z", "2024-01-09T23:59:59.999999Z"},
+                {"$today - 1w", "2023-12-26T00:00:00.000000Z", "2023-12-26T23:59:59.999999Z"},
+                // M is months, and m minutes
+                {"$today + 1M", "2024-02-02T00:00:00.000000Z", "2024-02-02T23:59:59.999999Z"},
+                {"$today - 1M", "2023-12-02T00:00:00.000000Z", "2023-12-02T23:59:59.999999Z"},
+                {"$today + 1y", "2025-01-02T00:00:00.000000Z", "2025-01-02T23:59:59.999999Z"},
+                {"$today - 300y", "1724-01-02T00:00:00.000000Z", "1724-01-02T23:59:59.999999Z"},
+                {"$today..$today + 1D", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"[$today..$today + 1D]", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"$today..$today + 1bd", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"[$today..$today + 1bd]", "2024-01-02T00:00:00.000000Z", "2024-01-03T23:59:59.999999Z"},
+                {"[$today - 1D, $today]", "2024-01-01T00:00:00.000000Z", "2024-01-02T23:59:59.999999Z"}
+        };
+        for (String[] c : cases) {
+            final boolean isPoint = c[1].equals(c[2]);
+            assertCompiledIrWithNow(
+                    c[0],
+                    "2024-01-02T10:00:00.000000Z",
+                    isNano ? c[1].replace("Z", "000Z") : c[1],
+                    isNano ? c[2].replace("Z", isPoint ? "000Z" : "999Z") : c[2]
+            );
+        }
+        if (isNano) {
+            assertCompiledIrWithNow(
+                    "$now + 1n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T10:00:00.000000001Z",
+                    "2024-01-02T10:00:00.000000001Z"
+            );
+            assertCompiledIrWithNow(
+                    "$now - 1n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T09:59:59.999999999Z",
+                    "2024-01-02T09:59:59.999999999Z"
+            );
+        } else {
+            assertCompiledIrWithNow(
+                    "$now + 1000n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T10:00:00.000001Z",
+                    "2024-01-02T10:00:00.000001Z"
+            );
+            assertCompiledIrWithNow(
+                    "$now - 1000n",
+                    "2024-01-02T10:00:00.000000Z",
+                    "2024-01-02T09:59:59.999999Z",
+                    "2024-01-02T09:59:59.999999Z"
+            );
         }
     }
 
@@ -2094,6 +4348,30 @@ public class TickExprTest {
     @Test
     public void testCompiledTickExprLeadingWhitespaceList() throws SqlException {
         assertCompiledTickExpr("  [ $today , $tomorrow]");
+    }
+
+    @Test
+    public void testCompiledTickExprElementSuffixes() throws SqlException {
+        // An element with its own day filter or timezone compiles, and evaluates like a bind variable.
+        // 2024-01-01 is a Monday and 2024-01-02 a Tuesday.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-01T00:00:00.000000Z, hi=2024-01-01T23:59:59.999999Z}]",
+                "[$today#Mon]",
+                "2024-01-01T10:30:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow("[]", "[$today#Mon]", "2024-01-02T10:30:00.000000Z");
+        // London is at +01:00 in July
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-07-14T23:00:00.000000Z, hi=2024-07-16T22:59:59.999999Z}]",
+                "[$today..$tomorrow@Europe/London]",
+                "2024-07-15T10:00:00.000000Z"
+        );
+        // a static element with its own timezone
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z},{lo=2024-01-04T22:00:00.000000Z, hi=2024-01-05T21:59:59.999999Z}]",
+                "[$today, 2024-01-05@+02:00]",
+                "2024-01-02T10:30:00.000000Z"
+        );
     }
 
     @Test
@@ -2166,12 +4444,17 @@ public class TickExprTest {
                 "[$yesterday, $today]", "[$today, $tomorrow, $today + 2d]", "[$yesterday, 2024-01-02]",
                 "[$today, 2024-06-[01..05]]", "[$today - 1bd, $today + 1bd]",
                 "$todayT09:30;1h", "[$today]T[09:30,14:30];1h", "[$today, $yesterday]T[09:00,12:00,15:00]",
-                "[$today]T[09:00@Europe/London,10:00@America/New_York]", "[$today]T[00:00,23:30];1h",
+                "[$today]T[00:00,23:30];1h",
                 "$today;6h", "$now;1h30m",
                 "$today#workday", "[$yesterday, $today, $tomorrow]#weekend", "[$now, $today]#workday",
                 "$today@Europe/London", "$today@+02:00", "$now@-03:30",
                 "[$yesterday, $today, $tomorrow]@America/Santiago", "[$yesterday, $today]@Asia/Beirut",
                 "[$today]T[00:00,23:00]@Atlantic/Azores;1h", "[$today, $tomorrow]@America/Santiago#workday",
+                "[$today]T[09:00@Europe/London,10:00@America/New_York]",
+                "[$today]T[01:30@Europe/London,10:00@America/New_York]",
+                "[$today]T[01:30@+00:00,10:00]@Europe/London",
+                "[$today]T[01:30,10:00@America/New_York]@Europe/London",
+                "[$today, $now]T[01:30@Europe/London,10:00@America/New_York]@America/New_York",
                 "$now - 1h..$now", "$now - 1d..$now", "$today..$today+5d", "$yesterday..$tomorrow",
                 "$now..$now + 1M", "$today - 1y..$today", "$now - 3h..$today", "$today..$now",
                 "$now - 1h..$now@+05:30", "$today..$today+5d@-03:00",
@@ -2191,6 +4474,10 @@ public class TickExprTest {
             // Each expression yields an interval at some point, so the walk did evaluate it.
             Assert.assertTrue(expression, maxIntervalCountForAnyNow(expression) > 0);
         }
+        // A time list whose slots carry their own timezone parses on every evaluation while keeping
+        // a bound-only IR for the JIT filter: London never repeats 09:00 and New York never repeats
+        // 10:00, so the bound is 2.
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York]", Integer.MAX_VALUE, 2);
         // The bound counts a run of static intervals as one, and some "now" away from the runs
         // yields as many intervals as the bound. 2024-01-01 is a Monday.
         assertMaxIntervalCountReached("[$today, 2024-01-[01..20]]", 2);
@@ -2199,13 +4486,16 @@ public class TickExprTest {
         assertMaxIntervalCountReached("[$today, 2024-01-[01..20]]#workday", 4);
         assertMaxIntervalCountReached("[$today, 2024-01]#workday", 6);
         // The clock goes back at local midnight on 2024-04-07 in America/Santiago and on 2024-10-27
-        // in Asia/Beirut, so the days before and after it do not touch in UTC.
-        assertMaxIntervalCountReached("[$today, 2024-04-[01..10]]@America/Santiago", 3);
-        assertMaxIntervalCountReached("[$today, 2024-10-[20..31]]@Asia/Beirut", 3);
-        // evaluate() keeps the interval [D - 6d, D) of each weekend day D of January 2024 by the
-        // weekday of its lo, which leaves four runs, and the one of $today when $today is a Friday or
-        // a Saturday.
-        assertMaxIntervalCountReached("[$today, 2024-01]T00:00#weekend;-6d", 5);
+        // in Asia/Beirut, and the day before it covers both occurrences of the repeated hour, so the
+        // days before and after it touch in UTC and form one run.
+        assertMaxIntervalCountReached("[$today, 2024-04-[01..10]]@America/Santiago", 2);
+        assertMaxIntervalCountReached("[$today, 2024-10-[20..31]]@Asia/Beirut", 2);
+        // Under #sun;-6d, only Saturdays D of January 2024 yield [D - 6d, D) starting on Sunday,
+        // leaving four disjoint 6-day runs plus $today when $today is a Saturday. Under #weekend;-6d,
+        // Fridays ([Sat, Fri)) and Saturdays ([Sun, Sat)) overlap and touch across weeks into one run,
+        // plus $today when $today is a Friday or a Saturday.
+        assertMaxIntervalCountReached("[$today, 2024-01]T00:00#sun;-6d", 5);
+        assertMaxIntervalCountReached("[$today, 2024-01]T00:00#weekend;-6d", 2);
     }
 
     @Test
@@ -2254,15 +4544,15 @@ public class TickExprTest {
         assertMaxIntervalCount("[$today, 2024-01-[01..20]]@+05:00", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("[$today, 2024-01-[01..20]]@Europe/London", Integer.MAX_VALUE, 2);
         // America/Santiago goes back from 00:00 to 23:00 at the end of 2024-04-06 and Asia/Beirut at
-        // the end of 2024-10-26, and the conversion keeps the first 23:00 to 00:00, so these days
-        // end an hour before the next day starts in UTC. The jump of America/Santiago from 00:00 to
-        // 01:00 on 2024-09-08 keeps the days adjacent.
-        assertMaxIntervalCount("[$today, 2024-04-[01..10]]@America/Santiago", Integer.MAX_VALUE, 3);
-        assertMaxIntervalCount("[$today, 2024-10-[20..31]]@Asia/Beirut", Integer.MAX_VALUE, 3);
+        // the end of 2024-10-26. A day covers both occurrences of its repeated hour, so it ends where
+        // the next day starts in UTC, and the days stay one run. The jump of America/Santiago from
+        // 00:00 to 01:00 on 2024-09-08 keeps the days adjacent too.
+        assertMaxIntervalCount("[$today, 2024-04-[01..10]]@America/Santiago", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today, 2024-10-[20..31]]@Asia/Beirut", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("[$today, 2024-09-[06..09]]@America/Santiago", Integer.MAX_VALUE, 2);
-        // The 1,774 weekend days of 2008-2024 in America/Santiago form 903 runs in UTC, as each fall-back
-        // parts its Saturday and Sunday.
-        assertMaxIntervalCount("[$today,[2008..2024]]@America/Santiago#weekend", Integer.MAX_VALUE, 904);
+        // The 1,774 weekend days of 2008-2024 in America/Santiago are 887 weekends, each a run of its
+        // Saturday and Sunday in UTC, also where the clocks go back between them.
+        assertMaxIntervalCount("[$today,[2008..2024]]@America/Santiago#weekend", Integer.MAX_VALUE, 888);
         // The compiler stores the static intervals filtered and in UTC, where the Mondays 2024-01-01,
         // 01-08 and 01-15 at +12:00 start on a Sunday, so the bound counts them as stored, and a
         // Monday away from them yields them and $today.
@@ -2273,11 +4563,679 @@ public class TickExprTest {
         assertMaxIntervalCount("[$today, 2024-01-[01..20]]#workday", Integer.MAX_VALUE, 4);
         assertMaxIntervalCount("[$today, 2024-01]#workday", Integer.MAX_VALUE, 6);
         assertMaxIntervalCount("[$today, 2024-01-[06..07]]#workday", Integer.MAX_VALUE, 1);
-        // The compiler keeps the interval [D - 6d, D) of each weekend day D of January 2024, and
-        // evaluate() keeps or drops each by the weekday of its lo. Those of the Sundays start on a
-        // Monday and go, and those of the Saturdays leave the runs from 2023-12-31 to 2024-01-05,
-        // 01-07 to 01-12, 01-14 to 01-19 and 01-21 to 01-26, while all eight would form one run.
-        assertMaxIntervalCount("[$today, 2024-01]T00:00#weekend;-6d", Integer.MAX_VALUE, 5);
+        // Under #sun;-6d, the intervals [D - 6d, D) of Saturdays in January 2024 start on Sunday and
+        // leave four disjoint runs (2023-12-31..01-05, 01-07..01-12, 01-14..01-19, 01-21..01-26),
+        // while under #weekend;-6d both Fridays and Saturdays survive and merge into one run.
+        assertMaxIntervalCount("[$today, 2024-01]T00:00#sun;-6d", Integer.MAX_VALUE, 5);
+        assertMaxIntervalCount("[$today, 2024-01]T00:00#weekend;-6d", Integer.MAX_VALUE, 2);
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfPointsInTime() throws SqlException {
+        // $now yields one interval, whatever the time overrides, which can start and end at any
+        // time of day. A named zone splits it in two where one of its ends, or both, fall inside
+        // the local times that a clock change repeats, and in three only where its ends fall inside
+        // those of two clock changes, which an interval no longer than the gap between them cannot
+        // reach. A fixed-day variable shifted by a sub-day unit ($today + 3h) lands at a constant
+        // local time of day and checks its exact endpoints instead. The shortest gap of London was
+        // 2015 hours, from the end of its repeat of 1945-07-15 to the start of that of 1945-10-07,
+        // and the bound keeps two weeks of slack for the week days of its rules.
+        assertMaxIntervalCount("$now", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("[$now]T[09:00,14:30]", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$now@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$now]T[09:00,14:30]@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now - 1h@Europe/London;1h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;-1h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;0h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today + 3h@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today + 90m@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;60d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Europe/London;70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Europe/London;-70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Europe/London;84d", Integer.MAX_VALUE, 3);
+        // Months and years vary in length, and a duration of more than a year can overflow.
+        assertMaxIntervalCount("$now@Europe/London;1M", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Europe/London;1y", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Africa/Addis_Ababa;367d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$now@Africa/Addis_Ababa;-367d", Integer.MAX_VALUE, 3);
+        // Addis Ababa set its clocks back once, and Dubai never did.
+        assertMaxIntervalCount("$now@Africa/Addis_Ababa;300d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$now@Asia/Dubai", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$now - 1h@Asia/Dubai;30m", Integer.MAX_VALUE, 1);
+
+        // The bound is reached: London repeats 01:00 to 02:00 on 2024-10-27 and 2025-10-26, which
+        // holds $now one unit after 01:00Z on those days, and the end of the hour before $now half
+        // an hour later.
+        assertMaxIntervalCountReached("$now@Europe/London", 2);
+        assertMaxIntervalCountReached("$now - 1h@Europe/London;1h", 2);
+        // The 84 days from 02:30 on 1945-07-15 start inside the repeat of that day and end inside
+        // the one of 1945-10-07, so the interval leaves out the instants between the occurrences of
+        // its start and those between the occurrences of its end.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String expression = "$now@Europe/London;84d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, timestampDriver.parseFloorLiteral("1945-07-15T02:30:00.000000Z"));
+            final LongList expected = new LongList();
+            expected.add(timestampDriver.parseFloorLiteral("1945-07-15T00:30:00.000000Z"), timestampDriver.parseFloorLiteral("1945-07-15T01:00:00.000000Z") - 1);
+            expected.add(timestampDriver.parseFloorLiteral("1945-07-15T01:30:00.000000Z"), timestampDriver.parseFloorLiteral("1945-10-07T01:30:00.000000Z") - 1);
+            expected.add(timestampDriver.parseFloorLiteral("1945-10-07T02:00:00.000000Z"), timestampDriver.parseFloorLiteral("1945-10-07T02:30:00.000000Z") - 1);
+            Assert.assertEquals(intervalToString(timestampDriver, expected).toString(), intervalToString(timestampDriver, out).toString());
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfPointsInTimeAtClockChanges() throws SqlException {
+        // $now can land anywhere in the day, so the bound has to hold wherever its interval starts
+        // and ends. For every zone whose clocks ever went back, evaluates $now alone, with an hour
+        // before or after it and with a day after it, with the start, and then the end, of its
+        // interval at the edges and the middle of the local times that each clock change repeats and
+        // one unit either side, and fails on a count above the bound.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long second = timestampDriver.fromSeconds(1);
+        final long hour = timestampDriver.fromHours(1);
+        final long day = timestampDriver.fromDays(1);
+        final String[] durations = {"", ";1h", ";-1h", ";1d"};
+        final long[] durationLengths = {0, hour, -hour, day};
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int zoneCount = 0;
+        long evaluationCount = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(ZoneId.of(zone).getRules(), second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            zoneCount++;
+            for (int d = 0; d < durations.length; d++) {
+                expression.clear();
+                expression.put("$now@").put(zone).put(durations[d]);
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                        timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                    final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                    Assert.assertTrue(expression.toString(), bound > 0);
+                    for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                        final long repeatLo = repeats.getQuick(i);
+                        final long repeatHi = repeats.getQuick(i + 1);
+                        final long[] edges = {repeatLo, (repeatLo + repeatHi) / 2, repeatHi};
+                        for (long edge : edges) {
+                            for (long delta = -1; delta <= 1; delta++) {
+                                // $now evaluates to a local time, and the interval starts there, or ends there
+                                for (long now : new long[]{edge + delta, edge + delta - durationLengths[d]}) {
+                                    intervals.clear();
+                                    compiled.evaluate(intervals, now);
+                                    evaluationCount++;
+                                    final int count = intervals.size() / 2;
+                                    if (count > bound) {
+                                        Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                                + ", at " + timestampDriver.toMSecString(now));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // most zones moved their clocks back at some point, from local mean time if not later
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
+        Assert.assertTrue(String.valueOf(evaluationCount), evaluationCount > 1_000_000);
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfFixedSubDayOffsets() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long second = timestampDriver.fromSeconds(1);
+        final long day = timestampDriver.fromDays(1);
+
+        // Fixed-day variables shifted by sub-day units always land at a constant local time of day,
+        // so non-repeated daytime hours count 1 instead of falling back to $now's repeat bound.
+        assertMaxIntervalCount("$today + 9h@America/New_York", 10, 1);
+        assertMaxIntervalCount("$today + 9h@America/New_York;1h", 10, 1);
+        assertMaxIntervalCount("[$yesterday + 9h, $today + 9h]@America/New_York;1h", 10, 2);
+        assertMaxIntervalCount("$tomorrow - 15h@America/New_York;1h", 10, 1);
+        assertMaxIntervalCount("$today + 33h@Europe/London;1h", 10, 1);
+        assertMaxIntervalCount("$today + 540m@Europe/London;30m", 10, 1);
+        assertMaxIntervalCount("$today + 32400s@Europe/London;30m", 10, 1);
+        assertMaxIntervalCount("$today + 32400000T@Europe/London;30m", 10, 1);
+        assertMaxIntervalCount("$today + 540000000u@Asia/Tokyo", 10, 2); // 00:09:00 is repeated in Tokyo (1951)
+        assertMaxIntervalCount("$today + 1800000000u@Europe/London", 10, 1); // 00:30:00 is not repeated in London
+        // Sub-microsecond 'n' truncates to 0 in MICRO (00:00:00) and stays 500ns in NANO; in
+        // America/St_Johns both 00:00:00 and 00:00:00.000000500 lie strictly inside (23:01, 00:01).
+        assertMaxIntervalCount("$today + 500n@Europe/London", 10, 1);
+        assertMaxIntervalCount("$today + 500n@America/St_Johns", 10, 2);
+        assertMaxIntervalCount("$today - 500n@Europe/London", 10, 1);
+        // -500n in MICRO truncates to 0 (00:00:00 -> repeated in Asia/Tokyo because end 00:00:00.000001
+        // is inside (00:00, 01:00)); in NANO it is 23:59:59.999999500 (end 00:00:00 is not inside (00:00, 01:00)).
+        assertMaxIntervalCount("$today - 500n@Asia/Tokyo", 10, isNano ? 1 : 2);
+
+        // Large signed 32-bit offsets compute modulo 1 day without overflow:
+        // -2_147_483_647 % 24 == -7 -> 17:00, +2_147_483_647 % 24 == 7 -> 07:00 (non-repeated in London).
+        assertMaxIntervalCount("$today - 2147483647h@Europe/London", 10, 1);
+        assertMaxIntervalCount("$today + 2147483647h@Europe/London", 10, 1);
+
+        // Repeated local times still get exact repeat bounds (2 within minRepeatGap, 3 across gap / >1y / calendar).
+        assertMaxIntervalCount("$today + 1h@Europe/London", 10, 2); // [01:00, 01:00] -> end 01:00+1tick repeats
+        assertMaxIntervalCount("$today + 90m@Europe/London", 10, 2);
+        assertMaxIntervalCount("$today + 12h@America/New_York", 10, 2); // 1883: (12:00, 12:03:58)
+        assertMaxIntervalCount("$today + 30m@Asia/Tokyo", 10, 2);
+        assertMaxIntervalCount("$today + 1h@Europe/London;-1h", 10, 1); // [00:00, 01:00) -> neither endpoint strictly inside
+        assertMaxIntervalCount("$today + 2h@Europe/London;-1h", 10, 1); // [01:00, 02:00) -> neither endpoint strictly inside
+        assertMaxIntervalCount("$today + 90m@Europe/London;84d", 10, 3);
+        assertMaxIntervalCount("$today + 90m@Europe/London;1M", 10, 3);
+        assertMaxIntervalCount("$today + 9h@Europe/London;400d", 10, 3);
+        assertMaxIntervalCount("$today + 9h@Europe/London;-400d", 10, 3);
+        assertMaxIntervalCount("$today + 9h@Europe/London;0m", 10, 1);
+        // Distinct sub-day offsets in one list must not share a single cached count; $now stays conservative.
+        assertMaxIntervalCount("[$today + 9h, $today + 1h]@Europe/London", 10, 3);
+        assertMaxIntervalCount("[$today + 1h, $today + 9h]@Europe/London", 10, 3);
+        assertMaxIntervalCount("[$now - 1h, $today + 9h]@Europe/London;1h", 10, 3);
+        assertMaxIntervalCount("[$today + 9h, $today + 10h, $today + 11h, $today + 12h, $today + 13h, $today + 14h]@America/New_York;1h", 10, 6);
+
+        // Soundness check across all repeating IANA zones at their historical and rule clock changes.
+        final String[] durations = {"", ";1h", ";-1h"};
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int zoneCount = 0;
+        long evaluationCount = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(ZoneId.of(zone).getRules(), second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            zoneCount++;
+            final TreeSet<Long> offsetSeconds = new TreeSet<>();
+            for (int i = 0, n = repeats.size(); i < n; i++) {
+                final long edgeSec = Math.floorMod(repeats.getQuick(i), day) / second;
+                offsetSeconds.add(Math.floorMod(edgeSec - 1, 86_400L));
+                offsetSeconds.add(edgeSec);
+                offsetSeconds.add(Math.floorMod(edgeSec + 1, 86_400L));
+            }
+            for (long offsetSec : offsetSeconds) {
+                for (String duration : durations) {
+                    expression.clear();
+                    expression.put("$today + ").put(offsetSec).put("s@").put(zone).put(duration);
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                        final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                        Assert.assertTrue(expression.toString(), bound > 0);
+                        for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                            final long firstDay = Math.floorDiv(repeats.getQuick(i), day) * day - day;
+                            final long lastDay = Math.floorDiv(repeats.getQuick(i + 1), day) * day + day;
+                            for (long dayStart = firstDay; dayStart <= lastDay; dayStart += day) {
+                                intervals.clear();
+                                compiled.evaluate(intervals, dayStart + day / 2);
+                                evaluationCount++;
+                                final int count = intervals.size() / 2;
+                                if (count > bound) {
+                                    Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                            + ", on " + timestampDriver.toMSecString(dayStart));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
+        Assert.assertTrue(String.valueOf(evaluationCount), evaluationCount > 500_000);
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfTimeSlotsAtClockChanges() throws SqlException {
+        // A named zone splits a time slot only on a day when its clocks go back, so the bound has to
+        // hold on those days. For every zone whose clocks ever went back, evaluates one-second slots
+        // that start at the edges of the local times each clock change repeats, a second either side
+        // of them and every three hours, alone and with a duration of an hour forward or back, on the
+        // days around each change, and fails on a count above the bound.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long second = timestampDriver.fromSeconds(1);
+        final long day = timestampDriver.fromDays(1);
+        final long hour = timestampDriver.fromHours(1);
+        final String[] durations = {"", ";1h", ";-1h"};
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int zoneCount = 0;
+        long evaluationCount = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(ZoneId.of(zone).getRules(), second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            zoneCount++;
+            final TreeSet<Long> slotStarts = new TreeSet<>();
+            for (int i = 0, n = repeats.size(); i < n; i++) {
+                for (long delta = -second; delta <= second; delta += second) {
+                    slotStarts.add(Math.floorMod(repeats.getQuick(i) + delta, day));
+                }
+            }
+            for (long start = 0; start < day; start += 3 * hour) {
+                slotStarts.add(start);
+            }
+            for (long slotStart : slotStarts) {
+                final long seconds = slotStart / second;
+                for (String duration : durations) {
+                    expression.clear();
+                    expression.put("$todayT");
+                    appendTwoDigits(expression, seconds / 3600);
+                    expression.put(':');
+                    appendTwoDigits(expression, (seconds / 60) % 60);
+                    expression.put(':');
+                    appendTwoDigits(expression, seconds % 60);
+                    expression.put('@').put(zone).put(duration);
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                        final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                        Assert.assertTrue(expression.toString(), bound > 0);
+                        for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                            final long firstDay = Math.floorDiv(repeats.getQuick(i), day) * day - day;
+                            final long lastDay = Math.floorDiv(repeats.getQuick(i + 1), day) * day + day;
+                            for (long dayStart = firstDay; dayStart <= lastDay; dayStart += day) {
+                                intervals.clear();
+                                compiled.evaluate(intervals, dayStart + day / 2);
+                                evaluationCount++;
+                                final int count = intervals.size() / 2;
+                                if (count > bound) {
+                                    Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                            + ", on " + timestampDriver.toMSecString(dayStart));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // most zones moved their clocks back at some point, from local mean time if not later
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
+        Assert.assertTrue(String.valueOf(evaluationCount), evaluationCount > 1_000_000);
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfTimeSlotsInNamedZones() throws SqlException {
+        // A named zone turns a local interval into one more for each of its ends, its start or the
+        // instant right after it, that falls strictly inside the local times that a clock change
+        // repeats. The time slots of a day start and end at the same times of day on every date, so
+        // the bound counts the ends whose time of day the zone ever repeats, capped at two when both
+        // ends repeat but the fixed-length span stays within getMinRepeatGap() (so both ends cannot
+        // reach two different clock changes). London repeats 01:00 to 02:00 every autumn, as it has
+        // since 1981, and repeated 02:00 to 03:00 from 1916 to 1980; its shortest repeat gap is
+        // 2015 hours (1945-07-15 to 1945-10-07), less 14 days of rule slack (~69.96 days).
+        assertMaxIntervalCount("$todayT09:00@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT14:30@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("[$today]T[09:00,14:30]@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today, $yesterday]T[09:00,14:30]@Europe/London", Integer.MAX_VALUE, 4);
+        assertMaxIntervalCount("[$tomorrow + 1M]T09:00@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("[$today - 2bd]T09:00@Europe/London", Integer.MAX_VALUE, 1);
+        // The slot ends where a repeat starts, starts where it starts, starts inside it and ends
+        // where it ends, and lies inside it (span 1m <= minRepeatGap, so at most two intervals).
+        assertMaxIntervalCount("$todayT00:59@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:00@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:59@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today]T[09:00,01:30]@Europe/London", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("[$today]T[01:15,01:30]@Europe/London", Integer.MAX_VALUE, 4);
+        assertMaxIntervalCount("[$today]T[01:15,01:30,01:45]@Europe/London", Integer.MAX_VALUE, 6);
+        assertMaxIntervalCount("[$yesterday, $today]T01:30@Europe/London", Integer.MAX_VALUE, 4);
+        assertMaxIntervalCount("[$today, $yesterday, $today - 2d, $today - 3d]T01:30@Europe/London", 10, 8);
+        // A duration moves the end of the slot, forward or back. Fixed-length spans within
+        // getMinRepeatGap() stay capped at two even when both ends repeat; spans exceeding it, or
+        // variable-length months/years with both ends repeated, count three. Days, weeks, months
+        // and years keep the time of day, so non-repeated times still count one.
+        assertMaxIntervalCount("$todayT09:30@America/New_York;6h30m", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT00:30@Europe/London;1h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-1h", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;-8h", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;1M", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;1y", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;1M", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;1y", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;2w1d16h30m", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;1d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;-1d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT01:30@Europe/London;0s", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;69d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-69d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-70d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;84d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT02:30@Europe/London;-84d", Integer.MAX_VALUE, 3);
+        // Addis Ababa set its clocks back only once, 23:30 to 00:00 in 1930 (getMinRepeatGap() == Long.MAX_VALUE).
+        assertMaxIntervalCount("$todayT23:45@Africa/Addis_Ababa;300d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT23:45@Africa/Addis_Ababa;-300d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT23:45@Africa/Addis_Ababa;367d", Integer.MAX_VALUE, 3);
+        // A whole day with a duration starts at midnight, which London never repeats, while St.
+        // John's repeated midnight on autumn fall-backs (gap ~350d).
+        assertMaxIntervalCount("$today@Europe/London;6h", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@Europe/London;90m", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/St_Johns;1d", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/St_Johns;-1d", Integer.MAX_VALUE, 2);
+        // An end that overflows on some date would land at another time of day there, so a slot with
+        // a duration over a year counts three.
+        assertMaxIntervalCount("$todayT09:00@Europe/London;367d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;-367d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;1y2d", Integer.MAX_VALUE, 3);
+        assertMaxIntervalCount("$todayT09:00@Europe/London;2147483647y", Integer.MAX_VALUE, 3);
+        // New York went back from 12:03:58 to 12:00 when it took up standard time in 1883, Juneau
+        // repeated a whole day from 15:33:32 in 1867, and St. John's went back across midnight, from
+        // 00:01 to 23:01, in the autumns of 1987 to 2010.
+        assertMaxIntervalCount("$todayT12:00@America/New_York", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT12:01@America/New_York", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT12:03@America/New_York", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT12:04@America/New_York", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT09:00@America/Juneau", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today]T[09:00,10:00,11:00,12:00]@America/Juneau", 10, 8);
+        assertMaxIntervalCount("$todayT15:33:31@America/Juneau", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT23:59@America/St_Johns", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT00:00@America/St_Johns", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$todayT00:01@America/St_Johns", Integer.MAX_VALUE, 1);
+        // Kolkata went back only around midnight, and Dubai never went back.
+        assertMaxIntervalCount("$todayT14:30@Asia/Kolkata", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:30@Asia/Dubai", Integer.MAX_VALUE, 1);
+        // A whole day counts one where the zone never repeats midnight (including 00:00 -> 23:00
+        // fall-backs like Santiago and Beirut), two where a clock change crosses midnight (like
+        // St. John's, Phoenix and Juneau), and $now two, see
+        // testCompiledTickExprMaxIntervalCountOfPointsInTime().
+        assertMaxIntervalCount("$today@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@America/Santiago", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@Asia/Beirut", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today@America/St_Johns", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/Juneau", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today@America/Phoenix", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("[$today, $today - 371d]@America/St_Johns", 10, 4);
+        assertMaxIntervalCount("[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix", 10, 8);
+        assertMaxIntervalCount("[$today, $now]T09:00@Europe/London", Integer.MAX_VALUE, 3);
+        // A zone without clock changes, and a fixed offset.
+        assertMaxIntervalCount("$todayT01:30@UTC", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$todayT01:30@+01:00", Integer.MAX_VALUE, 1);
+        // The JIT IN list threshold, 10 by default, fits four and five repeated-hour slots (8 and
+        // 10 intervals), and declines six (12 intervals).
+        assertMaxIntervalCount("[$today]T[09:00,10:00,11:00,12:00]@Europe/London", 10, 4);
+        assertMaxIntervalCount("[$today]T[01:10,01:20,01:30,01:40]@Europe/London", 10, 8);
+        assertMaxIntervalCount("[$today]T[01:05,01:15,01:25,01:35,01:45]@Europe/London", 10, 10);
+        assertMaxIntervalCount("[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London", 10, -1);
+        assertMaxIntervalCount("[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London", Integer.MAX_VALUE, 12);
+
+        // The bound is reached: on 2024-10-27 and 2025-10-26 London repeats 01:00 to 02:00, and a
+        // slot that starts or ends inside it covers both occurrences, but not the instants between.
+        assertMaxIntervalCountReached("$todayT09:00@Europe/London", 1);
+        assertMaxIntervalCountReached("[$today]T[09:00,14:30]@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT01:00@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT01:30@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT01:59@Europe/London", 2);
+        assertMaxIntervalCountReached("$todayT00:30@Europe/London;1h", 2);
+        assertMaxIntervalCountReached("$today@Europe/London;90m", 2);
+        assertMaxIntervalCountReached("$todayT09:30@America/New_York;6h30m", 1);
+        // St. John's fell back from 00:01 to 23:01 on 2010-11-07 (and 2009-11-01, 371 days earlier),
+        // splitting both 2010-11-06 and 2010-11-07 into two UTC intervals.
+        final TimestampDriver driver = timestampType.getDriver();
+        try (CompiledTickExpression stJohnsDay = IntervalUtils.compileTickExpr(
+                driver, configuration, "$today@America/St_Johns", 0, "$today@America/St_Johns".length(), 0)) {
+            Assert.assertEquals(2, stJohnsDay.getMaxIntervalCount(10));
+            for (String splitNow : new String[]{"2010-11-06T12:00:00.000000Z", "2010-11-07T12:00:00.000000Z"}) {
+                out.clear();
+                stJohnsDay.evaluate(out, driver.parseFloorLiteral(splitNow));
+                Assert.assertEquals(splitNow, 2, out.size() / 2);
+            }
+        }
+        final String twoStJohnsDays = "[$today, $today - 371d]@America/St_Johns";
+        try (CompiledTickExpression stJohnsTwo = IntervalUtils.compileTickExpr(
+                driver, configuration, twoStJohnsDays, 0, twoStJohnsDays.length(), 0)) {
+            Assert.assertEquals(4, stJohnsTwo.getMaxIntervalCount(10));
+            out.clear();
+            stJohnsTwo.evaluate(out, driver.parseFloorLiteral("2010-11-07T12:00:00.000000Z"));
+            Assert.assertEquals(4, out.size() / 2);
+        }
+
+        // Both +84d on 1945-07-15 and -84d on 1945-10-07 span two different London clock changes
+        // and reach their bound of three intervals (guarding Math.abs(end - start) on negative
+        // durations).
+        for (String[] pair : new String[][]{
+                {"$todayT02:30@Europe/London;84d", "1945-07-15T12:00:00.000000Z"},
+                {"$todayT02:30@Europe/London;-84d", "1945-10-07T12:00:00.000000Z"}
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    driver, configuration, pair[0], 0, pair[0].length(), 0)) {
+                Assert.assertEquals(pair[0], 3, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                out.clear();
+                compiled.evaluate(out, driver.parseFloorLiteral(pair[1]));
+                Assert.assertEquals(pair[0] + " at " + pair[1], 3, out.size() / 2);
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfWholeDaysAtClockChanges() throws SqlException {
+        // For every IANA zone whose clocks ever went back, verify that the whole-day bound holds
+        // around every clock-change repeat and equals 2 iff local midnight itself repeats (1 otherwise).
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long second = timestampDriver.fromSeconds(1);
+        final long day = timestampDriver.fromDays(1);
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int midnightCrossingZones = 0;
+        int nonMidnightZones = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final ZoneRules zoneRules = ZoneId.of(zone).getRules();
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(zoneRules, second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            final TimeZoneRules tzRules = isNano ? new TimeZoneRulesNanos(zoneRules) : new TimeZoneRulesMicros(zoneRules);
+            final boolean isMidnightRepeated = tzRules.isRepeatedTimeOfDay(0);
+            if (isMidnightRepeated) {
+                midnightCrossingZones++;
+            } else {
+                nonMidnightZones++;
+            }
+            expression.clear();
+            expression.put("$today@").put(zone);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                Assert.assertEquals(expression.toString(), isMidnightRepeated ? 2 : 1, bound);
+                for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                    final long firstDay = Math.floorDiv(repeats.getQuick(i), day) * day - day;
+                    final long lastDay = Math.floorDiv(repeats.getQuick(i + 1), day) * day + day;
+                    for (long dayStart = firstDay; dayStart <= lastDay; dayStart += day) {
+                        intervals.clear();
+                        compiled.evaluate(intervals, dayStart + day / 2);
+                        final int count = intervals.size() / 2;
+                        if (count > bound) {
+                            Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                    + ", on " + timestampDriver.toMSecString(dayStart));
+                        }
+                    }
+                }
+            }
+        }
+        Assert.assertTrue(String.valueOf(midnightCrossingZones), midnightCrossingZones > 0);
+        Assert.assertTrue(String.valueOf(nonMidnightZones), nonMidnightZones > 400);
+
+        // Two consecutive midnight-crossing fall-backs leave getMinRepeatGap() < 1 day, so a single
+        // whole day splits at both ends into three UTC intervals and must get bound 3.
+        final ZoneOffset off2 = ZoneOffset.ofHours(2);
+        final ZoneOffset off1 = ZoneOffset.ofHours(1);
+        final ZoneOffset off0 = ZoneOffset.UTC;
+        final ZoneRules twoNightRules = ZoneRules.of(
+                off2,
+                off2,
+                Collections.emptyList(),
+                Arrays.asList(
+                        ZoneOffsetTransition.of(LocalDateTime.of(2024, 11, 2, 0, 1), off2, off1),
+                        ZoneOffsetTransition.of(LocalDateTime.of(2024, 11, 3, 0, 1), off1, off0)
+                ),
+                Collections.emptyList()
+        );
+        final TimeZoneRules customTzRules = isNano ? new TimeZoneRulesNanos(twoNightRules) : new TimeZoneRulesMicros(twoNightRules);
+        Assert.assertTrue(customTzRules.isRepeatedTimeOfDay(0));
+        Assert.assertTrue(customTzRules.getMinRepeatGap() < day);
+        final DateLocale customLocale = new DateLocale(
+                Locale.US.toLanguageTag(),
+                new DateFormatSymbols(Locale.US),
+                TimeZoneRuleFactory.INSTANCE
+        ) {
+            @Override
+            public TimeZoneRules getZoneRules(int index, int resolution) {
+                return customTzRules;
+            }
+        };
+        final CairoConfiguration customConfig = new DefaultCairoConfiguration("/tmp") {
+            @Override
+            public DateLocale getDefaultDateLocale() {
+                return customLocale;
+            }
+        };
+        final String expr = "$today@UTC";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, customConfig, expr, 0, expr.length(), 0)) {
+            Assert.assertEquals(3, compiled.getMaxIntervalCount(10));
+            intervals.clear();
+            compiled.evaluate(intervals, timestampDriver.parseFloorLiteral("2024-11-02T12:00:00.000000Z"));
+            Assert.assertEquals(3, intervals.size() / 2);
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfPerSlotZoneTimeLists() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // Time lists with per-slot timezones parse on evaluation (bound-only IR) while proving a
+        // per-slot bound for the JIT filter: each slot checks its own timezone (1 for a numeric
+        // offset or non-repeating zone), or inherits the global timezone if omitted.
+        final String trigger = "[$today]T[09:00@Europe/London,10:00@America/New_York]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, trigger, 0, trigger.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(2, compiled.getMaxIntervalCount(10));
+        }
+
+        // Plain named per-slot zones, bare date variables, single bracketed slots, and DST edges.
+        assertMaxIntervalCount(trigger, 10, 2);
+        assertMaxIntervalCount("$todayT[09:00@Europe/London,10:00@America/New_York]", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London]", 10, 1);
+        assertMaxIntervalCount("[$today]T[01:30@Europe/London]", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30@Europe/London,10:00@America/New_York]", 10, 3);
+        assertMaxIntervalCount("[$today]T[01:00@Europe/London,01:59@Europe/London]", 10, 4);
+        assertMaxIntervalCount("[$today]T[12:00@America/New_York,23:59@America/St_Johns]", 10, 4);
+        assertMaxIntervalCount("[$today]T[01:30@UTC,01:30@Asia/Dubai]", 10, 2);
+
+        // Numeric per-slot offsets never repeat, even when a repeating global timezone is present.
+        assertMaxIntervalCount("[$today]T[09:00@+00:00,10:00@-05:00]", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30@+00:00,10:00]@Europe/London", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30@+00:00,10:00@-05:00];367d", 10, 2);
+
+        // Mixed slots: slots without '@' inherit the global timezone, while slots with '@' use
+        // their own timezone.
+        assertMaxIntervalCount("[$today]T[01:30,10:00@America/New_York]@Europe/London", 10, 3);
+        assertMaxIntervalCount("[$today]T[09:00,01:30@America/New_York]@Europe/London", 10, 3);
+        assertMaxIntervalCount("[$today]T[09:00,10:00@America/New_York]", 10, 2);
+
+        // Durations (positive, negative, zero, gap-exceeding, and >1 year overflow), day filters,
+        // and multi-var lists.
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];1h", 10, 2);
+        assertMaxIntervalCount("[$today]T[00:30@Europe/London,10:00@America/New_York];1h", 10, 3);
+        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];-1h", 10, 3);
+        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];84d", 10, 4);
+        assertMaxIntervalCount("[$today]T[02:30@Europe/London,10:00@America/New_York];-84d", 10, 4);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];0s", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York];367d", 10, 6);
+        assertMaxIntervalCount("[$today, $yesterday]T[09:00@Europe/London,10:00@America/New_York]", 10, 4);
+        assertMaxIntervalCount("[$today, $today]T[09:00@Europe/London,10:00@America/New_York]", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York]#workday", 10, 2);
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,23:30@America/New_York]@Asia/Tokyo#Mon", 10, 2);
+
+        // $now ignores the time list and uses only the global timezone.
+        assertMaxIntervalCount("[$now]T[01:30@Europe/London,10:00@America/New_York]", 10, 1);
+        assertMaxIntervalCount("[$now]T[01:30@Europe/London,10:00@America/New_York]@America/New_York", 10, 2);
+        assertMaxIntervalCount("[$now, $today]T[01:30@Europe/London,10:00@America/New_York]", 10, 4);
+
+        // Cap enforcement and early exit inside countDayElementIntervals().
+        assertMaxIntervalCount(
+                "[$today]T[09:00@Europe/London,09:10@Europe/London,09:20@Europe/London,09:30@Europe/London,"
+                        + "09:40@Europe/London,10:00@America/New_York,10:10@America/New_York,10:20@America/New_York,"
+                        + "10:30@America/New_York,10:40@America/New_York]",
+                10,
+                10
+        );
+        assertMaxIntervalCount(
+                "[$today]T[09:00@Europe/London,09:10@Europe/London,09:20@Europe/London,09:30@Europe/London,"
+                        + "09:40@Europe/London,09:50@Europe/London,10:00@America/New_York,10:10@America/New_York,"
+                        + "10:20@America/New_York,10:30@America/New_York,10:40@America/New_York]",
+                10,
+                -1
+        );
+        assertMaxIntervalCount("[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", 10, 8);
+        assertMaxIntervalCount("[$today]T[01:05@Europe/London,01:15@Europe/London,01:25@Europe/London,01:35@Europe/London,01:45@Europe/London]", 10, 10);
+        assertMaxIntervalCount("[$today]T[01:05@Europe/London,01:10@Europe/London,01:15@Europe/London,01:20@Europe/London,01:25@Europe/London,01:30@Europe/London]", 10, -1);
+        assertMaxIntervalCount("[$today]T[01:05@Europe/London,01:10@Europe/London,01:15@Europe/London,01:20@Europe/London,01:25@Europe/London,01:30@Europe/London]", Integer.MAX_VALUE, 12);
+
+        // Evaluation reaches the computed bounds.
+        assertMaxIntervalCountReached(trigger, 2);
+        assertMaxIntervalCountReached("[$today]T[01:00@Europe/London,10:00@America/New_York]", 3);
+        assertMaxIntervalCountReached("[$today]T[01:30@Europe/London,10:00@America/New_York]", 3);
+
+        // Fractional seconds inside per-slot zoned time lists keep their per-slot bounds.
+        assertMaxIntervalCount("[$today]T[09:00:00.500@Europe/London,10:00:00.250@America/New_York]", 10, 2);
+        assertMaxIntervalCount("[$today]T[01:30:00.500@Europe/London]", 10, 2);
+
+        // Expressions that keep COMPILE_NONE (no bound) for ranges, static elements, repeating
+        // suffixes, ISO 'Z' times, non-time-list brackets, trailing suffixes, or unknown units.
+        for (String unbounded : new String[]{
+                "[$today..$tomorrow]T[09:00@Europe/London,10:00@America/New_York]",
+                "$today..$tomorrowT[09:00@Europe/London,10:00@America/New_York]",
+                "[$today, 2024-01-15]T[09:00@Europe/London]",
+                "[$today]T[09:00@Europe/London];1h;1d;2",
+                "[$today]T[15:00:00Z@Europe/London]",
+                "[$today]T[09@Europe/London]",
+                "[$today]T[09:00@Europe/London]:[00,30]",
+                "[$today]T[09:00@Europe/London];1x",
+                "[$today + 1x]T[09:00@Europe/London]"
+        }) {
+            assertMaxIntervalCount(unbounded, Integer.MAX_VALUE, -1);
+        }
+
+        // Malformed per-slot-zone lists fall back to parse-on-evaluation without IR, so validate()
+        // and evaluate() fail with the exact parser error and position.
+        final long jan2 = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        assertParsedAndCompiledFail("[$today]T[09:00@Bogus/Zone]", jan2, "invalid timezone: Bogus/Zone", null);
+        assertParsedAndCompiledFail("[$today]T[25:00@Europe/London]", jan2, "Invalid date: 2024-01-02T25:00", null);
+        assertParsedAndCompiledFail("[$today]T[,09:00@Europe/London]", jan2, "Empty element in time list", null);
+        assertParsedAndCompiledFail("[, $today]T[09:00@Europe/London]", jan2, "Empty element in date list", null);
+        assertParsedAndCompiledFail("[$today]T[09:00@Europe/London", jan2, "Unclosed '[' in interval", "Unclosed '[' in time list");
+        assertParsedAndCompiledFail("[$today]T[09:00@Europe/London,10:00@America/New_York", jan2, "Unclosed '[' in interval", null);
+        assertParsedAndCompiledFail("[$today]T[09:00.", jan2, "Unclosed '[' in interval", "Unclosed '[' in time list");
+        // parseTickExpr() accepts a trailing comma inside a per-slot-zone time list;
+        // compileTickExpr() falls back to parse-on-evaluation without IR rather than failing.
+        assertMaxIntervalCount("[$today]T[09:00@Europe/London,]", Integer.MAX_VALUE, -1);
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}]",
+                "[$today]T[09:00@Europe/London,]",
+                "2024-01-02T10:00:00.000000Z"
+        );
+
+        // Bound-only evaluation keeps exact parseTickExpr() semantics on DST fall-back, DST gap,
+        // and global-timezone + day-filter combinations.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-27T00:30:00.000000Z, hi=2024-10-27T00:30:59.999999Z},"
+                        + "{lo=2024-10-27T01:30:00.000000Z, hi=2024-10-27T01:30:59.999999Z},"
+                        + "{lo=2024-10-27T14:00:00.000000Z, hi=2024-10-27T14:00:59.999999Z}]",
+                "[$today]T[01:30@Europe/London,10:00@America/New_York]",
+                "2024-10-27T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-31T14:00:00.000000Z, hi=2024-03-31T14:00:59.999999Z}]",
+                "[$today]T[01:30@Europe/London,10:00@America/New_York]",
+                "2024-03-31T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-02-05T09:00:00.000000Z, hi=2024-02-05T09:00:59.999999Z},"
+                        + "{lo=2024-02-06T04:30:00.000000Z, hi=2024-02-06T04:30:59.999999Z}]",
+                "[$today]T[09:00@Europe/London,23:30@America/New_York]@Asia/Tokyo#Mon",
+                "2024-02-05T12:00:00.000000Z"
+        );
     }
 
     @Test
@@ -2289,7 +5247,11 @@ public class TickExprTest {
         // side of each of those instants.
         final String[] suffixes = {
                 "", "#workday", "#weekend", "@Europe/London", "@America/Santiago", "@Asia/Beirut", "@+05:00",
-                "T10:00", ";1d", "T00:00;1d", "T00:00#weekend;-6d", "#workday;-1d"
+                "T10:00", ";1d", "T00:00;1d", "T00:00#weekend;-6d", "#workday;-1d",
+                // time slots and durations that end inside the local times that a clock change of the
+                // zone repeats in 2024, and ones that miss them
+                "T01:30@Europe/London", "T09:00@Europe/London;1h", "T00:30@Europe/London;1h",
+                "T23:30@America/Santiago;1h", "T22:30@Asia/Beirut;-1h", "@Asia/Beirut;90m"
         };
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final TimestampDriver timestampDriver = timestampType.getDriver();
@@ -2316,6 +5278,12 @@ public class TickExprTest {
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                     timestampDriver, configuration, expression, 0, expression.length(), 0)) {
                 final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                if (compiled.isParsedOnEvaluation()) {
+                    // A month with a duration and no time override parses on every evaluation, as the
+                    // IR cannot represent it, so the JIT filter gets no bound for it.
+                    Assert.assertEquals(expression.toString(), -1, bound);
+                    continue;
+                }
                 Assert.assertTrue(expression.toString(), bound > 0);
                 for (long now = start; now < end; now += step) {
                     for (long delta = -1; delta <= 1; delta++) {
@@ -2373,9 +5341,53 @@ public class TickExprTest {
 
     @Test
     public void testCompiledTickExprMixedPrecisionRange() throws SqlException {
-        // Range where start is day-level ($today = midnight) and end is sub-day ($now).
-        // hasBothTimeComponents = false → day-based iteration (one day if same day).
+        // Range where start is a whole day ($today) and end is a point in time ($now):
+        // the range covers today up to $now.
         assertCompiledTickExpr("$today..$now");
+    }
+
+    @Test
+    public void testCompiledTickExprMixedPrecisionRangeWithBusinessDays() throws SqlException {
+        // Business days from $now, each with a 09:30 session; $now clips today's session
+        assertCompiledTickExpr("[$now..$today + 3bd]T09:30;1h");
+    }
+
+    @Test
+    public void testCompiledTickExprMixedPrecisionRangeWithDayFilter() throws SqlException {
+        assertCompiledTickExpr("[$yesterday + 12h..$tomorrow]#workday");
+    }
+
+    @Test
+    public void testCompiledTickExprMixedPrecisionRangeWithTimeListAcrossDstChanges() throws SqlException {
+        // The range clips its time list in local time, so the parse path and the compiled path
+        // must agree at every moment around a clock change, including while the point-in-time
+        // endpoint falls in the hour that the spring-forward change skips
+        assertCompiledTickExprEvery5Minutes(
+                "2024-03-31T00:00:00.000000Z",
+                "[$now - 2h..$tomorrow]T[00:30,01:30,02:30]@Europe/London",
+                "[$yesterday..$now]T[00:30,01:30,02:30]@Europe/London",
+                "[$now - 2h..$tomorrow]T[01:00,01:15,01:30,01:45,02:00,02:15]@Europe/London",
+                "[$now - 2h..$tomorrow]T[01:30,02:30]@Europe/London;30m",
+                "[$now - 2h..$tomorrow]T[00:30,01:30,02:30]@Europe/London#workday",
+                "[$now - 2h..$tomorrow]T[10:30@Asia/Tokyo,02:30]@Europe/London",
+                "[$now - 2h..$tomorrow]T[02:30@+01:00]@Europe/London"
+        );
+        assertCompiledTickExprEvery5Minutes(
+                "2024-03-10T00:00:00.000000Z",
+                "[$now - 2h..$tomorrow]T[01:30,02:30,03:30]@America/New_York"
+        );
+        assertCompiledTickExprEvery5Minutes(
+                "2024-10-27T00:00:00.000000Z",
+                "[$now - 2h..$tomorrow]T[00:30,01:30,02:30]@Europe/London",
+                "[$yesterday..$now]T[00:30,01:30,02:30]@Europe/London",
+                "[$now - 2h..$tomorrow]T[01:00,01:15,01:30,01:45,02:00,02:15]@Europe/London"
+        );
+    }
+
+    @Test
+    public void testCompiledTickExprMixedPrecisionRangeWithTimeListAndTimezone() throws SqlException {
+        // Both paths clip the time list to $now - 2h in local time, then apply the timezone
+        assertCompiledTickExpr("[$now - 2h..$tomorrow]T[09:00,14:00]@+02:00");
     }
 
     @Test
@@ -2400,7 +5412,7 @@ public class TickExprTest {
     public void testCompiledTickExprNonVariableStaysStatic() throws SqlException {
         RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
         builder.of(timestampType.getTimestampType(), 0, configuration);
-        builder.intersectIntervals("2024-01", 0, 7, 0);
+        builder.intersectIntervals("2024-01", 0, 7, 0, false);
         try (RuntimeIntrinsicIntervalModel m = builder.build()) {
             Assert.assertTrue("Non-variable expression should produce static model", m.isStatic());
         }
@@ -2452,6 +5464,32 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprNumericTimeBrackets() throws SqlException {
+        // Numeric brackets in the time part, and brackets after a time list, expand the same way in
+        // a literal as in a bind variable
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T01:30:00.000000Z, hi=2024-01-02T01:30:59.999999Z},{lo=2024-01-02T02:30:00.000000Z, hi=2024-01-02T02:30:59.999999Z}]",
+                "[$today]T[01,02]:30",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z},{lo=2024-01-02T09:30:00.000000Z, hi=2024-01-02T09:30:59.999999Z},{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:59.999999Z},{lo=2024-01-02T10:30:00.000000Z, hi=2024-01-02T10:30:59.999999Z}]",
+                "[$today]T[09..10]:[00,30]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z},{lo=2024-01-02T09:30:00.000000Z, hi=2024-01-02T09:30:59.999999Z}]",
+                "[$today]T09:[00,30]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T09:00:15.000000Z, hi=2024-01-02T09:00:15.999999Z},{lo=2024-01-02T09:00:45.000000Z, hi=2024-01-02T09:00:45.999999Z},{lo=2024-01-02T10:00:15.000000Z, hi=2024-01-02T10:00:15.999999Z},{lo=2024-01-02T10:00:45.000000Z, hi=2024-01-02T10:00:45.999999Z}]",
+                "[$today]T[09:00,10:00]:[15,45]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+    }
+
+    @Test
     public void testCompiledTickExprSingleTimeWithManyDurationParts() throws SqlException {
         assertCompiledTickExpr("$todayT09:30;" + "1s".repeat(62));
     }
@@ -2462,6 +5500,114 @@ public class TickExprTest {
         // 20 bracket-expanded static dates → 60 longs → irPos=64.
         // Single var needs 1 more → triggers IR growth at L537.
         assertCompiledTickExpr("[2025-01-[01..20], $today];1s1s");
+    }
+
+    @Test
+    public void testCompiledTickExprStaticElementBracketedTimeFailsLikeBindVariable() throws SqlException {
+        // A static element with a time part of its own that starts with a bracket, under a time of
+        // the list: the parser, which SQL uses for a bind variable, joins the element and the time of
+        // the list, without its timezone and day filter, and rejects the first date that this gives.
+        // The literal fails with the same error, where the IR gave the days of a month element the
+        // time of the list, or rejected some elements with an error of its own.
+        final long now = timestampType.getDriver().parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String[][] cases = {
+                // the time list of a month element, under a time of the list of each precision, with a
+                // timezone, and with a day filter
+                {"[2024-01T[09:00,10:00], $today]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00,10:00], $today]T10", "Invalid date: 2024-01-01T09:00T10"},
+                {"[2024-01T[09:00,10:00], $today]T10:00:30", "Invalid date: 2024-01-01T09:00T10:00:30"},
+                {"[2024-01T[09:00,10:00], $today]T10:00@+02:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00,10:00], $today]T10:00@Europe/London", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00,10:00], $today]T10:00#Tue", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00,10:00], $today]T10:00@+02:00#Tue", "Invalid date: 2024-01-01T09:00T10:00"},
+                // a single slot, one with spaces, a text after the bracket, brackets after it, a slot
+                // with a timezone of its own, and numeric brackets
+                {"[2024-01T[09:00], $today]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[ 09:00 ], $today]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00]:30, $today]T10:00", "Invalid date: 2024-01-01T09:00:30T10:00"},
+                {"[2024-01T[09:00,10:00]:[15,45], $today]T10:00", "Invalid date: 2024-01-01T09:00:15T10:00"},
+                {"[2024-01T[10:30@+02:00], $today]T10:00", "Invalid date: 2024-01-01T10:30T10:00"},
+                {"[2024-01T[09..10]:30, $today]T10:00", "Invalid date: 2024-01T09:30T10:00"},
+                // a duration of the element, which runs into the time of the list
+                {"[2024-01T[09:00];1h, $today]T10:00", "Expected number before unit 'T'"},
+                // a year, a bracketed month, a day and a bracketed day
+                {"[2024T[09:00], $today]T10:00", "Invalid date: 2024T09:00T10:00"},
+                {"[2024-[01,02]T[09:00], $today]T10:00", "Invalid date: 2024-01T09:00T10:00"},
+                {"[2024-01-05T[09:00], $today]T10:00", "Invalid date: 2024-01-05T09:00T10:00"},
+                {"[2024-01-[05,06]T[09:00], $today]T10:00", "Invalid date: 2024-01-05T09:00T10:00"},
+                // after a date variable, next to other date variables and ranges, among three elements,
+                // and with spaces around the list and its elements
+                {"[$today, 2024-01T[09:00,10:00]]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00], $now]T10", "Invalid date: 2024-01-01T09:00T10"},
+                {"[2024-01T[09:00], $NOW + 1w]T09:00:30", "Invalid date: 2024-01-01T09:00T09:00:30"},
+                {"[2024-01T[09:00], $today..$tomorrow]T10:00:30", "Invalid date: 2024-01-01T09:00T10:00:30"},
+                {"[$today..$tomorrow, 2024-01T[09:00]]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00], $today, 2024-02T[10:00]]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"  [2024-01T[09:00], $today]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[ 2024-01T[09:00] , $today ]T10:00", "Invalid date: 2024-01-01T09:00T10:00"},
+                {"[2024-01T[09:00],$today]T10:00", "Invalid date: 2024-01-01T09:00T10:00"}
+        };
+        for (String[] c : cases) {
+            assertFailsLikeBindVariable(c[0], now, c[1]);
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprStaticElementBracketedTimeWithoutListTimeKeepsIr() throws SqlException {
+        // The IR represents a static element with a time part of its own that starts with a bracket
+        // when the list has no time part, with or without a timezone of the list, and a month element
+        // without a time part of its own under a time of the list: the literal evaluates them without
+        // parsing, to the intervals of the bind variable. "Now" is 10:00 on 2024-01-02, which $today
+        // covers whole.
+        final String now = "2024-01-02T10:00:00.000000Z";
+        final StringBuilder slots = new StringBuilder();
+        final StringBuilder zonedSlots = new StringBuilder();
+        final StringBuilder tenAm = new StringBuilder();
+        for (int day = 1; day <= 31; day++) {
+            final String date = String.format("2024-01-%02d", day);
+            if (day == 2) {
+                // $today holds the slots of its day; at +02:00 it starts at 22:00Z the day before
+                slots.append(",{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z}");
+                zonedSlots.append(",{lo=2024-01-01T22:00:00.000000Z, hi=2024-01-02T21:59:59.999999Z}");
+            } else {
+                slots.append(minute(date, "09:00")).append(minute(date, "10:00"));
+                // 09:00 and 10:00 at +02:00
+                zonedSlots.append(minute(date, "07:00")).append(minute(date, "08:00"));
+            }
+            // $today at 10:00 is the minute of its day
+            tenAm.append(minute(date, "10:00"));
+        }
+        final String[][] cases = {
+                {"[2024-01T[09:00,10:00], $today]", "[" + slots.substring(1) + "]"},
+                {"[2024-01T[09:00,10:00], $today]@+02:00", "[" + zonedSlots.substring(1) + "]"},
+                {"[2024-01, $today]T10:00", "[" + tenAm.substring(1) + "]"}
+        };
+        for (String[] c : cases) {
+            assertParsedAndCompiledWithNow(c[1], c[0], now);
+            assertCompiledEvaluatesTo(forTimestampType(c[1]), c[0], timestampType.getDriver().parseFloorLiteral(now), true);
+        }
+        // a 'T' that starts no time part leaves the element to the IR, which rejects it as it
+        // compiles, as the parser does
+        assertParseError("[2024-01Tx, $today]T10:00", "Invalid date: 2024-01Tx");
+        assertCompileError("[2024-01Tx, $today]T10:00", "Invalid date: 2024-01Tx");
+    }
+
+    @Test
+    public void testCompiledTickExprStaticElementUnderTimeList() throws SqlException {
+        // A static element takes the time list like a date variable does
+        assertParsedAndCompiledWithNow(
+                "[{lo=2023-12-30T09:00:00.000000Z, hi=2023-12-30T09:00:59.999999Z},{lo=2023-12-30T14:30:00.000000Z, hi=2023-12-30T14:30:59.999999Z},{lo=2024-03-31T09:00:00.000000Z, hi=2024-03-31T09:00:59.999999Z},{lo=2024-03-31T14:30:00.000000Z, hi=2024-03-31T14:30:59.999999Z}]",
+                "[$today - 3d, 2024-03-31]T[09:00,14:30]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        // an element with its own time of day keeps it and skips the time override
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T10:30:00.000000Z, hi=2024-01-02T10:30:59.999999Z},{lo=2024-01-02T11:00:00.000000Z, hi=2024-01-02T11:00:59.999999Z},{lo=2024-01-05T09:00:00.000000Z, hi=2024-01-05T09:00:59.999999Z}]",
+                "[2024-01-05T09:00, $today]T[10:30,11:00]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        // a month element with a duration applies the duration to each of its days
+        assertCompiledTickExprWithNow("[$today, 2024-03]@America/New_York;55m", "2024-01-02T10:30:00.000000Z");
     }
 
     @Test
@@ -2493,6 +5639,30 @@ public class TickExprTest {
         // 22 bracket-expanded dates start at irPos=2, ir.length=64.
         // 21st date has irPos=62 → 62+3=65>64 → triggers IR growth at L600.
         assertCompiledTickExpr("[2025-01-[01..22], $today]");
+    }
+
+    @Test
+    public void testCompiledTickExprStaticWithDayFilterBeyondMergeThreshold() throws SqlException {
+        // The static element expands to 336 days, beyond the incremental merge threshold
+        // (256 intervals). Both paths must apply the day filter to each day, and agree.
+        final String expression = "[$today, 2024-[01..12]-[01..28]]#workday";
+        assertCompiledTickExpr(expression);
+
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        out.clear();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out,
+                timestampDriver.parseFloorLiteral("2024-01-02T10:30:00.000000Z"));
+        int days = 0;
+        for (int i = 0; i < out.size(); i += 2) {
+            for (long day = timestampDriver.startOfDay(out.getQuick(i), 0); day <= out.getQuick(i + 1); day = timestampDriver.addDays(day, 1)) {
+                final int dayOfWeek = timestampDriver.getDayOfWeek(day);
+                Assert.assertTrue("weekend day in " + intervalToString(timestampDriver, out), dayOfWeek != 6 && dayOfWeek != 7);
+                days++;
+            }
+        }
+        // the first 28 days of a month are four whole weeks, 20 of them weekdays, and $today
+        // (Tuesday 2024-01-02) is one of them
+        Assert.assertEquals(12 * 20, days);
     }
 
     @Test
@@ -2568,8 +5738,10 @@ public class TickExprTest {
     }
 
     @Test
-    public void testCompiledTickExprTimeListInvalidTimezone() {
-        assertCompileTickExprError("[$today]T[09:00@Bogus,14:00]", "invalid timezone in time list");
+    public void testCompiledTickExprTimeListInvalidTimezone() throws SqlException {
+        // a time list slot with its own timezone parses when it evaluates, so the error is the one a
+        // bind variable gets
+        assertParsedAndCompiledErrorWithNow("[$today]T[09:00@Bogus,14:00]", "2024-01-02T10:30:00.000000Z", "invalid timezone: Bogus");
     }
 
     @Test
@@ -2582,6 +5754,40 @@ public class TickExprTest {
         }
         sb.append(']');
         assertCompiledTickExpr(sb.toString());
+    }
+
+    @Test
+    public void testCompiledTickExprTimeListOver255Slots() throws SqlException {
+        // 300 time list slots, a minute each from 00:00, more than the compiled expression could once count
+        final StringBuilder slots = new StringBuilder();
+        for (int minute = 0; minute < 300; minute++) {
+            if (minute > 0) {
+                slots.append(',');
+            }
+            slots.append(String.format("%02d:%02d", minute / 60, minute % 60));
+        }
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-01T00:00:00.000000Z, hi=2024-03-01T04:59:59.999999Z}]",
+                "[$today]T[" + slots + "]",
+                "2024-03-01T12:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testCompiledTickExprTimeListSlotTimezones() throws SqlException {
+        // 10:30 in Tokyo is 01:30Z on both days, also on the day London falls back
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-27T01:30:00.000000Z, hi=2024-10-27T01:30:59.999999Z},{lo=2024-10-28T01:30:00.000000Z, hi=2024-10-28T01:30:59.999999Z}]",
+                "[$today..$tomorrow]T[10:30@Asia/Tokyo]@Europe/London",
+                "2024-10-27T05:00:00.000000Z"
+        );
+        // London springs forward at 01:00 GMT on 2024-03-31, so the minute 01:30 does not exist
+        // and matches nothing; 02:30 BST is 01:30Z
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-31T01:30:00.000000Z, hi=2024-03-31T01:30:59.999999Z}]",
+                "[$today]T[01:30@Europe/London,02:30@Europe/London]",
+                "2024-03-31T05:00:00.000000Z"
+        );
     }
 
     @Test
@@ -2645,6 +5851,409 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledTickExprUnknownDurationUnitAfterManyParts() throws SqlException {
+        // the unit that the timestamp drivers do not add follows 100,000 parts that they do
+        final String expression = "$today;" + "1h".repeat(100_000) + "1x";
+        assertFailsLikeBindVariable(expression, timestampType.getDriver().parseFloorLiteral("2024-01-02T10:00:00.000000Z"), "Invalid duration unit: x");
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownDurationUnitAgreesWithBindVariableEveryHour() throws SqlException {
+        // A literal with a duration unit that the timestamp drivers do not add evaluates to what a
+        // bind variable with the same expression parses to, at every hour of a week with a weekend:
+        // the same intervals, or the same error. The parser reports the unit where it applies the
+        // duration, and also checks it on ranges between two points in time and empty business-day
+        // ranges. A range that starts after it ends fails on both before its duration.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long monday = timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        for (String expression : new String[]{
+                "$today;1x",
+                "[$today..$today+0bd];1x",
+                "$today..$today+1bd;1x",
+                "[$now - 1h..$now];1x",
+                "[$today + 570m..$now];1x",
+                "$tomorrow..$today;1x",
+                "[$today]T[09:00,10:00]@Europe/London;1x"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                for (int hour = 0; hour < 8 * 24; hour++) {
+                    final long now = monday + timestampDriver.fromHours(hour);
+                    final String parsed = parseWithChecks(timestampDriver, expression, now, IntervalUtils.TICK_CHECK_ALL);
+                    out.clear();
+                    String evaluated;
+                    try {
+                        compiled.evaluate(out, now);
+                        evaluated = intervalToString(timestampDriver, out).toString();
+                    } catch (CairoException e) {
+                        evaluated = "error: " + e.getFlyweightMessage();
+                    }
+                    sink.clear();
+                    sink.put(expression).put(" at ");
+                    timestampDriver.append(sink, now);
+                    TestUtils.assertEquals(sink.toString(), parsed, evaluated);
+                    if ("$today;1x".equals(expression) || "[$now - 1h..$now];1x".equals(expression)) {
+                        TestUtils.assertEquals(sink.toString(), "error: Invalid duration unit: x", evaluated);
+                    } else if ("[$today + 570m..$now];1x".equals(expression)) {
+                        // the range starts at 09:30 and ends at "now"
+                        TestUtils.assertEquals(
+                                sink.toString(),
+                                hour % 24 < 10 ? "error: Invalid date range: start is after end" : "error: Invalid duration unit: x",
+                                evaluated
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownDurationUnitFailsLikeBindVariable() throws SqlException {
+        // The timestamp drivers add the duration units y M w d h m s T u n, and the parser, which SQL
+        // uses for a bind variable, fails on any other character in the place of a unit where it
+        // applies the duration. The compiled form, which SQL uses for a literal with a date variable,
+        // took any such character for a unit, and evaluated the expression to an interval from the
+        // beginning of time. It fails with the error of the parser instead, as the SQL compiles and
+        // when the query runs.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // typos of units, signs, separators, a space and characters of two UTF-8 bytes
+        final String[] units = {"x", "q", "b", "H", "D", "S", "Y", "W", "U", "N", "t", "-", "+", "!", "%", ".", " ", "\u00b5", "\u00e9"};
+        // ? stands for the unit, which a digit or the end of the duration follows, so that the
+        // duration has no other error
+        final String[] expressions = {
+                "$now;1?", "$NOW;1?", "$today;1?", "[$now];1?", "$now;1h1?", "$today;1?1h", "$today;0?", "$today;-1?",
+                "$today;+1?", "$today;2_147_483_647?", "$today..$tomorrow;1?", "$yesterday..$today + 3d;1?",
+                "[$today, $tomorrow]T09:00;1h1?", "[$today]T[09:00,10:00];1?", "$todayT09:00;1?", "$today@Europe/London;1?",
+                "[$today]T09:00@+02:00;1?", "$today#Tue;1?", "[$yesterday..$today, $now];1?",
+                // ranges between two points in time, which ignore the duration
+                "$now - 1h..$now;1?", "[$now - 1h..$now]@+02:00;1?", "$yesterday + 30m..$now;1h1?",
+                "[$now - 1h..$now, $now - 3h..$now - 2h];1?"
+        };
+        final String[] nows = {
+                "2024-01-02T10:00:00.000000Z",
+                // before the epoch
+                "1969-12-31T23:30:00.000000Z",
+                // the last minute of a leap day
+                "2024-02-29T23:59:00.000000Z",
+                // London springs forward at 01:00Z
+                "2024-03-31T00:30:00.000000Z",
+                // far in the future, before 2262: the parser writes $now out as text and reads it
+                // back with the duration, and the nanosecond date format ends with the year 2261
+                ColumnType.isTimestampNano(timestampType.getTimestampType()) ? "2261-12-27T10:00:00.000000Z" : "9999-12-30T10:00:00.000000Z"
+        };
+        for (String now : nows) {
+            for (String unit : units) {
+                for (String expression : expressions) {
+                    assertFailsLikeBindVariable(
+                            expression.replace("?", unit),
+                            timestampDriver.parseFloorLiteral(now),
+                            "Invalid duration unit: " + unit
+                    );
+                }
+            }
+        }
+        // the parser takes a separator in the place of the unit for a repeating interval
+        assertFailsLikeBindVariable(
+                "$today;1;",
+                timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z"),
+                "Invalid interval format: 2024-01-02;1;"
+        );
+        // and shows the text from the first ';' on after a range between two points in time
+        assertFailsLikeBindVariable(
+                "$now - 1h..$now;1;",
+                timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z"),
+                "Invalid interval format: ;1;"
+        );
+    }
+
+    @Test
+    public void testCompiledTickExprParserAcceptedTimeOverrides() throws SqlException {
+        // Time overrides rejected by parseInterval() but accepted by parseFloor()/parseAnyFormat()
+        // (e.g. ISO 'Z' or numeric offset suffixes, and 'UTC' when a duration is present) compile
+        // to parse-on-evaluation expressions that agree with parseTickExpr() across day changes.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long[] nows = {
+                timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z")
+        };
+        final String[] validExprs = {
+                "$todayT15:00:00Z",
+                "$todayT15:00:00Z;1h",
+                "$todayT15:00:00.000Z",
+                "$todayT15:00:00.123456Z",
+                "$todayT15:00:00+01:00",
+                "$todayT15:00:00+01:00;1h",
+                "$todayT15:00:00-05:30;30m",
+                "$todayT[15:00:00Z]",
+                "$todayT[15:00:00Z];1h",
+                "$todayT[15:00:00Z,17:00]",
+                "$todayT[15:00,17:00:00Z];1h",
+                "$todayT[15:00:00Z,17:00:00+02:00];1h",
+                "[$today]T15:00:00Z",
+                "[$today]T15:00:00+01:00;1h",
+                "$todayT15:00:00UTC;1h",
+                "[$today]T15:00:00UTC;1h",
+                "$today..$tomorrowT15:00:00Z;1h",
+                "[2025-01-24, $today]T15:00:00Z;1h"
+        };
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        for (String expr : validExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0
+            )) {
+                Assert.assertTrue(expr + " should parse on evaluation", compiled.isParsedOnEvaluation());
+                for (long now : nows) {
+                    final LongList parsed = new LongList();
+                    IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, parsed, new StringSink(), now);
+                    final LongList evaluated = new LongList();
+                    compiled.evaluate(evaluated, now);
+                    Assert.assertEquals(expr + " at " + now, intervalToString(timestampDriver, parsed).toString(), intervalToString(timestampDriver, evaluated).toString());
+                }
+            }
+        }
+        // Invalid times still fail at compile time
+        assertCompileError("[$today]Tabc", "Invalid time override: abc");
+        assertCompileError("$todayT25:00:00Z", "Invalid time override: 25:00:00Z");
+        assertCompileError("$todayT15:00Z", "Invalid time override: 15:00Z");
+        assertCompileError("$todayT15:00:00UTC", "Invalid time override: 15:00:00UTC");
+        assertCompileError("$todayT[15:00:00Z,25:00]", "Invalid time in time list: 25:00");
+        assertCompileError("$todayT[15:00:00Z,]", "Empty element in time list");
+        assertCompileError("$todayT[15:00:00Z]@Bogus", "invalid timezone: Bogus");
+        assertCompileError("$todayT15:00:00Z@Bogus", "invalid timezone: Bogus");
+        // Unknown duration unit with parser-accepted time fails on validate() with parser error
+        assertFailsLikeBindVariable("$todayT15:00:00Z;1x", nows[0], "Invalid duration unit: x");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testCompiledTickExprRepeatingIntervalSuffix() throws SqlException {
+        // Repeating interval suffixes (";dur;period;count", or any second ';') compile to
+        // parse-on-evaluation expressions that agree with parseTickExpr() across day changes and
+        // DST boundaries, and reject malformed repeating suffixes with the parser's error.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long[] nows = {
+                timestampDriver.parseFloorLiteral("2024-03-30T12:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z"),
+                timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z")
+        };
+        final String[] validExprs = {
+                "$today;1h;1d;1",
+                "$today;1h;1d;3",
+                "$todayT15:00;1h;1d;3",
+                "[$today]T09:00;1h;1d;3",
+                "$today;2d;1d;3",
+                "$todayT09:00@Europe/London;1h;1d;3",
+                "[$today, 2024-01-05]T09:00;1h;1d;2",
+                "$today..$tomorrowT09:00;1h;1d;2"
+        };
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        for (String expr : validExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0
+            )) {
+                Assert.assertTrue(expr + " should parse on evaluation", compiled.isParsedOnEvaluation());
+                for (long now : nows) {
+                    final LongList parsed = new LongList();
+                    IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, parsed, new StringSink(), now);
+                    final LongList evaluated = new LongList();
+                    compiled.evaluate(evaluated, now);
+                    Assert.assertEquals(expr + " at " + now, intervalToString(timestampDriver, parsed).toString(), intervalToString(timestampDriver, evaluated).toString());
+                }
+            }
+        }
+        // Malformed repeating suffixes fail on validate()/evaluate() like bind variables
+        assertFailsLikeBindVariable("$today;1h;1d", nows[1], "Invalid interval format: 2025-01-24;1h;1d");
+        assertFailsLikeBindVariable("$today;1h;1d;0", nows[1], "Count must be positive");
+        assertFailsLikeBindVariable("$today;1h;1x;3", nows[1], "Unknown period: x at 1");
+        assertFailsLikeBindVariable("[$today]T09:00;1x;1d;3", nows[1], "Invalid duration unit: x");
+        assertFailsLikeBindVariable("$today;1h;1d;3;4", nows[1], "Invalid interval format (too many semicolons): 2025-01-24;1h;1d;3;4");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownDurationUnitKeepsCompileErrors() {
+        // A duration with a unit that the timestamp drivers do not add makes the compiled form parse
+        // the expression when it evaluates, once it built the IR in full: SQL compiling a literal
+        // keeps rejecting what the IR rejects, as it does with the unit h, including parts of the
+        // expression that the parser checks after the duration. Each case gives the error of the
+        // compiled form, and the error of the parser.
+        final String[][] cases = {
+                // a range between two points in time ignores the time part, which the parser checks
+                // before the duration, as after a day
+                {"[$now - 1h..$now]T25:00;1x", "Invalid time override: 25:00", "Invalid date: 2024-01-02T25:00"},
+                {"[$today]T[25:00];1x", "Invalid time in time list: 25:00", "Invalid date: 2024-01-02T25:00"},
+                {"$today@Bogus/Zone;1x", "invalid timezone: Bogus/Zone", "Invalid duration unit: x"},
+                {"$today;h1x", "Expected number before unit 'h'", "Expected number before unit 'h'"},
+                // the compiled form reports a later error of the duration than the parser
+                {"$today;1x-", "Missing unit at end of duration", "Invalid duration unit: x"},
+                {"$today;1x99999999999h", "Duration not a number: 99999999999", "Invalid duration unit: x"}
+        };
+        for (String[] c : cases) {
+            assertCompileError(c[0], c[1]);
+            assertCompileError(c[0].replace('x', 'h'), c[1]);
+            assertParseError(c[0], c[2]);
+        }
+        // a space, and a character of 4 UTF-8 bytes, which is two Java chars: the second char takes
+        // the place of a number
+        assertCompileError("$today;1 h", "Expected number before unit 'h'");
+        assertParseError("$today;1 h", "Invalid duration unit:  ");
+        assertCompileError("$today;1\uD83D\uDE00", "Expected number before unit '\uDE00'");
+        assertParseError("$today;1\uD83D\uDE00", "Invalid duration unit: \uD83D");
+        // the IR parses a static element with the duration as it compiles
+        assertCompileError("[$today, 2024-01-05];1x", "Invalid duration unit: x");
+        assertParseError("[$today, 2024-01-05];1x", "Invalid duration unit: x");
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitAfterManyElements() throws SqlException {
+        // the element with a unit that the timestamp drivers do not add follows 1,000 elements that do
+        final String expression = '[' + todayMinusDays(1_000, 1) + ", $now - 1H]";
+        assertFailsLikeBindVariable(
+                expression,
+                timestampType.getDriver().parseFloorLiteral("2024-01-02T10:00:00.000000Z"),
+                8,
+                "Invalid time unit: H"
+        );
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitAgreesWithBindVariableEveryHour() throws SqlException {
+        // A literal with a date variable offset unit that the timestamp drivers do not add evaluates
+        // to what a bind variable with the same expression parses to, at every hour of a week with a
+        // weekend: the same error, or an earlier range order error when an element before it starts
+        // after it ends.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long monday = timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        for (String expression : new String[]{
+                "$now - 1H",
+                "$today + 1Y",
+                "[$today..$today + 1x]",
+                "[$now - 1H..$now]",
+                "[$today + 570m..$now - 1H]",
+                "[$today + 570m..$now, $now - 1H]",
+                "[$tomorrow..$today, $now - 1H]",
+                "[$today + 1x]T[09:00,10:00]@Europe/London;1h"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                for (int hour = 0; hour < 8 * 24; hour++) {
+                    final long now = monday + timestampDriver.fromHours(hour);
+                    final String parsed = parseWithChecks(
+                            timestampDriver, expression, now, IntervalUtils.TICK_CHECK_ALL
+                    );
+                    out.clear();
+                    String evaluated;
+                    try {
+                        compiled.evaluate(out, now);
+                        evaluated = intervalToString(timestampDriver, out).toString();
+                    } catch (CairoException e) {
+                        evaluated = "error: " + e.getFlyweightMessage();
+                    }
+                    sink.clear();
+                    sink.put(expression).put(" at ");
+                    timestampDriver.append(sink, now);
+                    TestUtils.assertEquals(sink.toString(), parsed, evaluated);
+                    if ("$now - 1H".equals(expression) || "[$today + 570m..$now - 1H]".equals(expression)) {
+                        TestUtils.assertEquals(sink.toString(), "error: Invalid time unit: H", evaluated);
+                    } else if ("[$today + 570m..$now, $now - 1H]".equals(expression)) {
+                        TestUtils.assertEquals(
+                                sink.toString(),
+                                hour % 24 < 10
+                                        ? "error: Invalid date range: start is after end"
+                                        : "error: Invalid time unit: H",
+                                evaluated
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitFailsLikeBindVariable() throws SqlException {
+        // Date variable offsets accept the units y M w d D bd h m s T u n, and the parser, which SQL
+        // uses for a bind variable, fails on any other unit with "Invalid time unit: <unit>". The
+        // compiled form, which SQL uses for a literal with a date variable, encoded any character as
+        // the unit and evaluated it to LONG_NULL, emitting [LONG_NULL, LONG_NULL]. It fails with the
+        // error and position of the parser instead, as the SQL compiles and when the query runs.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String[] units = {
+                "x", "q", "b", "H", "S", "Y", "W", "U", "N", "t", "-", "+", "!", "%", "\u00b5", "\u00e9", "\u0000"
+        };
+        // ? stands for the unit
+        final String[] expressions = {
+                "$now - 1?", "$NOW + 1?", "$today + 1?", "$yesterday - 2?", "$tomorrow + 3?",
+                "$now - 0?", "$today + 0?", "$now - 1_000?", "$today + 2_147_483_647?", "$now - 1 ?",
+                "[$now - 1?]", "[$today, $now - 1?]", "[2024-01-05, $now - 1?]", "[$now - 1?, $now - 1?]",
+                "$today - 1?..$tomorrow", "$today..$tomorrow + 1?", "$now - 1?..$now + 1?",
+                "[$today - 1?..$tomorrow]", "[$today..$tomorrow + 1?]",
+                "[2024-01-01, $today..$tomorrow + 1?, 2024-01-10]",
+                "$today + 1?T09:00", "[$today + 1?]T[09:00,10:00]", "$today + 1?@Europe/London",
+                "[$now - 1?]@+02:00", "$today + 1?#Tue", "$today + 1?;1h",
+                "[$now - 1?, $tomorrow]T09:00@+02:00#workday;30m"
+        };
+        final String[] nows = {
+                "2024-01-02T10:00:00.000000Z",
+                "1969-12-31T23:30:00.000000Z",
+                "2024-02-29T23:59:00.000000Z",
+                "2024-03-31T00:30:00.000000Z",
+                ColumnType.isTimestampNano(timestampType.getTimestampType())
+                        ? "2261-12-27T10:00:00.000000Z"
+                        : "9999-12-30T10:00:00.000000Z"
+        };
+        for (String now : nows) {
+            final long nowTs = timestampDriver.parseFloorLiteral(now);
+            for (String unit : units) {
+                for (String expression : expressions) {
+                    final int firstPlaceholder = expression.indexOf('?');
+                    final int positionOffset = firstPlaceholder - expression.lastIndexOf('$', firstPlaceholder);
+                    assertFailsLikeBindVariable(
+                            expression.replace("?", unit),
+                            nowTs,
+                            positionOffset,
+                            "Invalid time unit: " + unit
+                    );
+                }
+            }
+        }
+        // '.' is a unit outside a '..' range
+        final long nowTs = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        assertFailsLikeBindVariable("$now - 1.", nowTs, 8, "Invalid time unit: .");
+        assertFailsLikeBindVariable("[$today + 1.]", nowTs, 10, "Invalid time unit: .");
+    }
+
+    @Test
+    public void testCompiledTickExprUnknownOffsetUnitKeepsCompileErrors() {
+        // An element with an offset unit that the timestamp drivers do not add makes the compiled form
+        // parse the expression when it evaluates, once it built the IR in full: SQL compiling a literal
+        // keeps rejecting what the IR rejects, as it does with the unit h, including later elements,
+        // suffixes and the interval cap.
+        final String[][] cases = {
+                {"[$now - 1H]T25:00", "Invalid time override: 25:00"},
+                {"[$today + 1H]T[25:00]", "Invalid time in time list: 25:00"},
+                {"$today + 1H@Bogus/Zone", "invalid timezone: Bogus/Zone"},
+                {"$today + 1H#Xyz", "Invalid day name: Xyz"},
+                {"$today + 1H;h1x", "Expected number before unit 'h'"},
+                {"$today + 1H;1x-", "Missing unit at end of duration"},
+                {"$today + 1H..$bogus", "Unknown date variable: $bogus"},
+                {"[$today + 1H..$bogus]", "Unknown date variable: $bogus"},
+                {"[$now - 1H, $bogus]", "Unknown date variable: $bogus"},
+                {"[$now - 1H, ]", "Empty element in date list"},
+                {"[$now - 1H, 2024-13-01]", "Invalid date: 2024-13-01"}
+        };
+        for (String[] c : cases) {
+            assertCompileError(c[0], c[1]);
+            assertCompileError(c[0].replace('H', 'h'), c[1]);
+        }
+        // a 4-byte UTF-8 character is two Java chars: the second char fails as trailing text after the unit
+        assertCompileError("$now - 1\uD83D\uDE00", 9, "Unexpected characters after unit");
+        assertParseError("$now - 1\uD83D\uDE00", 9, "Unexpected characters after unit");
+        // distinct date variable elements over the interval cap still fail at compile time
+        assertCompiledOverMaxIntervals(configuration, '[' + todayMinusDays(1_024, 1) + ", $now - 1H]");
+        assertCompiledOverMaxIntervals(configuration, "[$now - 1H, " + todayMinusDays(1_024, 1) + ']');
+    }
+
+    @Test
     public void testCompiledTickExprUppercaseTomorrow() throws SqlException {
         assertCompiledTickExpr("$TOMORROW");
     }
@@ -2652,6 +6261,43 @@ public class TickExprTest {
     @Test
     public void testCompiledTickExprUppercaseVariable() throws SqlException {
         assertCompiledTickExpr("$TODAY");
+    }
+
+    @Test
+    public void testCompiledTickExprValidate() throws SqlException {
+        // validate() runs as user SQL compiles, against the time it compiles at: it fails on an
+        // expression that does not parse, and on one over the interval limit, with the error and at
+        // the position that evaluating it would give
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        // the compiled form
+        assertValidateFails("[$today..$today + 2000d]T09:00", now, "Date range expansion produces too many intervals (max 1024)");
+        assertValidateFails("$today..$today + 600dT[09:00,15:00]", now, "Date range expansion produces too many intervals (max 1024)");
+        // the form that parses on every evaluation
+        assertValidateFails("[$today,garbage]T[09:00,10:00]", now, "Invalid date: garbage");
+        assertValidateFails("$todayT[09,14]:[00,99]", now, "Invalid date: 2024-01-02T09:99");
+        assertValidateFails("[$today..$today + 600d, 2024-01-01]T[09:00,10:00]", now, "produces too many intervals (max 1024)");
+        // An expression within the limit passes, and so does a range that starts after it ends:
+        // whether it does depends on the time the query runs. Such an expression still fails when
+        // it evaluates, so validate() leaves the checks of evaluate() as they were.
+        for (String expression : new String[]{
+                "[$today..$today + 500d]T[09:00,15:00]",
+                "[$tomorrow..$today]",
+                "$today + 570m..$now",
+                "[$tomorrow..$today, 2024-01-03]T[09:00,10:00]"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+                compiled.validate(now);
+                out.clear();
+                try {
+                    compiled.evaluate(out, now);
+                    Assert.assertTrue(expression, expression.startsWith("[$today.."));
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date range: start is after end");
+                }
+            }
+        }
     }
 
     @Test
@@ -3045,6 +6691,132 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateListElementWithBracketedDateAndIgnoredTimeSuffix() throws SqlException {
+        // An element with a bracketed static date and its own time ignores the list's time suffix.
+        // validateTimeSuffix() must validate the suffix against a single concrete date leaf rather
+        // than expanding the Cartesian product of date brackets x time-suffix brackets or combining
+        // their bracket depths.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long monday = timestampDriver.parseFloorLiteral("2025-01-06T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-04T12:00:00.000000Z");
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-05T12:00:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final String depthError = "Too many bracket groups (max 8)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Cartesian product > 1,024 cases: each must match the expression without the ignored time suffix
+        final String[][] cartesianCases = {
+                {"[2024-[01..12]-[01..28]T09:00]T[00..03]:00:00", "[2024-[01..12]-[01..28]T09:00]", "336"},
+                {"[2024-01-[01..31]T09:00]T[00..00]:[00..33]:00", "[2024-01-[01..31]T09:00]", "31"},
+                {"[[2020..2023]-[01..12]-[01..28]T09:00]T10:00;1d", "[[2020..2023]-[01..12]-[01..28]T09:00];1d", "45"},
+                {"[2024-W[01..52]-1T09:00]T[00..19]:00:00", "[2024-W[01..52]-1T09:00]", "52"},
+                // Month-level bracketed dates expand to all 366 days of 2024 via expandImpreciseDateInBracket
+                {"[2024-[01..12]T09:00]T10:00", "[2024-[01..12]T09:00]", "366"},
+                {"[2024-[01..12]T09:00]T[00..03]:00:00", "[2024-[01..12]T09:00]", "366"},
+                {"[2024-[01..12]T09:00]T[09:30,11:00,14:00,16:00]", "[2024-[01..12]T09:00]", "366"}
+        };
+        for (String[] c : cartesianCases) {
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, c[1], 0, c[1].length(), 0, out, sink, now);
+            Assert.assertEquals(c[1], Integer.parseInt(c[2]), out.size() / 2);
+            final String expected = intervalToString(timestampDriver, out).toString();
+            assertParsedAtEveryCheckLevel(expected, c[0], now);
+        }
+
+        // Deferred validation (weekend business-day range produces 0 days, triggering deferred validateTimeSuffix)
+        final String weekendExpr = "[2024-[01..12]-[01..28]T09:30, $today..$today + 0bd]T[09:30,11:00,14:00,16:00]";
+        final String weekendExprReversed = "[$today..$today + 0bd, 2024-[01..12]-[01..28]T09:30]T[09:30,11:00,14:00,16:00]";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, "[2024-[01..12]-[01..28]T09:30]", 0, 30, 0, out, sink, saturday);
+        Assert.assertEquals(336, out.size() / 2);
+        final String expected336 = intervalToString(timestampDriver, out).toString();
+        assertParsedAtEveryCheckLevel(expected336, weekendExpr, saturday);
+        assertParsedAtEveryCheckLevel(expected336, weekendExpr, sunday);
+        assertParsedAtEveryCheckLevel(expected336, weekendExprReversed, saturday);
+        assertCompiledEvaluatesTo(expected336, weekendExpr, saturday, false);
+        assertCompiledEvaluatesTo(expected336, weekendExpr, sunday, false);
+
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, weekendExpr, 0, weekendExpr.length(), 0, out, sink, monday);
+        Assert.assertEquals(340, out.size() / 2);
+        final String expected340 = intervalToString(timestampDriver, out).toString();
+        assertParsedAtEveryCheckLevel(expected340, weekendExpr, monday);
+        assertCompiledEvaluatesTo(expected340, weekendExpr, monday, false);
+
+        // Deferred validation still rejects malformed and over-limit time suffixes on weekends
+        assertParseFailsAtEveryCheckLevel(
+                "[2024-[01..12]-[01..28]T09:30, $today..$today + 0bd]T25:00",
+                saturday,
+                "Invalid date: 2024-01-01T25:00"
+        );
+        assertParseFails(
+                "[2024-[01..12]-[01..28]T09:30, $today..$today + 0bd]T[00..23]:[00..59]:00",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                limitError
+        );
+
+        // Independent bracket-depth caps: date brackets and time-suffix brackets each get up to maxBracketDepth (8)
+        final String expectedSingle = forTimestampType("[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z}]");
+        assertParsedAtEveryCheckLevel(expectedSingle, "[2024-01-[01]T09:00]T[09]:[00]:[00].[0][0][0][0][0]", now);
+        assertParsedAtEveryCheckLevel(expectedSingle, "[[2024]-[01]-[01]T09:00]T[09]:[00]:[00].[0][0][0]", now);
+        assertParseFailsAtEveryCheckLevel("[2024-01-[01]T09:00]T[09]:[00]:[00].[0][0][0][0][0][0]", now, depthError);
+        assertParseFailsAtEveryCheckLevel("[[2][0][2][4]-[0][1]-[0][1][0]T09:00]T10:00", now, depthError);
+
+        // Exact first-leaf dates in error messages, malformed date brackets, and over-limit suffixes still fail
+        assertParseFailsAtEveryCheckLevel("[2025-06-[10..15]T09:00]T25:00", now, "Invalid date: 2025-06-10T25:00");
+        assertParseFailsAtEveryCheckLevel("[2025-W[01..05]-1T09:00]T25:00", now, "Invalid date: 2025-W01-1T25:00");
+        assertParseFailsAtEveryCheckLevel("[2024-[01..12]T09:00]T25:00", now, "Invalid date: 2024-01-01T25:00");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[bad]T09:00]T10:00", now, "Expected number in bracket expansion");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[10..05]T09:00]T10:00", now, "Range must be ascending: 10..5");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[]T09:00]T10:00", now, "Empty bracket expansion");
+        assertParseFailsAtEveryCheckLevel("[2024-01-[01T09:00]]T25:00", now, "Invalid date: 2024-01-01T25:00");
+        assertParseFails("[2024-01-[01T09:00]]T[00..23]:[00..59]:00", now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[2024-[01..12]-[01..28]T09:00]T[00..23]:[00..59]:00", now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFailsAtEveryCheckLevel("[[2024]T09:00]T10:00", now, "Invalid date: 2024T10:00");
+
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDateListElementWithTimeAndMalformedListTimeFails() throws SqlException {
+        // An element with a time of its own keeps it and ignores the time part of the list, which
+        // still fails the list where it does not parse, as it fails a day: the parser reads it after
+        // the date of the element. The parser selected the element there.
+        final long now = timestampType.getDriver().parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        // the reference: the same time part after a day
+        assertParseFailsAtEveryCheckLevel("[2024-01-02]T[25:00]", now, "Invalid date: 2024-01-02T25:00");
+        for (String element : new String[]{
+                "2024-01-02T10:00", "2024-01-02T09", "2024-01-02T09:00:00.000000Z", "2024-01-02T09:00@+02:00",
+                "2024-01-02T09:00#Tue", "2024-01-02T09:00;1h"
+        }) {
+            for (String timePart : new String[]{"T[25:00]", "T25:00"}) {
+                assertParseFailsAtEveryCheckLevel("[" + element + "]" + timePart, now, "Invalid date: 2024-01-02T25:00");
+            }
+            assertParseFailsAtEveryCheckLevel("[" + element + "]T", now, "Invalid date: 2024-01-02T");
+        }
+        // the date of an element with brackets expands as a day would, and fails on its first day
+        assertParseFailsAtEveryCheckLevel("[2024-01-[01..03]T09:00]T25:00", now, "Invalid date: 2024-01-01T25:00");
+        assertParseFailsAtEveryCheckLevel("[2024-W03-1T09:00]T25:00", now, "Invalid date: 2024-W03-1T25:00");
+        // an element without a day fails on the time part of the list after its date, which no date
+        // takes, before it fails on its own time
+        assertParseFailsAtEveryCheckLevel("[2024-01T09:00]T10:00", now, "Invalid date: 2024-01T10:00");
+        assertParseFailsAtEveryCheckLevel("[2024-01T09:00]", now, "Invalid date: 2024-01T09:00");
+        // with a time part that parses, the element keeps its own time
+        assertBracketInterval(
+                "[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z},{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z},{lo=2024-01-03T09:00:00.000000Z, hi=2024-01-03T09:00:59.999999Z}]",
+                "[2024-01-[01..03]T09:00]T[10:00,14:30]"
+        );
+        assertBracketInterval(
+                "[{lo=2024-01-15T09:00:00.000000Z, hi=2024-01-15T09:00:59.999999Z}]",
+                "[2024-W03-1T09:00]T10:00"
+        );
+    }
+
+    @Test
     public void testDateListElementWithTimeAndPerElementTzAndGlobalTz() throws SqlException {
         // Per-element timezone takes precedence over global
         // 2026-01-01T09:30@UTC stays UTC, 2026-01-02 gets T10:00@+03:00 = 07:00 UTC
@@ -3063,6 +6835,53 @@ public class TickExprTest {
                 "[{lo=2026-01-01T09:30:00.000000Z, hi=2026-01-01T09:30:59.999999Z},{lo=2026-01-02T10:00:00.000000Z, hi=2026-01-02T10:00:59.999999Z},{lo=2026-01-02T14:00:00.000000Z, hi=2026-01-02T14:00:59.999999Z}]",
                 "[2026-01-01T09:30, 2026-01-02]T[10:00,14:00]"
         );
+    }
+
+    @Test
+    public void testDateListElementWithTimeAndZonedTimeListSuffix() throws SqlException {
+        // An element with its own time of day keeps it and skips the time part of the suffix,
+        // also when the slots of that time list carry their own timezone
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-02T18:00:00.000000Z, hi=2024-01-02T18:00:00.000000Z}]",
+                "[$today + 18h]T[10:30@Europe/London]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        // the global timezone still applies to the element
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-02T16:00:00.000000Z, hi=2024-01-02T16:00:00.000000Z}]",
+                "[$today + 18h]T[10:30@Europe/London]@+02:00",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        // an element without a time of day takes the slots: 10:30@+02:00 is 08:30Z
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-02T08:30:00.000000Z, hi=2024-01-02T08:30:59.999999Z},{lo=2024-01-02T11:00:00.000000Z, hi=2024-01-02T11:00:59.999999Z},{lo=2024-01-02T18:00:00.000000Z, hi=2024-01-02T18:00:00.000000Z}]",
+                "[$today + 18h, $today]T[10:30@+02:00,11:00]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        // a static element with its own time, with and without a duration
+        assertBracketInterval(
+                "[{lo=2024-01-05T09:00:00.000000Z, hi=2024-01-05T09:00:59.999999Z}]",
+                "[2024-01-05T09:00]T[10:30@+02:00]"
+        );
+        assertBracketInterval(
+                "[{lo=2024-01-05T09:00:00.000000Z, hi=2024-01-05T09:59:59.999999Z}]",
+                "[2024-01-05T09:00]T[10:30@+02:00];1h"
+        );
+    }
+
+    @Test
+    public void testDateListElementWithTimeListAndListTimeFails() {
+        // The parser rejects a date list element without a day that has a time part of its own when
+        // the list has a time part too, and an element whose own time part is a time list. The
+        // compiled form, which SQL uses for a literal with a date variable, must reject them too,
+        // rather than ignore the time list of the element and expand its month with the time of the
+        // list.
+        final String now = "2024-01-02T10:00:00.000000Z";
+        assertParsedAndCompiledRejectedWithNow("[2024-01T[09:00,10:00], $today]T10:00", now, "Invalid date");
+        assertParsedAndCompiledRejectedWithNow("[2024-01T[09:00], $NOW + 1w]T09:00:30", now, "Invalid date");
+        // the element fails on both paths with a time of day of its own, or with a day
+        assertParsedAndCompiledRejectedWithNow("[2024-01T09:00, $today]T10:00", now, "Invalid date");
+        assertParsedAndCompiledRejectedWithNow("[2024-01-[01..03]T[09:00], $today]T10:00", now, "Invalid date");
     }
 
     @Test
@@ -3928,6 +7747,183 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateListWithDenseTimeExpansionAndDayFilter() throws SqlException {
+        // T[hh..hh]:[00..59] emits one interval per minute. Each time the date list holds 256
+        // intervals, the default incremental merge threshold, the bracket expansion merges them,
+        // which can happen part way through a date.
+        // 2024-01-12 is a Friday and 2024-01-13 a Saturday, so #workday keeps 2024-01-12 only.
+        // 2 dates x 120 minutes stay below the threshold
+        assertBracketInterval(
+                "[{lo=2024-01-12T00:00:00.000000Z, hi=2024-01-12T01:59:59.999999Z}]",
+                "[2024-01-12,2024-01-13]T[00..01]:[00..59]#workday"
+        );
+        // 2 dates x 180 minutes cross the threshold while the second date expands
+        assertBracketInterval(
+                "[{lo=2024-01-12T00:00:00.000000Z, hi=2024-01-12T02:59:59.999999Z}]",
+                "[2024-01-12,2024-01-13]T[00..02]:[00..59]#workday"
+        );
+        // every minute of both dates, with the global and with a per-element day filter
+        assertBracketInterval(
+                "[{lo=2024-01-12T00:00:00.000000Z, hi=2024-01-12T23:59:59.999999Z}]",
+                "[2024-01-12,2024-01-13]T[00..23]:[00..59]#workday"
+        );
+        assertBracketInterval(
+                "[{lo=2024-01-12T00:00:00.000000Z, hi=2024-01-12T23:59:59.999999Z}]",
+                "[2024-01-12#workday,2024-01-13#workday]T[00..23]:[00..59]"
+        );
+    }
+
+    @Test
+    public void testDateListWithDenseTimeExpansionAndTimezone() throws SqlException {
+        // T[hh..hh]:[00..59] emits one interval per minute. Each time the date list holds 256
+        // intervals, the default incremental merge threshold, the bracket expansion merges them,
+        // which can happen part way through a date.
+        // +02:00 shifts every minute of every date two hours back.
+        // 2 dates x 120 minutes stay below the threshold
+        assertBracketInterval(
+                "[{lo=2024-01-10T22:00:00.000000Z, hi=2024-01-10T23:59:59.999999Z},{lo=2024-01-11T22:00:00.000000Z, hi=2024-01-11T23:59:59.999999Z}]",
+                "[2024-01-11,2024-01-12]T[00..01]:[00..59]@+02:00"
+        );
+        // 2 dates x 180 minutes cross the threshold while the second date expands
+        assertBracketInterval(
+                "[{lo=2024-01-10T22:00:00.000000Z, hi=2024-01-11T00:59:59.999999Z},{lo=2024-01-11T22:00:00.000000Z, hi=2024-01-12T00:59:59.999999Z}]",
+                "[2024-01-11,2024-01-12]T[00..02]:[00..59]@+02:00"
+        );
+        // every minute of both dates, with the global and with a per-element timezone
+        assertBracketInterval(
+                "[{lo=2024-01-10T22:00:00.000000Z, hi=2024-01-12T21:59:59.999999Z}]",
+                "[2024-01-11,2024-01-12]T[00..23]:[00..59]@+02:00"
+        );
+        assertBracketInterval(
+                "[{lo=2024-01-10T22:00:00.000000Z, hi=2024-01-12T21:59:59.999999Z}]",
+                "[2024-01-11@+02:00,2024-01-12@+02:00]T[00..23]:[00..59]"
+        );
+    }
+
+    @Test
+    public void testDateListWithDenseTimeSuffixAndDayFilter() throws SqlException {
+        // T[00..23]:[00..59] expands each element to 1440 minutes, so the second element
+        // reaches the incremental merge threshold (256 intervals). The day filter must still
+        // see only the intervals of its own element: 2024-01-06 is a Saturday.
+        assertBracketInterval(
+                "[{lo=2024-01-05T00:00:00.000000Z, hi=2024-01-05T23:59:59.999999Z}]",
+                "[2024-01-05, 2024-01-06]T[00..23]:[00..59]#workday"
+        );
+    }
+
+    @Test
+    public void testDateListWithDenseTimeSuffixAndDstOverlap() throws SqlException {
+        // London falls back from BST to GMT at 02:00 on 2024-10-27, so each local minute from
+        // 01:00 to 01:59 happens twice, and covers both of its occurrences. The 1440 minutes
+        // cover the whole local day, 25 hours, the same as the day itself. They reach the
+        // incremental merge threshold (256 intervals), and the result must not depend on where
+        // the merges happen: listing the hours in another order gives the same intervals.
+        final String expected = "[{lo=2024-10-26T23:00:00.000000Z, hi=2024-10-27T23:59:59.999999Z}]";
+        assertBracketInterval(expected, "2024-10-27@Europe/London");
+        assertBracketInterval(expected, "[2024-10-27]T[00..23]:[00..59]@Europe/London");
+        assertBracketInterval(expected, "[2024-10-27]T[02..23,00,01]:[00..59]@Europe/London");
+        assertBracketInterval(expected, "2024-10-27T[00..23]:[00..59]@Europe/London");
+        assertBracketInterval(expected, "2024-10-27T[02..23,00,01]:[00..59]@Europe/London");
+    }
+
+    @Test
+    public void testDateListWithDenseTimeSuffixAndTimezone() throws SqlException {
+        // The second element reaches the incremental merge threshold (256 intervals). Its
+        // timezone must still convert exactly its own intervals.
+        assertBracketInterval(
+                "[{lo=2023-12-31T22:00:00.000000Z, hi=2024-01-01T21:59:59.999999Z},{lo=2024-01-05T00:00:00.000000Z, hi=2024-01-05T23:59:59.999999Z}]",
+                "[2024-01-05, 2024-01-01@+02:00]T[00..23]:[00..59]"
+        );
+        // a global timezone converts each element separately
+        assertBracketInterval(
+                "[{lo=2023-12-31T22:00:00.000000Z, hi=2024-01-01T21:59:59.999999Z},{lo=2024-01-04T22:00:00.000000Z, hi=2024-01-05T21:59:59.999999Z}]",
+                "[2024-01-05, 2024-01-01]T[00..23]:[00..59]@+02:00"
+        );
+    }
+
+    @Test
+    public void testDateListWithDenseTimeSuffixBoundsMemory() throws SqlException {
+        // 100 elements of 240 adjacent minutes each: 24,000 intervals before merging, while no
+        // single element reaches the incremental merge threshold (256 intervals). The incremental
+        // merge must still bound the list across elements.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long firstDay = timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        final StringSink expression = new StringSink();
+        expression.put('[');
+        for (int i = 0; i < 100; i++) {
+            if (i > 0) {
+                expression.put(',');
+            }
+            IntervalUtils.appendDate(timestampDriver, timestampDriver.addDays(firstDay, i), expression);
+        }
+        expression.put("]T[09..12]:[00..59]");
+
+        out.clear();
+        parseTickExpr(timestampDriver, expression, 0, expression.length(), 0, out);
+        Assert.assertEquals(100, out.size() / 2);
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2024-01-01T09:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2024-04-09T13:00:00.000000Z") - 1, out.getQuick(out.size() - 1));
+        // without the incremental merge, the list would hold 48,000 longs
+        Assert.assertTrue("capacity: " + out.capacity(), out.capacity() <= 4_096);
+    }
+
+    @Test
+    public void testDateListWithDenseTimeSuffixCoveredByAnotherElement() throws SqlException {
+        // The second element alone has 1440 separate seconds, beyond the limit of 1024 intervals,
+        // but the first element covers them all, so the result is a single interval
+        assertBracketInterval(
+                "[{lo=2024-01-01T00:00:00.000000Z, hi=2024-01-03T23:59:59.999999Z}]",
+                "[2024-01-01T00:00;3d, 2024-01-03]T[00..23]:[00..59]:00"
+        );
+        // 2024-01-03 is a Wednesday, so the day filter keeps all of its seconds
+        assertBracketInterval(
+                "[{lo=2024-01-01T00:00:00.000000Z, hi=2024-01-03T23:59:59.999999Z}]",
+                "[2024-01-01T00:00;3d, 2024-01-03#workday]T[00..23]:[00..59]:00"
+        );
+    }
+
+    @Test
+    public void testDateListWithDenseTimeSuffixCoveredByAnotherElementAndTimezone() throws SqlException {
+        // The timezone converts the intervals of the second element only, so the element merges its
+        // 1440 seconds in a merge range of its own, which the first element cannot cover before the
+        // timezone ran, and the range holds more of them than the limit of 1024 intervals. Without
+        // the timezone, see testDateListWithDenseTimeSuffixCoveredByAnotherElement(), the first
+        // element covers them.
+        assertBracketIntervalError(
+                "[2024-01-01T00:00;3d, 2024-01-03@-05:00]T[00..23]:[00..59]:00",
+                "Bracket expansion produces too many intervals (max 1024)"
+        );
+        // The seconds of the minutes 00 to 40 of each hour, 984, fit the limit: 2024-01-03 at -05:00 runs
+        // from 2024-01-03T05:00Z to 2024-01-04T04:59:59.999999Z, and the first element covers its
+        // seconds up to the end of 2024-01-03 in UTC, so the 205 seconds from 19:00 local remain on
+        // 2024-01-04. The first of them touches the end of the first element and joins it.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String expression = "[2024-01-01T00:00;3d, 2024-01-03@-05:00]T[00..23]:[00..40]:00";
+        out.clear();
+        parseTickExpr(timestampDriver, expression, 0, expression.length(), 0, out);
+        final LongList expected = new LongList();
+        final long nextDay = timestampDriver.parseFloorLiteral("2024-01-04T00:00:00.000000Z");
+        expected.add(timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z"), nextDay + timestampDriver.fromSeconds(1) - 1);
+        for (int minute = 1; minute < 5 * 60; minute++) {
+            if (minute % 60 <= 40) {
+                final long lo = nextDay + timestampDriver.fromMinutes(minute);
+                expected.add(lo, lo + timestampDriver.fromSeconds(1) - 1);
+            }
+        }
+        final String expectedText = intervalToString(timestampDriver, expected);
+        TestUtils.assertEquals(expectedText, intervalToString(timestampDriver, out));
+    }
+
+    @Test
+    public void testDateListWithDenseTimeSuffixTooManyIntervals() {
+        // five elements of 255 separate seconds each: 1,275 intervals that do not merge
+        assertBracketIntervalError(
+                "[2024-01-01,2024-01-02,2024-01-03,2024-01-04,2024-01-05]T[00..14]:[00..16]:00",
+                "too many intervals"
+        );
+    }
+
+    @Test
     public void testDateListWithDurationOnly() throws SqlException {
         // Date list with simple duration suffix (no repeating)
         // For a date without time, hi starts at end-of-day (23:59:59.999999), then +1h is added
@@ -4297,6 +8293,49 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableBareWithBracketedTime() throws SqlException {
+        // A bare date variable takes a bracketed time part the same way as the bracketed form
+        final String now = "2024-01-02T10:30:00.000000Z";
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z},{lo=2024-01-02T14:30:00.000000Z, hi=2024-01-02T14:30:59.999999Z}]",
+                "$todayT[09:00,14:30]",
+                now
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z},{lo=2024-01-01T14:30:00.000000Z, hi=2024-01-01T14:30:59.999999Z},{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z},{lo=2024-01-02T14:30:00.000000Z, hi=2024-01-02T14:30:59.999999Z}]",
+                "$yesterday..$todayT[09:00,14:30]",
+                now
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T01:30:00.000000Z, hi=2024-01-02T01:30:59.999999Z},{lo=2024-01-02T02:30:00.000000Z, hi=2024-01-02T02:30:59.999999Z}]",
+                "$todayT[01,02]:30",
+                now
+        );
+        // 10:30 at +02:00 is 08:30Z
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T08:30:00.000000Z, hi=2024-01-02T08:30:59.999999Z}]",
+                "$todayT[10:30@+02:00]",
+                now
+        );
+    }
+
+    @Test
+    public void testDateVariableBareWithBracketedTimeIsDynamic() throws SqlException {
+        // A bare date variable with a bracketed time part holds a date variable, the same as its
+        // bracketed form, so the interval model evaluates it on every execution rather than once,
+        // when the SQL compiles
+        assertCompiledTickExpr("$todayT[09:00,14:30]");
+        assertCompiledTickExpr("$tomorrowT[10:30]");
+        assertCompiledTickExpr("$yesterdayT[09:00];30m");
+        assertCompiledTickExpr("$TODAYT[09:00]@Europe/London#workday");
+        assertCompiledTickExpr("$nowT[09:00]");
+        // the compiled form parses these at every evaluation
+        assertCompiledTickExpr("$todayT[01,02]:30");
+        assertCompiledTickExpr("$todayT[09..10]:30");
+        assertCompiledTickExpr("$todayT[10:30@+02:00]");
+    }
+
+    @Test
     public void testDateVariableBareWithDayFilter() throws SqlException {
         // $today#Thu - bare date variable with day filter (2026-01-22 is Thursday)
         assertBracketIntervalWithNow(
@@ -4324,6 +8363,16 @@ public class TickExprTest {
                 "$now - 1h;30m",
                 "2026-01-22T10:30:00.000000Z"
         );
+    }
+
+    @Test
+    public void testDateVariableBareWithMalformedTimeFailsAtCompileTime() {
+        // A malformed time part after a bare date variable fails when the SQL compiles
+        assertIntervalModelError("$todayT[", "Unclosed '['");
+        assertIntervalModelError("$todayT[25:00]", "25:00");
+        assertIntervalModelError("[$todayT[09:00]]", "Unknown date variable");
+        assertIntervalModelError("$todayt[09:00]", "Unknown date variable");
+        assertIntervalModelError("$todayT", "Unknown date variable");
     }
 
     @Test
@@ -4432,6 +8481,109 @@ public class TickExprTest {
                         : "[{lo=2026-01-23T00:00:00.000000Z, hi=2026-01-23T23:59:59.999999Z}]",
                 intervalToString(timestampDriver, out)
         );
+    }
+
+    @Test
+    public void testDateVariableDetectionFuzz() {
+        // SQL folds a tick expression into constants when the query compiles, unless
+        // DateExpressionEvaluator.containsDateVariable() finds a date variable in it. Then it evaluates
+        // the expression on every execution, through CompiledTickExpression. An expression that depends
+        // on "now" but that the detector misses keeps, in a cached plan, the intervals of the time the
+        // query compiled at. The checker parses each expression at several "now" values and requires a
+        // detected date variable when the results differ.
+        final DateVariableDetectionChecker checker = new DateVariableDetectionChecker(timestampType.getDriver(), configuration);
+        // every bare date variable followed by every suffix, where the end of the variable name meets
+        // the start of the suffix
+        for (String variable : FUZZ_VARIABLES) {
+            for (String time : FUZZ_TIMES) {
+                for (String zone : FUZZ_ZONES) {
+                    for (String dayFilter : FUZZ_DAY_FILTERS) {
+                        for (String duration : FUZZ_DURATIONS) {
+                            checker.check(variable + time + zone + dayFilter + duration, false);
+                        }
+                        for (String duration : FUZZ_UNKNOWN_UNIT_DURATIONS) {
+                            checker.check(variable + time + zone + dayFilter + duration, false);
+                        }
+                        for (String duration : FUZZ_REJECTED_SUFFIXES) {
+                            checker.check(variable + time + zone + dayFilter + duration, false);
+                        }
+                    }
+                }
+            }
+            for (String time : FUZZ_MALFORMED_TIMES) {
+                for (String zone : FUZZ_ZONES) {
+                    checker.check(variable + time + zone, false);
+                }
+            }
+        }
+        // every range between two points in time followed by every suffix, with the day filter
+        // before and after the duration; [$today + 570m..$now] starts after it ends at the "now"
+        // values 00:30 and 05:30
+        for (String range : new String[]{"$now - 1h..$now", "$today + 2h..$NOW", "[$now - 1h..$now]", "[$today + 570m..$now]"}) {
+            for (String time : FUZZ_TIMES) {
+                for (String zone : FUZZ_ZONES) {
+                    for (String dayFilter : FUZZ_DAY_FILTERS) {
+                        for (String[] durations : new String[][]{FUZZ_DURATIONS, FUZZ_UNKNOWN_UNIT_DURATIONS, FUZZ_REJECTED_SUFFIXES}) {
+                            for (String duration : durations) {
+                                checker.check(range + time + zone + dayFilter + duration, false);
+                                if (!dayFilter.isEmpty() && !duration.isEmpty()) {
+                                    checker.check(range + time + zone + duration + dayFilter, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // every static element with every time part of its own, next to a date variable, under every
+        // time part and timezone of the list; a time part with a slot that has a timezone of its own
+        // counts as malformed, see DateVariableDetectionChecker
+        for (String element : FUZZ_STATIC_ELEMENTS) {
+            for (String elementTime : FUZZ_TIMES) {
+                for (String time : FUZZ_TIMES) {
+                    for (String zone : FUZZ_ZONES) {
+                        checker.check("[" + element + elementTime + ", $today]" + time + zone, elementTime.indexOf('@') >= 0);
+                    }
+                }
+            }
+        }
+        // and random expressions of every shape; they hold static elements with a bracketed time part
+        // under a time of the list too, which the checker then compares next to other elements,
+        // ranges, day filters and durations
+        final int sweptStaticElementBracketedTimeParsedCount = checker.staticElementBracketedTimeParsedCount;
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final StringSink expression = new StringSink();
+        for (int i = 0; i < 10_000; i++) {
+            expression.clear();
+            final boolean isMalformed = appendRandomTickExpr(rnd, expression);
+            checker.check(expression.toString(), isMalformed);
+        }
+        checker.assertNoFailures();
+        Assert.assertTrue(
+                "no random expression with a static element with a bracketed time part under a time of the list parsed on evaluation",
+                checker.staticElementBracketedTimeParsedCount > sweptStaticElementBracketedTimeParsedCount
+        );
+    }
+
+    @Test
+    public void testDateVariableDetectionFuzzAtSmallMergeThresholds() {
+        // The random expressions of testDateVariableDetectionFuzz(), whose date ranges merge their
+        // days into the intervals so far after 2 or 4 intervals, with a limit of 1,024 or 16. Their
+        // elements come in any order, so a range often follows elements that lie later in time.
+        for (int[] limits : new int[][]{{2, 1024}, {4, 16}}) {
+            final DateVariableDetectionChecker checker = new DateVariableDetectionChecker(
+                    timestampType.getDriver(),
+                    intervalLimitConfiguration(limits[0], limits[1])
+            );
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final StringSink expression = new StringSink();
+            for (int i = 0; i < 10_000; i++) {
+                expression.clear();
+                final boolean isMalformed = appendRandomTickExpr(rnd, expression);
+                checker.check(expression.toString(), isMalformed);
+            }
+            checker.assertNoFailures();
+        }
     }
 
     @Test
@@ -4635,6 +8787,17 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableNowAtMidnight() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $now is a point in time even when the clock reads exactly midnight
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T00:00:00.000000Z}]",
+                "$now",
+                "2024-01-02T00:00:00.000000Z"
+        );
+    }
+
+    @Test
     public void testDateVariableNowBare() throws SqlException {
         // $now without brackets - same result as [$now]
         assertBracketIntervalWithNow(
@@ -4687,9 +8850,1937 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableNullCharUnitEncodingAndErrors() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+
+        // Bare $today has no offset (hasOffset bit = 0); $today + 1\0 and $today + 0\0 carry an
+        // offset whose unit char is '\0', which must not collide with the no-offset sentinel.
+        final long bareToday = DateVariableExpr.parseEncoded("$today", 0, 6, 0);
+        Assert.assertTrue(DateVariableExpr.isDayLevel(bareToday));
+        Assert.assertTrue(DateVariableExpr.hasKnownOffsetUnit(timestampDriver, bareToday));
+
+        for (String expr : new String[]{"$today + 1\u0000", "$today + 0\u0000", "$now - 1\u0000", "$now - 0\u0000"}) {
+            final long encoded = DateVariableExpr.parseEncoded(expr, 0, expr.length(), 0);
+            Assert.assertFalse(expr, DateVariableExpr.isDayLevel(encoded));
+            Assert.assertFalse(expr, DateVariableExpr.hasKnownOffsetUnit(timestampDriver, encoded));
+            try {
+                DateExpressionEvaluator.evaluate(timestampDriver, expr, 0, expr.length(), now, 5);
+                Assert.fail("evaluate should fail for: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Invalid time unit: \u0000", e.getFlyweightMessage());
+                Assert.assertEquals(5 + expr.length() - 1, e.getPosition());
+            }
+        }
+
+        // Compile-time error precedence over unknown '\0' unit matches other unknown units.
+        assertCompileError("$today + 1\u0000@Bogus/Zone", "invalid timezone: Bogus/Zone");
+        assertCompileError("$today + 1\u0000..$bogus", "Unknown date variable: $bogus");
+    }
+
+    @Test
     public void testDateVariableNumberOverflow() {
         // Number too large for int
         assertBracketIntervalError("[$today + 99999999999d]", "Invalid number in date expression");
+    }
+
+    @Test
+    public void testDateVariablePointInTimeOverLimitTimePartFailsFastAndBoundsScratchCapacity() throws SqlException {
+        // An element that keeps its own time still enforces the interval limit on the list's time
+        // part when TICK_CHECK_INTERVAL_LIMIT is active, preventing quadratic merge stalls and
+        // unbounded scratch buffer retention in tlTimeSuffixIntervals.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        final String[] overLimitExpressions = {
+                "[$now]T[00..23]:[00..59]:00",
+                "$nowT[00..23]:[00..59]:00",
+                "[$now]T[00..23]:[00..59]:[00..59].000",
+                "[$now]T[00..23]:[00..59]:[00..59].[0,2,4,6,8]",
+                "[$now]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                "$nowT[00..23,99]:[00..59]:[00..59].[8,6,4,2,0]",
+                "$nowT[00..23]:[00..59]:[00..59].[0..9][0,2,4,6,8]",
+                "[$now - 1h..$now]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                "$now - 1h..$nowT[00..23]:[00..59]:[00..59].[0..9][0,2,4,6,8]",
+                "[2024-01-02T10:00]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]"
+        };
+        for (String expr : overLimitExpressions) {
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+            if (expr.contains("$")) {
+                assertValidateFailsWith(expr, now, limitError);
+                Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+            }
+        }
+
+        // Plain time-list brackets with >1,024 disjoint slots enforce the interval cap on both
+        // parse and compile paths (bare and bracketed).
+        final StringBuilder disjoint1025 = new StringBuilder("T[");
+        for (int i = 0; i < 1_025; i++) {
+            if (i > 0) {
+                disjoint1025.append(',');
+            }
+            final int sec = i * 2;
+            disjoint1025.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+        }
+        disjoint1025.append(']');
+        final String slots1025 = disjoint1025.toString();
+        for (String prefix : new String[]{"[$now]", "$now", "[$now - 1h..$now]", "$now - 1h..$now"}) {
+            final String expr = prefix + slots1025;
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+            assertParseFails(expr, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            assertCompileError(expr, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Bare point-in-time literal with >1,024 duplicate overlapping time slots still merges to 1
+        // and succeeds, matching parseTickExpr().
+        final StringBuilder duplicate1025 = new StringBuilder("$nowT[");
+        for (int i = 0; i < 1_025; i++) {
+            if (i > 0) {
+                duplicate1025.append(',');
+            }
+            duplicate1025.append("09:00");
+        }
+        duplicate1025.append(']');
+        final String expectedNow = forTimestampType("[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]");
+        assertParsedAtEveryCheckLevel(expectedNow, duplicate1025.toString(), now);
+        assertCompiledEvaluatesTo(expectedNow, duplicate1025.toString(), now, true);
+
+        // Large 5,000-slot disjoint plain time list fails at the interval cap and releases oversized scratch capacity.
+        final StringBuilder disjoint5000 = new StringBuilder("T[");
+        for (int i = 0; i < 5_000; i++) {
+            if (i > 0) {
+                disjoint5000.append(',');
+            }
+            final int sec = i * 2;
+            disjoint5000.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+        }
+        disjoint5000.append(']');
+        assertParseFails("[$now]" + disjoint5000, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[$today]" + disjoint5000, now, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Without TICK_CHECK_INTERVAL_LIMIT (checks = 0) or under a custom high cap, oversized
+        // scratch buffers are released in finally rather than permanently retained.
+        assertParsed(expectedNow, "[$now]T[00..23]:[00..59]:00", now, 0);
+        final CairoConfiguration highCapConfig = intervalLimitConfiguration(1_000, 5_000);
+        out.clear();
+        final String expr3000 = "[$now]T[00..23]:[00..59]:[00,30]";
+        IntervalUtils.parseTickExpr(timestampDriver, highCapConfig, expr3000, 0, expr3000.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        TestUtils.assertEquals(expectedNow, intervalToString(timestampDriver, out));
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Deduplicated same-day point-in-time elements (both static and $variable) under a valid
+        // merging suffix still produce the exact expected intervals across multiple days.
+        assertParsedAtEveryCheckLevel(
+                forTimestampType(
+                        "[{lo=2024-01-01T10:00:00.000000Z, hi=2024-01-01T10:00:00.000000Z},"
+                                + "{lo=2024-01-02T09:59:00.000000Z, hi=2024-01-02T09:59:00.000000Z},"
+                                + "{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]"
+                ),
+                "[$now, $now - 1m, $now - 1d]T[00..23]:[00..59]",
+                now
+        );
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T10:59:59.999999Z}]"),
+                "[2024-01-02T09, 2024-01-02T10, $now]T[00..23]:[00..59]",
+                now
+        );
+
+        // When a date list pairs a point-in-time element with a day range that ends up producing
+        // zero days (e.g., an inverted range below TICK_CHECK_RANGE_ORDER or a weekend business-day
+        // range), deferred validation still rejects both malformed and over-limit time suffixes.
+        assertParseFails(
+                "[$now, $today + 1d..$today]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                now,
+                IntervalUtils.TICK_CHECK_INTERVAL_LIMIT,
+                7,
+                limitError
+        );
+        assertParseFails(
+                "[$now, $today + 1d..$today]T25:00",
+                now,
+                IntervalUtils.TICK_CHECK_INTERVAL_LIMIT,
+                7,
+                "Invalid date: 2024-01-02T25:00"
+        );
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z");
+        assertParseFails(
+                "[$now, $today..$today + 0bd]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                limitError
+        );
+        assertParseFails(
+                "[$now, $today..$today + 0bd]T25:00",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                "Invalid date: 2024-01-06T25:00"
+        );
+        assertParseFails(
+                "[$now - 1h..$now, $today..$today + 0bd]T[00..23]:[00..59]:[00..59].[8,6,4,2,0]",
+                saturday,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                limitError
+        );
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testEmptyDayLevelRangeDurationOverflow() throws SqlException {
+        // Empty day-level ranges (weekend business-day ranges and reversed day ranges without
+        // TICK_CHECK_RANGE_ORDER) must check single non-calendar duration overflows against their
+        // fallback day consistently across both parseTickExpr() and CompiledTickExpression IR.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String overflowError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-26T12:00:00.000000Z");
+        final long monday = timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final long earlyMonday = timestampDriver.parseFloorLiteral("2025-01-27T03:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        final String[] overflowDurations = isNano
+                ? new String[]{"1000y", "250y", "-400y", "300y-300y"}
+                : new String[]{"1000000y", "2000000000d", "-1000000y", "300000y-300000y"};
+
+        // 1. Sat..Sat, Sun..Sun, Sat..Sun ($yesterday..$today + 0bd on Sunday), with 0, 1, and
+        //    unsorted multi-slot time overrides, plus mixed point-in-time + empty day ranges.
+        for (String dur : overflowDurations) {
+            for (String expr : new String[]{
+                    "[$today..$today + 0bd];" + dur,
+                    "$today..$today + 0bd;" + dur,
+                    "[$today..$today + 0bd]T10:00;" + dur,
+                    "[$today..$today + 0bd]T[17:00,09:00,12:00];" + dur,
+                    "[$now..$now + 1h, $today..$today + 0bd];" + dur,
+                    "[$today..$today + 0bd, $now..$now + 1h];" + dur
+            }) {
+                for (long now : new long[]{saturday, sunday, monday}) {
+                    assertParseFailsAtEveryCheckLevel(expr, now, overflowError);
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+                        Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                        try {
+                            compiled.validate(now);
+                            Assert.fail("validate should fail: " + expr);
+                        } catch (SqlException e) {
+                            Assert.assertEquals(overflowError, e.getFlyweightMessage().toString());
+                        }
+                        try {
+                            compiled.evaluate(new LongList(), now);
+                            Assert.fail("evaluate should fail: " + expr);
+                        } catch (CairoException e) {
+                            Assert.assertEquals(overflowError, e.getFlyweightMessage().toString());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sat..Sun (dow == SATURDAY && endDay == startDay + 1d) and multiple empty day ranges in one list.
+        final String ovf = overflowDurations[0];
+        for (String expr : new String[]{
+                "$yesterday..$today + 0bd;" + ovf,
+                "[$today..$today + 0bd, $yesterday..$today + 0bd];" + ovf
+        }) {
+            assertParseFailsAtEveryCheckLevel(expr, sunday, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, expr, sunday, overflowError);
+        }
+
+        // 2. Valid empty day-level ranges (with and without duration, repeating duration, bound-only
+        //    per-slot zone, non-empty weekend-spanning ranges, and active static+empty lists) must
+        //    keep succeeding cleanly across parser and compiled IR.
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]", saturday);
+        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]", saturday, true);
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd];1h", saturday);
+        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd];1h", saturday, true);
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd];1h;1d;3", saturday);
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T[09:00@UTC,10:00];1h", saturday);
+        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[09:00@UTC,10:00];1h", saturday, false);
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T13:00:00.000000Z}]"),
+                "[$now..$now + 1h];1h",
+                saturday
+        );
+        assertCompiledEvaluatesTo(
+                forTimestampType("[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T13:00:00.000000Z}]"),
+                "[$now..$now + 1h];1h",
+                saturday,
+                true
+        );
+        final String expectedMon1h = forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T00:59:59.999999Z}]");
+        for (long now : new long[]{saturday, sunday}) {
+            assertParsedAtEveryCheckLevel(expectedMon1h, "$today..$today + 1bd;1h", now);
+            assertCompiledEvaluatesTo(expectedMon1h, "$today..$today + 1bd;1h", now, true);
+        }
+        for (String expr : new String[]{
+                "[2025-01-27, $today..$today + 0bd];1h",
+                "[$today..$today + 0bd, 2025-01-27];1h",
+                "[2025-01-27, $today..$today + 0bd]T10:00;1h"
+        }) {
+            final String expected = expr.contains("T10:00")
+                    ? forTimestampType("[{lo=2025-01-27T10:00:00.000000Z, hi=2025-01-27T10:59:59.999999Z}]")
+                    : expectedMon1h;
+            assertParsedAtEveryCheckLevel(expected, expr, saturday);
+            assertCompiledEvaluatesTo(expected, expr, saturday, true);
+        }
+
+        // 3. Reversed day-level ranges without TICK_CHECK_RANGE_ORDER catch duration overflow in
+        //    both parser and compiled IR, while reversed point-in-time ranges keep passing.
+        for (String expr : new String[]{
+                "[$today..$now - 6h];" + ovf,
+                "[$today..$now - 6h, $tomorrow..$today];" + ovf,
+                "[$today..$now - 6h]T[17:00,09:00];" + ovf
+        }) {
+            assertParseFails(expr, earlyMonday, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+            assertParseFails(expr, earlyMonday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, overflowError);
+            assertParseFails(expr, earlyMonday, 0, 7, overflowError);
+            assertCompiledIrValidateFails(timestampDriver, expr, earlyMonday, overflowError);
+        }
+        assertParsed("[]", "[$now..$now - 1h];" + ovf, earlyMonday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "[$now..$now - 1h];" + ovf, 0, ("[$now..$now - 1h];" + ovf).length(), 7)) {
+            compiled.validate(earlyMonday);
+        }
+
+        // 4. NANO boundary precision: minTimeOffset vs maxTimeOffset exact overflow detection
+        //    and reversed partial-day fallback ($now..$yesterday on 2262-04-11T23:40Z).
+        if (isNano) {
+            final long satNearMax = timestampDriver.parseFloorLiteral("2262-04-05T12:00:00.000000000Z");
+            final long satNearMin = timestampDriver.parseFloorLiteral("1678-01-01T12:00:00.000000000Z");
+            final long nanoBoundaryNow = timestampDriver.parseFloorLiteral("2262-04-11T23:40:00.000000000Z");
+
+            // minOffset (09:00) fits, maxOffset (23:50) overflows 2262-04-11T23:47:16.854775807Z
+            assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T[09:00,23:50];6d", satNearMax, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, "[$today..$today + 0bd]T[09:00,23:50];6d", satNearMax, overflowError);
+            assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T[09:00,23:00];6d", satNearMax);
+            assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[09:00,23:00];6d", satNearMax, true);
+
+            // minOffset (00:05) underflows 1677-09-21T00:12:43.145224193Z, maxOffset (12:00) fits
+            assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T[00:05,12:00];-102d", satNearMin, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, "[$today..$today + 0bd]T[00:05,12:00];-102d", satNearMin, overflowError);
+            assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T[01:00,12:00];-102d", satNearMin);
+            assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[01:00,12:00];-102d", satNearMin, true);
+
+            // Reversed mixed range on max partial day falls back to 2262-04-10
+            assertParsed("[]", "[$now..$yesterday]T23:55;1h", nanoBoundaryNow, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, "[$now..$yesterday]T23:55;1h", 0, "[$now..$yesterday]T23:55;1h".length(), 7)) {
+                compiled.validate(nanoBoundaryNow);
+            }
+            assertParseFails("[$now..$yesterday]T23:55;2d", nanoBoundaryNow, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, overflowError);
+            assertCompiledIrValidateFails(timestampDriver, "[$now..$yesterday]T23:55;2d", nanoBoundaryNow, overflowError);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testEmptyDayLevelRangeValidatesTimeAndDurationSuffixes() throws SqlException {
+        // Zero-day weekend business-day ranges and reversed day-level ranges (below
+        // TICK_CHECK_RANGE_ORDER) must still validate list-level time/head suffixes, duration
+        // suffixes, and bare >1,024 plain time-list caps, matching active-day evaluation without
+        // rejecting valid overlapping or duration-merged slots or expanding huge repeating counts.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T12:00:00.000000Z");
+        final long monday = timestampDriver.parseFloorLiteral("2024-01-08T12:00:00.000000Z");
+        final long earlyMorning = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        final long noon = timestampDriver.parseFloorLiteral("2024-01-02T12:00:00.000000Z");
+        final long lateEvening = timestampDriver.parseFloorLiteral("2024-01-02T23:59:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Build 1,440-slot even-minute/even-second numeric expansion and 1,100-slot plain time lists.
+        final StringBuilder evenMinSec = new StringBuilder("$today..$today + 0bdT[00..23]:[");
+        for (int m = 0; m < 60; m += 2) {
+            if (m > 0) {
+                evenMinSec.append(',');
+            }
+            evenMinSec.append(String.format("%02d", m));
+        }
+        evenMinSec.append("]:[00,02]");
+
+        final StringBuilder disjoint1100 = new StringBuilder("T[");
+        final StringBuilder duplicate1100 = new StringBuilder("T[");
+        for (int i = 0; i < 1_100; i++) {
+            if (i > 0) {
+                disjoint1100.append(',');
+                duplicate1100.append(',');
+            }
+            final int sec = i * 2;
+            disjoint1100.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+            duplicate1100.append("00:00:00");
+        }
+        disjoint1100.append(']');
+        duplicate1100.append(']');
+        final String slotsDisjoint = disjoint1100.toString();
+        final String slotsDuplicate = duplicate1100.toString();
+
+        // 1. Weekend 0bd ranges: malformed duration, invalid time/zone, trailing garbage, and >cap
+        // fail on Saturday (all check levels for syntax, limit check levels for cap) and match Monday.
+        final String[][] weekendSyntaxFailures = {
+                {"$today..$today + 0bd;1h;bad;1", "Period not a number"},
+                {"$today..$today + 0bd;1h;1d", "Invalid interval format: ;1h;1d"},
+                {"$today..$today + 0bd;1h;1d;0", "Count must be positive"},
+                {"$today..$today + 0bd;1h;1d;1;2", "Invalid interval format (too many semicolons): ;1h;1d;1;2"},
+                {"$today..$today + 0bd;1H", "Invalid duration unit: H"},
+                {"$today..$today + 0bdT09:00;1H", "Invalid duration unit: H"},
+                {"$today..$today + 0bdT09:00;1h;bad;1", "Period not a number"},
+                {"[$today..$today + 0bd]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                {"[$today..$today + 0bd]T[09:00@UTC,10:00];1H", "Invalid duration unit: H"},
+                {"[$today..$today + 0bd]T[99:99@UTC];1h;bad;1", "Invalid date: 2024-01-06T99:99"},
+                {"[$today..$today + 0bd@UTC] foo", "Invalid date: 2024-01-06 foo"},
+                {"[$today..$today + 0bd]T[09:00;1h]@Europe/London;1h", "Unclosed '[' in interval"}
+        };
+        for (String[] c : weekendSyntaxFailures) {
+            assertParseFailsAtEveryCheckLevel(c[0], saturday, c[1]);
+            assertValidateFailsWith(c[0], saturday, c[1]);
+        }
+        // Single ';' inside a time-list bracket before @TZ fails parse with unclosed '[' and
+        // compileTickExpr with Expected number before unit ']'.
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T[09:00;1h]@Europe/London", saturday, "Unclosed '[' in interval");
+        assertCompileError("[$today..$today + 0bd]T[09:00;1h]@Europe/London", "Expected number before unit ']'");
+
+        final String[] weekendValidateCapFailures = {
+                evenMinSec.toString(),
+                "$today..$today + 0bdT[00..23]:[00..59]:00",
+                "$today..$today + 0bdT[00..23]:[00..59]:00;1s"
+        };
+        for (String expr : weekendValidateCapFailures) {
+            assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+            assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            assertValidateFailsWith(expr, saturday, limitError);
+            assertValidateFailsWith(expr, monday, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+        final String weekendZonedDisjoint = "$today..$today + 0bd" + slotsDisjoint + "@Europe/London";
+        assertParseFails(weekendZonedDisjoint, saturday, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails(weekendZonedDisjoint, saturday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+        assertValidateFailsWith(weekendZonedDisjoint, saturday, limitError);
+        assertValidateFailsWith(weekendZonedDisjoint, monday, "Date range expansion produces too many intervals (max 1024)");
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        final String[] weekendCompileCapFailures = {
+                "$today..$today + 0bd" + slotsDisjoint,
+                "$today..$today + 0bd" + slotsDisjoint + ";1s",
+                "$today" + slotsDisjoint + "#Mon",
+                "$today" + slotsDisjoint + "#Mon;1s"
+        };
+        for (String expr : weekendCompileCapFailures) {
+            if (!expr.contains("#Mon")) {
+                assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+                assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            }
+            assertCompileError(expr, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 2. Reversed day-level ranges at 03:00: TICK_CHECK_ALL still fails on range order first,
+        // while TICK_CHECK_INTERVAL_LIMIT and validate() reject the malformed time/duration or cap.
+        final String[][] reversedSyntaxFailures = {
+                {"[$today..$now - 6h]T[99:99@UTC]", "Invalid date: 2024-01-02T99:99"},
+                {"[$today..$now - 6h]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                {"$today..$now - 6h;1H", "Invalid duration unit: H"},
+                {"$today..$now - 6h;1h;bad;1", "Period not a number"},
+                {"[$tomorrow..$today]T[99:99@UTC]", "Invalid date: 2024-01-03T99:99"},
+                {"$tomorrow..$today;1H", "Invalid duration unit: H"},
+                {"[$tomorrow..$today@UTC] foo", "Invalid date: 2024-01-03 foo"}
+        };
+        for (String[] c : reversedSyntaxFailures) {
+            assertParseFails(c[0], earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+            assertParseFails(c[0], earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, c[1]);
+            assertParseFails(c[0], earlyMorning, 0, 7, c[1]);
+            assertValidateFailsWith(c[0], earlyMorning, c[1]);
+        }
+
+        final String reversedNumericCap = "$today..$now - 6hT[00..23]:[00..59]:00";
+        assertParseFails(reversedNumericCap, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        assertParseFails(reversedNumericCap, earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+        assertValidateFailsWith(reversedNumericCap, earlyMorning, limitError);
+        assertValidateFailsWith(reversedNumericCap, lateEvening, limitError);
+        // At noon, [$today..$now - 6h] clips to [00:00..06:00] (361 slots <= 1024), so active clipping still succeeds.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, reversedNumericCap, 0, reversedNumericCap.length(), 7)) {
+            compiled.validate(noon);
+        }
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        for (String expr : new String[]{"$today..$now - 6h" + slotsDisjoint, "$today..$now - 6h" + slotsDisjoint + ";1s"}) {
+            assertParseFails(expr, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+            assertParseFails(expr, earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            assertCompileError(expr, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Bare >cap time list with an unknown duration unit must still report the unknown unit, not cap.
+        assertValidateFailsWith("$today..$today + 0bd" + slotsDisjoint + ";1H", saturday, "Invalid duration unit: H");
+        assertValidateFailsWith("$today..$today + 0bd" + slotsDisjoint + ";1H", monday, "Invalid duration unit: H");
+
+        // 3. Valid merging expressions must NOT regress on empty clocks:
+        //    - >cap overlapping duplicates merge to 1 interval
+        //    - >cap 1m/2s-spaced slots with ';1h' merge to 1 interval (both numeric-bracket & bare IR)
+        //    - repeating suffix with huge count validates in O(len) without expanding or retaining scratch
+        final String[] validEmptyOnSaturday = {
+                "$today..$today + 0bd" + slotsDuplicate,
+                "$today..$today + 0bd" + slotsDisjoint + ";1h",
+                "$today..$today + 0bd" + slotsDisjoint + ";1M",
+                "$today..$today + 0bd" + slotsDisjoint + "@Europe/London;1h",
+                "$today..$today + 0bdT[00..23]:[00..59]:00;1h",
+                "$today..$today + 0bd;1h;1d;1000000"
+        };
+        for (String expr : validEmptyOnSaturday) {
+            assertParsedAtEveryCheckLevel("[]", expr, saturday);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+                compiled.validate(saturday);
+                if (!expr.endsWith(";1000000")) {
+                    compiled.validate(monday);
+                }
+            }
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Mixed point-in-time + empty day-range list with a single merging duration validates identically on Sat and Mon.
+        final String mixedMergingList = "[$now..$now + 1h, $today..$today + 0bd]T[00..23]:[00..59]:00;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, mixedMergingList, 0, mixedMergingList.length(), 7)) {
+            compiled.validate(saturday);
+            compiled.validate(monday);
+        }
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // 4. Boundary-day safety: on TIMESTAMP_NANO max partial day (2262-04-11T23:40Z, where
+        // Long.MAX_VALUE is 23:47:16.854775807Z), a reversed mixed range [$now..$yesterday]T23:55
+        // must fall back to full day $yesterday (2262-04-10) so valid T23:55 does not spuriously overflow.
+        if (timestampType == TestTimestampType.NANO) {
+            final long nanoBoundaryNow = timestampDriver.parseFloorLiteral("2262-04-11T23:40:00.000000000Z");
+            assertParsed("[]", "[$now..$yesterday]T23:55", nanoBoundaryNow, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, "[$now..$yesterday]T23:55", 0, "[$now..$yesterday]T23:55".length(), 7)) {
+                compiled.validate(nanoBoundaryNow);
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDateVariablePointInTimeRangeSuffixErrorOrder() throws SqlException {
+        // The parser checks the text after the first ';' of a range between two points in time
+        // before the timezone, as it does on a day, and after the order of the range: a range that
+        // starts after it ends fails on its order under the range order check, at the expression
+        // position, and on the text without that check, whatever "now" makes it start after it ends.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long ten = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long three = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        final String rangeOrderError = "Invalid date range: start is after end";
+
+        // the text before the timezone, as on a day, while the IR parses the timezone first
+        assertParseFailsAtEveryCheckLevel("[$today]@Bogus/Zone;1x", ten, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now]@Bogus/Zone;1x", ten, "Invalid duration unit: x");
+        assertCompileError("[$now - 1h..$now]@Bogus/Zone;1x", "invalid timezone: Bogus/Zone");
+        // an element with its own timezone, which the IR does not represent
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now@Bogus/Zone];1x", ten, "Invalid duration unit: x");
+        assertFailsLikeBindVariable("[$now - 1h..$now@Bogus/Zone];1x", ten, "Invalid duration unit: x");
+
+        // a range that starts after it ends at every "now"
+        assertParseFails("[$now..$now - 1h];1x", ten, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
+        assertParseFails("[$now..$now - 1h];1x", ten, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid duration unit: x");
+        assertParseFails("[$now..$now - 1h];1x", ten, 0, 7, "Invalid duration unit: x");
+        assertValidateFailsWith("[$now..$now - 1h];1x", ten, "Invalid duration unit: x");
+
+        // one that starts after it ends at 03:00, and not at 10:00: SQL validates a literal against
+        // the time it compiles at, and runs it at another
+        assertParseFails("[$today + 570m..$now];1x", three, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
+        assertParseFails("[$today + 570m..$now];1x", three, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid duration unit: x");
+        assertParseFails("[$today + 570m..$now];1x", three, 0, 7, "Invalid duration unit: x");
+        assertValidateFailsWith("[$today + 570m..$now];1x", three, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[$today + 570m..$now];1x", ten, "Invalid duration unit: x");
+        assertValidateFailsWith("[$today + 570m..$now];1x", ten, "Invalid duration unit: x");
+
+        // without the range order check, a range of days that starts after it ends adds no
+        // interval, and the next element checks the text that the list shares
+        assertParseFails("[$tomorrow..$today, $now - 1h..$now];1x", ten, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
+        assertParseFails("[$tomorrow..$today, $now - 1h..$now];1x", ten, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid duration unit: x");
+        assertParseFails("[$tomorrow..$today, $now - 1h..$now];1x", ten, 0, 7, "Invalid duration unit: x");
+
+        // the case of the variables and of the unit
+        assertParseFailsAtEveryCheckLevel("$NOW - 1h..$NOW;1H", ten, "Invalid duration unit: H");
+        assertParseFailsAtEveryCheckLevel("[$NOW - 1h..$Now + 1h];1h#Tue", ten, "Expected number before unit '#'");
+    }
+
+    @Test
+    public void testDateVariablePointInTimeRangeSuffixFailsAsAfterADay() throws SqlException {
+        // A range between two points in time is a single interval, which ignores the text after
+        // the first ';' of the list. The parser, which SQL uses for a bind variable and for a
+        // literal that the IR does not represent, read that text only where a day takes it, so it
+        // selected the range where the text does not parse. It fails there now with the error that
+        // a day gives, at every check level, and keeps what the caller appended before. The
+        // compiled form rejects it too: building the IR fails, or the form that parses on every
+        // evaluation fails as the SQL that holds it is validated.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        // the text, the error of the parser, and the error of building the IR, which reads all of
+        // the text as a duration, or null when the IR takes each of its units for one and leaves
+        // the expression to the parser on every evaluation
+        final String[][] suffixes = {
+                // a unit, or another character, where a number goes
+                {"h", "Expected number before unit 'h'", "Expected number before unit 'h'"},
+                {"1h#Tue", "Expected number before unit '#'", "Expected number before unit '#'"},
+                {"1h@UTC", "Expected number before unit '@'", "Expected number before unit '@'"},
+                {"1h ", "Expected number before unit ' '", "Expected number before unit ' '"},
+                {" 1h", "Expected number before unit ' '", "Expected number before unit ' '"},
+                {"1h]", "Expected number before unit ']'", "Expected number before unit ']'"},
+                {"1h[", "Expected number before unit '['", "Expected number before unit '['"},
+                {"1h\u00e9", "Expected number before unit '\u00e9'", "Expected number before unit '\u00e9'"},
+                // a number, or a sign, without a unit
+                {"1h-", "Missing unit at end of duration", "Missing unit at end of duration"},
+                {"1", "Missing unit at end of duration", "Missing unit at end of duration"},
+                {"-", "Missing unit at end of duration", "Missing unit at end of duration"},
+                {"+", "Missing unit at end of duration", "Missing unit at end of duration"},
+                // a number that does not fit an int, or is not one
+                {"99999999999h", "Duration not a number: 99999999999", "Duration not a number: 99999999999"},
+                {"2147483648h", "Duration not a number: 2147483648", "Duration not a number: 2147483648"},
+                {"_h", "Duration not a number: _", "Duration not a number: _"},
+                {"1__h", "Duration not a number: 1__", "Duration not a number: 1__"},
+                {"--1h", "Duration not a number: -", "Duration not a number: -"},
+                // a unit that the timestamp drivers do not add, the first such unit; the IR reports
+                // a later error that it finds
+                {"1x", "Invalid duration unit: x", null},
+                {"1H", "Invalid duration unit: H", null},
+                {"2D", "Invalid duration unit: D", null},
+                {"1h1x", "Invalid duration unit: x", null},
+                {"1x1", "Invalid duration unit: x", "Missing unit at end of duration"},
+                {"1x-", "Invalid duration unit: x", "Missing unit at end of duration"},
+                {"1 h", "Invalid duration unit:  ", "Expected number before unit 'h'"},
+                {"1\u00e9", "Invalid duration unit: \u00e9", null},
+                // a character of 4 UTF-8 bytes is two Java chars, the first one takes the place of
+                // the unit
+                {"1\uD83D\uDE00", "Invalid duration unit: \uD83D", "Expected number before unit '\uDE00'"},
+                // one ';' more, which the parser shows from the first ';' on; any second ';'
+                // parses on evaluation and fails with the exact parser error
+                {"1h;1d", "Invalid interval format: ;1h;1d", null},
+                {"1h;", "Invalid interval format: ;1h;", null},
+                {";", "Invalid interval format: ;;", null},
+                {"1;", "Invalid interval format: ;1;", null},
+                // three or more
+                {"1h;1d;3;4", "Invalid interval format (too many semicolons): ;1h;1d;3;4", null},
+                {"1h;1d;3;", "Invalid interval format (too many semicolons): ;1h;1d;3;", null},
+                {";;;", "Invalid interval format (too many semicolons): ;;;;", null},
+                // two: a duration, a period and a count, which the parser checks in this order:
+                // the number of the period
+                {"1h;d;3", "Period not a number", null},
+                {"1h;xd;3", "Period not a number", null},
+                {"1h;;3", "Period not a number", null},
+                {"1h;;", "Period not a number", null},
+                {";;", "Period not a number", null},
+                {"1h;99999999999d;3", "Period not a number", null},
+                {"1h;2147483648d;3", "Period not a number", null},
+                {"1x;xd;0", "Period not a number", null},
+                // the count
+                {"1h;1d;x", "Count not a number", null},
+                {"1h;1d;", "Count not a number", null},
+                {"1h;1d;3x", "Count not a number", null},
+                {"1h;1d;99999999999", "Count not a number", null},
+                {"1h;1d;0", "Count must be positive", null},
+                {"1h;1d;-1", "Count must be positive", null},
+                {"x;1d;0", "Count must be positive", null},
+                {"1x;1d;0", "Count must be positive", null},
+                // the duration
+                {"1x;1d;3", "Invalid duration unit: x", null},
+                {"1x;1q;3", "Invalid duration unit: x", null},
+                {"1h#Tue;1d;3", "Expected number before unit '#'", null},
+                {"1h-;1d;3", "Missing unit at end of duration", null},
+                {"1;1d;3", "Missing unit at end of duration", null},
+                // the unit of the period
+                {"1h;1x;3", "Unknown period: x at 1", null},
+                {"1h;1w;3", "Unknown period: w at 1", null},
+                {"1h;1n;3", "Unknown period: n at 1", null},
+                {"1h;1D;3", "Unknown period: D at 1", null}
+        };
+        for (String[] suffix : suffixes) {
+            // the reference: the same text after a point in time and after a day, where the parser
+            // applies it, with the date that it shows aside
+            assertReferenceSuffixFails("$now;" + suffix[0], now, forTimestampType("2024-01-02T10:00:00.000000Z"), suffix[1]);
+            assertReferenceSuffixFails("[$today];" + suffix[0], now, "2024-01-02", suffix[1]);
+            for (PointInTimeRange range : POINT_IN_TIME_RANGES) {
+                final String expression = range.expression().replace("?", suffix[0]);
+                assertParseFailsAtEveryCheckLevel(expression, now, suffix[1]);
+                if (range.hasIr() && suffix[2] != null) {
+                    assertCompileError(expression, suffix[2]);
+                } else {
+                    assertFailsLikeBindVariable(expression, now, suffix[1]);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testDateVariablePointInTimeRangeWellFormedSuffixKeepsRange() throws SqlException {
+        // The parser checks the text after the first ';' of a range between two points in time
+        // with the grammar that it applies after a day, and applies nothing: every text that a day
+        // takes leaves the range as it was, at every check level, and the compiled form keeps it as
+        // well. The check adds no duration to a timestamp, so a duration that takes the start of
+        // the range, its end, or zero to the null timestamp passes, where adding it fails.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long start = timestampDriver.parseFloorLiteral("2024-01-02T09:00:00.000000Z");
+        final String expectedTsError = ColumnType.isTimestampNano(timestampType.getTimestampType())
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        assertParseFails("[$now - 1h];" + durationToNull(start), now, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+        assertParseFails("$now;" + durationToNull(now), now, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+        assertParseFails("[1970-01-01];" + durationToNull(0), now, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+        final String[] durations = {
+                "", "1h", "1h30m", "+1h", "-1h", "1_000h", "0h", "2147483647y", "-2147483648h", "1u", "1T", "1s", "1m",
+                "1d", "1w", "1M", "1y", "1n", "1000n", "1h".repeat(100_000), durationToNull(start), durationToNull(now),
+                durationToNull(0)
+        };
+        for (String duration : durations) {
+            for (PointInTimeRange range : POINT_IN_TIME_RANGES) {
+                final String expression = range.expression().replace("?", duration);
+                final String expected = forTimestampType(range.intervals());
+                assertParsedAtEveryCheckLevel(expected, expression, now);
+                assertCompiledEvaluatesTo(expected, expression, now, range.hasIr());
+            }
+        }
+        // The repeating interval of the parser, a duration, a period and a count, repeats nothing
+        // after such a range, with every count that a day takes, from 1 to the largest int. Any
+        // second ';' makes the compiled form parse on every evaluation, as for every other element.
+        final String[] repeatingSuffixes = {
+                "1h;1d;3", ";1d;3", "1h;1_0d;3", "1h;+1d;3", "1h;-1d;3", "1h;1d;+3", "1h;1d;3_0", "1h;1M;2", "1h;1y;2",
+                "1h;1s;2", "1h;1m;2", "1h;1h;2", "1h;0d;3", "1h;1d;1", "1h;1s;2147483647"
+        };
+        for (String suffix : repeatingSuffixes) {
+            for (PointInTimeRange range : POINT_IN_TIME_RANGES) {
+                final String expression = range.expression().replace("?", suffix);
+                final String expected = forTimestampType(range.intervals());
+                assertParsedAtEveryCheckLevel(expected, expression, now);
+                assertCompiledEvaluatesTo(expected, expression, now, false);
+            }
+        }
+        // a range that starts after it ends adds no interval without the range order check
+        final long three = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        final String rangeOrderError = "Invalid date range: start is after end";
+        for (String[] suffixes : new String[][]{durations, repeatingSuffixes}) {
+            for (String suffix : suffixes) {
+                assertParseFails("[$now..$now - 1h];" + suffix, now, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
+                assertParsed("[]", "[$now..$now - 1h];" + suffix, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+                assertParsed("[]", "[$now..$now - 1h];" + suffix, now, 0);
+                assertParseFails("[$today + 570m..$now];" + suffix, three, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
+                assertParsed("[]", "[$today + 570m..$now];" + suffix, three, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+                assertParsed("[]", "[$today + 570m..$now];" + suffix, three, 0);
+            }
+        }
+    }
+
+    @Test
+    public void testDateVariablePointInTimeRangeWithMalformedDurationFails() {
+        // A range between two points in time stays one interval, which ignores the duration of the
+        // expression, but a malformed duration still fails the expression, the same as for a range of
+        // days. The parser, which SQL uses for a bind variable, must not let it through where the
+        // compiled form, which SQL uses for a literal, rejects it. The day filter goes before the
+        // duration, so ';1h#Tue' is a malformed duration.
+        final String now = "2024-01-02T10:00:00.000000Z";
+        assertParsedAndCompiledRejectedWithNow("$now - 1h..$now;1h#Tue", now, "Expected number before unit '#'");
+        assertParsedAndCompiledRejectedWithNow("$today+2h..$now;1h#Tue", now, "Expected number before unit '#'");
+        assertParsedAndCompiledRejectedWithNow("[$now - 1h..$now];1h#Tue", now, "Expected number before unit '#'");
+        // both paths let these through
+        assertParsedAndCompiledRejectedWithNow("$now - 1h..$now;1x", now, "Invalid duration unit: x");
+        assertParsedAndCompiledRejectedWithNow("[$now - 1h..$now];1x", now, "Invalid duration unit: x");
+        // a range of days applies the duration, which fails on both paths
+        assertParsedAndCompiledRejectedWithNow("$today..$tomorrow;1h#Tue", now, "Expected number before unit '#'");
+    }
+
+    @Test
+    public void testDateVariablePointInTimeTimePartErrorOrder() throws SqlException {
+        // An element that keeps its own time checks the time part of the list where a day reads it:
+        // after the day filter of the element, before the timezone of the element and the one of
+        // the list, and before the text after the first ';'. A range between two points in time
+        // checks it after its order, under the range order check, and before its duration.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String timeError = "Invalid date: 2024-01-02T25:00";
+        // the expression, the same text after a day, the reference, and the error of both
+        final String[][] cases = {
+                {"[$now#Bogus]T25:00", "[$today#Bogus]T25:00", "Invalid day name: Bogus"},
+                {"[$now@Bogus/Zone]T25:00", "[$today@Bogus/Zone]T25:00", timeError},
+                {"[$now]T25:00@Bogus/Zone", "[$today]T25:00@Bogus/Zone", timeError},
+                {"[$now]T25:00;1x", "[$today]T25:00;1x", timeError},
+                {"[$now]T[25:00]@+02:00;1h#Tue", "[$today]T[25:00]@+02:00;1h#Tue", timeError},
+                {"[$now - 1h..$now@Bogus/Zone]T25:00", "[$today..$tomorrow@Bogus/Zone]T25:00", timeError},
+                {"[$now - 1h..$now]T25:00@Bogus/Zone", "[$today..$tomorrow]T25:00@Bogus/Zone", timeError},
+                {"[$now - 1h..$now]T25:00;1x", "[$today..$tomorrow]T25:00;1x", timeError},
+                {"$now - 1h..$nowT[25:00];1h#Tue", "$today..$tomorrowT[25:00];1h#Tue", timeError}
+        };
+        for (String[] c : cases) {
+            assertParseFailsAtEveryCheckLevel(c[1], now, c[2]);
+            assertParseFailsAtEveryCheckLevel(c[0], now, c[2]);
+        }
+        // a range that starts after it ends fails on its order first under the range order check,
+        // at the expression position, and on the time part without that check, whatever "now" makes
+        // it start after it ends: SQL validates a literal against the time it compiles at, and runs
+        // it at another
+        assertParseFails("[$now..$now - 1h]T25:00", now, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        assertParseFails("[$now..$now - 1h]T25:00", now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, timeError);
+        assertParseFails("[$now..$now - 1h]T25:00", now, 0, 7, timeError);
+        assertValidateFailsWith("[$now..$now - 1h@+00:00]T[25:00]", now, timeError);
+        final long three = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        assertParseFails("[$today + 570m..$now]T25:00", three, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        assertParseFails("[$today + 570m..$now]T25:00", three, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, timeError);
+        assertParseFails("[$today + 570m..$now]T25:00", three, 0, 7, timeError);
+        assertValidateFailsWith("[$today + 570m..$now@+00:00]T[25:00]", three, timeError);
+        // where the text after the first ';' is a repeating interval with a count that does not
+        // parse, a day reports the count, which it reads before its time, and the element that
+        // keeps its own time reports the time part, which it checks first
+        assertParseFailsAtEveryCheckLevel("[$today]T25:00;1h;1d;x", now, "Count not a number");
+        assertParseFailsAtEveryCheckLevel("[$now]T25:00;1h;1d;x", now, timeError);
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now]T25:00;1h;1d;x", now, timeError);
+    }
+
+    @Test
+    public void testDateVariablePointInTimeTimePartFailsAsAfterADay() throws SqlException {
+        // An element that keeps its own time, a point in time or a range between two points in
+        // time, ignores the time part of the list. The parser, which SQL uses for a bind variable
+        // and for a literal that the IR does not represent, skipped that time part without reading
+        // it, so it selected the element where the time part does not parse, while the literal with
+        // IR failed. The parser now fails there with the error that a day gives, on the date of the
+        // element or of the start of the range, at every check level, and keeps what the caller
+        // appended before. The compiled form rejects the expression too: building the IR fails, or
+        // the form that parses on every evaluation fails as the SQL that holds it is validated, and
+        // when it evaluates.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        // the time part, the error of the parser after the day 2024-01-02, and the error of building
+        // the IR, or null where the compiled form parses the expression on every evaluation
+        final String[][] timeParts = {
+                // a time that does not exist, or that is not one
+                {"T25:00", "Invalid date: 2024-01-02T25:00", "Invalid time override: 25:00"},
+                {"T09:99", "Invalid date: 2024-01-02T09:99", "Invalid time override: 09:99"},
+                {"T10:00:61", "Invalid date: 2024-01-02T10:00:61", "Invalid time override: 10:00:61"},
+                {"T1000", "Invalid date: 2024-01-02T1000", "Invalid time override: 1000"},
+                {"T09:00T10:00", "Invalid date: 2024-01-02T09:00T10:00", "Invalid time override: 09:00T10:00"},
+                {"T", "Invalid date: 2024-01-02T", "Invalid time override: T with no value"},
+                {"Tabc", "Invalid date: 2024-01-02Tabc", "Invalid time override: abc"},
+                {"T 10:00", "Invalid date: 2024-01-02T 10:00", "Invalid time override:  10:00"},
+                {"T]", "Invalid date: 2024-01-02T]", "Invalid time override: ]"},
+                {"TT09:00", "Invalid date: 2024-01-02TT09:00", "Invalid time override: T09:00"},
+                // a time list with a slot that does not parse, or text after it
+                {"T[25:00]", "Invalid date: 2024-01-02T25:00", "Invalid time in time list: 25:00"},
+                {"T[09:00,25:00]", "Invalid date: 2024-01-02T25:00", "Invalid time in time list: 25:00"},
+                {"T[10:00@Bogus/Zone]", "invalid timezone: Bogus/Zone", null},
+                {"T[10:00]x", "Invalid date: 2024-01-02T10:00x", null},
+                {"T[0900,1430]", "Military time format not supported in bracket expansion. Use colons: [09:00,14:30] instead of [0900,1430]", null},
+                {"T[09:[00,30]]", "Nested brackets not supported in time list. Use separate expansions: T[09:00,09:30] instead of T[09:[00,30]]", null},
+                // brackets that expand to a time that does not parse, to nothing, or do not close
+                {"T[09..10]:99", "Invalid date: 2024-01-02T09:99", null},
+                {"T[]", "Empty bracket expansion", null},
+                {"T[10:00", "Unclosed '[' in interval", "Unclosed '[' in time list"},
+                // the first ';' ends the time part, in brackets as well, so the bracket does not close
+                {"T[09:00;1h]", "Unclosed '[' in interval", "Expected number before unit ']'"}
+        };
+        // elements that keep their own time, on 2024-01-02, and ranges between two points in time
+        // that start on that day; ? stands for the time part
+        final String[] shapes = {
+                "[$now]?", "[$NOW - 1h]?", "[$today + 2h]?", "[$now - 1h..$now]?", "[$today + 2h..$NOW]?",
+                // with a timezone or a day filter of the element, which the IR does not represent
+                "[$now@+00:00]?", "[$now#Tue]?", "[$now - 1h..$now@+00:00]?",
+                // a static element with a time of its own next to a date variable
+                "[2024-01-02T09:00, $now]?",
+                // under a timezone and a duration of the list
+                "[$now]?@Europe/London;1h", "[$now - 1h..$now]?@+02:00;30m"
+        };
+        // bare date variables, which end where a 'T' starts a time with a digit or a bracket
+        final String[] bareShapes = {"$now?", "$NOW - 1h?", "$now - 1h..$now?", "$today + 2h..$NOW?;1h"};
+        for (String[] timePart : timeParts) {
+            // the reference: the same time part after a day
+            assertParseFailsAtEveryCheckLevel("[$today]" + timePart[0], now, timePart[1]);
+            for (String shape : shapes) {
+                assertParsedAndCompiledFail(shape.replace("?", timePart[0]), now, timePart[1], timePart[2]);
+            }
+            final char afterT = timePart[0].length() > 1 ? timePart[0].charAt(1) : ' ';
+            if (Character.isDigit(afterT) || afterT == '[') {
+                for (String shape : bareShapes) {
+                    assertParsedAndCompiledFail(shape.replace("?", timePart[0]), now, timePart[1], timePart[2]);
+                }
+            }
+        }
+        // the time part goes after the date of the element, or of the start of the range
+        assertParsedAndCompiledFail("[$now - 1d]T25:00", now, "Invalid date: 2024-01-01T25:00", "Invalid time override: 25:00");
+        assertParsedAndCompiledFail("[$now + 14h]T[25:00]", now, "Invalid date: 2024-01-03T25:00", "Invalid time in time list: 25:00");
+        assertParsedAndCompiledFail("[$yesterday + 30m..$now]T[25:00]", now, "Invalid date: 2024-01-01T25:00", "Invalid time in time list: 25:00");
+        assertParsedAndCompiledFail("[$now..$now + 1d]T[25:00]", now, "Invalid date: 2024-01-02T25:00", "Invalid time in time list: 25:00");
+        // a date before 1970
+        final long beforeEpoch = timestampDriver.parseFloorLiteral("1969-12-31T23:30:00.000000Z");
+        assertParsedAndCompiledFail("[$now]T25:00", beforeEpoch, "Invalid date: 1969-12-31T25:00", "Invalid time override: 25:00");
+        assertParsedAndCompiledFail("[$now..$now + 1h]T[25:00]", beforeEpoch, "Invalid date: 1969-12-31T25:00", "Invalid time in time list: 25:00");
+    }
+
+    @Test
+    public void testDateVariablePointInTimeValidatesTimeSuffixOncePerDateList() throws SqlException {
+        // Point-in-time date lists ignore the list-level time suffix, so validateTimeSuffix() must
+        // run at most once per date list rather than once per distinct or alternating date (which
+        // otherwise causes bilinear O(N * T) expansion across both static elements and point-in-time
+        // date-variable ranges, with or without per-slot timezones).
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String suffix1020 = "T[00..16]:[00..59]:00";
+
+        // 1,000 distinct timed dates (2024-01-01..2026-09-26) under a 1,020-slot dead suffix
+        final StringBuilder distinct1000 = new StringBuilder("[");
+        final LocalDate startDate = LocalDate.of(2024, 1, 1);
+        for (int i = 0; i < 1_000; i++) {
+            if (i > 0) {
+                distinct1000.append(',');
+            }
+            distinct1000.append(startDate.plusDays(i)).append("T09:00");
+        }
+        distinct1000.append(']').append(suffix1020);
+        long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, distinct1000, 0, distinct1000.length(), 0, out, sink, now);
+        Assert.assertEquals(1_000, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // 2 alternating timed dates repeated 1,000 times (2,000 elements merging to 2 intervals)
+        final StringBuilder alt2000 = new StringBuilder("[");
+        for (int i = 0; i < 2_000; i++) {
+            if (i > 0) {
+                alt2000.append(',');
+            }
+            alt2000.append((i & 1) == 0 ? "2024-01-01T09:00" : "2024-01-02T09:00");
+        }
+        alt2000.append(']').append(suffix1020);
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, alt2000, 0, alt2000.length(), 0, out, sink, now);
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Per-slot timezones ('@') in the dead time suffix (both fixed UTC and DST-observing named zone)
+        final StringBuilder atUtcSuffix = new StringBuilder("T[");
+        final StringBuilder atNySuffix = new StringBuilder("T[");
+        for (int h = 0; h < 17; h++) {
+            if (h > 0) {
+                atUtcSuffix.append(',');
+                atNySuffix.append(',');
+            }
+            if (h < 10) {
+                atUtcSuffix.append('0');
+                atNySuffix.append('0');
+            }
+            atUtcSuffix.append(h).append(":00@UTC");
+            atNySuffix.append(h).append(":00@America/New_York");
+        }
+        atUtcSuffix.append("]:[00..59]");
+        atNySuffix.append("]:[00..59]");
+
+        final String distinct1000AtUtc = distinct1000.substring(0, distinct1000.length() - suffix1020.length()) + atUtcSuffix;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, distinct1000AtUtc, 0, distinct1000AtUtc.length(), 0, out, sink, now);
+        Assert.assertEquals(1_000, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        final String alt2000AtNy = alt2000.substring(0, alt2000.length() - suffix1020.length()) + atNySuffix;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, alt2000AtNy, 0, alt2000AtNy.length(), 0, out, sink, now);
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Alternating point-in-time date-variable ranges (expandDateVariableRange path)
+        final StringBuilder rangeAlt1000 = new StringBuilder("[");
+        for (int i = 0; i < 1_000; i++) {
+            if (i > 0) {
+                rangeAlt1000.append(',');
+            }
+            rangeAlt1000.append((i & 1) == 0 ? "$now - 1d..$now" : "$now - 2d..$now");
+        }
+        rangeAlt1000.append(']').append(suffix1020);
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, rangeAlt1000, 0, rangeAlt1000.length(), 0, out, sink, now);
+        Assert.assertEquals(1, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Reversed point-in-time range (below TICK_CHECK_RANGE_ORDER) followed by distinct timed dates
+        final String reversedThenTimed = "[$now..$now - 1h, 2024-01-01T09:00, 2024-01-02T09:00]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver,
+                configuration,
+                reversedThenTimed,
+                0,
+                reversedThenTimed.length(),
+                0,
+                out,
+                sink,
+                now,
+                IntervalUtils.TICK_CHECK_INTERVAL_LIMIT
+        );
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Mixed point-in-time ranges, $now, and static timed dates validate once
+        final String mixed = "[$now - 1d..$now, 2024-01-01T09:00, $now, 2024-01-02T09:00]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, mixed, 0, mixed.length(), 0, out, sink, now);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // A day element consumes the time suffix, so validateTimeSuffix() is not called at all
+        final String withDay = "[2024-01-01T09:00, 2024-01-02T09:00, 2024-01-03]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, withDay, 0, withDay.length(), 0, out, sink, now);
+        Assert.assertEquals(1_022, out.size() / 2);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Empty weekend business-day range defers validation and still validates once
+        final String withEmptyBdRange = "[2024-01-01T09:00, 2024-01-02T09:00, $today..$today + 0bd]" + suffix1020;
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, withEmptyBdRange, 0, withEmptyBdRange.length(), 0, out, sink, saturday);
+        Assert.assertEquals(2, out.size() / 2);
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Bracketed date prefix in either position validates once and produces identical results
+        final String expectedBracketed = forTimestampType(
+                "[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z},"
+                        + "{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}]"
+        );
+        for (String expr : new String[]{
+                "[2024-01-01T09:00, 2024-01-[01..02]T09:00]" + suffix1020,
+                "[2024-01-[01..02]T09:00, 2024-01-01T09:00]" + suffix1020
+        }) {
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, out, sink, now);
+            TestUtils.assertEquals(expectedBracketed, intervalToString(timestampDriver, out));
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+        }
+
+        // Malformed later dates, malformed suffixes, and over-limit suffixes still fail cleanly
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParseFails("[2024-01-01T09:00, 2024-02-30T09:00]T10:00", now, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid date: 2024-02-30T09:00");
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParseFails("[2024-01-01T09:00, 2024-01-02T09:00]T25:00", now, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid date: 2024-01-01T25:00");
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParseFails(
+                "[2024-01-01T09:00, 2024-01-02T09:00]T[00..17]:[00..59]:00",
+                now,
+                IntervalUtils.TICK_CHECK_ALL,
+                7,
+                "Bracket expansion produces too many intervals (max 1024)"
+        );
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDateVariablePointInTimeTimeSuffixAvoidsQuadraticMerges() throws SqlException {
+        // Under checks = 0 (lenient contexts), validateTimeSuffix() discards parsed intervals on
+        // merge without sorting/merging or growing tlTimeSuffixIntervals past the threshold, while
+        // preserving all syntax, date, duration, and per-slot timezone errors. Under strict checks
+        // with max >> threshold (and in general bracket expansions), incremental merges use
+        // unionAppendedIntervals() with mergeWorkDebt amortization so ascending, descending, and
+        // cap-boundary ping-pong shapes stay O(N log max) instead of O(N^2 / threshold).
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now2330 = timestampDriver.parseFloorLiteral("2025-01-24T23:30:00.000000Z");
+        final long noon = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String expectedNow2330 = forTimestampType("[{lo=2025-01-24T23:30:00.000000Z, hi=2025-01-24T23:30:00.000000Z}]");
+        final String expectedStatic1500 = forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:59.999999Z}]");
+
+        // 1. Lenient (checks = 0) validateTimeSuffix() discards without sorting/merging:
+        //    unsorted inner [5,0], ascending [0,5], and descending outer [23..00] all do 0 merge ops.
+        final String[] lenientExprs = {
+                "[$now, $now + 1h..$today]T[00..23]:[00..59]:[00..59].[5,0]",
+                "[$now, $now + 1h..$today]T[00..23]:[00..59]:[00..59].[0,5]",
+                "[$now, $now + 1h..$today]T[23,22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00]:[00..59]:[00..59].[5,0]"
+        };
+        for (String expr : lenientExprs) {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, out, sink, now2330, 0);
+            TestUtils.assertEquals(expr, expectedNow2330, intervalToString(timestampDriver, out));
+            Assert.assertEquals(expr, 1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(expr, 0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 2. Lenient (checks = 0) large plain time list (no suffix brackets) and time list with
+        //    per-slot timezones + suffix brackets (nested MergeRange): 0 merge ops and bounded scratch.
+        final StringBuilder plain600 = new StringBuilder("[$now]T[");
+        for (int i = 0; i < 600; i++) {
+            if (i > 0) {
+                plain600.append(',');
+            }
+            final int sec = i * 2;
+            plain600.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+        }
+        plain600.append(']');
+        {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, plain600, 0, plain600.length(), 0, out, sink, now2330, 0);
+            TestUtils.assertEquals(expectedNow2330, intervalToString(timestampDriver, out));
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        final String nestedTzLenient = "[$now]T[09:00,10:00@America/New_York,11:00@UTC]:[00..59].[5,4,3,2,1,0]";
+        {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, nestedTzLenient, 0, nestedTzLenient.length(), 0, out, sink, now2330, 0);
+            TestUtils.assertEquals(expectedNow2330, intervalToString(timestampDriver, out));
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 3. Lenient (checks = 0) error preservation: malformed leaves before threshold, after discard,
+        //    on trailing tail, in hasSingleDayDuration, and invalid per-slot @tz (< / == / > threshold).
+        assertParseFails("[$now]T[00..01]:[00..59]:[00..59,99]", now2330, 0, 7, "Invalid date: 2025-01-24T00:00:99");
+        assertParseFails("[$now, $now + 1h..$today]T[00..01,99]:[00..59]:[00..59].[5,0]", now2330, 0, 7, "Invalid date: 2025-01-24T99:00:00.5");
+        assertParseFails("[$now, $today..$today + 0bd]T[00..01,99]:[00..59]:[00..59].[5,0];1h", saturday, 0, 7, "Invalid date: 2024-01-06T99:00:00.5");
+        assertParseFails("[$now, $today..$today + 0bd]T[00..01]:[00..59]:[00..59].[5,0];1x", saturday, 0, 7, "Invalid duration unit: x");
+        assertParseFails("[$now]T[09:00@Bogus/Zone]:[00..05]", now2330, 0, 7, "invalid timezone: Bogus/Zone");
+        assertParseFails("[$now]T[09:00@Bogus/Zone]:[00..31].[0..7]", now2330, 0, 7, "invalid timezone: Bogus/Zone");
+        assertParseFails("[$now]T[09:00@UTC,10:00@Bogus/Zone]:[00..59].[0..5]", now2330, 0, 7, "invalid timezone: Bogus/Zone");
+        final StringBuilder plainBadTail = new StringBuilder().append(plain600, 0, plain600.length() - 1);
+        plainBadTail.append(",25:00:00]");
+        assertParseFails(plainBadTail.toString(), now2330, 0, 7, "Invalid date: 2025-01-24T25:00:00");
+
+        // 4. Strict (TICK_CHECK_ALL) with max >> threshold: ascending inner-unsorted and descending
+        //    outer brackets stay linear in merge work (not O(N^2 / threshold)).
+        final CairoConfiguration highMaxCfg = intervalLimitConfiguration(256, 200_000);
+        final String asc172k = "[2025-01-24T15:00]T[00..23]:[00..59]:[00..59].[5,0]";
+        final String desc172k = "[2025-01-24T15:00]T[23,22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00]:[00..59]:[00..59].[5,0]";
+        for (String expr : new String[]{asc172k, desc172k}) {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, highMaxCfg, expr, 0, expr.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            TestUtils.assertEquals(expr, expectedStatic1500, intervalToString(timestampDriver, out));
+            Assert.assertEquals(expr, 1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertTrue(expr + " mergeOps=" + mergeOps, mergeOps <= 600_000L);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 5. Active-day / top-level bracket expansions match unmerged oracle under both high max
+        //    and checks = 0 with bounded linear merge work (including descending outer order and
+        //    nested own merge ranges).
+        final String[] oracleExprs = {
+                "2025-01-24T[00..07]:[00..59]:[00..59].[5,0]",
+                "[$today]T[07,06,05,04,03,02,01,00]:[00..59]:[00..59].[5,0]",
+                "[2025-01-24T[00..03]:[00..59]:00, 2025-01-25T[00..03]:[00..59]:00@America/New_York]",
+                "2025-01-24T[09:00,10:00]",
+                "[$today..$today + 1d]T[03,02,01,00]:[00..09]:00@America/New_York"
+        };
+        final LongList oracle = new LongList();
+        for (String expr : oracleExprs) {
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            for (int checkFlags : new int[]{IntervalUtils.TICK_CHECK_ALL, 0}) {
+                final CairoConfiguration cfg = checkFlags == 0 ? configuration : highMaxCfg;
+                final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                out.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, cfg, expr, 0, expr.length(), 0, out, sink, noon, checkFlags);
+                final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+                Assert.assertEquals(expr + " checks=" + checkFlags, oracle, out);
+                Assert.assertTrue(expr + " checks=" + checkFlags + " mergeOps=" + mergeOps, mergeOps <= 250_000L);
+            }
+        }
+
+        // 6. Adversarial min+max ping-pong overlapping batches right at M == max (thr=32, max=512),
+        //    followed by a covering element that collapses intervalCount to 1 and clamps mergeWorkDebt.
+        final CairoConfiguration thr32Max512 = intervalLimitConfiguration(32, 512);
+        final StringBuilder pingPong = new StringBuilder("[");
+        // 512 disjoint 1-minute slots on 2025-01-24 (00:00, 00:02, ..., 17:02)
+        for (int i = 0; i < 512; i++) {
+            if (i > 0) {
+                pingPong.append(',');
+            }
+            final int min = i * 2;
+            pingPong.append(String.format("2025-01-24T%02d:%02d", min / 60, min % 60));
+        }
+        // 1,024 alternating min/max duplicates (every 32-element batch spans all 512 merged intervals)
+        for (int i = 0; i < 1_024; i++) {
+            pingPong.append((i & 1) == 0 ? ",2025-01-24T00:00" : ",2025-01-24T17:02");
+        }
+        // Covering day collapses all 512 intervals to 1 (<= threshold), clamping mergeWorkDebt
+        pingPong.append(",2025-01-24");
+        // 400 more disjoint slots on 2025-01-26 after reset (disjoint from 2025-01-24)
+        for (int i = 0; i < 400; i++) {
+            final int min = i * 2;
+            pingPong.append(String.format(",2025-01-26T%02d:%02d", min / 60, min % 60));
+        }
+        pingPong.append(']');
+        {
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, unmergedConfiguration, pingPong, 0, pingPong.length(), 0, oracle, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, thr32Max512, pingPong, 0, pingPong.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertEquals(oracle, out);
+            Assert.assertEquals(401, out.size() / 2);
+            // Without mergeWorkDebt backoff, 1,024 / 32 = 32 full scans of 512 intervals = 16,384+ ops.
+            Assert.assertTrue("expected bounded ping-pong mergeOps, got " + mergeOps, mergeOps <= 5_500L);
+        }
+
+        // Also cover mergeWorkDebt clamping inside expandDateVariableRange(): an earlier descending
+        // element builds mergeWorkDebt, then $today..$today+150d collapses those slots into one
+        // contiguous range at the direct merge (clamping mergeWorkDebt > intervalCount), and a
+        // coalescing range triggers deferred flush with mergeWorkDebt == 0 (non-clamping branch).
+        final CairoConfiguration thr16Max512 = intervalLimitConfiguration(16, 512);
+        for (String rangeExpr : new String[]{
+                "[2025-01-24T[07,06,05,04,03,02,01,00]:[00..15]:00, $today..$today + 150d]",
+                "[$today..$today + 40d]"
+        }) {
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, unmergedConfiguration, rangeExpr, 0, rangeExpr.length(), 0, oracle, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, thr16Max512, rangeExpr, 0, rangeExpr.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals(rangeExpr, oracle, out);
+        }
+
+        // 7. Default strict error-precedence parity at max=1024, thr=256: both [$now] and [$today]
+        //    fail at the interval cap before reaching hour 99, in ascending and descending order.
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        assertParseFails("[$now]T[00..22,99]:[00..59]:00", noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[$today]T[00..22,99]:[00..59]:00", noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        final String descLimit = "T[22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00,99]:[00..59]:00";
+        assertParseFails("[$now]" + descLimit, noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[$today]" + descLimit, noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+
+        // 8. Boundary configs: max = Integer.MAX_VALUE and non-positive / minimal (1) thresholds
+        //    stay O(N) even on descending inputs.
+        final CairoConfiguration maxIntCfg = intervalLimitConfiguration(4, Integer.MAX_VALUE);
+        final String expr200 = "[2025-01-24T15:00]T[03,02,01,00]:[00..49]:00";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, maxIntCfg, expr200, 0, expr200.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+        TestUtils.assertEquals(expectedStatic1500, intervalToString(timestampDriver, out));
+
+        for (int badThr : new int[]{0, -1, 1}) {
+            final CairoConfiguration clampedCfg = intervalLimitConfiguration(badThr, 1_024);
+            long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, clampedCfg, expr200, 0, expr200.length(), 0, out, sink, noon, 0);
+            TestUtils.assertEquals(expectedStatic1500, intervalToString(timestampDriver, out));
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+
+            mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, clampedCfg, expr200, 0, expr200.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            TestUtils.assertEquals(expectedStatic1500, intervalToString(timestampDriver, out));
+            final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("thr=" + badThr + " mergeOps=" + mergeOps, mergeOps <= 800L);
+        }
+
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDateVariablePointInTimeWellFormedTimePartKeepsInterval() throws SqlException {
+        // An element that keeps its own time ignores a time part of the list that parses: with every
+        // time part that a day takes within the interval limit, the expression selects what it
+        // selects without one, at every check level, and the compiled form evaluates to that as well,
+        // from its IR where it has one. Adjacent expansions such as T[00..23]:[00..59] merge to a
+        // single interval and pass, while disjoint expansions past the limit fail just as after a day.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String[] irTimeParts = {
+                "T09:00", "T09", "T09:00:30", "T09:00:00.123456", "T[09:00]", "T[09:00,14:30]", "T[ 09:00 , 14:30 ]"
+        };
+        // time parts that the compiled form parses on every evaluation
+        final String[] parsedTimeParts = {
+                "T[09..10]:30", "T[01,02]:30", "T[10:30@+02:00]", "T[09:00@Europe/London,10:00]", "T[09:00,10:00]:[15,45]",
+                "T[00..23]:[00..59]", "T09:00:00Z", "T09:00:00+01:00", "T[09:00:00Z]", "T[09:00:00Z,10:00]"
+        };
+        // time parts that the parser takes after a day, and the IR rejects, with its error
+        final String[][] irRejectedTimeParts = {
+                {"T[09:00,]", "Empty element in time list"}
+        };
+        final OwnTimeElement[] elements = {
+                new OwnTimeElement("[$now]?", "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", true),
+                new OwnTimeElement("$now?", "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", true),
+                new OwnTimeElement("[$NOW - 1h]?", "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:00.000000Z}]", true),
+                new OwnTimeElement("[$now - 1h..$now]?", NINE_TO_TEN, true),
+                new OwnTimeElement("$now - 1h..$now?", NINE_TO_TEN, true),
+                new OwnTimeElement("[$today + 2h..$NOW]?", "[{lo=2024-01-02T02:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", true),
+                new OwnTimeElement("[$now@+00:00]?", "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", false),
+                new OwnTimeElement("[$now#Tue]?", "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]", false),
+                // a static element with a time of its own, the minute of 10:00, which holds $now
+                new OwnTimeElement("[2024-01-02T10:00, $now]?", "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:59.999999Z}]", false)
+        };
+        for (OwnTimeElement element : elements) {
+            final String expected = forTimestampType(element.intervals());
+            assertParsedAtEveryCheckLevel(expected, element.expression().replace("?", ""), now);
+            for (String timePart : irTimeParts) {
+                final String expression = element.expression().replace("?", timePart);
+                assertParsedAtEveryCheckLevel(expected, expression, now);
+                assertCompiledEvaluatesTo(expected, expression, now, element.hasIr());
+            }
+            for (String timePart : parsedTimeParts) {
+                final String expression = element.expression().replace("?", timePart);
+                assertParsedAtEveryCheckLevel(expected, expression, now);
+                assertCompiledEvaluatesTo(expected, expression, now, false);
+            }
+            for (String[] timePart : irRejectedTimeParts) {
+                final String expression = element.expression().replace("?", timePart[0]);
+                assertParsedAtEveryCheckLevel(expected, expression, now);
+                if (element.hasIr()) {
+                    assertCompileError(expression, timePart[1]);
+                } else {
+                    assertCompiledEvaluatesTo(expected, expression, now, false);
+                }
+            }
+        }
+        // the reference: a day takes the time parts that the IR rejects, and 1,440 separate seconds
+        // take it past the interval limit
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:00.000000Z}]"), "[$today]T09:00:00Z", now);
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}]"), "[$today]T[09:00,]", now);
+        assertParseFails("[$today]T[00..23]:[00..59]:00", now, IntervalUtils.TICK_CHECK_ALL, 7, "Bracket expansion produces too many intervals (max 1024)");
+    }
+
+    @Test
+    public void testDateVariablePointInTimeDurationAnyFormatTimeSuffix() throws SqlException {
+        // Point-in-time lists/bare expressions and empty repeating day-range fallbacks must validate
+        // ignored list-level time parts with the same parseAnyFormat() grammar that an active day uses
+        // when a duration suffix is present (accepting UTC/GMT/EST/z spellings and rejecting
+        // parseFloor()-only spellings like 9-digit fractional seconds on TIMESTAMP), without applying
+        // duration arithmetic, expanding repeat counts, or regressing interval caps and error order.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long friday = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        final String expectedNow1h = forTimestampType("[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z}]");
+        final String expectedNowRange = forTimestampType("[{lo=2025-01-24T11:00:00.000000Z, hi=2025-01-24T12:00:00.000000Z}]");
+        final String expectedStatic10 = forTimestampType("[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z}]");
+        final String expectedTwoStatic = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T11:00:00.000000Z, hi=2025-01-25T11:59:59.999999Z}]"
+        );
+        final String expectedBracketedStatic = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T10:00:00.000000Z, hi=2025-01-25T10:59:59.999999Z}]"
+        );
+        final String expectedNowAndTodayMinus1h = forTimestampType(
+                "[{lo=2025-01-23T23:00:00.000000Z, hi=2025-01-23T23:59:59.999999Z},"
+                        + "{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z}]"
+        );
+
+        final String[] anyFormatTimeParts = {
+                "T15:00:00UTC",
+                "T15:00:00z",
+                "T15:00:00GMT",
+                "T15:00:00EST",
+                "T[15:00:00UTC,16:00:00z]",
+                "T[15:00:00UTC@Europe/London,16:00:00z]",
+                "T[15..16]:00:00UTC"
+        };
+        final String[][] noDayShapes = {
+                {"[$now]?;1h", expectedNow1h},
+                {"$now?;1h", expectedNow1h},
+                {"[$now - 1h..$now]?;1h", expectedNowRange},
+                {"$now - 1h..$now?;1h", expectedNowRange},
+                {"[2025-01-24T10:00]?;1h", expectedStatic10},
+                {"[2025-01-24T10:00, 2025-01-25T11:00]?;1h", expectedTwoStatic},
+                {"[2025-01-[24..25]T10:00]?;1h", expectedBracketedStatic},
+                {"[$now, $today - 1h]?;1h", expectedNowAndTodayMinus1h}
+        };
+        for (String[] shape : noDayShapes) {
+            for (String timePart : anyFormatTimeParts) {
+                final String expr = shape[0].replace("?", timePart);
+                final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, out, sink, friday);
+                TestUtils.assertEquals(expr, shape[1], intervalToString(timestampDriver, out));
+                Assert.assertEquals(expr, 1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+                assertParsedAtEveryCheckLevel(shape[1], expr, friday);
+                if (expr.contains("$")) {
+                    assertCompiledEvaluatesTo(shape[1], expr, friday, false);
+                }
+            }
+        }
+
+        // Global timezone + duration and repeating duration on no-day lists.
+        final String expectedNowNy1h = forTimestampType("[{lo=2025-01-24T17:00:00.000000Z, hi=2025-01-24T17:59:59.999999Z}]");
+        assertParsedAtEveryCheckLevel(expectedNowNy1h, "[$now]T15:00:00UTC@America/New_York;1h", friday);
+        assertCompiledEvaluatesTo(expectedNowNy1h, "[$now]T15:00:00UTC@America/New_York;1h", friday, false);
+        final String expectedStaticRepeat = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T10:00:00.000000Z, hi=2025-01-25T10:59:59.999999Z}]"
+        );
+        assertParsedAtEveryCheckLevel(expectedStaticRepeat, "[2025-01-24T10:00]T15:00:00UTC;1h;1d;2", friday);
+        assertParsedAtEveryCheckLevel(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1h;1d;1000000", friday);
+        assertCompiledEvaluatesTo(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1h;1d;1000000", friday, false);
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Mixed lists containing a day element keep deferring to the day element (vCalls = 0 on active days).
+        final String expectedMixedStatic = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:59:59.999999Z}]"
+        );
+        final String expectedMixedNowToday = forTimestampType(
+                "[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z},"
+                        + "{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]"
+        );
+        long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParsedAtEveryCheckLevel(expectedMixedStatic, "[2025-01-24T10:00, 2025-01-25]T15:00:00UTC;1h", friday);
+        assertParsedAtEveryCheckLevel(expectedMixedNowToday, "[$now, $today]T15:00:00UTC;1h", friday);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+        assertCompiledEvaluatesTo(expectedMixedNowToday, "[$now, $today]T15:00:00UTC;1h", friday, false);
+
+        // Without a duration, UTC/z spellings stay rejected everywhere, matching a day.
+        for (String[] c : new String[][]{
+                {"[$now]T15:00:00UTC", "Invalid date: 2025-01-24T15:00:00UTC", "Invalid time override: 15:00:00UTC"},
+                {"$nowT15:00:00z", "Invalid date: 2025-01-24T15:00:00z", "Invalid time override: 15:00:00z"},
+                {"[$now - 1h..$now]T15:00:00UTC", "Invalid date: 2025-01-24T15:00:00UTC", "Invalid time override: 15:00:00UTC"},
+                {"[2025-01-24T10:00]T15:00:00UTC", "Invalid date: 2025-01-24T15:00:00UTC", null},
+                {"[2025-01-24T10:00]T[15:00:00UTC,16:00:00z]", "Invalid date: 2025-01-24T15:00:00UTC", null},
+                {"[2025-01-24T10:00]T[16:00:00z,15:00:00UTC]", "Invalid date: 2025-01-24T16:00:00z", null}
+        }) {
+            assertParseFailsAtEveryCheckLevel(c[0], friday, c[1]);
+            if (c[2] != null) {
+                assertCompileError(c[0], c[2]);
+            }
+        }
+
+        // Reverse direction (TIMESTAMP_MICRO only): parseFloor()-only 9-digit fractions fail with a
+        // duration (matching a day and compileTickExpr) and still pass without a duration.
+        if (timestampType == TestTimestampType.MICRO) {
+            final String expectedNowPoint = forTimestampType("[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:00:00.000000Z}]");
+            final String expectedStaticMin = forTimestampType("[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:00:59.999999Z}]");
+            assertParsedAtEveryCheckLevel(expectedNowPoint, "[$now]T15:00:00.123456789Z", friday);
+            assertParsedAtEveryCheckLevel(expectedStaticMin, "[2025-01-24T10:00]T15:00:00.123456789Z", friday);
+            for (String expr : new String[]{
+                    "[$today]T15:00:00.123456789Z;1h",
+                    "[$now]T15:00:00.123456789Z;1h",
+                    "$nowT15:00:00.123456789Z;1h",
+                    "[$now - 1h..$now]T15:00:00.123456789Z;1h",
+                    "[2025-01-24T10:00]T15:00:00.123456789Z;1h"
+            }) {
+                assertParseFailsAtEveryCheckLevel(expr, friday, "Invalid date: 2025-01-24T15:00:00.123456789Z");
+                if (expr.contains("$")) {
+                    assertCompileError(expr, "Invalid time override: 15:00:00.123456789Z");
+                }
+            }
+        }
+
+        // Empty repeating day-range fallbacks (weekend and reversed without range-order check) accept
+        // UTC/z spellings consistently with active days without expanding repeat counts.
+        final String expectedRepeatFri = forTimestampType(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z},"
+                        + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:59:59.999999Z}]"
+        );
+        final String expectedMixedRepeatFri = forTimestampType(
+                "[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z},"
+                        + "{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z},"
+                        + "{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T12:59:59.999999Z},"
+                        + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:59:59.999999Z}]"
+        );
+        final String expectedMixedRepeatSat = forTimestampType(
+                "[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T12:59:59.999999Z},"
+                        + "{lo=2025-01-26T12:00:00.000000Z, hi=2025-01-26T12:59:59.999999Z}]"
+        );
+        for (String[] c : new String[][]{
+                {"[$today..$today + 0bd]T15:00:00UTC;1h;1d;2", expectedRepeatFri, "[]"},
+                {"[$today..$today + 0bd]T15:00:00z;1h;1d;2", expectedRepeatFri, "[]"},
+                {"$today..$today + 0bdT15:00:00UTC;1h;1d;2", expectedRepeatFri, "[]"},
+                {"[$today..$today + 0bd]T[15:00:00UTC,16:00:00z];1h;1d;2", forTimestampType(
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z},"
+                                + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T16:59:59.999999Z}]"
+                ), "[]"},
+                {"[$now, $today..$today + 0bd]T15:00:00UTC;1h;1d;2", expectedMixedRepeatFri, expectedMixedRepeatSat}
+        }) {
+            assertParsedAtEveryCheckLevel(c[1], c[0], friday);
+            assertCompiledEvaluatesTo(c[1], c[0], friday, false);
+            assertParsedAtEveryCheckLevel(c[2], c[0], saturday);
+            assertCompiledEvaluatesTo(c[2], c[0], saturday, false);
+        }
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T15:00:00UTC;1h;1d;1000000", saturday);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "[$today..$today + 0bd]T15:00:00UTC;1h;1d;1000000", 0,
+                "[$today..$today + 0bd]T15:00:00UTC;1h;1d;1000000".length(), 7
+        )) {
+            compiled.validate(saturday);
+        }
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Reversed repeating day range (below TICK_CHECK_RANGE_ORDER) passes validate() and LIMIT checks.
+        final String reversedRepeat = "[$today + 1d..$today]T15:00:00UTC;1h;1d;2";
+        assertParsed("[]", reversedRepeat, friday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, reversedRepeat, 0, reversedRepeat.length(), 7
+        )) {
+            compiled.validate(friday);
+        }
+
+        // No spurious duration overflow on ignored point-in-time suffixes.
+        assertParsedAtEveryCheckLevel(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1000y", friday);
+        assertCompiledEvaluatesTo(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1000y", friday, false);
+        if (timestampType == TestTimestampType.NANO) {
+            final long nanoLastDay = timestampDriver.parseFloorLiteral("2262-04-11T10:00:00.000000000Z");
+            final String expectedBoundary = "[{lo=2262-04-11T10:00:00.000000000Z, hi=2262-04-11T10:59:59.999999999Z}]";
+            assertParsedAtEveryCheckLevel(expectedBoundary, "[$now]T23:00:00UTC;1h", nanoLastDay);
+            assertCompiledEvaluatesTo(expectedBoundary, "[$now]T23:00:00UTC;1h", nanoLastDay, false);
+        }
+
+        // Error precedence and cap preservation.
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now]T25:00:00UTC;1x", friday, "Invalid date: 2025-01-24T25:00:00UTC");
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now]T15:00:00UTC;1x", friday, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[$now]T15:00:00UTC;1x", friday, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[2025-01-24;1hT10:00]T15:00:00UTC;1h", friday, "Expected number before unit 'T'");
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T15:00:00UTC;1h;1d", saturday, "Invalid interval format: ;1h;1d");
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T15:00:00UTC;1x;bad;1", saturday, "Period not a number");
+        assertParseFails("$nowT[00..23]:[00..59]:00;1h", friday, IntervalUtils.TICK_CHECK_ALL, 7,
+                "Bracket expansion produces too many intervals (max 1024)");
+        assertValidateFailsWith("$nowT[00..23]:[00..59]:00;1h", friday,
+                "Bracket expansion produces too many intervals (max 1024)");
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDateVariablePointInTimeRangeRejectsMalformedSpaceSeparatedHeadSuffix() throws SqlException {
+        // Point-in-time date-variable ranges must validate non-'T' head suffixes after ']'
+        // (such as whitespace-prefixed trailing text, malformed times, or omitted '@' timezones)
+        // on both parseTickExpr() and COMPILE_NONE literals, while active day siblings mark the
+        // head suffix consumed so post-loop deferred validation does not rerun or break duration
+        // merging on space-separated times.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long mondayNoon = timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final long mondayMidnight = timestampDriver.parseFloorLiteral("2025-01-27T00:00:00.000000Z");
+        final long saturdayNoon = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. COMPILE_NONE literals and parseTickExpr() reject every malformed space-separated head suffix.
+        final String[][] compileNoneFailures = {
+                {"[$now..$now+1h#Mon] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] T99:99", "Invalid date: 2025-01-27 T99:99"},
+                {"[$now..$now+1h@UTC] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h] T[99:99]", "Invalid date: 2025-01-27 T99:99"},
+                {"[$now..$now+1h] T[09:00,10:00]", "Invalid date: 2025-01-27 T09:00"},
+                {"[$now..$now+1h] garbage[x]", "Expected number in bracket expansion"},
+                {"[$now..$now+1h] garbage;1h;1d;3", "Invalid date: 2025-01-27 garbage"},
+                {"[$today+9h..$today+17h#workday] America/New_York", "Invalid date: 2025-01-27 America/New_York"},
+                {"[$now..$now+1h#Mon, $now+2h..$now+3h#Mon] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] @UTC", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h@UTC] #Mon", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h#Mon] ;1h", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h#Mon] ", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h#Mon]\tgarbage", "Invalid date: 2025-01-27\tgarbage"},
+                {"[$now..$now+1h#Mon]\ngarbage", "Invalid date: 2025-01-27\ngarbage"},
+                {"[$now..$now+1h#Mon] garbage@UTC", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] garbage;1h", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] garbage;1x", "Invalid date: 2025-01-27 garbage"}
+        };
+        for (String[] c : compileNoneFailures) {
+            assertParseFailsAtEveryCheckLevel(c[0], mondayNoon, c[1]);
+            assertValidateFailsWith(c[0], mondayNoon, c[1]);
+        }
+
+        // 2. COMPILE_IR shapes fail at compile time and also fail parseTickExpr() at any clock,
+        // including exact-midnight and midnight-landing sub-day shifts.
+        final String[][] compileIrFailures = {
+                {"[$now..$now+1h] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$today+0h..$today+1h] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$today+18h..$today+24h] America/New_York", "Invalid date: 2025-01-27 America/New_York"}
+        };
+        for (String[] c : compileIrFailures) {
+            assertParseFailsAtEveryCheckLevel(c[0], mondayNoon, c[1]);
+            assertParseFailsAtEveryCheckLevel(c[0], mondayMidnight, c[1]);
+            assertCompileError(c[0], "Expected 'T' time override, got:  ");
+        }
+
+        // 3. Reversed point-in-time ranges preserve range-order precedence under TICK_CHECK_ALL
+        // and reject the malformed head suffix before ';duration' under lower check levels and validate().
+        for (String expr : new String[]{"[$now+1h..$now#Mon] garbage", "[$now+1h..$now#Mon] garbage;1x"}) {
+            assertParseFails(expr, mondayNoon, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+            assertParseFails(expr, mondayNoon, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid date: 2025-01-27 garbage");
+            assertParseFails(expr, mondayNoon, 0, 7, "Invalid date: 2025-01-27 garbage");
+            assertValidateFailsWith(expr, mondayNoon, "Invalid date: 2025-01-27 garbage");
+        }
+
+        // 4. Mixed lists where an active day element consumes a space-separated time head mark the
+        // head consumed so post-loop deferred validation does not rerun or break duration merging.
+        final String expectedMergedDayAndRange = forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T18:58:59.999999Z}]");
+        final String expectedSatMerged = forTimestampType("[{lo=2025-01-25T00:00:00.000000Z, hi=2025-01-25T18:58:59.999999Z}]");
+        long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParsedAtEveryCheckLevel(expectedMergedDayAndRange, "[$now..$now+1h#Mon, $today] [00..17]:[00..59]:00.000Z;1h", mondayNoon);
+        assertCompiledEvaluatesTo(expectedMergedDayAndRange, "[$now..$now+1h#Mon, $today] [00..17]:[00..59]:00.000Z;1h", mondayNoon, false);
+        assertParsedAtEveryCheckLevel(expectedSatMerged, "[$today..$today+0bd, $today] [00..17]:[00..59]:00.000Z;1h", saturdayNoon);
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver, configuration,
+                "[$now..$now+1h#Mon, $today] [00..15]:[00..59]:00", 0, "[$now..$now+1h#Mon, $today] [00..15]:[00..59]:00".length(),
+                0, out, sink, mondayNoon
+        );
+        Assert.assertEquals(900, out.size() / 2);
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver, configuration,
+                "[$today..$today+0bd, $today] [00..15]:[00..59]:00", 0, "[$today..$today+0bd, $today] [00..15]:[00..59]:00".length(),
+                0, out, sink, saturdayNoon
+        );
+        Assert.assertEquals(960, out.size() / 2);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // 5. All-point-in-time range lists, mixed lists, reversed/empty day ranges, and single
+        // timed elements validate space-separated and 'T' suffixes at most once without skipping
+        // errors or duplicating validation.
+        final String expectedTwoRanges = forTimestampType(
+                "[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z},"
+                        + "{lo=2025-01-27T14:00:00.000000Z, hi=2025-01-27T15:00:00.000000Z}]"
+        );
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        final String twoRangesSpaceTime = "[$now..$now+1h#Mon, $now+2h..$now+3h#Mon] 09:00";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, twoRangesSpaceTime, 0, twoRangesSpaceTime.length(), 0, out, sink, mondayNoon);
+        TestUtils.assertEquals(expectedTwoRanges, intervalToString(timestampDriver, out));
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        final String expectedTwoRangesAndDay = forTimestampType(
+                "[{lo=2025-01-27T09:00:00.000000Z, hi=2025-01-27T09:00:00.000000Z},"
+                        + "{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z},"
+                        + "{lo=2025-01-27T14:00:00.000000Z, hi=2025-01-27T15:00:00.000000Z}]"
+        );
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParsedAtEveryCheckLevel(expectedTwoRangesAndDay, "[$now..$now+1h#Mon, $now+2h..$now+3h#Mon, $today] 09:00", mondayNoon);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        final String expectedSatRangeOnly = forTimestampType("[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T13:00:00.000000Z}]");
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        final String satMixedEmpty = "[$now..$now+1h#Sat, $today..$today+0bd] [00..17]:[00..59]:00.000Z;1h";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, satMixedEmpty, 0, satMixedEmpty.length(), 0, out, sink, saturdayNoon);
+        TestUtils.assertEquals(expectedSatRangeOnly, intervalToString(timestampDriver, out));
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Reversed day ranges (without range-order check) and empty weekend business-day ranges
+        // still reject space-separated malformed heads and succeed cleanly when no head exists.
+        assertParsed("[]", "[$tomorrow..$today]", mondayNoon, 0);
+        assertParseFails("[$tomorrow..$today] garbage", mondayNoon, 0, 7, "Invalid date: 2025-01-28 garbage");
+        assertParseFails("[$now..$now+1h#Mon, $tomorrow..$today] garbage", mondayNoon, 0, 7, "Invalid date: 2025-01-27 garbage");
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today+0bd]", saturdayNoon);
+        assertParseFailsAtEveryCheckLevel("[$today..$today+0bd] garbage", saturdayNoon, "Invalid date: 2025-01-25 garbage");
+
+        // Single timed elements keep validating 'T' suffixes once and still reject non-'T' heads.
+        final String expectedNoonPoint = forTimestampType("[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T12:00:00.000000Z}]");
+        final String expectedTwoPoints = forTimestampType(
+                "[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T12:00:00.000000Z},"
+                        + "{lo=2025-01-27T13:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z}]"
+        );
+        assertParsedAtEveryCheckLevel(expectedNoonPoint, "[$now]", mondayNoon);
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T23:59:59.999999Z}]"), "[$today]", mondayNoon);
+        assertParseFailsAtEveryCheckLevel("[2025-01-27T10:00] garbage", mondayNoon, "Invalid date: 2025-01-27T10:00 garbage");
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, "[$now, $now+1h]T09:00", 0, "[$now, $now+1h]T09:00".length(), 0, out, sink, mondayNoon);
+        TestUtils.assertEquals(expectedTwoPoints, intervalToString(timestampDriver, out));
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // 6. Valid non-space forms and static space-separated date lists continue to succeed.
+        final String expectedMonRange = forTimestampType("[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z}]");
+        assertParsedAtEveryCheckLevel(expectedMonRange, "[$now..$now+1h#Mon]T09:00", mondayNoon);
+        assertParsedAtEveryCheckLevel(expectedMonRange, "[$now..$now+1h#Mon]@UTC", mondayNoon);
+        assertParsedAtEveryCheckLevel(expectedMonRange, "[$now..$now+1h#Mon];1h", mondayNoon);
+        assertParsedAtEveryCheckLevel(
+                forTimestampType(
+                        "[{lo=2025-01-27T09:00:00.000000Z, hi=2025-01-27T09:00:00.000000Z},"
+                                + "{lo=2025-01-28T09:00:00.000000Z, hi=2025-01-28T09:00:00.000000Z}]"
+                ),
+                "[2025-01-27, 2025-01-28] 09:00",
+                mondayNoon
+        );
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDateVariablePointInTimeWithMalformedTimeFails() {
+        // A point in time keeps its own time and ignores the time part of the expression, but a
+        // malformed time part still fails the expression, the same as when a day takes it. The parser,
+        // which SQL uses for a bind variable, must not let it through where the compiled form, which
+        // SQL uses for a literal, rejects it.
+        final String now = "2024-01-02T10:00:00.000000Z";
+        assertParsedAndCompiledRejectedWithNow("[$now]T[25:00]", now, "25:00");
+        assertParsedAndCompiledRejectedWithNow("[$now]T25:00", now, "25:00");
+        assertParsedAndCompiledRejectedWithNow("$nowT25:00", now, "25:00");
+        assertParsedAndCompiledRejectedWithNow("$nowT[25:00]", now, "25:00");
+        assertParsedAndCompiledRejectedWithNow("$today+2hT[25:00]", now, "25:00");
+        assertParsedAndCompiledRejectedWithNow("[$now - 1h..$now]T[25:00]", now, "25:00");
+        assertParsedAndCompiledRejectedWithNow("[$now]T09:99", now, "09:99");
+        // the compiled form parses this one at every evaluation, as the parser does a bind variable
+        assertParsedAndCompiledRejectedWithNow("[$now]T[09..10]:99", now, "09:99");
+        // a day takes the time part, which fails on both paths
+        assertParsedAndCompiledRejectedWithNow("[$now, $today]T[25:00]", now, "25:00");
+        assertParsedAndCompiledRejectedWithNow("[$today]T09:99", now, "09:99");
+    }
+
+    @Test
+    public void testDateVariableRangeAddingNoIntervalElementSuffixErrorOrder() throws SqlException {
+        // A date variable range that adds no interval fails on the order of its ends first under
+        // the range order check, at the expression position, and a range between two points in time
+        // checks the text after the first ';' of the list before the suffix of its element, as when
+        // it adds an interval. In a list, the first element that fails decides the error.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long ten = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long three = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        final int[] withoutRangeOrderCheck = {IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0};
+
+        assertParseFails("[$now..$now - 1h@Invalid/Zone];1x", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        for (int checks : withoutRangeOrderCheck) {
+            assertParseFails("[$now..$now - 1h@Invalid/Zone];1x", ten, checks, 7, "Invalid duration unit: x");
+        }
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now@Invalid/Zone];1x", ten, "Invalid duration unit: x");
+        assertValidateFailsWith("[$now..$now - 1h@Invalid/Zone];1x", ten, "Invalid duration unit: x");
+        assertParseFails("[$today + 570m..$now@Invalid/Zone];1x", three, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        for (int checks : withoutRangeOrderCheck) {
+            assertParseFails("[$today + 570m..$now@Invalid/Zone];1x", three, checks, 7, "Invalid duration unit: x");
+            assertParseFails("[$today + 570m..$now@Invalid/Zone]", three, checks, 7, "invalid timezone: Invalid/Zone");
+        }
+
+        // a range of days that adds no interval fails on the suffix of its element, where a range
+        // of days that adds intervals fails on the time part and the text after the first ';' of
+        // the list first
+        assertParseFails("[$tomorrow..$today@Invalid/Zone]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        for (int checks : withoutRangeOrderCheck) {
+            assertParseFails("[$tomorrow..$today@Invalid/Zone]", ten, checks, 7, "invalid timezone: Invalid/Zone");
+            assertParseFails("[$tomorrow..$today@Invalid/Zone];1x", ten, checks, 7, "invalid timezone: Invalid/Zone");
+            assertParseFails("[$tomorrow..$today@Invalid/Zone]T25:00", ten, checks, 7, "invalid timezone: Invalid/Zone");
+        }
+        assertParseFailsAtEveryCheckLevel("[$today..$tomorrow@Invalid/Zone];1x", ten, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[$today..$tomorrow@Invalid/Zone]T25:00", ten, "Invalid date: 2024-01-02T25:00");
+        assertValidateFailsWith("[$tomorrow..$today@Invalid/Zone];1x", ten, "invalid timezone: Invalid/Zone");
+
+        // the first element that fails decides
+        assertParseFails("[$tomorrow..$today@Invalid/Zone, $today@Bogus/Zone]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        for (int checks : withoutRangeOrderCheck) {
+            assertParseFails("[$tomorrow..$today@Invalid/Zone, $today@Bogus/Zone]", ten, checks, 7, "invalid timezone: Invalid/Zone");
+        }
+        assertParseFailsAtEveryCheckLevel("[$today@Bogus/Zone, $tomorrow..$today@Invalid/Zone]", ten, "invalid timezone: Bogus/Zone");
+        assertParseFails("[$today, $tomorrow..$today#Xyz, $today#Qqq]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        for (int checks : withoutRangeOrderCheck) {
+            assertParseFails("[$today, $tomorrow..$today#Xyz, $today#Qqq]", ten, checks, 7, "Invalid day name: Xyz");
+        }
+        assertValidateFailsWith("[$tomorrow..$today@Invalid/Zone, $today@Bogus/Zone]", ten, "invalid timezone: Invalid/Zone");
+
+        // a time list whose every slot has a timezone of its own
+        assertParseFails("[$tomorrow..$today@Invalid/Zone]T[09:00@UTC]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+        for (int checks : withoutRangeOrderCheck) {
+            assertParseFails("[$tomorrow..$today@Invalid/Zone]T[09:00@UTC]", ten, checks, 7, "invalid timezone: Invalid/Zone");
+        }
+
+        // the letter case of the variables, the timezone and the day filter, and whitespace
+        // around the parts of the element
+        for (int checks : withoutRangeOrderCheck) {
+            assertParseFails("[$TOMORROW..$Today@INVALID/ZONE]", ten, checks, 7, "invalid timezone: INVALID/ZONE");
+            assertParseFails("[$TOMORROW..$Today#XYZ]", ten, checks, 7, "Invalid day name: XYZ");
+            assertParseFails("[ $tomorrow .. $today @Invalid/Zone ]", ten, checks, 7, "invalid timezone: Invalid/Zone");
+        }
+        assertParseFails("[ $tomorrow .. $today @Invalid/Zone ]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+    }
+
+    @Test
+    public void testDateVariableRangeAddingNoIntervalFailsOnMalformedElementSuffix() throws SqlException {
+        // A date variable range adds no interval when it starts after it ends, which the parser
+        // lets through without the range order check, and when it is a range of business days
+        // that holds no business day. A timezone or day filter of its element still has to parse:
+        // the range fails on it with the error of a day of the range, at every check level that
+        // lets the range through, whatever the time part, timezone and day filter of the list. The
+        // compiled form parses such an expression on every evaluation, so it fails the same way as
+        // the SQL that holds it is validated. The same suffix fails a range of the same kind that
+        // adds intervals with the same error, apart from the date that a day shows: that of the
+        // first day of the range, followed by the time part of the list where there is one.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long tuesday = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String manyX = "x".repeat(100_000);
+        // the suffix of the element, the error of a range of days, where ? stands for its first
+        // day, and the error of a range between two points in time, where null leaves it out
+        final String[][] suffixes = {
+                // a timezone that does not parse
+                {"@Invalid/Zone", "invalid timezone: Invalid/Zone", "invalid timezone: Invalid/Zone"},
+                {"@", "invalid timezone: ", "invalid timezone: "},
+                {"@ UTC", "invalid timezone:  UTC", "invalid timezone:  UTC"},
+                {"@[UTC]", "invalid timezone: [UTC]", "invalid timezone: [UTC]"},
+                {"@+25:00", "invalid timezone: +25:00", "invalid timezone: +25:00"},
+                {"@\u00dcnknown", "invalid timezone: \u00dcnknown", "invalid timezone: \u00dcnknown"},
+                {"@\uD83D\uDE00", "invalid timezone: \uD83D\uDE00", "invalid timezone: \uD83D\uDE00"},
+                {"@Bogus/" + manyX, "invalid timezone: Bogus/" + manyX, "invalid timezone: Bogus/" + manyX},
+                // a timezone ends at the day filter of its element, which a range parses first
+                {"@Invalid/Zone#Mon", "invalid timezone: Invalid/Zone", "invalid timezone: Invalid/Zone"},
+                {"@Invalid/Zone#Xyz", "Invalid day name: Xyz", "Invalid day name: Xyz"},
+                {"#Mon@Invalid/Zone", "Invalid day name: Mon@Invalid/Zone", "Invalid day name: Mon@Invalid/Zone"},
+                // a range of days takes the text before the last '@' for a part of its date
+                {"@UTC@Invalid/Zone", "Invalid date: ?@UTC", "invalid timezone: Invalid/Zone"},
+                {"@+02:00@UTC", "Invalid date: ?@+02:00", null},
+                {"@Invalid/Zone@UTC", "Invalid date: ?@Invalid/Zone", null},
+                // a day filter that does not parse
+                {"#Xyz", "Invalid day name: Xyz", "Invalid day name: Xyz"},
+                {"#", "Empty day filter after '#'", "Empty day filter after '#'"},
+                {"# Mon", "Invalid day name:  Mon", "Invalid day name:  Mon"},
+                {"#[Mon]", "Invalid day name: [Mon]", "Invalid day name: [Mon]"},
+                {"#Mon#Tue", "Invalid day name: Mon#Tue", "Invalid day name: Mon#Tue"},
+                {"#L\u00fcn", "Invalid day name: L\u00fcn", "Invalid day name: L\u00fcn"},
+                // no tick calendar service knows it
+                {"#XNYS", "Invalid day name: XNYS", "Invalid day name: XNYS"},
+                {"#" + manyX, "Invalid day name: " + manyX, "Invalid day name: " + manyX},
+                {"@+02:00#Xyz", "Invalid day name: Xyz", "Invalid day name: Xyz"},
+                {"@UTC@UTC#Xyz", "Invalid day name: Xyz", "Invalid day name: Xyz"}
+        };
+        final String[] listSuffixes = {"", "T09:00", "T[09..10]:30", "T[09:00,10:00]", "@+00:00", "#Tue"};
+        for (NoIntervalRange range : NO_INTERVAL_RANGES) {
+            for (String[] suffix : suffixes) {
+                final String error = range.isPointInTime() ? suffix[2] : suffix[1];
+                if (error == null) {
+                    continue;
+                }
+                for (String listSuffix : listSuffixes) {
+                    final String expression = "[" + range.range() + suffix[0] + "]" + listSuffix;
+                    assertNoIntervalRangeFails(range, expression, range.isPointInTime() ? error : error.replace("?", range.firstDay()));
+                    if (listSuffix.indexOf('T') < 0 || error.indexOf('?') < 0) {
+                        final String forward = "[" + range.forwardRange() + suffix[0] + "]" + listSuffix;
+                        TestUtils.assertEquals(
+                                forward,
+                                "error: " + error.replace("?", "2024-01-02"),
+                                parseWithChecks(timestampDriver, forward, tuesday, IntervalUtils.TICK_CHECK_ALL)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testDateVariableRangeAddingNoIntervalKeepsIntervalsOfEarlierElements() throws SqlException {
+        // A date variable range that adds no interval parses the timezone of its element without
+        // converting an interval with it: the element before it in the list keeps its whole day in
+        // UTC, after a range of days and a range between two points in time that start after they
+        // end, at the check levels that let them through, and after a range of business days that
+        // holds no business day, at every check level
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long tuesday = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String tuesdayWholeDay = forTimestampType("[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z}]");
+        for (int checks : new int[]{IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0}) {
+            assertParsed(tuesdayWholeDay, "[$today, $tomorrow..$today@+02:00]", tuesday, checks);
+            assertParsed(tuesdayWholeDay, "[$today, $now..$now - 1h@+02:00]", tuesday, checks);
+        }
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2024-01-06T00:00:00.000000Z, hi=2024-01-06T23:59:59.999999Z}]"),
+                "[$today, $today..$today + 0bd@+02:00]",
+                timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z")
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeAddingNoIntervalKeepsWellFormedElementSuffix() throws SqlException {
+        // A date variable range that adds no interval, with a timezone or day filter of its
+        // element that parses, adds no interval at every check level that lets the range through,
+        // whatever the time part, timezone and day filter of the list, and the other elements of
+        // the list keep their intervals. The compiled form validates it as the SQL that holds it
+        // compiles. A timezone name matches by its prefix, in any letter case.
+        final String[] zones = {
+                "", "@+02:00", "@-05:30", "@+14:00", "@-12:00", "@UTC", "@utc", "@Z", "@GMT+2", "@UTCx", "@Europe/London",
+                "@europe/london", "@America/New_York", " @UTC"
+        };
+        final String[] dayFilters = {
+                "#Mon", "#MON", "#mon", "#Monday", "#Tue", "#workday", "#WORKDAY", "#wd", "#weekend", "#Mon ", "@UTC#Mon", "@+02:00#Sat",
+                "@Z#Mon", "@+05#Mon", "@UTC+05#Mon"
+        };
+        // the time part, timezone and day filter of the list, and the intervals that $today
+        // selects with them at 2024-01-02T10:00Z, a Tuesday
+        final String wholeDay = "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z}]";
+        final String[][] listSuffixes = {
+                {"", wholeDay},
+                {"T09:00", "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}]"},
+                {"T[09..10]:30", "[{lo=2024-01-02T09:30:00.000000Z, hi=2024-01-02T09:30:59.999999Z},{lo=2024-01-02T10:30:00.000000Z, hi=2024-01-02T10:30:59.999999Z}]"},
+                {"T[09:00,10:00]", "[{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z},{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:59.999999Z}]"},
+                {"@+00:00", wholeDay},
+                {"#Tue", wholeDay}
+        };
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long tuesday = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        for (NoIntervalRange range : NO_INTERVAL_RANGES) {
+            for (String[] suffixes : new String[][]{zones, dayFilters}) {
+                for (String suffix : suffixes) {
+                    for (String[] listSuffix : listSuffixes) {
+                        assertNoIntervalRangeAddsNoInterval(range, "[" + range.range() + suffix + "]" + listSuffix[0]);
+                    }
+                }
+            }
+        }
+        // next to another element
+        for (String[] suffixes : new String[][]{zones, dayFilters}) {
+            for (String suffix : suffixes) {
+                for (String[] listSuffix : listSuffixes) {
+                    for (String range : new String[]{"$tomorrow..$today", "$now..$now - 1h"}) {
+                        final String expression = "[" + range + suffix + ", $today]" + listSuffix[0];
+                        assertParseFails(expression, tuesday, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+                        for (int checks : new int[]{IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0}) {
+                            assertParsed(forTimestampType(listSuffix[1]), expression, tuesday, checks);
+                        }
+                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+                            compiled.validate(tuesday);
+                        }
+                    }
+                }
+            }
+        }
+        // a range of business days that skips a weekend before its first day
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z");
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2024-01-08T00:00:00.000000Z, hi=2024-01-08T23:59:59.999999Z}]"),
+                "[$today..$today + 1bd@+00:00]",
+                saturday
+        );
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 1bd@Bogus/Zone]", saturday, "invalid timezone: Bogus/Zone");
     }
 
     @Test
@@ -4738,6 +10829,19 @@ public class TickExprTest {
                         "{lo=2026-01-26T00:00:00.000000Z, hi=2026-01-29T23:59:59.999999Z}]",
                 "[$today..$today+5bd]",
                 "2026-01-22T10:30:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeBusinessDaysFromNow() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $now starts the business-day range at the current moment, not at midnight.
+        // 2024-01-02 is a Tuesday and $today + 3bd is Friday 2024-01-05, so no weekend
+        // falls inside the range.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T10:00:00.123400Z, hi=2024-01-05T23:59:59.999999Z}]",
+                "$now..$today + 3bd",
+                "2024-01-02T10:00:00.123400Z"
         );
     }
 
@@ -4861,6 +10965,42 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableRangeDayStartTimeEnd() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $today starts the range at midnight and $now ends it at the current moment,
+        // so the range stops at $now instead of covering the rest of the day
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T10:00:00.123400Z}]",
+                "$today..$now",
+                "2024-01-02T10:00:00.123400Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeDroppedByElementFilterActsAsAbsent() throws SqlException {
+        // A range between two points in time that the day filter of its element drops adds nothing
+        // to the list, which parses as it does without that range, at every check level: the
+        // intervals of the other elements no longer merge into the range, so they reach the
+        // interval limit where they exceed it. 2025-01-19 and 2025-03-02 are Sundays.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String slots = "]T[00..23]:[00..59]:00";
+        assertParsedAsWithoutElement(
+                configuration,
+                "[$now - 1d..$now#Mon, $today, $now - 1d..$now" + slots,
+                "[$today, $now - 1d..$now" + slots,
+                timestampDriver.parseFloorLiteral("2025-01-19T12:00:00.000000Z"),
+                "Bracket expansion produces too many intervals (max 1024)"
+        );
+        assertParsedAsWithoutElement(
+                intervalLimitConfiguration(8, 16),
+                "[$now - 140d..$now#Mon, $today - 140d..$today#Tue, $today - 140d..$today]",
+                "[$today - 140d..$today#Tue, $today - 140d..$today]",
+                timestampDriver.parseFloorLiteral("2025-03-02T12:00:00.000000Z"),
+                "Date range expansion produces too many intervals (max 16)"
+        );
+    }
+
+    @Test
     public void testDateVariableRangeDayFilterOverMaxIntervalsMessage() throws SqlException {
         // About 715 Mondays, two 1-hour intervals each. The check after each day of the range runs
         // before the bracket expansion of a later day reaches its own check.
@@ -4891,6 +11031,182 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableRangeElementSuffixMatchesListSuffixFuzz() throws SqlException {
+        // A date variable range of either kind with a timezone and a day filter of its element
+        // selects, among other elements, what the range selects alone with the same suffix on the
+        // list, see ElementSuffixChecker. questdb.fuzz.tickExpressions sets the number of
+        // expressions.
+        final int expressionCount = Integer.getInteger("questdb.fuzz.tickExpressions", 1_000);
+        final String[] dayFilters = new String[DAY_FILTERS.length + 1];
+        dayFilters[0] = "";
+        for (int i = 0; i < DAY_FILTERS.length; i++) {
+            dayFilters[i + 1] = "#" + DAY_FILTERS[i].text();
+        }
+        final String[] durations = {"", ";1h", ";30m", ";0s", ";-30m", ";1d"};
+        // FUZZ_NOWS, and "now" just after midnight, before 1970 too, and an hour before it
+        final String[] nows = Arrays.copyOf(FUZZ_NOWS, FUZZ_NOWS.length + 3);
+        nows[FUZZ_NOWS.length] = "2025-01-20T01:00:00.000000Z";
+        nows[FUZZ_NOWS.length + 1] = "1969-12-29T01:00:00.000000Z";
+        nows[FUZZ_NOWS.length + 2] = "2025-01-19T23:30:00.000000Z";
+        final ElementSuffixChecker checker = new ElementSuffixChecker(timestampType.getDriver(), configuration, dayFilters, durations, durations, nows);
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        for (int i = 0; i < expressionCount; i++) {
+            checker.check(rnd);
+        }
+        checker.log("day filter");
+        if (expressionCount >= 1_000) {
+            checker.assertEveryShape();
+            // a day filter after a timezone that reads as another zone, or fails, where it runs
+            // on into the day filter, such as UTC+05 or Z
+            Assert.assertTrue(checker.zoneBeforeSuffixCount > 0);
+            Assert.assertTrue(checker.startDayIsNotEndDayCount > 0);
+        }
+    }
+
+    @Test
+    public void testDateVariableRangeElementZoneEndsAtDayFilter() throws SqlException {
+        // The timezone of a date variable range element ends at the day filter of the element, as
+        // the timezone of a single element and the one of the list do: [R@Z#F] selects what
+        // [R@Z]#F and [R]@Z#F select, for both kinds of range, with and without a time part of the
+        // list, at every check level, and the compiled forms agree. Dates.parseOffset() and
+        // DateLocale.matchZone() take a prefix of their text, so a timezone that ran on into the
+        // day filter took UTC+05 and GMT+05 for UTC and GMT, and failed on Z and +05. 2025-01-19 is
+        // a Sunday, and London springs forward at 01:00Z on 2024-03-31.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String[] ranges = {"$now - 2h..$now", "$today..$tomorrow", "$today..$now", "$now - 2h..$tomorrow", "$today + 570m..$today + 16h"};
+        final String[] zones = {
+                "UTC+05", "utc+05", "GMT+05", "gmt-05", "UTC-05", "+05", "-05", "05", "+0500", "+05:00", "UTC+05:00", "Z", "z",
+                "UTC", "UTCx", "Europe/London", "America/New_York"
+        };
+        final String[] dayFilters = {"#Sun", "#Mon", "#weekend"};
+        // the last two time lists have a slot with a timezone of its own
+        final String[] times = {"", "T09:00", "T[09:00,10:00]", "T[09..10]:00", "T[09:00@+03:00,10:00]", "T[11:00@UTC,10:00]"};
+        for (String nowText : new String[]{"2025-01-19T12:00:00.000000Z", "2024-03-31T00:30:00.000000Z"}) {
+            final long now = timestampDriver.parseFloorLiteral(nowText);
+            for (String range : ranges) {
+                for (String zone : zones) {
+                    for (String dayFilter : dayFilters) {
+                        for (String time : times) {
+                            final String list = "[" + range + "]" + time + "@" + zone + dayFilter;
+                            final String expected = parseWithChecks(timestampDriver, list, now, IntervalUtils.TICK_CHECK_ALL);
+                            Assert.assertFalse(list + " at " + nowText + ": " + expected, expected.startsWith("error: "));
+                            final String element = "[" + range + "@" + zone + dayFilter + "]" + time;
+                            assertParsedAtEveryCheckLevel(expected, element, now);
+                            assertParsed(expected, "[" + range + "@" + zone + "]" + time + dayFilter, now, IntervalUtils.TICK_CHECK_ALL);
+                            assertCompiledEvaluatesTo(expected, element, now, false);
+                            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, list, 0, list.length(), 7)) {
+                                out.clear();
+                                compiled.evaluate(out, now);
+                                TestUtils.assertEquals(list + " at " + nowText, expected, intervalToString(timestampDriver, out));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // by hand, where an offset subtracts from the local time
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-19T12:00:00.000000Z");
+        final String fiveToSeven = forTimestampType("[{lo=2025-01-19T05:00:00.000000Z, hi=2025-01-19T07:00:00.000000Z}]");
+        assertParsedAtEveryCheckLevel(fiveToSeven, "[$now - 2h..$now@UTC+05#Sun]", sunday);
+        assertParsedAtEveryCheckLevel("[]", "[$now - 2h..$now@UTC+05#Mon]", sunday);
+        assertParsedAtEveryCheckLevel(fiveToSeven, "[$now - 2h..$now@GMT+05#Sun]", sunday);
+        assertParsedAtEveryCheckLevel(fiveToSeven, "[$now - 2h..$now@+05#Sun]", sunday);
+        assertParsedAtEveryCheckLevel(fiveToSeven, "[$now - 2h..$now@05#Sun]", sunday);
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2025-01-19T15:00:00.000000Z, hi=2025-01-19T17:00:00.000000Z}]"), "[$now - 2h..$now@UTC-05#Sun]", sunday);
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2025-01-19T10:00:00.000000Z, hi=2025-01-19T12:00:00.000000Z}]"), "[$now - 2h..$now@Z#Sun]", sunday);
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-18T19:00:00.000000Z, hi=2025-01-19T18:59:59.999999Z}]"),
+                "[$today..$tomorrow@UTC+05#Sun]",
+                sunday
+        );
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-19T00:00:00.000000Z, hi=2025-01-19T23:59:59.999999Z}]"),
+                "[$today..$tomorrow@Z#Sun]",
+                sunday
+        );
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-18T19:00:00.000000Z, hi=2025-01-19T07:00:00.000000Z}]"),
+                "[$today..$now@UTC+05#Sun]",
+                sunday
+        );
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-19T05:00:00.000000Z, hi=2025-01-19T18:59:59.999999Z}]"),
+                "[$now - 2h..$tomorrow@UTC+05#Sun]",
+                sunday
+        );
+        final String nineAndTen = forTimestampType("[{lo=2025-01-19T04:00:00.000000Z, hi=2025-01-19T04:00:59.999999Z},"
+                + "{lo=2025-01-19T05:00:00.000000Z, hi=2025-01-19T05:00:59.999999Z}]");
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-19T04:00:00.000000Z, hi=2025-01-19T04:00:59.999999Z}]"),
+                "[$today..$tomorrow@UTC+05#Sun]T09:00",
+                sunday
+        );
+        assertParsedAtEveryCheckLevel(nineAndTen, "[$today..$tomorrow@UTC+05#Sun]T[09:00,10:00]", sunday);
+        assertParsedAtEveryCheckLevel(nineAndTen, "[$today..$tomorrow@UTC+05#Sun]T[09..10]:00", sunday);
+        // a slot with a timezone of its own keeps it
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-19T05:00:00.000000Z, hi=2025-01-19T05:00:59.999999Z},"
+                        + "{lo=2025-01-19T06:00:00.000000Z, hi=2025-01-19T06:00:59.999999Z}]"),
+                "[$today..$tomorrow@UTC+05#Sun]T[09:00@+03:00,10:00]",
+                sunday
+        );
+        // the range ends at 12:00 at +05:00, 07:00Z, before the slot at 11:00Z, and the slot at 10:00
+        // takes +05:00
+        final String tenAtPlusFive = forTimestampType("[{lo=2025-01-19T05:00:00.000000Z, hi=2025-01-19T05:00:59.999999Z}]");
+        assertParsedAtEveryCheckLevel(tenAtPlusFive, "[$today..$now@UTC+05#Sun]T[11:00@UTC,10:00]", sunday);
+        assertParsedAtEveryCheckLevel(tenAtPlusFive, "[$today..$now]T[11:00@UTC,10:00]@UTC+05#Sun", sunday);
+        // London keeps GMT until 01:00Z
+        final long londonSpring = timestampDriver.parseFloorLiteral("2024-03-31T00:30:00.000000Z");
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2024-03-30T22:30:00.000000Z, hi=2024-03-31T00:30:00.000000Z}]"),
+                "[$now - 2h..$now@Europe/London#Sat]",
+                londonSpring
+        );
+        assertParsedAtEveryCheckLevel("[]", "[$now - 2h..$now@Europe/London#Sun]", londonSpring);
+    }
+
+    @Test
+    public void testDateVariableRangeElementZoneErrorEndsAtDayFilter() throws SqlException {
+        // A timezone of a date variable range element that does not parse fails the range with its
+        // text up to the day filter of the element, as the timezone of a single element and the one
+        // of the list do, whether the range adds intervals or not, at every check level that lets
+        // the range through. A timezone that parses there lets a range that adds no interval add
+        // none. 2025-01-19 is a Sunday, and 2025-01-25 a Saturday.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-19T12:00:00.000000Z");
+        final String[][] zones = {
+                {"@Bogus/Zone#Sun", "invalid timezone: Bogus/Zone"},
+                {"@#Sun", "invalid timezone: "},
+                {"@ #Sun", "invalid timezone:  "},
+                {"@[UTC]#Sun", "invalid timezone: [UTC]"},
+                {"@+05x#Sun", "invalid timezone: +05x"}
+        };
+        final NoIntervalRange[] noIntervalRanges = {
+                new NoIntervalRange("$now..$now - 1h", "2025-01-19T12:00:00.000000Z", null, true, "$now - 1h..$now"),
+                new NoIntervalRange("$tomorrow..$today", "2025-01-19T12:00:00.000000Z", "2025-01-20", true, "$today..$tomorrow"),
+                new NoIntervalRange("$today..$today + 0bd", "2025-01-25T12:00:00.000000Z", "2025-01-25", false, "$today..$today + 0bd")
+        };
+        for (String[] zone : zones) {
+            // the single element and the list
+            assertParseFailsAtEveryCheckLevel("[$today" + zone[0] + "]", sunday, zone[1]);
+            assertParseFailsAtEveryCheckLevel("[$today]" + zone[0], sunday, zone[1]);
+            for (String range : new String[]{"$now - 2h..$now", "$today..$tomorrow"}) {
+                final String expression = "[" + range + zone[0] + "]";
+                assertParseFailsAtEveryCheckLevel(expression, sunday, zone[1]);
+                assertFailsLikeBindVariable(expression, sunday, zone[1]);
+            }
+            for (NoIntervalRange range : noIntervalRanges) {
+                assertNoIntervalRangeFails(range, "[" + range.range() + zone[0] + "]", zone[1]);
+            }
+        }
+        for (String zone : new String[]{"@+05#Sun", "@Z#Sun", "@UTC+05#Sun"}) {
+            for (NoIntervalRange range : noIntervalRanges) {
+                assertNoIntervalRangeAddsNoInterval(range, "[" + range.range() + zone + "]");
+            }
+        }
+    }
+
+    @Test
     public void testDateVariableRangeEmptyEndExpression() {
         // Empty end expression
         assertBracketIntervalError("[$today..]", "Empty end expression in date range");
@@ -4900,6 +11216,235 @@ public class TickExprTest {
     public void testDateVariableRangeEmptyStartExpression() {
         // Empty start expression - fails at date parsing
         assertBracketIntervalError("[..$today]", "Invalid date");
+    }
+
+    @Test
+    public void testDateVariableRangeIncrementalMergeAdaptiveBatching() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        // 2026-06-15 is a Monday -> [$today - 3500d..$today]#Mon yields 501 Mondays (1,002 intervals)
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final CairoConfiguration max16kConfig = intervalLimitConfiguration(256, 16384);
+        final CairoConfiguration max4kConfig = intervalLimitConfiguration(256, 4096);
+
+        final String expr500Tz = "[$today - 500d..$today]T[09:00@America/New_York, 10:00@Asia/Tokyo]";
+        final String expr3500Mon = "[$today - 3500d..$today]T[09:00@-05:00, 10:00@+09:00]#Mon";
+        final String expr3200 = "[$today - 3200d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final String exprReverseTwoRanges = "[$today + 1d..$today + 400d, $today - 400d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final String exprCrossDayWrap = "[$today - 500d..$today]T[20:00@UTC, 01:00@+09:00]";
+
+        // Exact batch merge counts: merges occur at 256, 512, 1024, ... intervals (never per day
+        // and never on days filtered out by #Mon)
+        assertParsedDateVarRangeMatchesUnmerged(configuration, expr500Tz, mondayNow, 1002, 514, 514);
+        assertParsedDateVarRangeMatchesUnmerged(configuration, expr3500Mon, mondayNow, 1002, 514, 514);
+        assertParsedDateVarRangeMatchesUnmerged(max16kConfig, expr3200, mondayNow, 6402, 4104, 4104);
+
+        // Reverse-order second range lands before the first range's merged intervals; doubling
+        // batches keep total merge work linear in the interval count
+        assertParsedDateVarRangeMatchesUnmerged(max4kConfig, exprReverseTwoRanges, mondayNow, 1602, 1, 3200);
+
+        // Cross-day timezone wrap: day d's 01:00@+09:00 (d-1 16:00Z) sorts before day d-1's 20:00@UTC
+        assertParsedDateVarRangeMatchesUnmerged(configuration, exprCrossDayWrap, mondayNow, 1002, 1, 600);
+
+        // Non-zero outSizeBeforeExpansion: pre-existing intervals in out must stay untouched
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr500Tz, 0, expr500Tz.length(), 0, expected, sink, mondayNow);
+        out.clear();
+        out.add(10L, 20L);
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, expr500Tz, 0, expr500Tz.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(10L, out.getQuick(0));
+        Assert.assertEquals(20L, out.getQuick(1));
+        Assert.assertEquals(expected.size() + 2, out.size());
+        for (int i = 0, n = expected.size(); i < n; i++) {
+            Assert.assertEquals(expected.getQuick(i), out.getQuick(i + 2));
+        }
+    }
+
+    @Test
+    public void testDateVariableRangeIncrementalMergeAtMaxIntervals() throws SqlException {
+        // Exercises IntervalUtils.expandDateVariableRange() deferred coalescing at maxIntervals and
+        // maxIntervals - 1 across parse-on-evaluation literals, nested merge ranges, mid-day
+        // bracket merges, multi-slot days, filtered empty days, and non-zero output prefixes.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. maxIntervals - 1 (1,022 future dates + $today..$today+10000d) coalesces unmerged tail
+        final StringBuilder sb1022 = new StringBuilder("[");
+        int dateCount = 0;
+        for (LocalDate d = LocalDate.of(2200, 1, 1); dateCount < 1_022; d = d.plusDays(2), dateCount++) {
+            if (dateCount > 0) {
+                sb1022.append(',');
+            }
+            sb1022.append(d);
+        }
+        final String expr1022 = sb1022 + ",$today..$today+10000d]";
+        final LongList oracle1022 = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr1022, 0, expr1022.length(), 0, oracle1022, sink, mondayNow);
+        final long before1022 = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, expr1022, 0, expr1022.length(), 0, out, sink, mondayNow);
+        final long ops1022 = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - before1022;
+        Assert.assertEquals(oracle1022, out);
+        Assert.assertTrue("expected bounded parse merge ops at max-1, got " + ops1022, ops1022 <= 1_100);
+
+        // 2. Small limits (threshold=4, max=8):
+        // - unbracketed range reaching first merge from mergedEnd == outSizeBeforeExpansion
+        // - parse-on-evaluation SQL literals: per-slot timezone, nested own merge range, mid-day
+        //   bracket merge, multi-slot day, DST fall-back split exiting deferred state, and filtered
+        //   empty days inside deferred state
+        final CairoConfiguration thr4Max8 = intervalLimitConfiguration(4, 8);
+        final CairoConfiguration thr1Max8 = intervalLimitConfiguration(1, 8);
+        final String unbracketedCollapsing = "[$today..$today+10d];25h";
+        final LongList oracleUnbracketed = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, unbracketedCollapsing, 0, unbracketedCollapsing.length(), 0, oracleUnbracketed, sink, mondayNow);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr4Max8, unbracketedCollapsing, 0, unbracketedCollapsing.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(oracleUnbracketed, out);
+        // threshold=1 reaches merge on day 0 (out.size() == outSizeBeforeExpansion + 2) and
+        // checks=0 exercises the unchecked-limit (bind-variable) path with deferred coalescing
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr1Max8, unbracketedCollapsing, 0, unbracketedCollapsing.length(), 0, out, sink, mondayNow, 0);
+        Assert.assertEquals(oracleUnbracketed, out);
+
+        final String sevenFuture = "2200-01-06,2200-01-13,2200-01-20,2200-01-27,2200-02-03,2200-02-10,2200-02-17";
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[$today..$today+10d]T[00:00@UTC];25h", mondayNow, 1, 1, 20);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+500d]T[00:00@UTC];25h", mondayNow, 8, 1, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+500d@America/New_York]T[00:00];25h", mondayNow, 8, 1, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+30d]T[00:00@UTC]#workday;72h", mondayNow, 8, 1, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+50d]T[00:00@UTC,12:00@UTC];13h", mondayNow, 8, 1, 600);
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+50d]T[00,06,12,18]:[00,30];7h", mondayNow, 8, 0, 600);
+        // Time list with a suffix numeric bracket (hadTimeListBracket && hasMultipleBrackets) must
+        // not defer merges across days because its suffix bracket expands into the enclosing mergeRange
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+10d]T[00:00]:[00,30];25h", mondayNow, 8, 0, 200);
+        // Numeric bracket under #workday triggers a mid-day merge (including one that leaves
+        // mergedLim unchanged) and skips the depth-0 end merge, leaving out.size() >= mergeSize
+        final String sixFuture = "2200-01-06,2200-01-13,2200-01-20,2200-01-27,2200-02-03,2200-02-10";
+        final String midDayMergeExpr = "[" + sixFuture + ",$today..$today+5d]T[00,01,02,03,04]:00#workday;72h";
+        final LongList oracleMidDay = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, midDayMergeExpr, 0, midDayMergeExpr.length(), 0, oracleMidDay, sink, mondayNow);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr4Max8, midDayMergeExpr, 0, midDayMergeExpr.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(oracleMidDay, out);
+        // Single-element numeric bracket under #workday must not carry deferred unmerged intervals
+        // into expandBracketsRecursive and flip the error from Date range expansion to Bracket expansion
+        final CairoConfiguration thr2Max8 = intervalLimitConfiguration(2, 8);
+        final String singleNumericBracketOverCap = "[" + sevenFuture + ",$today..$today+10d]T[00]:00#workday;25h";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr2Max8, singleNumericBracketOverCap, 0, singleNumericBracketOverCap.length(), 7, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 8)", e.getFlyweightMessage());
+            Assert.assertEquals(7, e.getPosition());
+        }
+        // London DST fall-back (2024-10-27) emits 2 intervals (daySize=4) while hasDeferredMerge is active
+        final long oct25 = driver.parseFloorLiteral("2024-10-25T12:00:00.000000Z");
+        assertParsedDateVarRangeMatchesUnmerged(thr4Max8, "[" + sevenFuture + ",$today..$today+5d]T[01:30@Europe/London];25h", oct25, 8, 1, 100);
+
+        // Weekend gap in parse-on-evaluation path must still fail on Monday
+        final String overCapWorkday = "[" + sevenFuture + ",$today..$today+30d]T[00:00@UTC]#workday";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr4Max8, overCapWorkday, 0, overCapWorkday.length(), 5, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 8)", e.getFlyweightMessage());
+            Assert.assertEquals(5, e.getPosition());
+        }
+
+        // Non-zero outSizeBeforeExpansion prefix remains untouched with deferred coalescing
+        final String parseDeferredExpr = "[" + sevenFuture + ",$today..$today+500d]T[00:00@UTC];25h";
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, parseDeferredExpr, 0, parseDeferredExpr.length(), 0, expected, sink, mondayNow);
+        out.clear();
+        out.add(10L, 20L);
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr4Max8, parseDeferredExpr, 0, parseDeferredExpr.length(), 0, out, sink, mondayNow);
+        Assert.assertEquals(10L, out.getQuick(0));
+        Assert.assertEquals(20L, out.getQuick(1));
+        Assert.assertEquals(expected.size() + 2, out.size());
+        for (int i = 0, n = expected.size(); i < n; i++) {
+            Assert.assertEquals(expected.getQuick(i), out.getQuick(i + 2));
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDateVariableRangeIncrementalMergeLimitAndNestedRanges() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Exact cap boundary at default threshold=256, max=1024 (1,024 succeeds, 1,026 fails)
+        final String atCap = "[$today - 511d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final String overCap = "[$today - 512d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        assertParsedDateVarRangeMatchesUnmerged(configuration, atCap, mondayNow, 1024, 1028, 1028);
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, overCap, 0, overCap.length(), 0, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1024)");
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+
+        // Threshold=1 boundary (including 1-interval day 1) and exact limit at max=4
+        final CairoConfiguration thr1Max4 = intervalLimitConfiguration(1, 4);
+        final String expr4 = "[$today..$today + 3d]T[09:00@UTC]";
+        final String expr5 = "[$today..$today + 4d]T[09:00@UTC]";
+        assertParsedDateVarRangeMatchesUnmerged(thr1Max4, expr4, mondayNow, 4, 1, 20);
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr1Max4, expr5, 0, expr5.length(), 0, out, sink, mondayNow);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 4)");
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+
+        // Overlapping durations that collapse to 1 interval across multiple batched merges stay within max=4
+        final CairoConfiguration thr2Max4 = intervalLimitConfiguration(2, 4);
+        final String collapsing = "[$today..$today + 10d]T[09:00@UTC];48h";
+        assertParsedDateVarRangeMatchesUnmerged(thr2Max4, collapsing, mondayNow, 1, 1, 40);
+
+        // Nested merge ranges: hasOwnMergeRange == true (range-level timezone + bracketed time suffix)
+        // and hasOwnMergeRange == false (bracketed time suffix triggering mid-day mergeIncrementally
+        // that updates mergeRange.mergedLim and collapses intervals mid-day)
+        final CairoConfiguration thr2Max100 = intervalLimitConfiguration(2, 100);
+        assertParsedDateVarRangeMatchesUnmerged(thr2Max100, "[$today - 20d..$today@America/New_York]T[09,10]:[00,30]", mondayNow, 84, 1, 400);
+        assertParsedDateVarRangeMatchesUnmerged(thr2Max100, "[$today - 20d..$today]T[09,10]:[00,30];2h", mondayNow, 21, 0, 200);
+
+        // Unlimited checks (checks = 0, used by background engine jobs): succeeds past max=1024
+        final String overCapUnlimited = "[$today - 600d..$today]T[09:00@-05:00, 10:00@+09:00]";
+        final LongList expectedUnlimited = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, overCapUnlimited, 0, overCapUnlimited.length(), 0, expectedUnlimited, sink, mondayNow, 0);
+        final long countBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, overCapUnlimited, 0, overCapUnlimited.length(), 0, out, sink, mondayNow, 0);
+        final long mergeDelta = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - countBefore;
+        Assert.assertEquals(1202, out.size() / 2);
+        Assert.assertEquals(expectedUnlimited.size(), out.size());
+        for (int i = 0, n = expectedUnlimited.size(); i < n; i++) {
+            Assert.assertEquals(expectedUnlimited.getQuick(i), out.getQuick(i));
+        }
+        Assert.assertEquals(1028L, mergeDelta);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test
@@ -4921,6 +11466,12 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableRangeInvalidOrderMixed() {
+        // $now is after the end of $yesterday
+        assertBracketIntervalError("[$now..$yesterday]", "Invalid date range: start is after end");
+    }
+
+    @Test
     public void testDateVariableRangeLargeRangeTriggersIncrementalMerge() throws SqlException {
         // Test large day-based range that triggers incremental merge (exercises L2338)
         // [$today..$today+300d] - 301 days exceeds threshold of 256
@@ -4929,6 +11480,52 @@ public class TickExprTest {
                 "[{lo=2026-01-22T00:00:00.000000Z, hi=2026-11-18T23:59:59.999999Z}]",
                 "[$today..$today+300d]",
                 "2026-01-22T10:30:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeMalformedZoneWithSlotZoneFails() throws SqlException {
+        // A slot of a time list with a timezone of its own converts the clip of its range of days,
+        // which a point in time clips, to UTC with the timezone of the range element, or else of the
+        // list, before the slot expands. A timezone that does not parse fails the expression there,
+        // in the parser, which SQL uses for a bind variable or the value of a row, and in the
+        // compiled form, which parses an expression with a timezone of an element on every
+        // evaluation, and parses the timezone of the list as it compiles. Each failure returns the
+        // pooled objects that it took, however often it repeats, and the parser keeps working.
+        final long ten = timestampType.getDriver().parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        // the expression, the error, and the error of the compiled form as it compiles, if any
+        final String[][] cases = {
+                // the timezone of the element, on a range from a point in time, to one, and from a
+                // shifted one, with a second slot
+                {"[$now..$tomorrow@Bogus/Zone]T[09:00@UTC]", "invalid timezone: Bogus/Zone", null},
+                {"[$yesterday..$now@Bogus/Zone]T[09:00@UTC]", "invalid timezone: Bogus/Zone", null},
+                {"[$now - 2h..$tomorrow@Bogus/Zone]T[09:00@UTC,10:00@+02:00]", "invalid timezone: Bogus/Zone", null},
+                // an offset out of range
+                {"[$now..$tomorrow@+25:00]T[09:00@UTC]", "invalid timezone: +25:00", null},
+                // the timezone of the list
+                {"[$now..$tomorrow]T[09:00@UTC]@Bogus/Zone", "invalid timezone: Bogus/Zone", "invalid timezone: Bogus/Zone"},
+                // a duration, a day filter, an element before the range, and letter case
+                {"[$now..$tomorrow@Bogus/Zone]T[09:00@UTC];1h", "invalid timezone: Bogus/Zone", null},
+                {"[$now..$tomorrow@Bogus/Zone]T[09:00@UTC]#workday", "invalid timezone: Bogus/Zone", null},
+                {"[$today, $now..$tomorrow@Bogus/Zone]T[09:00@UTC]", "invalid timezone: Bogus/Zone", null},
+                {"[$NOW..$Tomorrow@BOGUS/ZONE]T[09:00@UTC]", "invalid timezone: BOGUS/ZONE", null},
+                // a first slot without a timezone of its own, which the timezone of the range
+                // converts after the clip
+                {"[$now..$tomorrow@Bogus/Zone]T[09:00,10:00@UTC]", "invalid timezone: Bogus/Zone", null}
+        };
+        for (String[] c : cases) {
+            for (int i = 0; i < 3; i++) {
+                final int inUseCount = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                assertParsedAndCompiledFail(c[0], ten, c[1], c[2]);
+                Assert.assertEquals(c[0], inUseCount, IntervalUtils.getPooledObjectsInUseCountForTesting());
+            }
+        }
+        // with a timezone that parses, London on UTC in January, the clip keeps the slot of the next
+        // day only, as the 09:00 of the day of "now" lies before 10:00
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-03T09:00:00.000000Z, hi=2024-01-03T09:00:59.999999Z}]",
+                "[$now..$tomorrow@Europe/London]T[09:00@UTC]",
+                "2024-01-02T10:00:00.000000Z"
         );
     }
 
@@ -4970,6 +11567,39 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableRangeNegativeDurationCrossingMidnightDayFilter() throws SqlException {
+        // Negative duration starting at 01:00 shifts interval lo back to the prior evening (22:00).
+        // Under #Sun, Monday's 01:00;-3h starts on Sunday 22:00 and must survive day filtering
+        // across both default and small merge thresholds.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long mondayNow = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final String expr = "[$today - 14d..$today]T[01:00@UTC, 10:00@UTC]#Sun;-3h";
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, expected, sink, mondayNow);
+        // 2026-06-01 (Mon), 2026-06-08 (Mon), 2026-06-15 (Mon) at 01:00;-3h -> Sunday 22:00 (3 intervals)
+        // plus 2026-06-07 (Sun) and 2026-06-14 (Sun) at 10:00;-3h -> Sunday 07:00 (2 intervals)
+        Assert.assertEquals(5, expected.size() / 2);
+        for (CairoConfiguration cfg : new CairoConfiguration[]{configuration, mergeThreshold2Configuration}) {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, cfg, expr, 0, expr.length(), 0, out, sink, mondayNow);
+            Assert.assertEquals(expected.size(), out.size());
+            for (int i = 0, n = expected.size(); i < n; i++) {
+                Assert.assertEquals(expected.getQuick(i), out.getQuick(i));
+            }
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), 0)) {
+                out.clear();
+                compiled.evaluate(out, mondayNow);
+                Assert.assertEquals(expected.size(), out.size());
+                for (int i = 0, n = expected.size(); i < n; i++) {
+                    Assert.assertEquals(expected.getQuick(i), out.getQuick(i));
+                }
+            }
+        }
+    }
+
+    @Test
     public void testDateVariableRangeNegativeOffset() throws SqlException {
         // [$today-2d..$today] produces a merged interval
         // Jan 20, 21, 22 - adjacent full days are merged
@@ -4978,6 +11608,461 @@ public class TickExprTest {
                 "[$today-2d..$today]",
                 "2026-01-22T10:30:00.000000Z"
         );
+    }
+
+    @Test
+    public void testDateVariableRangeNowEndAtMidnight() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // At exactly midnight, "the last 2 hours" still covers 2 hours rather than
+        // the whole of yesterday and today
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-01T22:00:00.000000Z, hi=2024-01-02T00:00:00.000000Z}]",
+                "$now - 2h..$now",
+                "2024-01-02T00:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeNowStartAtMidnight() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $now - 1h lands exactly on midnight; the range still ends at $now
+        // rather than covering the whole day
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T01:00:00.000000Z}]",
+                "$now - 1h..$now",
+                "2024-01-02T01:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeNowStartAtMidnightWithTimeSuffix() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // Both endpoints have a time of day, so the range skips the T09:00 override as it
+        // does at any other moment (see testDateVariableArithmeticHoursWithTimeSuffix).
+        // A start that lands exactly on midnight must not turn the range into whole days
+        // that the override then narrows to 09:00, a window outside the range.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T02:00:00.000000Z}]",
+                "[$now - 2h..$now]T09:00",
+                "2024-01-02T02:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeNowToToday() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $today as the end stands for the end of today, so the range runs from $now to midnight
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T10:00:00.123400Z, hi=2024-01-02T23:59:59.999999Z}]",
+                "$now..$today",
+                "2024-01-02T10:00:00.123400Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeNumericBracketIncrementalMerge() throws SqlException {
+        // Date-variable ranges with numeric brackets in the time suffix (and time lists followed
+        // by numeric brackets) must batch merges across days instead of running a full-range
+        // unionBracketExpandedIntervals() re-sort after every day once past mergeThreshold.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = mondayNow();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Ascending, bare, single-value, minute-bracket, time-list+numeric-suffix, and
+        //    reverse-order multi-range lists all batch at 256/512 instead of merging every day.
+        final String[] singleRangeCases = {
+                "[$today-1000d..$today]T[09..09]:00;1h",
+                "$today-1000d..$todayT[09..09]:00;1h",
+                "[$today-1000d..$today]T[09]:00;1h",
+                "[$today-1000d..$today]T09:[00..00];1h",
+                "[$today-1000d..$today]T[09:00]:[00..00];1h",
+                "[$today+1d..$today+500d,$today-500d..$today]T[09..09]:00;1h"
+        };
+        for (String expr : singleRangeCases) {
+            final LongList oracle = new LongList();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, sink, now);
+            Assert.assertEquals(expr, 1_001, oracle.size() / 2);
+
+            final long unionBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, now);
+            final long unionOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - unionBefore;
+            Assert.assertEquals(expr, oracle, out);
+            Assert.assertTrue(expr + " expected bounded unionRange ops (<= 2,000), got " + unionOps, unionOps <= 2_000);
+
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue(expr, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                Assert.assertEquals(expr, oracle, out);
+            }
+
+            final int capReads = countMaxIntervalsGetterCalls(expr);
+            Assert.assertTrue(expr + " expected batched cap reads (<= 10), got " + capReads, capReads <= 10);
+        }
+
+        // 2. Hostile out-of-order collapsing range: 1,000 future dates followed by a 10,000-day
+        //    collapsing range stays at 1,001 intervals (<= 1,024) and batches every 24 days.
+        final StringBuilder future1000OwnTime = new StringBuilder();
+        final StringBuilder future1000Bare = new StringBuilder();
+        LocalDate d = LocalDate.of(2200, 1, 1);
+        for (int i = 0; i < 1_000; i++, d = d.plusDays(2)) {
+            if (i > 0) {
+                future1000OwnTime.append(',');
+                future1000Bare.append(',');
+            }
+            future1000OwnTime.append(d).append("T09:00");
+            future1000Bare.append(d);
+        }
+        final String hostileNumBracket = "[" + future1000OwnTime + ",$today-10000d..$today]T[09..09]:00;24h";
+        final String hostileBareStatic = "[" + future1000Bare + ",$today-10000d..$today]T[09..09]:00;24h";
+        final String hostileTimeListSuffix = "[" + future1000OwnTime + ",$today-10000d..$today]T[09:00]:[00..00];24h";
+        for (String expr : new String[]{hostileNumBracket, hostileBareStatic, hostileTimeListSuffix}) {
+            final LongList oracle = new LongList();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, sink, now);
+            Assert.assertEquals(expr, 1_001, oracle.size() / 2);
+
+            final long unionBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, now);
+            final long unionOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - unionBefore;
+            Assert.assertEquals(expr, oracle, out);
+            Assert.assertTrue(expr + " expected O(days) unionRange ops (<= 25,000), got " + unionOps, unionOps <= 25_000);
+        }
+        final int numBracketReads = countMaxIntervalsGetterCalls(hostileNumBracket);
+        Assert.assertTrue("hostile numeric bracket cap reads should batch (~425), got " + numBracketReads, numBracketReads <= 500);
+        final int bareStaticReads = countMaxIntervalsGetterCalls(hostileBareStatic);
+        Assert.assertTrue("hostile bare-static numeric bracket cap reads should batch (~1,170), got " + bareStaticReads, bareStaticReads <= 1_300);
+        final int timeListSuffixReads = countMaxIntervalsGetterCalls(hostileTimeListSuffix);
+        Assert.assertTrue("hostile time-list suffix bracket cap reads should stay low (<= 10), got " + timeListSuffixReads, timeListSuffixReads <= 10);
+
+        // 3. Adversarial alternating +1/-1 time-list slots with numeric suffix brackets at max-1:
+        //    all three slots of each day emit before the end-of-day union so slots bridge together
+        //    with zero mid-day array shifts.
+        final StringBuilder future1022OwnTime = new StringBuilder(future1000OwnTime);
+        for (int i = 0; i < 22; i++, d = d.plusDays(2)) {
+            future1022OwnTime.append(',').append(d).append("T09:00");
+        }
+        final String alternatingSlots = "[" + future1022OwnTime + ",$today-5000d..$today]T[15:00,12:00,09:00]:[00..00];18h";
+        final LongList alternatingOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, alternatingSlots, 0, alternatingSlots.length(), 0, alternatingOracle, sink, now);
+        Assert.assertEquals(1_023, alternatingOracle.size() / 2);
+        final long altRangeBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, alternatingSlots, 0, alternatingSlots.length(), 0, out, sink, now);
+        final long altRangeOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - altRangeBefore;
+        Assert.assertEquals(alternatingOracle, out);
+        final int altCapReads = countMaxIntervalsGetterCalls(alternatingSlots);
+        Assert.assertTrue("alternating time-list suffix slots should not merge per slot, capReads=" + altCapReads, altCapReads <= 10);
+        Assert.assertTrue("expected O(days * log M) range ops with zero shifts, got " + altRangeOps, altRangeOps > 0 && altRangeOps <= 100_000);
+
+        // 4. Right at maxIntervals (1,023 future dates + 5,000 collapsing days = 1,024 intervals):
+        //    results match oracle cleanly with O(days * log M) unionRange work (zero shifts after day 1).
+        final String future1023OwnTime = future1022OwnTime + "," + d + "T09:00";
+        final String atCapNumBracket = "[" + future1023OwnTime + ",$today-5000d..$today]T[09..09]:00;24h";
+        final LongList atCapOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, atCapNumBracket, 0, atCapNumBracket.length(), 0, atCapOracle, sink, now);
+        Assert.assertEquals(1_024, atCapOracle.size() / 2);
+        final long atCapUnionBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, atCapNumBracket, 0, atCapNumBracket.length(), 0, out, sink, now);
+        final long atCapUnionOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - atCapUnionBefore;
+        Assert.assertEquals(atCapOracle, out);
+        Assert.assertTrue("at-cap numeric bracket expected O(days * log M) ops (<= 90,000), got " + atCapUnionOps, atCapUnionOps > 0 && atCapUnionOps <= 90_000);
+
+        // 5. Mixed zoned + zoneless time-list slots with numeric suffix brackets on a zoneless range:
+        //    zoned slot saves/restores MergeRange range-day state and still checks its own cap
+        //    before timezone conversion, while zoneless slot avoids per-slot depth-0 merges.
+        final String mixedSlots = "[$today-500d..$today]T[09:00@UTC,11:00]:[00..00];1h";
+        final LongList mixedOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, mixedSlots, 0, mixedSlots.length(), 0, mixedOracle, sink, now);
+        Assert.assertEquals(1_002, mixedOracle.size() / 2);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, mixedSlots, 0, mixedSlots.length(), 0, out, sink, now);
+        Assert.assertEquals(mixedOracle, out);
+        final int mixedCapReads = countMaxIntervalsGetterCalls(mixedSlots);
+        Assert.assertTrue("mixed zoned/zoneless time-list suffix should batch (<= 10), got " + mixedCapReads, mixedCapReads <= 10);
+
+        // Zoned slot exceeding cap on a single day still fails before timezone conversion
+        final CairoConfiguration thr8Max16 = intervalLimitConfiguration(8, 16);
+        final String zonedSlotOverCap = "[$today..$today]T[09:00@America/New_York,10:00]:[00..16].0";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, zonedSlotOverCap, 0, zonedSlotOverCap.length(), 11, out, sink, now);
+            Assert.fail("Expected zoned slot cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(11, e.getPosition());
+        }
+
+        // Bad timezone inside mixed slot unwinds cleanly without leaking pooled state
+        final String badSlotTz = "[$today..$today]T[09:00@Bogus/Zone,10:00]:[00..00]";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, badSlotTz, 0, badSlotTz.length(), 7, out, sink, now);
+            Assert.fail("Expected invalid timezone error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "invalid timezone");
+            Assert.assertEquals(7, e.getPosition());
+        }
+
+        // 6. Covering-element absorption and over-cap rejection before later covering elements:
+        //    earlier cover absorbs the zoneless range day; later cover cannot mask an over-cap day.
+        final String coveredBefore = "[2024-01-08T00:00;24h,$today..$today]T[00..23]:00";
+        final LongList coveredOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, coveredBefore, 0, coveredBefore.length(), 0, coveredOracle, sink, now);
+        Assert.assertEquals(1, coveredOracle.size() / 2);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr8Max16, coveredBefore, 0, coveredBefore.length(), 0, out, sink, now);
+        Assert.assertEquals(coveredOracle, out);
+
+        final String coveredAfterNum = "[$today..$today,2024-01-08T00:00;24h]T[00..16]:00";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, coveredAfterNum, 0, coveredAfterNum.length(), 5, out, sink, now);
+            Assert.fail("Expected cap error before covering element");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(5, e.getPosition());
+        }
+
+        final String coveredAfterTimeList = "[$today..$today,2024-01-08T00:00;24h]T[09:00]:[00..16].0";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, coveredAfterTimeList, 0, coveredAfterTimeList.length(), 9, out, sink, now);
+            Assert.fail("Expected cap error before covering element for time-list suffix");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(9, e.getPosition());
+        }
+
+        // 7. List-level tick calendar (#TESTCAL / #WIDECAL stripped at top level): batches merges
+        //    below cap, lazily filters raw range overflow through the calendar when the kept result
+        //    fits, and rejects ranges whose post-calendar intervals still exceed the cap.
+        final LongList narrowSchedule = new LongList();
+        narrowSchedule.add(
+                MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01T00:00:00.000000Z"),
+                MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-10T00:00:00.000000Z")
+        );
+        final LongList wideSchedule = new LongList();
+        wideSchedule.add(
+                MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2020-01-01T00:00:00.000000Z"),
+                MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2026-01-01T00:00:00.000000Z")
+        );
+        final FactoryProvider calFp = new DefaultFactoryProvider() {
+            private final TickCalendarService service = name -> {
+                if ("TESTCAL".contentEquals(name)) {
+                    return narrowSchedule;
+                }
+                if ("WIDECAL".contentEquals(name)) {
+                    return wideSchedule;
+                }
+                return null;
+            };
+            private final TickCalendarServiceFactory factory = () -> service;
+
+            @Override
+            public TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return factory;
+            }
+        };
+        final int[] calCapReads = {0};
+        final CairoConfiguration calCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFp;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                calCapReads[0]++;
+                return super.getSqlIntervalMaxIntervalsAfterMerge();
+            }
+        };
+        final CairoConfiguration calUnmergedCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 5_000_000;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 10_000_000;
+            }
+        };
+        final String calUnderCap = "[$today-1000d..$today]T[09..09]:00#TESTCAL;1h";
+        final LongList calOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, calUnmergedCfg, calUnderCap, 0, calUnderCap.length(), 0, calOracle, sink, now);
+        calCapReads[0] = 0;
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, calCfg, calUnderCap, 0, calUnderCap.length(), 0, out, sink, now);
+        Assert.assertEquals(calOracle, out);
+        Assert.assertTrue("list-level calendar numeric bracket should batch (<= 10), got " + calCapReads[0], calCapReads[0] <= 10);
+
+        // Narrow calendar shrinks 1,025 raw days down to the 10 days inside TESTCAL -> succeeds.
+        final String calShrunk = "[$today-1024d..$today]T[09..09]:00#TESTCAL;1h";
+        final LongList calShrunkOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, calUnmergedCfg, calShrunk, 0, calShrunk.length(), 0, calShrunkOracle, sink, now);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, calCfg, calShrunk, 0, calShrunk.length(), 13, out, sink, now);
+        Assert.assertEquals(calShrunkOracle, out);
+
+        // Wide calendar keeps all 1,025 disjoint 1-hour intervals (> 1,024) -> still fails.
+        final String calOverCap = "[$today-1024d..$today]T[09..09]:00#WIDECAL;1h";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, calOverCap, 0, calOverCap.length(), 13, out, sink, now);
+            Assert.fail("Expected cap error when post-calendar range still exceeds max intervals");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            Assert.assertEquals(13, e.getPosition());
+        }
+
+        // 8. Unlimited checks (checks = 0), maxIntervals = Integer.MAX_VALUE (no int overflow),
+        //    non-zero output prefix preservation, and clean error rollback + reuse.
+        final String unlimitedExpr = "[$today-2000d..$today]T[09..09]:00;1h";
+        final LongList unlimitedOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, unlimitedExpr, 0, unlimitedExpr.length(), 0, unlimitedOracle, sink, now, 0);
+        Assert.assertEquals(2_001, unlimitedOracle.size() / 2);
+        out.clear();
+        out.add(10L, 20L);
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, unlimitedExpr, 0, unlimitedExpr.length(), 0, out, sink, now, 0);
+        Assert.assertEquals(10L, out.getQuick(0));
+        Assert.assertEquals(20L, out.getQuick(1));
+        Assert.assertEquals(2 + unlimitedOracle.size(), out.size());
+        for (int i = 0, n = unlimitedOracle.size(); i < n; i++) {
+            Assert.assertEquals(unlimitedOracle.getQuick(i), out.getQuick(i + 2));
+        }
+
+        final CairoConfiguration intMaxCapCfg = intervalLimitConfiguration(256, Integer.MAX_VALUE);
+        final String intMaxExpr = "[$today-500d..$today]T[09..09]:00;1h";
+        final LongList intMaxOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, intMaxExpr, 0, intMaxExpr.length(), 0, intMaxOracle, sink, now);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, intMaxCapCfg, intMaxExpr, 0, intMaxExpr.length(), 0, out, sink, now);
+        Assert.assertEquals(intMaxOracle, out);
+
+        final String overCapWithPrefix = "[$today-1024d..$today]T[09..09]:00;1h";
+        out.clear();
+        out.add(10L, 20L);
+        try {
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, overCapWithPrefix, 0, overCapWithPrefix.length(), 15, out, sink, now);
+            Assert.fail("Expected cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            Assert.assertEquals(15, e.getPosition());
+        }
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(10L, out.getQuick(0));
+        Assert.assertEquals(20L, out.getQuick(1));
+
+        // 9. Non-range zoneless time-list with suffix brackets, zoned range day (2-arg
+        //    restoreMergeRange), between-slot merge trigger in expandTimeListBracket, and
+        //    compiled own-extent counter isolation (isAppendedUnion == true vs false).
+        final String nonRangeTimeListSuffix = "2024-01-08T[09:00,11:00]:[00..00];1h";
+        final LongList nonRangeOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, nonRangeTimeListSuffix, 0, nonRangeTimeListSuffix.length(), 0, nonRangeOracle, sink, now);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, nonRangeTimeListSuffix, 0, nonRangeTimeListSuffix.length(), 0, out, sink, now);
+        Assert.assertEquals(nonRangeOracle, out);
+
+        final String zonedRangeNumBracket = "[$today-500d..$today]T[09..09]:00@UTC;1h";
+        final LongList zonedRangeOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, zonedRangeNumBracket, 0, zonedRangeNumBracket.length(), 0, zonedRangeOracle, sink, now);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, zonedRangeNumBracket, 0, zonedRangeNumBracket.length(), 0, out, sink, now);
+        Assert.assertEquals(zonedRangeOracle, out);
+
+        // 4 zoned slots x 6 disjoint 100ms intervals = 24 > 16: slot 2 triggers between-slot merge
+        // at 12 >= 8 (mergedCount=12), and slot 4 hits growthThreshold=max(8, 12)=12 -> Bracket expansion error
+        final String betweenSlotMerge = "[$today..$today]T[09:00@UTC,10:00@UTC,11:00@UTC,12:00@UTC]:[00..05].0";
+        final LongList betweenSlotOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, betweenSlotMerge, 0, betweenSlotMerge.length(), 0, betweenSlotOracle, sink, now);
+        Assert.assertEquals(24, betweenSlotOracle.size() / 2);
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, betweenSlotMerge, 0, betweenSlotMerge.length(), 17, out, sink, now);
+            Assert.fail("Expected between-slot cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(17, e.getPosition());
+        }
+
+        // Own-extent compiled list with tick calendar increments staticOwnExtentMergeIntervalCount;
+        // bind-variable parse of the same expression does not.
+        final CairoConfiguration calThr8Max16 = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 8;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 16;
+            }
+        };
+        final String ownExtentExpr = "[$today,2024-01-08T[00..09]:00:00]#TESTCAL;1m";
+        final long ownBeforeCompile = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calThr8Max16, ownExtentExpr, 0, ownExtentExpr.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertTrue(out.size() >= 2);
+        }
+        final long ownAfterCompile = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting();
+        Assert.assertTrue("compiled own-extent merge should increment own-extent counter", ownAfterCompile > ownBeforeCompile);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, calThr8Max16, ownExtentExpr, 0, ownExtentExpr.length(), 0, out, sink, now);
+        Assert.assertEquals(ownAfterCompile, IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting());
+
+        // Subsequent parse on same thread succeeds cleanly with zero pooled leaks
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, singleRangeCases[0], 0, singleRangeCases[0].length(), 0, out, sink, now);
+        Assert.assertEquals(1_001, out.size() / 2);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test
@@ -5047,6 +12132,40 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableRangeTimeEndAtMidnight() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $today + 24h is the point at midnight of the next day, not the whole next day
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T06:00:00.000000Z, hi=2024-01-03T00:00:00.000000Z}]",
+                "$today + 6h..$today + 24h",
+                "2024-01-02T10:00:00.123400Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeTimeStartDayEnd() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $today + 18h starts the range at 18:00 and $tomorrow ends it at the end of
+        // tomorrow, so the range keeps the 18h offset instead of starting at midnight
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T18:00:00.000000Z, hi=2024-01-03T23:59:59.999999Z}]",
+                "$today + 18h..$tomorrow",
+                "2024-01-02T10:00:00.123400Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeTimeStartDayEndWithTimezone() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // Local range: 2024-01-02T08:00:00.1234 (+02:00) to the end of 2024-01-03 (+02:00)
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T06:00:00.123400Z, hi=2024-01-03T21:59:59.999999Z}]",
+                "[$now - 2h..$tomorrow]@+02:00",
+                "2024-01-02T10:00:00.123400Z"
+        );
+    }
+
+    @Test
     public void testDateVariableRangeUnknownEndVariable() {
         // Unknown variable in end expression
         assertBracketIntervalError("[$today..$invalid]", "Unknown date variable");
@@ -5056,6 +12175,124 @@ public class TickExprTest {
     public void testDateVariableRangeUnknownStartVariable() {
         // Unknown variable in start expression
         assertBracketIntervalError("[$invalid..$today]", "Unknown date variable");
+    }
+
+    @Test
+    public void testDateVariableRangeUnmergedPrefixOverCap() throws SqlException {
+        // When preceding elements leave out.size() already >= mergeSize (unmerged count < threshold
+        // but total > maxIntervals), a following range whose first day joins the unmerged tail must
+        // merge and enforce the cap on day 1 instead of deferring coalescing across the whole range.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-29T15:30:00.000000Z");
+        final CairoConfiguration thr8Max16 = intervalLimitConfiguration(8, 16);
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Small limits (8, 16): 10 merged + 7 unmerged ending in 2025-01-27 (17 > 16), followed by
+        //    $yesterday..$tomorrow (2025-01-28..30) whose day 1 joins 2025-01-27.
+        final String staticOverCap = "[2025-01-20T[00..09]:00:00, 2025-01-25T[00..05]:00:00, 2025-01-27, $yesterday..$tomorrow]";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, staticOverCap, 0, staticOverCap.length(), 13, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(13, e.getPosition());
+        }
+
+        // 2. Compiled vs parsed parity + bounded work on a 10,000-day range: 15 static intervals
+        //    compile cleanly, then $today-6d and $today-2d bring total to 17 before $yesterday..$yesterday+10000d.
+        final String longOverCap = "[2025-01-20T[00..09]:00:00, 2025-01-25T[00..04]:00:00, $today - 6d, $today - 2d, $yesterday..$yesterday + 10000d]";
+        final long mergesBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, longOverCap, 0, longOverCap.length(), 17, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(17, e.getPosition());
+        }
+        final long parseMerges = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - mergesBefore;
+        Assert.assertTrue("expected day-1 failure with bounded merges, got " + parseMerges, parseMerges <= 32);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, longOverCap, 0, longOverCap.length(), 17)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected compiled interval limit error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(17, e.getPosition());
+            }
+        }
+
+        // 3. Later day bridging into an earlier merged interval (2025-01-30) must not mask the day-1
+        //    running-limit failure; parsed and compiled paths both fail on day 1.
+        final String bridgeLater = "[2025-01-20T[00..08]:00:00, 2025-01-30, 2025-01-25T[00..04]:00:00, $today - 6d, $today - 2d, $yesterday..$tomorrow]";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, bridgeLater, 0, bridgeLater.length(), 19, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(19, e.getPosition());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, bridgeLater, 0, bridgeLater.length(), 19)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected compiled interval limit error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(19, e.getPosition());
+            }
+        }
+
+        // 4. Overlapping unmerged prefix already >= mergeSize whose union fits <= maxIntervals:
+        //    merges cleanly on day 1 and matches the unmerged oracle and compiled path.
+        final String overlappingFits = "[2025-01-20T[00..09]:00:00, 2025-01-20T[00..05]:00:00, 2025-01-27, $yesterday..$tomorrow]";
+        final LongList oracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, overlappingFits, 0, overlappingFits.length(), 0, oracle, sink, now);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr8Max16, overlappingFits, 0, overlappingFits.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(oracle, out);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, overlappingFits, 0, overlappingFits.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(oracle, out);
+        }
+
+        // 5. Default limits (256, 1024): 800 merged + 225 unmerged ending in 2025-01-27 (1,025 > 1,024),
+        //    followed by a 10,000-day range whose day 1 joins 2025-01-27.
+        final StringBuilder sbDefault = new StringBuilder("[");
+        int count = 0;
+        for (LocalDate d = LocalDate.of(2020, 1, 1); count < 800; d = d.plusDays(2), count++) {
+            if (count > 0) {
+                sbDefault.append(',');
+            }
+            sbDefault.append(d);
+        }
+        for (LocalDate d = LocalDate.of(2026, 1, 1); count < 1_024; d = d.plusDays(2), count++) {
+            sbDefault.append(',').append(d);
+        }
+        sbDefault.append(",2025-01-27,$yesterday..$yesterday+10000d]");
+        final String defaultOverCap = sbDefault.toString();
+        final long defaultBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, defaultOverCap, 0, defaultOverCap.length(), 23, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            Assert.assertEquals(23, e.getPosition());
+        }
+        final long defaultMerges = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - defaultBefore;
+        Assert.assertTrue("expected day-1 failure at default cap, got " + defaultMerges, defaultMerges <= 1_100);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test
@@ -5070,6 +12307,75 @@ public class TickExprTest {
                 "[$today..$today+10d]#workday",
                 "2026-01-22T10:30:00.000000Z"
         );
+    }
+
+    @Test
+    public void testDateVariableRangeWithDenseTimeExpansionAndDayFilter() throws SqlException {
+        // T[hh..hh]:[00..59] emits one interval per minute. Each time the range holds 256
+        // intervals, the default incremental merge threshold, the bracket expansion merges them,
+        // which can happen part way through a day.
+        // $today is Saturday 2024-01-13, so #workday keeps $yesterday only.
+        // 2 days x 24 hours stay below the threshold
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-12T00:00:00.000000Z, hi=2024-01-12T23:59:59.999999Z}]",
+                "[$yesterday..$today]T[00..23]#workday",
+                "2024-01-13T10:00:00.000000Z"
+        );
+        // 2 days x 1440 minutes cross the threshold while the second day expands
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-12T00:00:00.000000Z, hi=2024-01-12T23:59:59.999999Z}]",
+                "[$yesterday..$today]T[00..23]:[00..59]#workday",
+                "2024-01-13T10:00:00.000000Z"
+        );
+        // $yesterday and $today are both workdays
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-11T00:00:00.000000Z, hi=2024-01-12T23:59:59.999999Z}]",
+                "[$yesterday..$today]T[00..23]:[00..59]#workday",
+                "2024-01-12T10:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithDenseTimeExpansionAndTimezone() throws SqlException {
+        // T[hh..hh]:[00..59] emits one interval per minute. Each time the range holds 256
+        // intervals, the default incremental merge threshold, the bracket expansion merges them,
+        // which can happen part way through a day.
+        // +02:00 shifts every minute of both days two hours back.
+        // 2 days x 24 hours stay below the threshold
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-10T22:00:00.000000Z, hi=2024-01-12T21:59:59.999999Z}]",
+                "[$yesterday..$today]T[00..23]@+02:00",
+                "2024-01-12T10:00:00.000000Z"
+        );
+        // 2 days x 1440 minutes cross the threshold while the second day expands
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-10T22:00:00.000000Z, hi=2024-01-12T21:59:59.999999Z}]",
+                "[$yesterday..$today]T[00..23]:[00..59]@+02:00",
+                "2024-01-12T10:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithDenseTimeSuffixAndDayFilter() throws SqlException {
+        // T[00..23]:[00..59] expands each day to 1440 minutes, beyond the incremental merge
+        // threshold (256 intervals). The day filter must still see only the intervals of its
+        // own day: 2024-01-05 is a Friday, 2024-01-06 a Saturday.
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-05T00:00:00.000000Z, hi=2024-01-05T23:59:59.999999Z}]",
+                "[$today + 3d..$today + 4d]T[00..23]:[00..59]#workday",
+                "2024-01-02T10:30:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithElementDayFilter() throws SqlException {
+        // The range carries its own day filter. 2024-01-01 is a Monday.
+        final String mondays = "[{lo=2024-01-01T00:00:00.000000Z, hi=2024-01-01T23:59:59.999999Z}," +
+                "{lo=2024-01-08T00:00:00.000000Z, hi=2024-01-08T23:59:59.999999Z}]";
+        final String now = "2024-01-01T12:00:00.000000Z";
+        assertBracketIntervalWithNow(mondays, "[$today..$today+7d#Mon]", now);
+        // the range's own day filter takes precedence over the global one
+        assertBracketIntervalWithNow(mondays, "[$today..$today+7d#Mon]#Tue", now);
     }
 
     @Test
@@ -5164,11 +12470,237 @@ public class TickExprTest {
     }
 
     @Test
-    public void testDateVariableRangeWithNowStripsTime() throws SqlException {
-        // $now has time component, but range should use start of day
-        // Range from $now (10:30 on Jan 22) to $tomorrow should be Jan 22-23 full days
+    public void testDateVariableRangeWithNowAndDenseTimeExpansion() throws SqlException {
+        // T[hh..hh]:[00..59] emits one interval per minute. Each time the range holds 256
+        // intervals, the default incremental merge threshold, the bracket expansion merges them,
+        // which can happen part way through a day.
+        // $now ends the range, so the intervals of today stop at 10:00.
+        // 2 days x 24 hours stay below the threshold
         assertBracketIntervalWithNow(
-                "[{lo=2026-01-22T00:00:00.000000Z, hi=2026-01-23T23:59:59.999999Z}]",
+                "[{lo=2024-01-11T00:00:00.000000Z, hi=2024-01-12T10:00:00.000000Z}]",
+                "[$yesterday..$now]T[00..23]",
+                "2024-01-12T10:00:00.000000Z"
+        );
+        // 2 days x 1440 minutes cross the threshold while the second day expands
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-11T00:00:00.000000Z, hi=2024-01-12T10:00:00.000000Z}]",
+                "[$yesterday..$now]T[00..23]:[00..59]",
+                "2024-01-12T10:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAfterDenseElement() throws SqlException {
+        // $tomorrow adds 240 intervals, so the first day of the range reaches the incremental
+        // merge threshold (256 intervals). The merge sorts the intervals of $tomorrow after the
+        // ones of the range, and the clip to $now must not drop them.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:30:00.000000Z");
+        final String expression = "[$tomorrow, $yesterday..$now]T[09..12]:[00..59]:00";
+        out.clear();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out, now);
+
+        // the first second of every minute from 09:00 to 12:59, on 2024-01-01 and 2024-01-03,
+        // and up to $now on 2024-01-02
+        final LongList expected = new LongList();
+        final long firstDay = timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        for (int day = 0; day < 3; day++) {
+            final long dayStart = timestampDriver.addDays(firstDay, day);
+            for (int minute = 9 * 60; minute < 13 * 60; minute++) {
+                final long lo = dayStart + timestampDriver.fromMinutes(minute);
+                final long hi = lo + timestampDriver.fromSeconds(1) - 1;
+                if (day != 1) {
+                    expected.add(lo, hi);
+                } else if (lo <= now) {
+                    expected.add(lo, Math.min(hi, now));
+                }
+            }
+        }
+        Assert.assertEquals(571, expected.size() / 2);
+        final String expectedText = intervalToString(timestampDriver, expected);
+        TestUtils.assertEquals(expectedText, intervalToString(timestampDriver, out));
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndDenseTimeSuffix() throws SqlException {
+        // T[00..23]:[00..59] expands each day to 1440 minutes, beyond the incremental merge
+        // threshold (256 intervals). The merge must not change which intervals the clip to
+        // $now applies to.
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-02T10:30:00.000000Z, hi=2024-01-03T23:59:59.999999Z}]",
+                "[$now..$tomorrow]T[00..23]:[00..59]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-01T00:00:00.000000Z, hi=2024-01-02T10:30:00.000000Z}]",
+                "[$yesterday..$now]T[00..23]:[00..59]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+        // the intervals of $tomorrow come first in the list, and sort after the range
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-01T00:00:00.000000Z, hi=2024-01-02T10:30:00.000000Z},{lo=2024-01-03T00:00:00.000000Z, hi=2024-01-03T23:59:59.999999Z}]",
+                "[$tomorrow, $yesterday..$now]T[00..23]:[00..59]",
+                "2024-01-02T10:30:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndDenseTimeSuffixWithinLimit() throws SqlException {
+        // The day has 1440 separate seconds, beyond the limit of 1024 intervals, but the range
+        // starts at 18:00 and keeps 360 of them
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String expression = "[$today + 18h..$today]T[00..23]:[00..59]:00";
+        out.clear();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out,
+                timestampDriver.parseFloorLiteral("2024-01-02T10:30:00.000000Z"));
+        Assert.assertEquals(360, out.size() / 2);
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2024-01-02T18:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2024-01-02T23:59:01.000000Z") - 1, out.getQuick(out.size() - 1));
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndTimeListAndTimezone() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // The range starts at $now - 2h = 10:00 local (+02:00), which drops the 09:00 of today
+        // but keeps its 10:30. The time list clips its slots in local time before converting
+        // them to UTC: 10:30 local, after 10:00 local, converts to 08:30Z.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T08:30:00.000000Z, hi=2024-01-02T08:30:59.999999Z}," +
+                        "{lo=2024-01-03T07:00:00.000000Z, hi=2024-01-03T07:00:59.999999Z}," +
+                        "{lo=2024-01-03T08:30:00.000000Z, hi=2024-01-03T08:30:59.999999Z}]",
+                "[$now - 2h..$tomorrow]T[09:00,10:30]@+02:00",
+                "2024-01-02T12:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndTimeListEndInDstGap() throws SqlException {
+        // On 2024-03-31 London clocks skip from 01:00 to 02:00 local time. $now = 01:10 local
+        // ends the range inside that hour, so today's 01:30 and 02:30 fall after the range and
+        // only today's 00:30 remains. The range compares the slots with $now in local time.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-30T00:30:00.000000Z, hi=2024-03-30T00:30:59.999999Z}," +
+                        "{lo=2024-03-30T01:30:00.000000Z, hi=2024-03-30T01:30:59.999999Z}," +
+                        "{lo=2024-03-30T02:30:00.000000Z, hi=2024-03-30T02:30:59.999999Z}," +
+                        "{lo=2024-03-31T00:30:00.000000Z, hi=2024-03-31T00:30:59.999999Z}]",
+                "[$yesterday..$now]T[00:30,01:30,02:30]@Europe/London",
+                "2024-03-31T01:10:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndTimeListInDstGap() throws SqlException {
+        // On 2024-03-31 London clocks skip from 01:00 to 02:00 local time. The range compares
+        // the slots with $now - 2h in local time, the way it compares its other intervals, then
+        // converts the slots it keeps to UTC. Today's 01:30 does not exist and matches nothing,
+        // 02:30 BST is 01:30Z, and tomorrow's 00:30, 01:30 and 02:30 BST are 23:30Z, 00:30Z and
+        // 01:30Z.
+        final String expression = "[$now - 2h..$tomorrow]T[00:30,01:30,02:30]@Europe/London";
+        // $now - 2h = 01:20 local, inside the skipped hour: 01:30 and 02:30 are after it
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-31T01:30:00.000000Z, hi=2024-03-31T01:30:59.999999Z}," +
+                        "{lo=2024-03-31T23:30:00.000000Z, hi=2024-03-31T23:30:59.999999Z}," +
+                        "{lo=2024-04-01T00:30:00.000000Z, hi=2024-04-01T00:30:59.999999Z}," +
+                        "{lo=2024-04-01T01:30:00.000000Z, hi=2024-04-01T01:30:59.999999Z}]",
+                expression,
+                "2024-03-31T03:20:00.000000Z"
+        );
+        final String afterTodays0130 = "[{lo=2024-03-31T01:30:00.000000Z, hi=2024-03-31T01:30:59.999999Z}," +
+                "{lo=2024-03-31T23:30:00.000000Z, hi=2024-03-31T23:30:59.999999Z}," +
+                "{lo=2024-04-01T00:30:00.000000Z, hi=2024-04-01T00:30:59.999999Z}," +
+                "{lo=2024-04-01T01:30:00.000000Z, hi=2024-04-01T01:30:59.999999Z}]";
+        // $now - 2h = 01:40 local, still inside the skipped hour: 01:30 is before it
+        assertParsedAndCompiledWithNow(afterTodays0130, expression, "2024-03-31T03:40:00.000000Z");
+        // $now - 2h = 02:00 local, the first moment after the skipped hour: 01:30 is before it
+        assertParsedAndCompiledWithNow(afterTodays0130, expression, "2024-03-31T04:00:00.000000Z");
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndTimeListMergedSlots() throws SqlException {
+        // Each slot expands to 60 one-second intervals, 300 a day, so the expansion merges the
+        // intervals while it expands them. The merge must not move a slot's intervals before the
+        // range clips the slot to $now = 12:00. Each slot's seconds merge into its minute.
+        final String expression = "T[09:00,10:00,11:00,12:00,13:00]:[00..59]";
+        final String now = "2024-01-02T12:00:00.000000Z";
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T12:00:00.000000Z, hi=2024-01-02T12:00:59.999999Z}," +
+                        "{lo=2024-01-02T13:00:00.000000Z, hi=2024-01-02T13:00:59.999999Z}," +
+                        "{lo=2024-01-03T09:00:00.000000Z, hi=2024-01-03T09:00:59.999999Z}," +
+                        "{lo=2024-01-03T10:00:00.000000Z, hi=2024-01-03T10:00:59.999999Z}," +
+                        "{lo=2024-01-03T11:00:00.000000Z, hi=2024-01-03T11:00:59.999999Z}," +
+                        "{lo=2024-01-03T12:00:00.000000Z, hi=2024-01-03T12:00:59.999999Z}," +
+                        "{lo=2024-01-03T13:00:00.000000Z, hi=2024-01-03T13:00:59.999999Z}]",
+                "[$now..$tomorrow]" + expression,
+                now
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z}," +
+                        "{lo=2024-01-01T10:00:00.000000Z, hi=2024-01-01T10:00:59.999999Z}," +
+                        "{lo=2024-01-01T11:00:00.000000Z, hi=2024-01-01T11:00:59.999999Z}," +
+                        "{lo=2024-01-01T12:00:00.000000Z, hi=2024-01-01T12:00:59.999999Z}," +
+                        "{lo=2024-01-01T13:00:00.000000Z, hi=2024-01-01T13:00:59.999999Z}," +
+                        "{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}," +
+                        "{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:59.999999Z}," +
+                        "{lo=2024-01-02T11:00:00.000000Z, hi=2024-01-02T11:00:59.999999Z}," +
+                        "{lo=2024-01-02T12:00:00.000000Z, hi=2024-01-02T12:00:00.000000Z}]",
+                "[$yesterday..$now]" + expression,
+                now
+        );
+        // with a timezone, the slots convert after the clip, in the merges as well
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:59.999999Z}," +
+                        "{lo=2024-01-02T11:00:00.000000Z, hi=2024-01-02T11:00:59.999999Z}," +
+                        "{lo=2024-01-03T07:00:00.000000Z, hi=2024-01-03T07:00:59.999999Z}," +
+                        "{lo=2024-01-03T08:00:00.000000Z, hi=2024-01-03T08:00:59.999999Z}," +
+                        "{lo=2024-01-03T09:00:00.000000Z, hi=2024-01-03T09:00:59.999999Z}," +
+                        "{lo=2024-01-03T10:00:00.000000Z, hi=2024-01-03T10:00:59.999999Z}," +
+                        "{lo=2024-01-03T11:00:00.000000Z, hi=2024-01-03T11:00:59.999999Z}]",
+                "[$now..$tomorrow]" + expression + "@+02:00",
+                now
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndTimeListPerElementTimezoneInDstGap() throws SqlException {
+        // $now - 2h = 01:20 London time falls in the hour that London clocks skip on 2024-03-31,
+        // so the range starts at the transition, 01:00Z. A slot with its own timezone is a point
+        // in time, which the range compares with that start: 10:30 in Tokyo is 01:30Z, after it.
+        final String expected = "[{lo=2024-03-31T01:30:00.000000Z, hi=2024-03-31T01:30:59.999999Z}," +
+                "{lo=2024-04-01T01:30:00.000000Z, hi=2024-04-01T01:30:59.999999Z}]";
+        final String now = "2024-03-31T03:20:00.000000Z";
+        assertParsedAndCompiledWithNow(expected, "[$now - 2h..$tomorrow]T[10:30@Asia/Tokyo]@Europe/London", now);
+        assertParsedAndCompiledWithNow(expected, "[$now - 2h..$tomorrow]T[02:30@+01:00]@Europe/London", now);
+        // naming the range's own timezone on the slot does not change the result
+        assertParsedAndCompiledWithNow(expected, "[$now - 2h..$tomorrow]T[02:30@Europe/London]@Europe/London", now);
+        assertParsedAndCompiledWithNow(expected, "[$now - 2h..$tomorrow]T[02:30]@Europe/London", now);
+        // The range cuts a slot with its own timezone at the point in time where it starts:
+        // 09:30 to 10:30 in Tokyo is 00:30Z to 01:30Z, and the range starts at 01:00Z
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-31T01:00:00.000000Z, hi=2024-03-31T01:29:59.999999Z}," +
+                        "{lo=2024-04-01T00:30:00.000000Z, hi=2024-04-01T01:29:59.999999Z}]",
+                "[$now - 2h..$tomorrow]T[09:30@Asia/Tokyo]@Europe/London;1h",
+                now
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowAndTimeSuffix() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // The range starts at $now (10:30), so today's 09:00 falls outside it
+        assertParsedAndCompiledWithNow(
+                "[{lo=2026-01-23T09:00:00.000000Z, hi=2026-01-23T09:00:59.999999Z}]",
+                "[$now..$tomorrow]T09:00",
+                "2026-01-22T10:30:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableRangeWithNowKeepsTime() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // The range runs from $now (10:30 on Jan 22) to the end of $tomorrow (Jan 23),
+        // keeping the time of day of $now rather than starting at midnight
+        assertParsedAndCompiledWithNow(
+                "[{lo=2026-01-22T10:30:00.000000Z, hi=2026-01-23T23:59:59.999999Z}]",
                 "[$now..$tomorrow]",
                 "2026-01-22T10:30:00.000000Z"
         );
@@ -5327,12 +12859,67 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableSyntaxErrorPrecedesOverflowAtExtremeNow() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final Object[][] cases = {
+                {"$today * 5d", 7, "Expected '+' or '-' operator"},
+                {"$today +", 7, "Expected number after operator"},
+                {"$today + 5", 10, "Expected time unit after number"},
+                {"$today + 5bx", 11, "Unexpected characters after unit"},
+                {"$today + 5dabc", 11, "Unexpected characters after unit"},
+                {"$yesterday * 1d", 11, "Expected '+' or '-' operator"},
+                {"$tomorrow * 1d", 10, "Expected '+' or '-' operator"}
+        };
+        for (long extremeNow : new long[]{Long.MIN_VALUE + 1, Long.MAX_VALUE}) {
+            for (Object[] c : cases) {
+                final String expr = (String) c[0];
+                final int expectedPos = 100 + (int) c[1];
+                final String expectedMsg = (String) c[2];
+                out.clear();
+                try {
+                    parseTickExprWithNow(timestampDriver, expr, 0, expr.length(), 100, out, extremeNow);
+                    Assert.fail("parse should fail: " + expr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(expr, expectedMsg, e.getFlyweightMessage());
+                    Assert.assertEquals(expr, expectedPos, e.getPosition());
+                }
+                try {
+                    IntervalUtils.compileTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 100);
+                    Assert.fail("compile should fail: " + expr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(expr, expectedMsg, e.getFlyweightMessage());
+                    Assert.assertEquals(expr, expectedPos, e.getPosition());
+                }
+                try {
+                    DateExpressionEvaluator.evaluate(timestampDriver, expr, 0, expr.length(), extremeNow, 100);
+                    Assert.fail("evaluate should fail: " + expr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(expr, expectedMsg, e.getFlyweightMessage());
+                    Assert.assertEquals(expr, expectedPos, e.getPosition());
+                }
+            }
+        }
+    }
+
+    @Test
     public void testDateVariableToday() throws SqlException {
         // [$today] should resolve to full day
         assertBracketIntervalWithNow(
                 "[{lo=2026-01-22T00:00:00.000000Z, hi=2026-01-22T23:59:59.999999Z}]",
                 "[$today]",
                 "2026-01-22T10:30:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDateVariableTodayPlusHoursAtMidnight() throws SqlException {
+        // https://github.com/questdb/questdb/issues/8083
+        // $today + 24h is a point in time, like $today + 23h, even though it lands exactly
+        // on midnight; only day-unit arithmetic such as $today + 1d yields a whole day
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-03T00:00:00.000000Z, hi=2024-01-03T00:00:00.000000Z}]",
+                "$today + 24h",
+                "2024-01-02T10:00:00.123400Z"
         );
     }
 
@@ -5556,6 +13143,60 @@ public class TickExprTest {
                 "[$yesterday]",
                 "2026-01-22T10:30:00.000000Z"
         );
+    }
+
+    @Test
+    public void testDateVariableZeroOffsetAndRangeErrorOrder() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long midnight = timestampDriver.startOfDay(now, 0);
+
+        // Zero offsets with valid units keep day vs point-in-time semantics.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z}]",
+                "$today + 0d",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T00:00:00.000000Z}]",
+                "$today + 0h",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]",
+                "$now - 0h",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z}]",
+                "$today + 0bd",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        Assert.assertEquals(midnight, new DateVariableExpr(DateVariableExpr.VAR_TODAY, 'h', 0, false).evaluate(timestampDriver, now));
+        try {
+            new DateVariableExpr(DateVariableExpr.VAR_TODAY, 'x', 0, false).evaluate(timestampDriver, now);
+            Assert.fail("DateVariableExpr.evaluate should fail for unknown unit even with zero offset");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date expression timestamp is outside valid");
+        }
+
+        // Left-to-right range evaluation fails on start's unknown unit before parsing end.
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, "$today + 1H..$bogus", 0, "$today + 1H..$bogus".length(), 7, out, now);
+            Assert.fail("parse should fail on start expression's unknown unit");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Invalid time unit: H", e.getFlyweightMessage());
+            Assert.assertEquals(17, e.getPosition());
+        }
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, "$today + 1\u0000..$bogus", 0, "$today + 1\u0000..$bogus".length(), 7, out, now);
+            Assert.fail("parse should fail on start expression's NUL unit");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Invalid time unit: \u0000", e.getFlyweightMessage());
+            Assert.assertEquals(17, e.getPosition());
+        }
     }
 
     @Test
@@ -6191,6 +13832,39 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDayFilterWithTimezoneAndTimeList() throws SqlException {
+        // The day filter judges the slots of a time list by their local day, before the time list
+        // converts them to UTC, the same way as a single time of day. 2024-01-15 is a Monday, and
+        // 08:00 in Tokyo on that day is 2024-01-14T23:00Z, a Sunday.
+        final String mondayInTokyo = "[{lo=2024-01-14T23:00:00.000000Z, hi=2024-01-14T23:00:59.999999Z}]";
+        assertBracketInterval(mondayInTokyo, "2024-01-[15..17]T08:00@Asia/Tokyo#Mon");
+        assertBracketInterval(mondayInTokyo, "2024-01-[15..17]T[08:00]@Asia/Tokyo#Mon");
+        assertBracketInterval(mondayInTokyo, "[2024-01-15,2024-01-16,2024-01-17]T[08:00]@Asia/Tokyo#Mon");
+        assertBracketInterval(mondayInTokyo, "[2024-01-15#Mon,2024-01-16#Mon,2024-01-17#Mon]T[08:00]@Asia/Tokyo");
+        // a slot with its own timezone falls on the day of its date
+        assertBracketInterval(mondayInTokyo, "2024-01-[15..17]T[08:00@Asia/Tokyo]#Mon");
+        assertBracketInterval(mondayInTokyo, "2024-01-[15..17]T[08:00@Asia/Tokyo]@America/New_York#Mon");
+        // with suffix brackets, the slot expands to several intervals before the filter
+        assertBracketInterval(
+                "[{lo=2024-01-14T23:00:00.000000Z, hi=2024-01-14T23:00:00.999999Z},{lo=2024-01-14T23:00:30.000000Z, hi=2024-01-14T23:00:30.999999Z}]",
+                "2024-01-[15..17]T[08:00]:[00,30]@Asia/Tokyo#Mon"
+        );
+        // a slot that runs past midnight stays whole, on the day it starts
+        assertBracketInterval(
+                "[{lo=2024-01-15T13:00:00.000000Z, hi=2024-01-15T16:59:59.999999Z}]",
+                "2024-01-[15..17]T[22:00]@Asia/Tokyo#Mon;4h"
+        );
+        // 20:00 in New York on Monday 2024-01-15 is 2024-01-16T01:00Z, a Tuesday
+        assertBracketInterval(
+                "[{lo=2024-01-16T01:00:00.000000Z, hi=2024-01-16T01:00:59.999999Z}]",
+                "2024-01-[14..16]T[20:00]@America/New_York#Mon"
+        );
+        // a date variable range filters its days the same way, as does the compiled path
+        assertParsedAndCompiledWithNow(mondayInTokyo, "[$today..$today+2d]T[08:00]@Asia/Tokyo#Mon", "2024-01-15T12:00:00.000000Z");
+        assertParsedAndCompiledWithNow(mondayInTokyo, "[$today..$today+2d#Mon]T[08:00]@Asia/Tokyo", "2024-01-15T12:00:00.000000Z");
+    }
+
+    @Test
     public void testDayFilterWorkday() throws SqlException {
         // 2024-01-01 is Monday, 2024-01-07 is Sunday
         // Range [01..07] with #workday should return Mon-Fri (01..05)
@@ -6291,17 +13965,15 @@ public class TickExprTest {
         assertTickExprIntervals(mergeThreshold1023Configuration, january, "[2024-01-[01..16]T[00..07]:[00..07]:00,2024-01]");
 
         // compileStaticElement expands a static element on its own, and the union after the last
-        // leaf counts it, as the final check of the list does. $today is the Monday 2024-01-08.
-        final LongList seconds = new LongList();
-        addLocalDays(seconds, LocalDate.of(2024, 1, 8), LocalDate.of(2024, 1, 9), ZoneOffset.UTC);
-        for (int day = 1; day <= 16; day++) {
-            for (int hour = 0; hour < 8; hour++) {
-                for (int minute = 0; minute < 8; minute++) {
-                    addLocalBlock(seconds, LocalDateTime.of(2024, 2, day, hour, minute), ZoneOffset.UTC, Micros.SECOND_MICROS);
-                }
-            }
+        // leaf counts it, as the final check of the list does. $today is the Monday 2024-01-08. The
+        // 1,024 seconds fit the cap, so the list compiles, and with $today it holds 1,025 intervals,
+        // over the cap, which its evaluation rejects as the parser of the same text does.
+        final String overCapList = "[$today,2024-02-[01..16]T[00..07]:[00..07]:00]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampType.getDriver(), configuration, overCapList, 0, overCapList.length(), 0)) {
+            Assert.assertEquals(1_025, compiled.getElementCount());
+            Assert.assertEquals(1_025, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
         }
-        assertCompiledTickExprIntervals("[$today,2024-02-[01..16]T[00..07]:[00..07]:00]", 1_025, 1_025, seconds);
+        assertParsedAndCompiledErrorWithNow(overCapList, "2024-01-08T01:00:00.000000Z", overCapError);
         assertCompileTickExprError("[$today,2024-02-[01..25]T09:[00..40]:00]", overCapError);
         // compileImpreciseDateWithTime expands the months before it adds the time to each day: 180
         // years x 6 months are 1,080 months that never touch
@@ -7001,6 +14673,98 @@ public class TickExprTest {
     }
 
     @Test
+    public void testParseTickExprChecksLeaveOtherExpressionsAlone() {
+        // The checks change nothing for an expression without a range that starts after it ends,
+        // and within the interval limit, whichever path of the parser it takes
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        for (String expression : new String[]{
+                // a year, a month that does not exist, and a month before a time list, also out of
+                // a bracket expansion or a date list
+                "2024T[09:00,10:00]",
+                "2024-13T[09:00]",
+                "2024-01T[09:00,10:00]",
+                "202[3,4]T[09:00,10:00]",
+                "2024-1[2,3]T[09:00]",
+                "[2024]T[09:00,10:00]",
+                "[2024-13]T[09:00]",
+                // neither a month nor a day before a time list
+                "garbageT[09:00,10:00]",
+                // date variables, a time zone, a duration, a day filter and a bad duration unit
+                "[2024-01, $today]T[09:00,10:00]",
+                "2024-01-0[1..3]T09:00",
+                "[$today, $tomorrow]T[09:00@Europe/London]",
+                "$now - 2h..$now;1h",
+                "[$today..$tomorrow]T09:00#Tue",
+                "[2024-01-05, $today]T09:30",
+                "$today;1x",
+                "$now - 1H"
+        }) {
+            final String withAllChecks = parseWithChecks(timestampDriver, expression, now, IntervalUtils.TICK_CHECK_ALL);
+            for (int checks : new int[]{0, IntervalUtils.TICK_CHECK_RANGE_ORDER, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT}) {
+                Assert.assertEquals(expression, withAllChecks, parseWithChecks(timestampDriver, expression, now, checks));
+            }
+        }
+    }
+
+    @Test
+    public void testParseTickExprWithoutIntervalLimitCheck() throws SqlException {
+        // Without the interval limit check, nothing bounds the number of intervals. WAL apply
+        // evaluates a literal this way, as the limit held when its SQL compiled.
+        final String now = "2024-01-02T03:00:00.000000Z";
+        // a date variable range: 2,001 days
+        assertParsedIntervalCount(2001, "[$today..$today + 2000d]T09:00", now, IntervalUtils.TICK_CHECK_RANGE_ORDER);
+        assertParsedWithChecksFails("[$today..$today + 2000d]T09:00", now, IntervalUtils.TICK_CHECK_ALL, "Date range expansion produces too many intervals (max 1024)");
+        // a bracket expansion, which merges as it goes and at the end: 31 days of 24 hours of 2 minutes
+        assertParsedIntervalCount(1488, "2024-01-[01..31]T[00..23]:[00,30]", now, 0);
+        assertParsedWithChecksFails("2024-01-[01..31]T[00..23]:[00,30]", now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, "Bracket expansion produces too many intervals (max 1024)");
+        // a date list with a time list: 601 days and one more of 2 slots
+        assertParsedIntervalCount(1204, "[$today..$today + 600d, 2024-01-01]T[09:00,10:00]", now, 0);
+        assertParsedWithChecksFails("[$today..$today + 600d, 2024-01-01]T[09:00,10:00]", now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, "produces too many intervals (max 1024)");
+        // a time list of 1,100 separate seconds, which reaches the limit only in the final result
+        final StringBuilder timeList = new StringBuilder("2024-01-01T[");
+        for (int i = 0; i < 1100; i++) {
+            final int second = 2 * i;
+            if (i > 0) {
+                timeList.append(',');
+            }
+            timeList.append(String.format("%02d:%02d:%02d", second / 3600, second / 60 % 60, second % 60));
+        }
+        final String seconds = timeList.append(']').toString();
+        assertParsedIntervalCount(1100, seconds, now, IntervalUtils.TICK_CHECK_RANGE_ORDER);
+        assertParsedWithChecksFails(seconds, now, IntervalUtils.TICK_CHECK_ALL, "Bracket expansion produces too many intervals (max 1024)");
+    }
+
+    @Test
+    public void testParseTickExprWithoutRangeOrderCheck() throws SqlException {
+        // Without the range order check, a date variable range that starts after it ends adds no
+        // interval, and the other elements of the expression keep theirs. At 03:00 a range from
+        // 09:30 to now starts after it ends.
+        final String now = "2024-01-02T03:00:00.000000Z";
+        final int checks = IntervalUtils.TICK_CHECK_INTERVAL_LIMIT;
+        assertParsedWithChecks("[]", "[$tomorrow..$today]", now, checks);
+        assertParsedWithChecks("[]", "$tomorrow..$today", now, checks);
+        assertParsedWithChecks("[]", "$today + 570m..$now", now, checks);
+        assertParsedWithChecks("[]", "[$now..$now - 1h]", now, checks);
+        assertParsedWithChecks("[{lo=2024-01-01T00:00:00.000000Z, hi=2024-01-01T23:59:59.999999Z}]", "[$tomorrow..$today, $yesterday]", now, checks);
+        assertParsedWithChecks("[{lo=2024-01-03T09:00:00.000000Z, hi=2024-01-03T09:00:59.999999Z}]", "[$today + 570m..$now, $tomorrow]T09:00", now, checks);
+        assertParsedWithChecks(
+                "[{lo=2024-01-03T09:00:00.000000Z, hi=2024-01-03T09:00:59.999999Z},{lo=2024-01-03T10:00:00.000000Z, hi=2024-01-03T10:00:59.999999Z}]",
+                "[$tomorrow..$today, 2024-01-03]T[09:00,10:00]",
+                now,
+                checks
+        );
+        // a range that does not start after it ends is unchanged
+        assertParsedWithChecks("[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-03T23:59:59.999999Z}]", "[$today..$tomorrow]", now, checks);
+        assertParsedWithChecks("[{lo=2024-01-02T02:00:00.000000Z, hi=2024-01-02T03:00:00.000000Z}]", "$now - 1h..$now", now, checks);
+        // the check fails on such a range
+        assertParsedWithChecksFails("[$tomorrow..$today, $yesterday]", now, IntervalUtils.TICK_CHECK_RANGE_ORDER, "Invalid date range: start is after end");
+        assertParsedWithChecksFails("$today + 570m..$now", now, IntervalUtils.TICK_CHECK_ALL, "Invalid date range: start is after end");
+        // and an expression that does not parse fails without any check
+        assertParsedWithChecksFails("[$tomorrow..$today, garbage]", now, 0, "Invalid date");
+    }
+
+    @Test
     public void testParseZeroDuration() throws Exception {
         // 0d produces an inverted interval (hi < lo) — effectively empty
         assertShortInterval(
@@ -7144,6 +14908,136 @@ public class TickExprTest {
     @Test
     public void testParseShortYearErr1() {
         assertIntervalError("20-");
+    }
+
+    @Test
+    public void testPointInTimeRangeElementDayFilter() throws SqlException {
+        // A range between two points in time keeps its interval where the day filter of its element
+        // holds the day that the interval starts on, by java.time, and drops it otherwise, at every
+        // check level, as the day filter of the list does. The range without a day filter gives
+        // the interval. The compiled form parses an element with a day filter of its own on every
+        // evaluation, and keeps the IR of the list form.
+        // https://github.com/questdb/questdb/issues/8225
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String[] ranges = {
+                "$now - 2h..$now", "$today + 570m..$today + 16h", "$today + 9h..$today + 24h", "$now - 3d..$now",
+                "$NOW - 1h..$Now + 1h", "$yesterday + 30m..$now", "$now..$now"
+        };
+        final String[] nows = {
+                "2025-01-19T12:00:00.000000Z", // a Sunday
+                "2025-01-20T12:00:00.000000Z", // a Monday
+                "2025-01-20T01:00:00.000000Z", // a Monday, two hours after a Sunday
+                "1969-12-29T01:00:00.000000Z", // a Monday before 1970, two hours after a Sunday
+                "2099-12-31T23:30:00.000000Z", // a Thursday, an hour before 2100
+                "2024-02-29T23:59:00.000000Z" // the last minute of a leap day
+        };
+        for (String nowText : nows) {
+            final long now = timestampDriver.parseFloorLiteral(nowText);
+            for (String range : ranges) {
+                final String unfiltered = "[" + range + "]";
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, unfiltered, 0, unfiltered.length(), 7, out, sink, now);
+                Assert.assertEquals(unfiltered + " at " + nowText, 2, out.size());
+                final DayOfWeek startDay = LocalDate.ofEpochDay(Math.floorDiv(out.getQuick(0), timestampDriver.fromDays(1))).getDayOfWeek();
+                final String interval = intervalToString(timestampDriver, out).toString();
+                for (DayFilter dayFilter : DAY_FILTERS) {
+                    final String expected = dayFilter.days().contains(startDay) ? interval : "[]";
+                    final String element = "[" + range + "#" + dayFilter.text() + "]";
+                    final String list = unfiltered + "#" + dayFilter.text();
+                    assertParsedAtEveryCheckLevel(expected, element, now);
+                    assertParsed(expected, list, now, IntervalUtils.TICK_CHECK_ALL);
+                    assertCompiledEvaluatesTo(expected, element, now, false);
+                    assertCompiledEvaluatesTo(expected, list, now, true);
+                }
+            }
+        }
+        // by hand
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-19T12:00:00.000000Z");
+        final long monday = timestampDriver.parseFloorLiteral("2025-01-20T12:00:00.000000Z");
+        final long mondayOne = timestampDriver.parseFloorLiteral("2025-01-20T01:00:00.000000Z");
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2025-01-19T10:00:00.000000Z, hi=2025-01-19T12:00:00.000000Z}]"), "[$now - 2h..$now#Sun]", sunday);
+        assertParsedAtEveryCheckLevel("[]", "[$now - 2h..$now#Mon]", sunday);
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2025-01-19T23:00:00.000000Z, hi=2025-01-20T01:00:00.000000Z}]"), "[$now - 2h..$now#Sun]", mondayOne);
+        assertParsedAtEveryCheckLevel("[]", "[$now - 2h..$now#Mon]", mondayOne);
+        assertParsedAtEveryCheckLevel("[]", "[$today + 570m..$today + 16h#workday]", sunday);
+        assertParsedAtEveryCheckLevel(
+                forTimestampType("[{lo=2025-01-20T09:30:00.000000Z, hi=2025-01-20T16:00:00.000000Z}]"),
+                "[$today + 570m..$today + 16h#workday]",
+                monday
+        );
+    }
+
+    @Test
+    public void testPointInTimeRangeElementDayFilterIgnoresListTimeAndDuration() throws SqlException {
+        // A range between two points in time with a day filter of its element ignores the time part
+        // and the duration of the list, as one without a day filter does. 2025-01-19 is a Sunday.
+        final long sunday = timestampType.getDriver().parseFloorLiteral("2025-01-19T12:00:00.000000Z");
+        final String tenToNoon = forTimestampType("[{lo=2025-01-19T10:00:00.000000Z, hi=2025-01-19T12:00:00.000000Z}]");
+        for (String listSuffix : new String[]{"T09:00;1h", "T[09:00,10:00];30m"}) {
+            assertParsedAtEveryCheckLevel(tenToNoon, "[$now - 2h..$now#Sun]" + listSuffix, sunday);
+            assertParsedAtEveryCheckLevel("[]", "[$now - 2h..$now#Mon]" + listSuffix, sunday);
+            assertCompiledEvaluatesTo(tenToNoon, "[$now - 2h..$now#Sun]" + listSuffix, sunday, false);
+            assertCompiledEvaluatesTo("[]", "[$now - 2h..$now#Mon]" + listSuffix, sunday, false);
+        }
+    }
+
+    @Test
+    public void testPointInTimeRangeElementDayFilterReplacesListDayFilter() throws SqlException {
+        // The day filter of an element replaces the day filter of the list for that element, as for
+        // a range of days, see testDateVariableRangeWithElementDayFilter, and the other elements keep
+        // the one of the list. 2025-01-19 is a Sunday.
+        final long sunday = timestampType.getDriver().parseFloorLiteral("2025-01-19T12:00:00.000000Z");
+        final String[][] cases = {
+                {"[$now - 2h..$now#Sun]#Mon", "[{lo=2025-01-19T10:00:00.000000Z, hi=2025-01-19T12:00:00.000000Z}]"},
+                {"[$now - 2h..$now#Mon]#Sun", "[]"},
+                {"[$now - 2h..$now#Mon, $now - 26h..$now - 24h]#Sat", "[{lo=2025-01-18T10:00:00.000000Z, hi=2025-01-18T12:00:00.000000Z}]"}
+        };
+        for (String[] c : cases) {
+            final String expected = forTimestampType(c[1]);
+            assertParsedAtEveryCheckLevel(expected, c[0], sunday);
+            assertCompiledEvaluatesTo(expected, c[0], sunday, false);
+        }
+    }
+
+    @Test
+    public void testPointInTimeRangeElementSuffixErrorOrder() throws SqlException {
+        // A range between two points in time fails on the time part and on the text after the
+        // first ';' of the list before the day filter of its element, under the range order check
+        // on its order first, at the expression position, and on the day filter of its element
+        // before its timezone, as a range of days does. A timezone after the day filter is part of
+        // the day filter, as for a single element.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long sunday = timestampDriver.parseFloorLiteral("2025-01-19T12:00:00.000000Z");
+        final String[][] cases = {
+                {"[$now - 2h..$now#Xyz]T25:00", "Invalid date: 2025-01-19T25:00"},
+                {"[$now - 2h..$now#Xyz];1x", "Invalid duration unit: x"},
+                {"[$now - 2h..$now@Bogus/Zone#Xyz]", "Invalid day name: Xyz"},
+                {"[$today..$tomorrow@Bogus/Zone#Xyz]", "Invalid day name: Xyz"},
+                {"[$now - 2h..$now#Mon@+05:00]", "Invalid day name: Mon@+05:00"},
+                {"[$now#Mon@+05:00]", "Invalid day name: Mon@+05:00"}
+        };
+        for (String[] c : cases) {
+            assertParseFailsAtEveryCheckLevel(c[0], sunday, c[1]);
+            assertFailsLikeBindVariable(c[0], sunday, c[1]);
+        }
+        assertParseFails("[$now..$now - 1h#Xyz]", sunday, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+    }
+
+    @Test
+    public void testPointInTimeRangeElementSuffixFailsWhenRangeAddsNoInterval() throws SqlException {
+        // A range between two points in time that starts after it ends adds no interval below the
+        // range order check, and fails on a day filter of its element that does not parse all the
+        // same, as it does where it adds an interval; one that parses lets it add none. The compiled
+        // form fails as the SQL that holds it is validated. 2025-01-19 is a Sunday.
+        final NoIntervalRange[] ranges = {
+                new NoIntervalRange("$now..$now - 1h", "2025-01-19T12:00:00.000000Z", null, true, "$now - 1h..$now"),
+                new NoIntervalRange("$today + 570m..$now", "2025-01-19T03:00:00.000000Z", null, true, "$now - 1h..$now")
+        };
+        for (NoIntervalRange range : ranges) {
+            assertNoIntervalRangeFails(range, "[" + range.range() + "#Xyz]", "Invalid day name: Xyz");
+            assertNoIntervalRangeAddsNoInterval(range, "[" + range.range() + "#Mon]");
+            assertNoIntervalRangeAddsNoInterval(range, "[" + range.range() + "#Sun]");
+        }
     }
 
     @Test
@@ -7343,6 +15237,52 @@ public class TickExprTest {
                 "[{lo=2024-01-15T09:00:00.000000Z, hi=2024-01-15T09:59:59.999999Z},{lo=2024-01-15T18:00:00.000000Z, hi=2024-01-15T18:59:59.999999Z},{lo=2024-01-16T09:00:00.000000Z, hi=2024-01-16T09:59:59.999999Z},{lo=2024-01-16T18:00:00.000000Z, hi=2024-01-16T18:59:59.999999Z}]",
                 "2024-01-[15,16]T[09:00,18:00];1h"
         );
+    }
+
+    @Test
+    public void testTimeListBracketWithDenseSuffixAndTimezone() throws SqlException {
+        // Each element expands its :[00..59] suffix to 60 seconds, so the fifth element reaches
+        // the incremental merge threshold (256 intervals). Its timezone must still convert
+        // exactly its own intervals. 09:00@+02:00 and 08:00@+01:00 are both 07:00Z,
+        // 11:00@-01:00 is 12:00Z and 12:00@+03:00 is 09:00Z.
+        assertBracketInterval(
+                "[{lo=2024-01-01T07:00:00.000000Z, hi=2024-01-01T07:00:59.999999Z},{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z},{lo=2024-01-01T10:00:00.000000Z, hi=2024-01-01T10:00:59.999999Z},{lo=2024-01-01T12:00:00.000000Z, hi=2024-01-01T12:00:59.999999Z}]",
+                "2024-01-01T[10:00,09:00@+02:00,08:00@+01:00,11:00@-01:00,12:00@+03:00]:[00..59]"
+        );
+        // a global timezone converts each element separately
+        assertBracketInterval(
+                "[{lo=2024-01-01T06:00:00.000000Z, hi=2024-01-01T06:00:59.999999Z},{lo=2024-01-01T07:00:00.000000Z, hi=2024-01-01T07:00:59.999999Z},{lo=2024-01-01T08:00:00.000000Z, hi=2024-01-01T08:00:59.999999Z},{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z},{lo=2024-01-01T10:00:00.000000Z, hi=2024-01-01T10:00:59.999999Z}]",
+                "2024-01-01T[10:00,09:00,08:00,11:00,12:00]:[00..59]@+02:00"
+        );
+    }
+
+    @Test
+    public void testTimeListBracketWithDenseSuffixBoundsMemory() throws SqlException {
+        // 480 elements, each expanding its :[00..59] suffix to 60 seconds: 28,800 intervals
+        // before merging, while no single element reaches the incremental merge threshold
+        // (256 intervals). The incremental merge must still bound the list across elements.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final StringSink expression = new StringSink();
+        expression.put("2024-01-01T[");
+        for (int minute = 0; minute < 480; minute++) {
+            if (minute > 0) {
+                expression.put(',');
+            }
+            expression.put('0').put(minute / 60).put(':');
+            if (minute % 60 < 10) {
+                expression.put('0');
+            }
+            expression.put(minute % 60);
+        }
+        expression.put("]:[00..59]");
+
+        out.clear();
+        parseTickExpr(timestampDriver, expression, 0, expression.length(), 0, out);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2024-01-01T08:00:00.000000Z") - 1, out.getQuick(1));
+        // without the incremental merge, the list would hold 57,600 longs
+        Assert.assertTrue("capacity: " + out.capacity(), out.capacity() <= 4_096);
     }
 
     @Test
@@ -7576,14 +15516,30 @@ public class TickExprTest {
             final String innerValues = repeatedValues(":00", n);
             assertTimeListGrowthBounded(secondAt04, n, "2024-01-01T[" + repeatedValues("09@+05:00", n) + "][" + innerValues + "][" + innerValues + "]#mon");
         }
-        // 16 levels of two values that are only a zone: 65,536 leaves of the minute 09:00
+        // 16 levels of two values that are only a zone (17 bracket groups total): rejected under
+        // the default maxBracketDepth (8), and stays growth-bounded when maxBracketDepth allows it.
         final StringBuilder levels = new StringBuilder("2024-01-01T");
         for (int level = 0; level < 16; level++) {
             levels.append("[@+00:00,@+00:00]");
         }
+        final String deepZonedExpr = levels.append("[09:00]").toString();
+        assertTickExprErrorAtMonday(deepZonedExpr, "Too many bracket groups (max 8)");
         final LongList minuteAt09 = new LongList();
         addLocalBlock(minuteAt09, nine, ZoneOffset.UTC, Micros.MINUTE_MICROS);
-        assertTimeListGrowthBounded(minuteAt09, 1, levels.append("[09:00]").toString());
+        final CairoConfiguration deepBracketCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxBracketDepth() {
+                return 17;
+            }
+        };
+        final PeakLongList deepPeakOut = new PeakLongList();
+        parseTickExprAtMonday(deepBracketCfg, deepPeakOut, deepZonedExpr);
+        Assert.assertEquals(
+                deepZonedExpr,
+                intervalToString(timestampType.getDriver(), minuteAt09).toString(),
+                intervalToString(timestampType.getDriver(), deepPeakOut).toString()
+        );
+        Assert.assertTrue(deepZonedExpr + ": peak longs " + deepPeakOut.peak, deepPeakOut.peak <= 2 * (2 * 1_024 + 3 * 256 + 1));
         // One time list call per day: 510 touching leaves of 100 ms per value and a day filter.
         // The range of the days merges values of many calls, and zoned values merge their own
         // ranges in between.
@@ -7786,57 +15742,267 @@ public class TickExprTest {
     }
 
     @Test
-    public void testTimezoneDstGapAdjustment() throws SqlException {
-        // Test DST gap handling - exercises L1602-1604 (lo and hi adjustment)
-        // On March 10, 2024 at 2:00 AM in America/New_York, clocks spring forward to 3:00 AM
-        // So 2:30 AM doesn't exist - both lo and hi are adjusted forward by the same gap offset
-        // to preserve interval width
-        // lo (2:30:00) -> 3:00:00 EDT = 07:00:00 UTC
-        // hi (2:30:59.999999) -> 3:00:59.999999 EDT = 07:00:59.999999 UTC
+    public void testTimezoneDstGapHiOnlyInGap() throws SqlException {
+        // On March 10, 2024 at 2:00 AM in America/New_York, clocks spring forward to 3:00 AM.
+        // The ;2m duration extends the interval from 01:59 EST into the gap. Local times from
+        // 02:00 on do not exist, so the interval ends right before the transition, 07:00 UTC.
         assertBracketInterval(
-                "[{lo=2024-03-10T07:00:00.000000Z, hi=2024-03-10T07:00:59.999999Z}]",
-                "2024-03-10T02:30@America/New_York"
+                "[{lo=2024-03-10T06:59:00.000000Z, hi=2024-03-10T06:59:59.999999Z}]",
+                "2024-03-10T01:59@America/New_York;2m"
         );
     }
 
     @Test
-    public void testTimezoneDstGapHiOnlyInGap() throws SqlException {
-        // Test edge case: lo is before DST gap, hi is in the gap - exercises L1610
-        // On March 10, 2024 at 2:00 AM in America/New_York, clocks spring forward to 3:00 AM
-        // Using ;2m duration to extend interval from 01:59 into the gap
-        // lo = 01:59:00 EST = 06:59:00 UTC (not in gap, unchanged)
-        // hi falls in gap and gets adjusted forward
-        final TimestampDriver timestampDriver = timestampType.getDriver();
-        out.clear();
-        String interval = "2024-03-10T01:59@America/New_York;2m";
-        parseTickExpr(timestampDriver, interval, 0, interval.length(), 0, out);
-        String expected = ColumnType.isTimestampNano(timestampType.getTimestampType())
-                ? "[{lo=2024-03-10T06:59:00.000000000Z, hi=2024-03-10T07:01:59.999999998Z}]"
-                : "[{lo=2024-03-10T06:59:00.000000Z, hi=2024-03-10T07:01:59.999998Z}]";
-        TestUtils.assertEquals(expected, intervalToString(timestampDriver, out));
+    public void testTimezoneDstGapIntervalStartsInGap() throws SqlException {
+        // On March 31, 2024, London clocks spring forward from 01:00 GMT to 02:00 BST, so local
+        // times from 01:00 to 01:59:59.999999 do not exist. An interval that starts in the gap
+        // starts at the transition, 01:00 UTC. 01:10 to 02:04:59.999999 local time keeps the
+        // five minutes from 02:00 BST that exist.
+        assertBracketInterval(
+                "[{lo=2024-03-31T01:00:00.000000Z, hi=2024-03-31T01:04:59.999999Z}]",
+                "2024-03-31T01:10@Europe/London;55m"
+        );
+        // New York springs forward from 02:00 EST to 03:00 EDT, 07:00 UTC
+        assertBracketInterval(
+                "[{lo=2024-03-10T07:00:00.000000Z, hi=2024-03-10T07:04:59.999999Z}]",
+                "2024-03-10T02:10@America/New_York;55m"
+        );
+        // both paths share the conversion
+        assertCompiledTickExprWithNow("$todayT01:10@Europe/London;55m", "2024-03-31T12:00:00.000000Z");
+        assertCompiledTickExprWithNow("$todayT01:00@Europe/London;30m", "2024-03-31T12:00:00.000000Z");
+    }
+
+    @Test
+    public void testTimezoneDstGapMinuteMatchesNothing() throws SqlException {
+        // On March 10, 2024 at 2:00 AM in America/New_York, clocks spring forward to 3:00 AM, so no
+        // instant has a local time from 02:00 to 02:59:59.999999, and an interval in that time
+        // matches nothing
+        assertBracketInterval("[]", "2024-03-10T02:30@America/New_York");
+        assertBracketInterval("[]", "2024-03-10T02:00@America/New_York;30m");
+        assertParsedAndCompiledWithNow("[]", "$todayT02:30@America/New_York", "2024-03-10T12:00:00.000000Z");
+        // so a day covers the same instants as its minutes, also when the day ends in the gap, as
+        // in Nuuk, where clocks skip from 23:00 to 00:00 on 2024-03-30
+        assertBracketInterval("[{lo=2024-03-10T05:00:00.000000Z, hi=2024-03-11T03:59:59.999999Z}]", "2024-03-10T[00..23]:[00..59]@America/New_York");
+        assertBracketInterval("[{lo=2024-03-10T05:00:00.000000Z, hi=2024-03-11T03:59:59.999999Z}]", "2024-03-10@America/New_York");
+        assertBracketInterval("[{lo=2024-03-30T02:00:00.000000Z, hi=2024-03-31T00:59:59.999999Z}]", "2024-03-30T[00..23]:[00..59]@America/Nuuk");
+        assertBracketInterval("[{lo=2024-03-30T02:00:00.000000Z, hi=2024-03-31T00:59:59.999999Z}]", "2024-03-30@America/Nuuk");
+        // a time list drops the minute in the gap and keeps the next one
+        assertBracketInterval("[{lo=2024-03-10T07:30:00.000000Z, hi=2024-03-10T07:30:59.999999Z}]", "2024-03-10T[02:30,03:30]@America/New_York");
     }
 
     @Test
     public void testTimezoneDstGapOverlappingIntervals() throws SqlException {
-        // On March 31, 2024 Europe/London clocks spring forward from 1:00 to 2:00 AM. The gap
-        // shift makes the first three UTC intervals overlap, so they must merge into one
+        // On March 31, 2024, London clocks spring forward from 01:00 GMT to 02:00 BST, at 01:00 UTC.
+        // Shifting the local times in the gap forward used to make the first three of these 50-minute
+        // intervals overlap in UTC. Local times from 01:00 to 01:59:59.999999 do not exist, so the
+        // first interval, 00:30 to 01:19:59.999999 local time, ends right before the transition, and
+        // the second, 01:30 to 02:19:59.999999, starts at it. The intervals stay sorted and disjoint.
         assertBracketInterval(
-                "[{lo=2024-03-31T00:30:00.000000Z, hi=2024-03-31T02:19:59.999999Z}," +
+                "[{lo=2024-03-31T00:30:00.000000Z, hi=2024-03-31T00:59:59.999999Z}," +
+                        "{lo=2024-03-31T01:00:00.000000Z, hi=2024-03-31T01:19:59.999999Z}," +
+                        "{lo=2024-03-31T01:30:00.000000Z, hi=2024-03-31T02:19:59.999999Z}," +
                         "{lo=2024-03-31T02:30:00.000000Z, hi=2024-03-31T03:19:59.999999Z}]",
                 "2024-03-31T00:30@Europe/London;50m;1h;4"
         );
     }
 
     @Test
+    public void testTimezoneDstGapRangeStartsInGap() throws SqlException {
+        // On 2024-03-31 London clocks skip from 01:00 to 02:00 local time, and $now - 2h = 01:20
+        // local falls in that hour. The range starts at the transition, 01:00Z, and ends with the
+        // day, at 23:59:59.999999 BST.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-03-31T01:00:00.000000Z, hi=2024-03-31T22:59:59.999999Z}]",
+                "[$now - 2h..$today]@Europe/London",
+                "2024-03-31T03:20:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testTimezoneDstGapWholeDayAtMidnight() throws SqlException {
+        // Some timezones spring forward at midnight, so the day starts at 01:00 local time, and
+        // has 23 hours
+        assertBracketInterval("[{lo=2024-09-08T04:00:00.000000Z, hi=2024-09-09T02:59:59.999999Z}]", "2024-09-08@America/Santiago");
+        assertBracketInterval("[{lo=2024-03-10T05:00:00.000000Z, hi=2024-03-11T03:59:59.999999Z}]", "2024-03-10@America/Havana");
+        assertBracketInterval("[{lo=2024-03-30T22:00:00.000000Z, hi=2024-03-31T20:59:59.999999Z}]", "2024-03-31@Asia/Beirut");
+        assertBracketInterval("[{lo=2024-04-25T22:00:00.000000Z, hi=2024-04-26T20:59:59.999999Z}]", "2024-04-26@Africa/Cairo");
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-09-08T04:00:00.000000Z, hi=2024-09-09T02:59:59.999999Z}]",
+                "$today@America/Santiago",
+                "2024-09-08T12:00:00.000000Z"
+        );
+    }
+
+    @Test
     public void testTimezoneDstOverlapFallBack() throws SqlException {
-        // Test DST overlap (fall back) - Nov 3, 2024 in America/New_York
-        // At 2:00 AM EDT, clocks fall back to 1:00 AM EST
-        // So 1:30 AM occurs twice - the code uses daylight time (EDT) offset
-        // 1:30 AM EDT = 05:30 UTC
-        // During overlap, daylight time (EDT = UTC-4) is used
+        // On Nov 3, 2024 in America/New_York, at 2:00 AM EDT clocks fall back to 1:00 AM EST, so
+        // 1:30 AM happens twice: at 05:30 UTC in EDT, and at 06:30 UTC in EST. The minute covers
+        // both.
         assertBracketInterval(
-                "[{lo=2024-11-03T05:30:00.000000Z, hi=2024-11-03T05:30:59.999999Z}]",
+                "[{lo=2024-11-03T05:30:00.000000Z, hi=2024-11-03T05:30:59.999999Z},{lo=2024-11-03T06:30:00.000000Z, hi=2024-11-03T06:30:59.999999Z}]",
                 "2024-11-03T01:30@America/New_York"
+        );
+    }
+
+    @Test
+    public void testTimezoneDstOverlapIntervalShapes() throws SqlException {
+        // On 2024-10-27 Berlin clocks fall back from 03:00 CEST to 02:00 CET at 01:00Z, so local
+        // times from 02:00 to 02:59:59.999999 happen twice, at 00:00Z to 00:59:59.999999Z and at
+        // 01:00Z to 01:59:59.999999Z. An interval covers the instants whose local time falls in it.
+        // 02:30 to 03:29:59.999999 local time: 02:30 to 02:59 in CEST, then 02:30 to 03:29 in CET
+        assertBracketInterval(
+                "[{lo=2024-10-27T00:30:00.000000Z, hi=2024-10-27T00:59:59.999999Z},{lo=2024-10-27T01:30:00.000000Z, hi=2024-10-27T02:29:59.999999Z}]",
+                "2024-10-27T02:30@Europe/Berlin;1h"
+        );
+        // 01:30 to 02:29:59.999999 local time: 01:30 to 02:29 in CEST, then 02:00 to 02:29 in CET
+        assertBracketInterval(
+                "[{lo=2024-10-26T23:30:00.000000Z, hi=2024-10-27T00:29:59.999999Z},{lo=2024-10-27T01:00:00.000000Z, hi=2024-10-27T01:29:59.999999Z}]",
+                "2024-10-27T01:30@Europe/Berlin;1h"
+        );
+        // the whole repeated hour
+        assertBracketInterval(
+                "[{lo=2024-10-27T00:00:00.000000Z, hi=2024-10-27T01:59:59.999999Z}]",
+                "2024-10-27T02:00@Europe/Berlin;1h"
+        );
+        // Both ends repeat, a year apart: Berlin falls back at 01:00Z on 2025-10-26 too
+        assertBracketInterval(
+                "[{lo=2024-10-27T00:30:00.000000Z, hi=2024-10-27T00:59:59.999999Z}," +
+                        "{lo=2024-10-27T01:30:00.000000Z, hi=2025-10-26T00:44:59.999999Z}," +
+                        "{lo=2025-10-26T01:00:00.000000Z, hi=2025-10-26T01:44:59.999999Z}]",
+                "2024-10-27T02:30@Europe/Berlin;364d15m"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-27T00:30:00.000000Z, hi=2024-10-27T00:59:59.999999Z},{lo=2024-10-27T01:30:00.000000Z, hi=2024-10-27T02:29:59.999999Z}]",
+                "$todayT02:30@Europe/Berlin;1h",
+                "2024-10-27T12:00:00.000000Z"
+        );
+        // Range end at the start of the repeated hour: the second occurrence is the single
+        // transition instant, at 01:00Z in Berlin and at 06:00Z on 2024-11-03 in New York
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-26T22:00:00.000000Z, hi=2024-10-27T00:00:00.000000Z},{lo=2024-10-27T01:00:00.000000Z, hi=2024-10-27T01:00:00.000000Z}]",
+                "[$today..$today + 2h]@Europe/Berlin",
+                "2024-10-27T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-11-03T04:00:00.000000Z, hi=2024-11-03T05:00:00.000000Z},{lo=2024-11-03T06:00:00.000000Z, hi=2024-11-03T06:00:00.000000Z}]",
+                "[$today..$today + 1h]@America/New_York",
+                "2024-11-03T12:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testTimezoneDstOverlapZeroDurationDropsInterval() throws SqlException {
+        // Zero-duration expressions inside a DST fall-back repeat must drop to [] just like @UTC
+        // and non-fall-back dates, instead of splitting into two inverted UTC intervals.
+        assertBracketInterval("[]", "2024-10-27T01:30@Europe/London;0h");
+        assertBracketInterval("[]", "2024-10-27T01:30@Europe/London;0s");
+        assertBracketInterval("[]", "2024-10-27T01:30@Europe/London;1h-60m");
+        assertBracketInterval("[]", "2024-10-27T01:00:00.000001@Europe/London;0h");
+        assertBracketInterval("[]", "2024-10-27T01:59:59.999999@Europe/London;0h");
+        assertBracketInterval("[]", "2024-10-27T01:30@UTC;0h");
+        assertBracketInterval("[]", "2024-10-26T01:30@Europe/London;0h");
+        assertBracketInterval("[]", "2024-11-03T01:30@America/New_York;0h");
+        assertParsedAndCompiledWithNow("[]", "$todayT01:30@Europe/London;0h", "2024-10-27T12:00:00.000000Z");
+        assertParsedAndCompiledWithNow("[]", "$now@Europe/London;0h", "2024-10-27T01:30:00.000000Z");
+        assertParsedAndCompiledWithNow("[]", "$todayT01:30@America/New_York;0h", "2024-11-03T12:00:00.000000Z");
+    }
+
+    @Test
+    public void testShadowedInvalidTimezoneRejectedInParseAndCompile() throws SqlException {
+        // When every time-list slot or date-list element overrides an enclosing timezone (or a
+        // range yields no days), the shadowed timezone is still validated so an invalid one fails
+        // consistently in parseTickExpr() and compileTickExpr(), with zero pooled-object leaks.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long friday = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final String[] staticInvalid = {
+                "2025-01-24T[15:00@UTC]@Bogus",
+                "2025-01-24T[15:00@UTC]@Bogus;1h",
+                "2025-01-24T[15:00@UTC,16:00@Europe/London]@Bogus;1h",
+                "2025-01-24T[15:00@UTC]@Bogus#Fri",
+                "2025-01-[24,25]T[15:00@UTC]@Bogus",
+                "2025-01T[15:00@UTC]@Bogus",
+                "[2025-01-24@Bogus]T[15:00@UTC]",
+                "[2025-01-24T10:00@UTC]@Bogus"
+        };
+        final String[] globalInvalidDateVar = {
+                "$todayT[15:00@UTC]@Bogus",
+                "$todayT[15:00@UTC]@Bogus;1h",
+                "[$today]T[15:00@UTC]@Bogus;1h",
+                "[$today@UTC]@Bogus",
+                "[$today@UTC, $tomorrow@Europe/London]@Bogus",
+                "[$today..$tomorrow@UTC]@Bogus",
+                "[$now..$now + 1h@UTC]@Bogus",
+                "[$today@UTC]@Bogus#Fri"
+        };
+        final String[] elementInvalidDateVar = {
+                "[$today@Bogus]T[15:00@UTC]",
+                "[$today..$tomorrow@Bogus]T[15:00@UTC]",
+                "[$now..$tomorrow@Bogus]T[15:00@UTC]"
+        };
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        for (String expr : staticInvalid) {
+            assertParseFailsAtEveryCheckLevel(expr, friday, "invalid timezone: Bogus");
+        }
+        for (String expr : globalInvalidDateVar) {
+            assertParseFailsAtEveryCheckLevel(expr, friday, "invalid timezone: Bogus");
+            assertCompileError(expr, "invalid timezone: Bogus");
+        }
+        for (String expr : elementInvalidDateVar) {
+            assertParseFailsAtEveryCheckLevel(expr, friday, "invalid timezone: Bogus");
+            assertFailsLikeBindVariable(expr, friday, "invalid timezone: Bogus");
+        }
+        // Zero-day business-day range on a weekend still validates the shadowed global timezone
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd@UTC]@Bogus", saturday, "invalid timezone: Bogus");
+        assertCompileError("[$today..$today + 0bd@UTC]@Bogus", "invalid timezone: Bogus");
+        // Reversed range without TICK_CHECK_RANGE_ORDER still validates the shadowed global timezone
+        for (int checks : new int[]{IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0}) {
+            assertParseFails("[$tomorrow..$today]@Bogus", friday, checks, 7, "invalid timezone: Bogus");
+        }
+        // Valid shadowed timezones still produce the overriding zone's intervals
+        assertBracketInterval(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]",
+                "2025-01-24T[15:00@UTC]@America/New_York;1h"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]",
+                "$todayT[15:00@UTC]@Europe/London;1h",
+                "2025-01-24T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-24T23:59:59.999999Z}]",
+                "[$today@UTC]@America/New_York",
+                "2025-01-24T12:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:59.999999Z},{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:00:59.999999Z}]",
+                "[$today..$tomorrow@America/New_York]T[15:00@UTC]",
+                "2025-01-24T12:00:00.000000Z"
+        );
+        // Error precedence preserved: invalid duration/time fails before shadowed global timezone
+        assertParseFailsAtEveryCheckLevel("[$today@UTC]@Bogus;1x", friday, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[$today]T[15:00@UTC]@Bogus;1x", friday, "Invalid duration unit: x");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testTimezoneDstOverlapTimeListSlotClip() throws SqlException {
+        // On 2024-10-27 Berlin clocks fall back at 01:00Z, and $now = 02:30 local time happens
+        // twice, at 00:30Z and at 01:30Z. A slot with its own timezone is a point in time, which
+        // the range compares with the instants whose Berlin time falls in it. In Tokyo, 09:45 is
+        // 00:45Z, 10:00 is 01:00Z and 10:45 is 01:45Z.
+        final String now = "2024-10-27T02:30:00.000000Z";
+        // from 02:30 Berlin time on: 00:30Z to 00:59:59.999999Z, and from 01:30Z on
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-27T00:45:00.000000Z, hi=2024-10-27T00:45:59.999999Z},{lo=2024-10-27T01:45:00.000000Z, hi=2024-10-27T01:45:59.999999Z}]",
+                "[$now..$today]T[09:45@Asia/Tokyo,10:00@Asia/Tokyo,10:45@Asia/Tokyo]@Europe/Berlin",
+                now
+        );
+        // up to 02:30 Berlin time: up to 00:30Z, and 01:00Z to 01:30Z
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-10-27T01:00:00.000000Z, hi=2024-10-27T01:00:59.999999Z}]",
+                "[$today..$now]T[09:45@Asia/Tokyo,10:00@Asia/Tokyo,10:45@Asia/Tokyo]@Europe/Berlin",
+                now
         );
     }
 
@@ -8017,9 +16183,1439 @@ public class TickExprTest {
     }
 
     @Test
+    public void testBusinessDaysEquivalenceAndOverflow() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+
+        // Verify O(1) business-day addition matches step-by-step weekday stepping from every day of the week.
+        final long baseMonday = timestampDriver.parseFloorLiteral("2026-04-06T00:00:00.000000Z"); // Monday
+        final long dayDuration = timestampDriver.fromDays(1);
+        for (int startDow = 0; startDow < 7; startDow++) {
+            final long start = baseMonday + startDow * dayDuration;
+            for (int bd : new int[]{-30, -11, -10, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 10, 11, 30, 500, -500}) {
+                long expected = start;
+                final int dir = bd > 0 ? 1 : -1;
+                int rem = Math.abs(bd);
+                while (rem > 0) {
+                    expected += dir * dayDuration;
+                    final int dow = timestampDriver.getDayOfWeek(expected);
+                    if (dow != 6 && dow != 7) {
+                        rem--;
+                    }
+                }
+                final String expr = bd >= 0 ? "$today + " + bd + "bd" : "$today - " + (-bd) + "bd";
+                final long actual = DateExpressionEvaluator.evaluate(timestampDriver, expr, 0, expr.length(), start, 0);
+                Assert.assertEquals("startDow=" + startDow + ", expr=" + expr, expected, actual);
+                final long encoded = DateVariableExpr.parseEncoded(expr, 0, expr.length(), 0);
+                final DateVariableExpr dve = new DateVariableExpr(
+                        (byte) ((encoded >>> 58) & 0x3),
+                        (char) ((encoded >>> 40) & 0xFFFF),
+                        (int) encoded,
+                        (encoded & (1L << 57)) != 0
+                );
+                Assert.assertEquals("DateVariableExpr startDow=" + startDow + ", expr=" + expr, expected, dve.evaluate(timestampDriver, start));
+            }
+        }
+
+        // Huge business-day offsets must fail immediately in O(1) without spinning or wrapping.
+        for (String expr : new String[]{
+                "$today + 2147483647bd",
+                "$today - 2147483647bd",
+                "$today + 2147483647bd..$today + 2147483647bd",
+                "$now + 2147483647bd"
+        }) {
+            assertDateExprOverflowFails(expr, baseMonday, expectedTsError);
+        }
+
+        // Exact boundary business-day offsets from every day of the week: the last in-range
+        // business day must land on the outermost weekday, and 1..4 business days past it must
+        // fail cleanly (covering both trailing-loop and fullWeeks overflow guards).
+        final long maxDay = Long.MAX_VALUE / dayDuration;
+        final long minDay = -maxDay;
+        final long maxDayStart = maxDay * dayDuration;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long minFullDayStart = minDay * dayDuration;
+        long lastPosWeekdayDay = maxDay;
+        while (Math.floorMod(lastPosWeekdayDay + 3, 7) >= 5) {
+            lastPosWeekdayDay--;
+        }
+        long firstNegWeekdayDay = minDay;
+        while (Math.floorMod(firstNegWeekdayDay + 3, 7) >= 5) {
+            firstNegWeekdayDay++;
+        }
+        final long lastPosWeekdayTs = lastPosWeekdayDay * dayDuration;
+        final long firstNegWeekdayTs = firstNegWeekdayDay * dayDuration;
+        final long baseMondayDay = baseMonday / dayDuration;
+        for (int startDow = 0; startDow < 7; startDow++) {
+            final long startDay = baseMondayDay + startDow;
+            final long start = startDay * dayDuration;
+            final long maxPosBd = countWeekdays(startDay + 1, maxDay);
+            final long maxNegBd = countWeekdays(minDay, startDay - 1);
+
+            final String maxPosExpr = "$today + " + maxPosBd + "bd";
+            Assert.assertEquals(
+                    "startDow=" + startDow + ", expr=" + maxPosExpr,
+                    lastPosWeekdayTs,
+                    DateExpressionEvaluator.evaluate(timestampDriver, maxPosExpr, 0, maxPosExpr.length(), start, 0)
+            );
+            final String maxNegExpr = "$today - " + maxNegBd + "bd";
+            Assert.assertEquals(
+                    "startDow=" + startDow + ", expr=" + maxNegExpr,
+                    firstNegWeekdayTs,
+                    DateExpressionEvaluator.evaluate(timestampDriver, maxNegExpr, 0, maxNegExpr.length(), start, 0)
+            );
+
+            for (int over = 1; over <= 4; over++) {
+                assertDateExprOverflowFails("$today + " + (maxPosBd + over) + "bd", start, expectedTsError);
+                assertDateExprOverflowFails("$today - " + (maxNegBd + over) + "bd", start, expectedTsError);
+            }
+        }
+
+        // Boundary clocks where the initial single-business-day step overflows before fullWeeks.
+        assertDateExprOverflowFails("$now + 1bd", Long.MAX_VALUE, expectedTsError);
+        assertDateExprOverflowFails("$now - 1bd", Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$now + 1bd", maxDayStart, expectedTsError);
+        assertDateExprOverflowFails("$today - 1bd", minFullDayStart, expectedTsError);
+        if (!isNano) {
+            // On TIMESTAMP (micros), 294247-01-08 is Friday, 294247-01-09 is Saturday, and
+            // 294247-01-10 (maxDayStart) is Sunday; stepping +1bd crosses the weekend and overflows.
+            assertDateExprOverflowFails("$today + 1bd", maxFullDayStart - dayDuration, expectedTsError);
+            assertDateExprOverflowFails("$today + 1bd", maxFullDayStart, expectedTsError);
+        }
+    }
+
+    @Test
+    public void testDateRangeAndExprOverflowFailsActionably() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long minFullDayStart = -maxDayStart;
+
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final String expectedDayError = isNano
+                ? "Date expression day is outside valid full-day TIMESTAMP_NS range [1677-09-22, 2262-04-10]"
+                : "Date expression day is outside valid full-day TIMESTAMP range [-290308-12-22, 294247-01-09]";
+
+        // Verify the documented max bounds match the driver's own formatting.
+        sink.clear();
+        timestampDriver.append(sink, Long.MAX_VALUE);
+        TestUtils.assertContains(expectedTsError, sink.toString());
+        sink.clear();
+        IntervalUtils.appendDate(timestampDriver, maxFullDayStart, sink);
+        TestUtils.assertContains(expectedDayError, sink.toString());
+
+        // 1. Exact A1 reproducer: mixed $today..$now range landing on the partial last day
+        //    (294247-01-10 on TIMESTAMP during 00:00..04:00:54.775807Z; 2262-04-11 on TIMESTAMP_NS).
+        final long nowEarlyUtc = timestampDriver.parseFloorLiteral("2026-06-28T01:00:00.000000Z");
+        final long todayEarlyUtc = timestampDriver.startOfDay(nowEarlyUtc, 0);
+        final long daysToPartialLastDay = (maxDayStart - todayEarlyUtc) / dayDuration;
+        final long daysToLastFullDay = daysToPartialLastDay - 1;
+        final String a1Range = "$today + " + daysToLastFullDay + "d..$now + " + daysToPartialLastDay + "d";
+        assertDateExprOverflowFails(a1Range, nowEarlyUtc, expectedDayError);
+        // Same range forced onto parse-on-evaluation (per-element timezone) must fail identically.
+        assertDateExprOverflowFails("[" + a1Range + "@UTC]", nowEarlyUtc, expectedDayError);
+        // Business-day range landing on the partial last day must also fail cleanly.
+        assertDateExprOverflowFails("$today + " + daysToLastFullDay + "d..$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$today + " + daysToPartialLastDay + "d..$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$today + " + daysToPartialLastDay + "d..$now + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$now + " + daysToPartialLastDay + "d..$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        // Single day-level variable landing on the partial last day.
+        assertDateExprOverflowFails("$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$tomorrow", maxFullDayStart, expectedDayError);
+        assertDateExprOverflowFails("$today", maxDayStart, expectedDayError);
+
+        // 2. Later in the same day, $now + daysToPartialLastDay overflows Long.MAX_VALUE directly.
+        final long nowLateUtc = isNano
+                ? timestampDriver.parseFloorLiteral("2026-06-28T23:55:00.000000Z")
+                : timestampDriver.parseFloorLiteral("2026-06-28T05:00:00.000000Z");
+        assertDateExprOverflowFails(a1Range, nowLateUtc, expectedTsError);
+        assertDateExprOverflowFails("[" + a1Range + "@UTC]", nowLateUtc, expectedTsError);
+
+        // 3. Lower-bound partial first day and underflow (1677-09-21 on NANO / -290308-12-21 on MICRO).
+        // nowLateForLower - (lowerDaysToFirstFull + 1)d is on the partial first day:
+        // on NANO 01:00 > 00:12:43.145224193 so $now itself fits, while its startOfDay underflows;
+        // on MICRO 21:00 > 19:59:05.224193 so $now itself fits, while its startOfDay underflows.
+        final long nowLateForLower = isNano
+                ? timestampDriver.parseFloorLiteral("2026-06-28T01:00:00.000000Z")
+                : timestampDriver.parseFloorLiteral("2026-06-28T21:00:00.000000Z");
+        final long todayLateForLower = timestampDriver.startOfDay(nowLateForLower, 0);
+        final long lowerDaysToFirstFull = (todayLateForLower / dayDuration) - (minFullDayStart / dayDuration);
+        assertDateExprOverflowFails(
+                "$now - " + (lowerDaysToFirstFull + 1) + "d..$today - " + lowerDaysToFirstFull + "d",
+                nowLateForLower,
+                expectedDayError
+        );
+        assertDateExprOverflowFails("$today", Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$yesterday", minFullDayStart, expectedTsError);
+        assertDateExprOverflowFails("$tomorrow", Long.MAX_VALUE, expectedTsError);
+
+        // 4. Multi-wrap and large offset arithmetic overflow across units (d, w, h, m, s, T, u, n, M, y).
+        final String[] overflowExprs = isNano
+                ? new String[]{
+                // 213504 * DAY_NANOS wraps past 2^64 back to +25 minutes if multiplication isn't checked!
+                "$today + 213504d",
+                "$today - 213504d",
+                "$today + 30501w",
+                "$today + 2147483647h",
+                "$today + 2147483647m",
+                "$today + 236y", // 2026-06-28 + 236y = 2262-06-28 > 2262-04-11
+                "$today - 349y", // 2026-06-28 - 349y = 1677-06-28 < 1677-09-21
+                "$today + 2832M",
+                "$today - 4188M",
+                "$today + 2147483647y",
+                "$today - 2147483647y",
+                "$today + 2147483647M",
+                "$today - 2147483647M"
+        }
+                : new String[]{
+                "$today + 2147483647d",
+                "$today - 2147483647d",
+                "$today + 100000000w",
+                "$today - 100000000w",
+                "$today + 292221y", // 2026-06-28 + 292221y = 294247-06-28 > 294247-01-10
+                "$today - 292334y", // 2026-06-28 - 292334y = -290308-06-28 < -290308-12-21
+                "$today + 2147483647y",
+                "$today - 2147483647y",
+                "$today + 2147483647M",
+                "$today - 2147483647M"
+        };
+        for (String expr : overflowExprs) {
+            assertDateExprOverflowFails(expr, nowEarlyUtc, expectedTsError);
+        }
+
+        // Exact 1-unit overflow at Long.MAX_VALUE and underflow onto Long.MIN_VALUE (LONG_NULL), plus 's' overflow.
+        final String minUnit = isNano ? "1n" : "1u";
+        assertDateExprOverflowFails("$now + " + minUnit, Long.MAX_VALUE, expectedTsError);
+        assertDateExprOverflowFails("$now - " + minUnit, Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$now + 1T", Long.MAX_VALUE, expectedTsError);
+        assertDateExprOverflowFails("$now - 1T", Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$now + 2147483647s", Long.MAX_VALUE - dayDuration, expectedTsError);
+        assertDateExprOverflowFails("$now - 2147483647s", Long.MIN_VALUE + 1 + dayDuration, expectedTsError);
+    }
+
+    @Test
+    public void testDateRangeBoundaryLastFullDayAndPointInTimeSucceed() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long nowEarlyUtc = timestampDriver.parseFloorLiteral("2026-06-28T01:00:00.000000Z");
+        final long todayEarlyUtc = timestampDriver.startOfDay(nowEarlyUtc, 0);
+        final long daysToPartialLastDay = (maxDayStart - todayEarlyUtc) / dayDuration;
+        final long daysToLastFullDay = daysToPartialLastDay - 1;
+
+        // 1. A day range ending on the last full day (2262-04-10 on NANO, 294247-01-09 on MICRO)
+        //    must succeed cleanly without wrapping or failing.
+        final String lastTwoFullDays = "$today + " + (daysToLastFullDay - 1) + "d..$today + " + daysToLastFullDay + "d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, lastTwoFullDays, 0, lastTwoFullDays.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            compiled.validate(nowEarlyUtc);
+            out.clear();
+            compiled.evaluate(out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(maxFullDayStart - dayDuration, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(maxFullDayStart), out.getQuick(1));
+        }
+        if (isNano) {
+            // On NANO, 2262-04-09..2262-04-10 has 4-digit years, so parseTickExpr matches identically.
+            out.clear();
+            parseTickExprWithNow(timestampDriver, lastTwoFullDays, 0, lastTwoFullDays.length(), 0, out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(maxFullDayStart - dayDuration, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(maxFullDayStart), out.getQuick(1));
+        }
+
+        // 2. A point-in-time range on the partial last day does not iterate days and must succeed.
+        final String pointRange = "$now + " + daysToPartialLastDay + "d..$now + " + daysToPartialLastDay + "d";
+        final long expectedPoint = nowEarlyUtc + daysToPartialLastDay * dayDuration;
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, pointRange, 0, pointRange.length(), 0)) {
+            compiled.validate(nowEarlyUtc);
+            out.clear();
+            compiled.evaluate(out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(expectedPoint, out.getQuick(0));
+            Assert.assertEquals(expectedPoint, out.getQuick(1));
+        }
+        if (isNano) {
+            out.clear();
+            parseTickExprWithNow(timestampDriver, pointRange, 0, pointRange.length(), 0, out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(expectedPoint, out.getQuick(0));
+            Assert.assertEquals(expectedPoint, out.getQuick(1));
+        }
+
+        // 3. Single $now at Long.MAX_VALUE and Long.MIN_VALUE + 1 succeeds in compiled form,
+        //    and calendar +1y from Long.MIN_VALUE + 1 lands in minYear + 1 cleanly.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now", 0, 4, 0)) {
+            for (long extremeNow : new long[]{Long.MIN_VALUE + 1, Long.MAX_VALUE}) {
+                out.clear();
+                compiled.evaluate(out, extremeNow);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(extremeNow, out.getQuick(0));
+                Assert.assertEquals(extremeNow, out.getQuick(1));
+            }
+        }
+        final long plusOneYear = DateExpressionEvaluator.evaluate(timestampDriver, "$now + 1y", 0, 9, Long.MIN_VALUE + 1, 0);
+        Assert.assertTrue("adding 1y from Long.MIN_VALUE + 1 must advance", plusOneYear > Long.MIN_VALUE + 1);
+
+        // 4. Cross-epoch shifts whose |delta| exceeds Long.MAX_VALUE but whose sum base + delta
+        //    fits inside (Long.MIN_VALUE, Long.MAX_VALUE] must succeed cleanly.
+        final long minFullDayStart = -maxDayStart;
+        final long lowerDaysToFirstFull = (todayEarlyUtc / dayDuration) - (minFullDayStart / dayDuration);
+        Assert.assertEquals(
+                minFullDayStart,
+                DateExpressionEvaluator.evaluate(timestampDriver, "$today - " + lowerDaysToFirstFull + "d", 0, ("$today - " + lowerDaysToFirstFull + "d").length(), nowEarlyUtc, 0)
+        );
+        final long maxFullSpanDays = 2 * (Long.MAX_VALUE / dayDuration) + (2 * (Long.MAX_VALUE % dayDuration)) / dayDuration;
+        final String spanExpr = "$now + " + maxFullSpanDays + "d";
+        final long acrossSpan = DateExpressionEvaluator.evaluate(timestampDriver, spanExpr, 0, spanExpr.length(), Long.MIN_VALUE + 1, 0);
+        Assert.assertTrue("full-span cross-epoch shift must stay <= Long.MAX_VALUE and positive", acrossSpan > maxFullDayStart);
+        // One more day past maxFullSpanDays from Long.MIN_VALUE + 1 overflows Long.MAX_VALUE.
+        final String overSpanExpr = "$now + " + (maxFullSpanDays + 1) + "d";
+        try {
+            DateExpressionEvaluator.evaluate(timestampDriver, overSpanExpr, 0, overSpanExpr.length(), Long.MIN_VALUE + 1, 0);
+            Assert.fail("expected overflow for " + overSpanExpr);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date expression timestamp is outside valid");
+        }
+        if (isNano) {
+            // Cross-epoch business-day shift (90,000bd = 126,000d > Long.MAX_VALUE / DAY_NANOS) from 2026 lands in 1681.
+            final long crossEpochBd = DateExpressionEvaluator.evaluate(timestampDriver, "$today - 90000bd", 0, "$today - 90000bd".length(), nowEarlyUtc, 0);
+            Assert.assertEquals(1681, timestampDriver.getYear(crossEpochBd));
+        }
+    }
+
+    @Test
+    public void testDurationOverflowFailsActionablyAndPreservesJitBounds() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long minFullDayStart = -maxDayStart;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long dec2 = timestampDriver.parseFloorLiteral("2026-12-02T12:00:00.000000Z");
+        final long dec2Day = timestampDriver.startOfDay(dec2, 0);
+        final long daysToMinFull = (dec2Day / dayDuration) - (minFullDayStart / dayDuration);
+        final long daysToMaxFull = (maxFullDayStart / dayDuration) - (dec2Day / dayDuration);
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+
+        // 1. Wrapping single-part durations near minFullDayStart / maxFullDayStart (including the
+        //    Australia/Sydney 2262 DST fall-back wrap on TIMESTAMP_NS and the -281d wrap on TIMESTAMP),
+        //    whole-day durations, day ranges, bound-only per-slot timezone lists, and $now durations.
+        //    On TIMESTAMP_NS all valid years are 4-digit (1677..2262), so both parser and compiled IR
+        //    report the exact timestamp-range overflow error; on TIMESTAMP (micros), 6-digit boundary
+        //    years (-290308 / 294247) run directly in compiled IR while 4-digit year expressions test
+        //    both parser and compiled IR identically.
+        final String[] bothPathOverflowExprs = isNano
+                ? new String[]{
+                "$today - " + daysToMinFull + "dT03:15@Australia/Sydney;-7d",
+                "$today - " + daysToMinFull + "d@Australia/Sydney;-24h",
+                "$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d;-7d",
+                "[$today - " + daysToMinFull + "d]T[03:15@Australia/Sydney,04:00@UTC];-7d",
+                "$today - 349yT03:15@Australia/Sydney;-78d",
+                "$today + " + daysToMaxFull + "dT23:50@Australia/Sydney;1d",
+                "$todayT00:30@America/New_York;3000M-3000M-3470M3470M",
+                "$todayT22:30@America/Sao_Paulo;250y-250y-290y290y",
+                "$todayT00:30@America/New_York;300y-300y",
+                "$now@Europe/London;213504d"
+        }
+                : new String[]{
+                "[$today]T[18:00@Australia/Sydney,04:00@UTC];-3600000M",
+                "$todayT00:30@America/New_York;3600000M-3600000M",
+                "$today..$today + 1d;2147483647d",
+                "$now@Europe/London;2147483647d"
+        };
+        for (String expr : bothPathOverflowExprs) {
+            assertDateExprOverflowFails(expr, dec2, expectedTsError);
+        }
+        if (!isNano) {
+            for (String expr : new String[]{
+                    "$today - " + daysToMinFull + "dT18:00@Australia/Sydney;-281d",
+                    "$today - " + daysToMinFull + "d@Australia/Sydney;-8h",
+                    "$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d;-7d",
+                    "$today + " + daysToMaxFull + "dT23:50@Australia/Sydney;1d"
+            }) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                        timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+                    try {
+                        compiled.validate(dec2);
+                        Assert.fail("validate should fail: " + expr);
+                    } catch (SqlException e) {
+                        TestUtils.assertEquals(expr, expectedTsError, e.getFlyweightMessage());
+                        Assert.assertEquals(expr, 7, e.getPosition());
+                    }
+                    out.clear();
+                    out.add(11L, 22L);
+                    try {
+                        compiled.evaluate(out, dec2);
+                        Assert.fail("evaluate should fail: " + expr);
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(expr, expectedTsError, e.getFlyweightMessage());
+                        Assert.assertEquals(expr, 7, e.getPosition());
+                    }
+                    Assert.assertEquals(expr, 2, out.size());
+                    Assert.assertEquals(11L, out.getQuick(0));
+                    Assert.assertEquals(22L, out.getQuick(1));
+                }
+            }
+        }
+
+        // 2. Durations that overflow at 1970-01-01 still get a safe JIT upper bound of 3, so a
+        //    runtime date where the duration stays in range (e.g. 1960 for +300y-300y on NANO)
+        //    never exceeds getMaxIntervalCount(). Non-overflowing point/sub-second durations also
+        //    evaluate and bound accurately across both TIMESTAMP and TIMESTAMP_NS.
+        assertMaxIntervalCount("$now@Europe/London;1h", 10, 2);
+        assertMaxIntervalCount("$now@Europe/London;400d", 10, 3);
+        assertMaxIntervalCount("$now@Europe/London;-400d", 10, 3);
+        assertParseFails("2025-01-24;1x", dec2, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid duration unit: x");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now;1h", 0, "$now;1h".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2, out.getQuick(0));
+            Assert.assertEquals(dec2 + timestampDriver.fromHours(1) - 1, out.getQuick(1));
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today;1000n1000u1T1s1m1w", 0, "$today;1000n1000u1T1s1m1w".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            final long expectedDelta = timestampDriver.fromMicros(1001)
+                    + timestampDriver.fromMillis(1)
+                    + timestampDriver.fromSeconds(1)
+                    + timestampDriver.fromMinutes(1)
+                    + timestampDriver.fromWeeks(1);
+            Assert.assertEquals(dec2Day, out.getQuick(0));
+            Assert.assertEquals(dec2Day + expectedDelta - 1, out.getQuick(1));
+        }
+        // Adding a calendar month starting inside minYear (base < nextMinYearStart) preserves exact date/time.
+        final String minYearPlusMonth = "$today - " + daysToMinFull + "d;1M";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, minYearPlusMonth, 0, minYearPlusMonth.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(minFullDayStart, out.getQuick(0));
+            Assert.assertEquals(minFullDayStart + timestampDriver.fromDays(isNano ? 30 : 31) - 1, out.getQuick(1));
+        }
+        if (isNano) {
+            final String cancel300y = "$todayT00:30@America/New_York;300y-300y";
+            assertMaxIntervalCount(cancel300y, 10, 3);
+            final long now1960 = timestampDriver.parseFloorLiteral("1960-10-30T12:00:00.000000Z");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, cancel300y, 0, cancel300y.length(), 0)) {
+                out.clear();
+                compiled.evaluate(out, now1960);
+                Assert.assertEquals(0, out.size());
+            }
+            assertMaxIntervalCount("$now@Europe/London;213504d", 10, 3);
+            // Static date literals with overflowing durations also fail cleanly without wrapping.
+            assertParseFails("1678-01-01T03:15@Australia/Sydney;-110d", dec2, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+            assertParseFails("2262-04-10T23:50@Australia/Sydney;1d", dec2, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+            assertParseFails("2026-08-30T00:30@America/New_York;3000M-3000M-3470M3470M", dec2, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+            // Calendar addition landing inside minYear (1677) without overflowing must preserve
+            // time-of-day exactly instead of clamping via Nanos.yearNanos(1677).
+            final String in1677 = "$todayT03:15@Australia/Sydney;-349y";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, in1677, 0, in1677.length(), 0)) {
+                Assert.assertEquals(3, compiled.getMaxIntervalCount(10));
+                out.clear();
+                compiled.evaluate(out, dec2);
+                Assert.assertEquals(2, out.size());
+                final long expectedStart = DateExpressionEvaluator.evaluate(timestampDriver, "$today - 349y", 0, 13, dec2, 0)
+                        + timestampDriver.fromHours(3) + timestampDriver.fromMinutes(15);
+                final long expectedEnd = dec2Day + timestampDriver.fromHours(3) + timestampDriver.fromMinutes(15) - 1;
+                final LongList expected = new LongList();
+                expected.add(expectedStart, expectedEnd);
+                final TimeZoneRules sydney = configuration.getDefaultDateLocale().getZoneRules(
+                        Numbers.decodeLowInt(configuration.getDefaultDateLocale().matchZone("Australia/Sydney", 0, 16)),
+                        timestampDriver.getTZRuleResolution()
+                );
+                IntervalUtils.localIntervalsToUtc(sydney, expected, 0);
+                Assert.assertEquals(expected.getQuick(0), out.getQuick(0));
+                Assert.assertEquals(expected.getQuick(1), out.getQuick(1));
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledFixedDurationExactOverflowAndUnderflowBoundaries() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long hourTicks = timestampDriver.fromHours(1);
+        final long dayTicks = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayTicks) * dayTicks;
+        final long maxFullDayStart = maxDayStart - dayTicks;
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+
+        // Single positive fixed part: 1 tick inside vs 1 tick outside Long.MAX_VALUE.
+        assertCompiledFixedDurationPoint("$now;1h", Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - 1L, true);
+        assertCompiledOverflowFails("$now;1h", Long.MAX_VALUE - hourTicks + 1L, expectedTsError, true);
+        assertCompiledFixedDurationPoint("$now;1h", Long.MIN_VALUE + 1L, Long.MIN_VALUE + 1L, Long.MIN_VALUE + hourTicks, true);
+
+        // Single negative fixed part: 1 tick inside vs 1 tick outside Long.MIN_VALUE + 1.
+        assertCompiledFixedDurationPoint("$now;-1h", Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + 1L, Long.MIN_VALUE + hourTicks, true);
+        assertCompiledOverflowFails("$now;-1h", Long.MIN_VALUE + hourTicks, expectedTsError, true);
+        assertCompiledFixedDurationPoint("$now;-1h", Long.MAX_VALUE, Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - 1L, true);
+
+        // Mixed-sign net-positive with higher positive peak (+2h peak, +1h net):
+        // intermediate +2h overflows even when net +1h would fit.
+        assertCompiledFixedDurationPoint("$now;2h-1h", Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - hourTicks - 1L, true);
+        assertCompiledOverflowFails("$now;2h-1h", Long.MAX_VALUE - 2L * hourTicks + 1L, expectedTsError, true);
+
+        // Mixed-sign net-zero with positive peak (+1h peak, 0 net): intermediate +1h must still overflow.
+        assertCompiledFixedDurationPoint("$now;1h-1h", Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - hourTicks - 1L, true);
+        assertCompiledOverflowFails("$now;1h-1h", Long.MAX_VALUE - hourTicks + 1L, expectedTsError, true);
+
+        // Mixed-sign net-zero with negative trough (-1h trough, 0 net): intermediate -1h must still underflow.
+        assertCompiledFixedDurationPoint("$now;-1h1h", Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + hourTicks, true);
+        assertCompiledOverflowFails("$now;-1h1h", Long.MIN_VALUE + hourTicks, expectedTsError, true);
+
+        // Mixed-sign net-negative with deeper negative trough (-2h trough, -1h net):
+        // intermediate -2h underflows even when net -1h would fit.
+        assertCompiledFixedDurationPoint("$now;-2h1h", Long.MIN_VALUE + 1L + 2L * hourTicks, Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + 2L * hourTicks, true);
+        assertCompiledOverflowFails("$now;-2h1h", Long.MIN_VALUE + 2L * hourTicks, expectedTsError, true);
+
+        // Oscillating mixed-sign with both positive peak (+2h) and negative trough (-3h):
+        // both high and low intermediate limits are enforced.
+        assertCompiledFixedDurationPoint("$now;2h-5h3h", Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - 2L * hourTicks - 1L, true);
+        assertCompiledOverflowFails("$now;2h-5h3h", Long.MAX_VALUE - 2L * hourTicks + 1L, expectedTsError, true);
+        assertCompiledFixedDurationPoint("$now;2h-5h3h", Long.MIN_VALUE + 1L + 3L * hourTicks, Long.MIN_VALUE + 1L + 3L * hourTicks, Long.MIN_VALUE + 3L * hourTicks, true);
+        assertCompiledOverflowFails("$now;2h-5h3h", Long.MIN_VALUE + 3L * hourTicks, expectedTsError, true);
+
+        // Zero fixed duration fits the entire valid range (Long.MIN_VALUE, Long.MAX_VALUE].
+        assertCompiledFixedDurationPoint("$now;0s", Long.MIN_VALUE + 1L, Long.MIN_VALUE + 1L, Long.MIN_VALUE, true);
+        assertCompiledFixedDurationPoint("$now;0s", Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE - 1L, true);
+
+        // Exact +Long.MAX_VALUE and -Long.MAX_VALUE fixed sums stay on the fast path and match
+        // parseTickExpr() at 1970-01-01 (now = 0, +1, -1), including mixed-sign peak/trough
+        // durations whose final net delta would fit without intermediate overflow checks.
+        // Exact Long.MIN_VALUE (-Long.MAX_VALUE - 1) falls back to per-part evaluation.
+        final String maxPosExpr = isNano
+                ? "$now;106751d23h47m16s854T775u807n"
+                : "$now;106751991d4h0m54s775T807u";
+        final String maxPosPeakExpr = maxPosExpr + "-1h";
+        final String maxNegExpr = isNano
+                ? "$now;-106751d-23h-47m-16s-854T-775u-807n"
+                : "$now;-106751991d-4h-0m-54s-775T-807u";
+        final String maxNegTroughExpr = maxNegExpr + "1h";
+        final String minLongSumExpr = isNano
+                ? "$now;-106751d-23h-47m-16s-854T-775u-808n"
+                : "$now;-106751991d-4h-0m-54s-775T-808u";
+
+        assertFixedDurationPoint(maxPosExpr, 0L, 0L, Long.MAX_VALUE - 1L, true);
+        assertCompiledFixedDurationPoint(maxPosExpr, Long.MIN_VALUE + 1L, Long.MIN_VALUE + 1L, -1L, true);
+        assertDateExprOverflowFails(maxPosExpr, 1L, expectedTsError);
+
+        assertFixedDurationPoint(maxPosPeakExpr, 0L, 0L, Long.MAX_VALUE - hourTicks - 1L, true);
+        assertDateExprOverflowFails(maxPosPeakExpr, 1L, expectedTsError);
+
+        assertFixedDurationPoint(maxNegExpr, 0L, Long.MIN_VALUE + 1L, -1L, true);
+        assertCompiledFixedDurationPoint(maxNegExpr, Long.MAX_VALUE, 0L, Long.MAX_VALUE - 1L, true);
+        assertDateExprOverflowFails(maxNegExpr, -1L, expectedTsError);
+
+        assertFixedDurationPoint(maxNegTroughExpr, 0L, Long.MIN_VALUE + 1L + hourTicks, -1L, true);
+        assertDateExprOverflowFails(maxNegTroughExpr, -1L, expectedTsError);
+
+        assertFixedDurationPoint(minLongSumExpr, 1L, Long.MIN_VALUE + 1L, 0L, false);
+        assertDateExprOverflowFails(minLongSumExpr, 0L, expectedTsError);
+
+        // Microsecond 'n' sub-microsecond truncation and intermediate +/-1us peak/trough overflow.
+        if (!isNano) {
+            assertCompiledFixedDurationPoint("$now;500n500n", Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE - 1L, true);
+            assertCompiledFixedDurationPoint("$now;1500n-1500n", Long.MAX_VALUE - 1L, Long.MAX_VALUE - 1L, Long.MAX_VALUE - 2L, true);
+            assertCompiledOverflowFails("$now;1500n-1500n", Long.MAX_VALUE, expectedTsError, true);
+            assertCompiledFixedDurationPoint("$now;-1500n1500n", Long.MIN_VALUE + 2L, Long.MIN_VALUE + 2L, Long.MIN_VALUE + 1L, true);
+            assertCompiledOverflowFails("$now;-1500n1500n", Long.MIN_VALUE + 1L, expectedTsError, true);
+        }
+
+        // Day-range loop (emitRangeUntilMerge -> emitDayInterval -> applyDuration) and
+        // empty-range fallback (validateEmptyDayRangeDuration) enforce intermediate peak overflow.
+        final long maxDayTailHours = (Long.MAX_VALUE - maxFullDayStart) / hourTicks;
+        final String rangePeakOverflow = "[$today-2d..$today]T00:00;" + (maxDayTailHours + 1) + "h-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, rangePeakOverflow, 0, rangePeakOverflow.length(), 7)) {
+            Assert.assertTrue(compiled.hasFixedDurationDeltaForTesting());
+            out.clear();
+            out.add(3L, 4L);
+            try {
+                compiled.evaluate(out, maxFullDayStart);
+                Assert.fail("evaluate should fail on intermediate peak overflow");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expectedTsError, e.getFlyweightMessage());
+                Assert.assertEquals(7, e.getPosition());
+            }
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(3L, out.getQuick(0));
+            Assert.assertEquals(4L, out.getQuick(1));
+        }
+
+        final String reversedRangePeakOverflow = "[$today..$today-1d]T00:00;" + (maxDayTailHours + 1) + "h-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, reversedRangePeakOverflow, 0, reversedRangePeakOverflow.length(), 7)) {
+            Assert.assertTrue(compiled.hasFixedDurationDeltaForTesting());
+            try {
+                compiled.validate(maxFullDayStart);
+                Assert.fail("validate should fail on empty-range intermediate peak overflow");
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expectedTsError, e.getFlyweightMessage());
+                Assert.assertEquals(7, e.getPosition());
+            }
+        }
+
+        // computeProbeBounds() uses applyDuration() and must detect mixed-sign intermediate overflow too.
+        final Interval bounds = new Interval();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now;2h-1h", 0, "$now;2h-1h".length(), 0)) {
+            Assert.assertTrue(compiled.hasFixedDurationDeltaForTesting());
+            Assert.assertTrue(compiled.computeProbeBounds(Long.MAX_VALUE - 2L * hourTicks, bounds));
+            Assert.assertEquals(Long.MAX_VALUE - 2L * hourTicks, bounds.getLo());
+            Assert.assertEquals(Long.MAX_VALUE - hourTicks - 1L, bounds.getHi());
+            Assert.assertFalse(compiled.computeProbeBounds(Long.MAX_VALUE - 2L * hourTicks + 1L, bounds));
+        }
+    }
+
+    @Test
+    public void testCompiledFixedDurationPrecomputationAndFallback() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long now = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+
+        // All 8 fixed-length units (n/u/T/s/m/h/d/w), multi-part, mixed-sign, zero, long ranges,
+        // and bound-only time lists precompute a single constant delta.
+        final String[] fixedExprs = {
+                "$today;1n",
+                "$today;1u",
+                "$today;1T",
+                "$today;1s",
+                "$today;1m",
+                "$today;1h",
+                "$today;1d",
+                "$today;1w",
+                "$today;-1h",
+                "$today;0s",
+                "$today;500n500n",
+                "$today;1w2d3h4m5s6T7u8n",
+                "$today;-1h-30m-15s",
+                "$today;2h-30m",
+                "$today;1h-1h",
+                "$today;-1h1h",
+                "$today;2h-5h3h",
+                "[$today-300d..$today]T09:00;1h",
+                "[$today-300d..$today]T09:00;1h30m15s",
+                "[$today-300d..$today]T09:00;2h-30m",
+                "[$today-300d..$today]T09:00;-1h",
+                "[$today-300d..$today];1h",
+                "[$today-300d..$today]T[09:00,14:00];1h30m",
+                "[$today-10d..$today]T09:00;" + "1s".repeat(300),
+                "[$today]T[09:00@Europe/London,10:00@America/New_York];1h"
+        };
+        for (String expr : fixedExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue("expected fixed duration delta: " + expr, compiled.hasFixedDurationDeltaForTesting());
+                assertCompiledMatchesParsed(compiled, expr, now);
+            }
+        }
+
+        // Expressions without duration, IR-less expressions, calendar units (M/y), mixed fixed+calendar,
+        // single parts exceeding Long.MAX_VALUE, and multi-part sums exceeding Long.MAX_VALUE
+        // must not claim a fixed duration delta and must stay exact via per-part evaluation.
+        final String[] nonFixedExprs = isNano
+                ? new String[]{
+                "$today",
+                "[$today-10d..$today]T09:00",
+                "$todayT[09..11]:00;1h",
+                "$today;1M",
+                "$today;1y",
+                "$today;-1M",
+                "$today;-1y",
+                "$today;1h1M",
+                "$today;1M1h",
+                "$today;1d1y",
+                "$now;106752d",
+                "$now;-106752d",
+                "$now;15251w",
+                "$now;2562048h",
+                "$now;153722868m",
+                "$now;80000d80000d",
+                "$now;-80000d-80000d",
+                "$now;80000d80000d-80000d"
+        }
+                : new String[]{
+                "$today",
+                "[$today-10d..$today]T09:00",
+                "$todayT[09..11]:00;1h",
+                "$today;1M",
+                "$today;1y",
+                "$today;-1M",
+                "$today;-1y",
+                "$today;1h1M",
+                "$today;1M1h",
+                "$today;1d1y",
+                "$now;106751992d",
+                "$now;-106751992d",
+                "$now;15250285w",
+                "$now;80000000d80000000d",
+                "$now;-80000000d-80000000d",
+                "$now;80000000d80000000d-80000000d"
+        };
+        for (String expr : nonFixedExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse("expected non-fixed duration fallback: " + expr, compiled.hasFixedDurationDeltaForTesting());
+            }
+        }
+
+        // Calendar durations evaluate accurately across leap-year month-end clamping.
+        final long jan31Leap = timestampDriver.parseFloorLiteral("2024-01-31T12:00:00.000000Z");
+        for (String expr : new String[]{"$today;1M", "$today;1h1M", "$today;1M1h", "$today;1y"}) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(compiled.hasFixedDurationDeltaForTesting());
+                assertCompiledMatchesParsed(compiled, expr, jan31Leap);
+            }
+        }
+
+        // Cross-epoch fixed parts (> Long.MAX_VALUE in magnitude) and multi-part sums (> Long.MAX_VALUE)
+        // must still succeed on fallback when starting from the opposite side of epoch.
+        final long negativeAnchor = -7_000_000_000_000_000_000L;
+        final long positiveAnchor = 7_000_000_000_000_000_000L;
+        final long dayTicks = timestampDriver.fromDays(1);
+        final int crossEpochSingleDays = isNano ? 106_752 : 106_751_992;
+        final int crossEpochHalfDays = isNano ? 80_000 : 80_000_000;
+        final long singleDaySum = negativeAnchor
+                + (crossEpochSingleDays - 1L) * dayTicks
+                + dayTicks;
+        if (isNano) {
+            assertFixedDurationPoint("$now;" + crossEpochSingleDays + "d", negativeAnchor, negativeAnchor, singleDaySum - 1L, false);
+            assertFixedDurationPoint("$now;-" + crossEpochSingleDays + "d", positiveAnchor, positiveAnchor - (crossEpochSingleDays - 1L) * dayTicks - dayTicks, positiveAnchor - 1L, false);
+        } else {
+            assertCompiledFixedDurationPoint("$now;" + crossEpochSingleDays + "d", negativeAnchor, negativeAnchor, singleDaySum - 1L, false);
+            assertCompiledFixedDurationPoint("$now;-" + crossEpochSingleDays + "d", positiveAnchor, positiveAnchor - (crossEpochSingleDays - 1L) * dayTicks - dayTicks, positiveAnchor - 1L, false);
+        }
+
+        final long twoPartDelta = (long) crossEpochHalfDays * dayTicks;
+        final long twoPartPosEnd = (negativeAnchor + twoPartDelta) + twoPartDelta;
+        final long twoPartNegEnd = (positiveAnchor - twoPartDelta) - twoPartDelta;
+        if (isNano) {
+            assertFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, twoPartPosEnd - 1L, false);
+            assertFixedDurationPoint("$now;-" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", positiveAnchor, twoPartNegEnd, positiveAnchor - 1L, false);
+            assertFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, negativeAnchor + twoPartDelta - 1L, false);
+        } else {
+            assertCompiledFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, twoPartPosEnd - 1L, false);
+            assertCompiledFixedDurationPoint("$now;-" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", positiveAnchor, twoPartNegEnd, positiveAnchor - 1L, false);
+            assertCompiledFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, negativeAnchor + twoPartDelta - 1L, false);
+        }
+    }
+
+    @Test
+    public void testFixedTimezoneOffsetClampsWithoutWrapping() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long minFullDayStart = -maxDayStart;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long dec2 = timestampDriver.parseFloorLiteral("2026-12-02T12:00:00.000000Z");
+        final long dec2Day = timestampDriver.startOfDay(dec2, 0);
+        final long daysToMinFull = (dec2Day / dayDuration) - (minFullDayStart / dayDuration);
+        final long daysToMaxFull = (maxFullDayStart / dayDuration) - (dec2Day / dayDuration);
+
+        // Choose an offset exceeding the margin below minFullDayStart / above maxFullDayStart+endOfDay
+        // (4.02h on MICRO, 23.79h on NANO).
+        final String posTz = isNano ? "+23:59" : "+05:00";
+        final String negTz = isNano ? "-23:59" : "-05:00";
+        final long posOffset = isNano
+                ? timestampDriver.fromHours(23) + timestampDriver.fromMinutes(59)
+                : timestampDriver.fromHours(5);
+
+        // 1. Contiguous 2-day range near minFullDayStart with positive numeric offset must clamp
+        //    Day 1 to Long.MIN_VALUE + 1 and merge with Day 2 into 1 interval (matching bound 1).
+        final String minRange = "$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d@" + posTz;
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, minRange, 0, minRange.length(), 0)) {
+            Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(Long.MIN_VALUE + 1, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(minFullDayStart + dayDuration) - posOffset, out.getQuick(1));
+        }
+
+        // 2. Contiguous 2-day range near maxFullDayStart with negative numeric offset must clamp
+        //    Day 2 to Long.MAX_VALUE and merge with Day 1 into 1 interval (matching bound 1).
+        final String maxRange = "$today + " + (daysToMaxFull - 1) + "d..$today + " + daysToMaxFull + "d@" + negTz;
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, maxRange, 0, maxRange.length(), 0)) {
+            Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals((maxFullDayStart - dayDuration) + posOffset, out.getQuick(0));
+            Assert.assertEquals(Long.MAX_VALUE, out.getQuick(1));
+        }
+
+        // 3. On TIMESTAMP_NS, verify parseTickExpr parity on 2262 (where Nanos.yearNanos does not
+        //    clamp) for both clamped ranges and intervals shifted completely past Long.MAX_VALUE.
+        if (isNano) {
+            out.clear();
+            parseTickExprWithNow(timestampDriver, maxRange, 0, maxRange.length(), 0, out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals((maxFullDayStart - dayDuration) + posOffset, out.getQuick(0));
+            Assert.assertEquals(Long.MAX_VALUE, out.getQuick(1));
+
+            out.clear();
+            parseTickExpr(timestampDriver, "2262-04-11T23:40:00@-01:00", 0, "2262-04-11T23:40:00@-01:00".length(), 0, out);
+            Assert.assertEquals(0, out.size());
+        }
+
+        // 4. Fixed-offset named zones (@Etc/GMT-5 == +05:00, @Etc/GMT+5 == -05:00) clamp identically
+        //    instead of dropping valid UTC timestamps on the boundary day.
+        if (!isNano) {
+            final String namedMinDay = "$today - " + daysToMinFull + "d@Etc/GMT-5";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, namedMinDay, 0, namedMinDay.length(), 0)) {
+                Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+                out.clear();
+                compiled.evaluate(out, dec2);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(Long.MIN_VALUE + 1, out.getQuick(0));
+                Assert.assertEquals(timestampDriver.endOfDay(minFullDayStart) - posOffset, out.getQuick(1));
+            }
+            final String namedMaxDay = "$today + " + daysToMaxFull + "d@Etc/GMT+5";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, namedMaxDay, 0, namedMaxDay.length(), 0)) {
+                Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+                out.clear();
+                compiled.evaluate(out, dec2);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(maxFullDayStart + posOffset, out.getQuick(0));
+                Assert.assertEquals(Long.MAX_VALUE, out.getQuick(1));
+            }
+        }
+
+        // 5. Point intervals shifted completely outside (Long.MIN_VALUE, Long.MAX_VALUE] drop to [].
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now@" + posTz, 0, ("$now@" + posTz).length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, Long.MIN_VALUE + 1_000L);
+            Assert.assertEquals(0, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now@" + negTz, 0, ("$now@" + negTz).length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, Long.MAX_VALUE - 1_000L);
+            Assert.assertEquals(0, out.size());
+        }
+        // Empty 0-duration intervals at boundaries with wrapping numeric offsets drop cleanly,
+        // while non-wrapping empty intervals preserve their shifted bounds under numeric offsets
+        // and drop under fixed-offset named zones (@UTC / @Etc/GMT*).
+        final String zeroAtMin = "$today - " + daysToMinFull + "d@" + posTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroAtMin, 0, zeroAtMin.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        final String zeroAtMax = "$today + " + daysToMaxFull + "dT23:59@" + negTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroAtMax, 0, zeroAtMax.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        final String zeroNormalPos = "$today@" + posTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroNormalPos, 0, zeroNormalPos.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day - posOffset, out.getQuick(0));
+            Assert.assertEquals(dec2Day - 1 - posOffset, out.getQuick(1));
+        }
+        final String zeroNormalNeg = "$today@" + negTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroNormalNeg, 0, zeroNormalNeg.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day + posOffset, out.getQuick(0));
+            Assert.assertEquals(dec2Day - 1 + posOffset, out.getQuick(1));
+        }
+        // Zero numeric offset (+00:00), zero named offset (@UTC), and day-filtered empty lists.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@+00:00", 0, "$today@+00:00".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(dec2Day), out.getQuick(1));
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@UTC", 0, "$today@UTC".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(dec2Day), out.getQuick(1));
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@UTC;0s", 0, "$today@UTC;0s".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@" + posTz + "#Sun", 0, ("$today@" + posTz + "#Sun").length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@UTC#Sun", 0, "$today@UTC#Sun".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+    }
+
+    @Test
+    public void testDescendingNamedTzTickMatchesAscendingAcrossDst() throws Exception {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // Descending bracket spanning full year with spring-forward and fall-back in Europe/London.
+        final String descBracket = "2025-[12,11,10,09,08,07,06,05,04,03,02,01]-[28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01]@Europe/London";
+        final String ascBracket = "2025-[01,02,03,04,05,06,07,08,09,10,11,12]-[01,02,03,04,05,06,07,08,09,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28]@Europe/London";
+        final LongList descOut = new LongList();
+        final LongList ascOut = new LongList();
+        final StringSink sink = new StringSink();
+        final long now = timestampDriver.fromSeconds(1_730_678_400L); // 2024-11-04T00:00:00Z (right after NY fall-back)
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, descBracket, 0, descBracket.length(), 0, descOut, sink, now);
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, ascBracket, 0, ascBracket.length(), 0, ascOut, sink, now);
+        Assert.assertEquals(ascOut.size(), descOut.size());
+        for (int i = 0; i < ascOut.size(); i++) {
+            Assert.assertEquals(ascOut.getQuick(i), descOut.getQuick(i));
+        }
+
+        // Descending compiled date-variable list crossing America/New_York fall-back (2024-11-03) and
+        // evaluated twice to exercise persistent nextDstCache across repeated evaluations.
+        final StringBuilder descVar = new StringBuilder("[");
+        final StringBuilder ascVar = new StringBuilder("[");
+        for (int i = 0; i < 40; i++) {
+            if (i > 0) {
+                descVar.append(',');
+                ascVar.append(',');
+            }
+            descVar.append(i == 0 ? "$today" : "$today-" + i + "d");
+            final int ascBack = 39 - i;
+            ascVar.append(ascBack == 0 ? "$today" : "$today-" + ascBack + "d");
+        }
+        descVar.append("]T01:30@America/New_York;15m");
+        ascVar.append("]T01:30@America/New_York;15m");
+        try (
+                CompiledTickExpression cDesc = IntervalUtils.compileTickExpr(timestampDriver, configuration, descVar, 0, descVar.length(), 0);
+                CompiledTickExpression cAsc = IntervalUtils.compileTickExpr(timestampDriver, configuration, ascVar, 0, ascVar.length(), 0)
+        ) {
+            for (int run = 0; run < 2; run++) {
+                final long evalNow = now + run * timestampDriver.fromDays(1);
+                descOut.clear();
+                ascOut.clear();
+                cDesc.evaluate(descOut, evalNow);
+                cAsc.evaluate(ascOut, evalNow);
+                Assert.assertEquals("run " + run, ascOut.size(), descOut.size());
+                // 40 days + 1 extra interval from 2024-11-03 fall-back split = 41 intervals (82 longs).
+                Assert.assertEquals("run " + run, 82, descOut.size());
+                for (int i = 0; i < ascOut.size(); i++) {
+                    Assert.assertEquals("run " + run + " idx " + i, ascOut.getQuick(i), descOut.getQuick(i));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testStaticDayFilterNearMaxTimestampDoesNotWrap() throws SqlException {
+        // On TIMESTAMP_NS, 2262-W14 covers 2262-03-31..2262-04-06 (5 days before Long.MAX_VALUE).
+        // Filtering to #Sun advances currentDay by stride 7 past 2262-04-11; without overflow guarding
+        // in applyDayFilter(), addDays(2262-04-06, 7) wrapped negative and wrote past out.size().
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        out.clear();
+        parseTickExpr(timestampDriver, "2262-W14#Sun", 0, "2262-W14#Sun".length(), 0, out);
+        Assert.assertEquals(2, out.size());
+        final long expectedStart = timestampDriver.parseFloorLiteral("2262-04-06T00:00:00.000000Z");
+        Assert.assertEquals(expectedStart, out.getQuick(0));
+        Assert.assertEquals(timestampDriver.endOfDay(expectedStart), out.getQuick(1));
+    }
+
+    @Test
     public void testWhitespaceOnlyInput() {
         // All whitespace input (exercises line 426 - firstNonSpace reaches lim)
         assertBracketIntervalError("   ", "Invalid date");
+    }
+
+    private void assertDateExprOverflowFails(String expression, long now, String expectedError) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // 1. Parser / bind-variable path
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 7, out, now);
+            Assert.fail("parse should fail: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+            Assert.assertEquals(expression, 7, e.getPosition());
+        }
+        // 2. Compiled validate() and evaluate() paths (preserving prior intervals in out)
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expression);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            out.clear();
+            out.add(1L, 2L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("evaluate should fail: " + expression);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            Assert.assertEquals(expression, 2, out.size());
+            Assert.assertEquals(expression, 1L, out.getQuick(0));
+            Assert.assertEquals(expression, 2L, out.getQuick(1));
+        }
+    }
+
+    private void assertCompiledFixedDurationPoint(
+            String expression,
+            long now,
+            long expectedLo,
+            long expectedHi,
+            boolean expectedFixedDelta
+    ) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            Assert.assertEquals(expression + " fixed delta", expectedFixedDelta, compiled.hasFixedDurationDeltaForTesting());
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(expression + " compiled size", 2, out.size());
+            Assert.assertEquals(expression + " compiled lo", expectedLo, out.getQuick(0));
+            Assert.assertEquals(expression + " compiled hi", expectedHi, out.getQuick(1));
+        }
+    }
+
+    private void assertCompiledMatchesParsed(CompiledTickExpression compiled, String expression, long now) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final LongList parsed = new LongList();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, parsed, now);
+        out.clear();
+        compiled.evaluate(out, now);
+        Assert.assertEquals(expression, parsed.size(), out.size());
+        for (int i = 0, n = parsed.size(); i < n; i++) {
+            Assert.assertEquals(expression + " at index " + i, parsed.getQuick(i), out.getQuick(i));
+        }
+    }
+
+    private void assertCompiledOverflowFails(
+            String expression,
+            long now,
+            String expectedError,
+            boolean expectedFixedDelta
+    ) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            Assert.assertEquals(expression + " fixed delta", expectedFixedDelta, compiled.hasFixedDurationDeltaForTesting());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expression);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            out.clear();
+            out.add(1L, 2L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("evaluate should fail: " + expression);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            Assert.assertEquals(expression, 2, out.size());
+            Assert.assertEquals(expression, 1L, out.getQuick(0));
+            Assert.assertEquals(expression, 2L, out.getQuick(1));
+        }
+    }
+
+    private void assertFixedDurationPoint(
+            String expression,
+            long now,
+            long expectedLo,
+            long expectedHi,
+            boolean expectedFixedDelta
+    ) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final LongList parsed = new LongList();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, parsed, now);
+        Assert.assertEquals(expression + " parsed size", 2, parsed.size());
+        Assert.assertEquals(expression + " parsed lo", expectedLo, parsed.getQuick(0));
+        Assert.assertEquals(expression + " parsed hi", expectedHi, parsed.getQuick(1));
+        assertCompiledFixedDurationPoint(expression, now, expectedLo, expectedHi, expectedFixedDelta);
+    }
+
+    /**
+     * Appends $today shifted by a number of days.
+     */
+    private static void appendDayOffset(StringSink sink, int days) {
+        sink.put("$today");
+        if (days != 0) {
+            sink.put(days > 0 ? " + " : " - ").put(Math.abs(days)).put('d');
+        }
+    }
+
+    private static void appendRandomDateVariableExpr(Rnd rnd, StringSink sink) {
+        sink.put(pick(rnd, FUZZ_VARIABLES));
+        if (rnd.nextInt(10) == 0) {
+            sink.put(pick(rnd, FUZZ_UNKNOWN_UNIT_SHIFTS));
+        } else if (rnd.nextBoolean()) {
+            sink.put(pick(rnd, FUZZ_SHIFTS));
+        }
+        if (rnd.nextInt(3) == 0) {
+            sink.put("..").put(
+                    rnd.nextInt(8) == 0 ? pick(rnd, FUZZ_UNKNOWN_UNIT_RANGE_ENDS) : pick(rnd, FUZZ_RANGE_ENDS)
+            );
+        }
+    }
+
+    /**
+     * Appends a random tick expression with date variables, either bare or in a date list, and
+     * returns whether the expression holds a part that the grammar rejects.
+     */
+    static boolean appendRandomTickExpr(Rnd rnd, StringSink sink) {
+        boolean isMalformed = false;
+        if (rnd.nextInt(8) == 0) {
+            sink.put("  ");
+        }
+        if (rnd.nextInt(3) == 0) {
+            appendRandomDateVariableExpr(rnd, sink);
+        } else {
+            sink.put('[');
+            for (int i = 0, n = 1 + rnd.nextInt(3); i < n; i++) {
+                if (i > 0) {
+                    sink.put(rnd.nextBoolean() ? "," : ", ");
+                }
+                if (rnd.nextInt(4) == 0) {
+                    sink.put(pick(rnd, FUZZ_STATIC_ELEMENTS));
+                } else {
+                    appendRandomDateVariableExpr(rnd, sink);
+                }
+                // an element with a suffix of its own
+                switch (rnd.nextInt(10)) {
+                    case 0 -> sink.put(pick(rnd, FUZZ_ZONES));
+                    case 1 -> sink.put(pick(rnd, FUZZ_DAY_FILTERS));
+                    case 2 -> {
+                        // a time part on an element rather than after the list, which counts as
+                        // well-formed unless a slot of it has a timezone of its own, see
+                        // DateVariableDetectionChecker
+                        final String time = pick(rnd, FUZZ_TIMES);
+                        sink.put(time);
+                        isMalformed |= time.indexOf('@') >= 0;
+                    }
+                    // a timezone that does not parse, which counts as well-formed, see
+                    // DateVariableDetectionChecker
+                    case 3 -> sink.put(pick(rnd, FUZZ_MALFORMED_ELEMENT_ZONES));
+                    // a timezone that ends at a day filter of the element, which can be one that
+                    // does not parse, which counts as well-formed, see DateVariableDetectionChecker
+                    case 4 ->
+                            sink.put(pick(rnd, FUZZ_ELEMENT_ZONES_BEFORE_DAY_FILTER)).put(pick(rnd, FUZZ_ELEMENT_DAY_FILTERS));
+                    default -> {
+                    }
+                }
+            }
+            sink.put(']');
+        }
+        if (rnd.nextInt(10) == 0) {
+            // a time part of the list that the grammar rejects, which counts as well-formed, see
+            // DateVariableDetectionChecker
+            sink.put(pick(rnd, FUZZ_MALFORMED_TIMES));
+        } else {
+            sink.put(pick(rnd, FUZZ_TIMES));
+        }
+        sink.put(pick(rnd, FUZZ_ZONES));
+        final String dayFilter = pick(rnd, FUZZ_DAY_FILTERS);
+        final String duration;
+        switch (rnd.nextInt(20)) {
+            case 0, 1 -> duration = pick(rnd, FUZZ_UNKNOWN_UNIT_DURATIONS);
+            case 2 -> duration = pick(rnd, FUZZ_REJECTED_SUFFIXES);
+            case 3 -> duration = FUZZ_REPEATING_SUFFIX;
+            default -> duration = pick(rnd, FUZZ_DURATIONS);
+        }
+        if (rnd.nextInt(10) == 0) {
+            // the day filter after the duration, which makes the duration malformed
+            sink.put(duration).put(dayFilter);
+        } else {
+            sink.put(dayFilter).put(duration);
+        }
+        return isMalformed;
+    }
+
+    /**
+     * Appends a list of one to three elements, one of them a date range of 250 to 1,100 days, the
+     * others ranges, days, static dates and points in time that lie earlier or later, in any order,
+     * then a time part, timezone, day filter and duration. Counts the shapes that its choices make at
+     * a "now" on {@code today}, with the merge threshold, in {@code shapes}.
+     */
+    private static void appendRandomLongRangeTickExpr(Rnd rnd, StringSink sink, LocalDate today, int mergeThreshold, LongRangeShapes shapes) {
+        final int elementCount = 1 + rnd.nextInt(3);
+        final int longRangeIndex = rnd.nextInt(elementCount);
+        // now and then a long range, then a day or a static date before it, then a range
+        final boolean isEarlierAfterRange = elementCount == 3 && rnd.nextInt(4) == 0;
+        // the first and the last day of each element, as days after today
+        final int[] firstDays = new int[elementCount];
+        final int[] lastDays = new int[elementCount];
+        final boolean[] isRange = new boolean[elementCount];
+        sink.put('[');
+        for (int i = 0; i < elementCount; i++) {
+            if (i > 0) {
+                sink.put(", ");
+            }
+            final int kind = isEarlierAfterRange ? (i == 1 ? 2 + rnd.nextInt(2) : rnd.nextInt(2)) : (i == longRangeIndex ? 0 : rnd.nextInt(5));
+            switch (kind) {
+                case 0, 1 -> {
+                    // a long range, or a short one
+                    final int length = kind == 0 || (isEarlierAfterRange && i == 0) ? 250 + rnd.nextInt(851) : 1 + rnd.nextInt(30);
+                    firstDays[i] = length >= 250 ? -1500 + rnd.nextInt(1900) : -1600 + rnd.nextInt(3200);
+                    lastDays[i] = firstDays[i] + length - 1;
+                    isRange[i] = true;
+                    appendDayOffset(sink, firstDays[i]);
+                    sink.put("..");
+                    appendDayOffset(sink, lastDays[i]);
+                }
+                case 2, 3 -> {
+                    // a day, or a static date, before the range when it follows one
+                    firstDays[i] = lastDays[i] = isEarlierAfterRange ? firstDays[0] - 1 - rnd.nextInt(100) : -1600 + rnd.nextInt(3200);
+                    if (kind == 2) {
+                        appendDayOffset(sink, firstDays[i]);
+                    } else {
+                        sink.put(today.plusDays(firstDays[i]).toString());
+                    }
+                }
+                default -> {
+                    // a range between two points in time, which ends now
+                    firstDays[i] = lastDays[i] = 0;
+                    sink.put("$now - ").put(1 + rnd.nextInt(48)).put("h..$now");
+                }
+            }
+        }
+        sink.put(']');
+        final String time = pick(rnd, FUZZ_LONG_RANGE_TIMES);
+        final String zone = pick(rnd, FUZZ_LONG_RANGE_ZONES);
+        final String dayFilter = pick(rnd, FUZZ_LONG_RANGE_DAY_FILTERS);
+        sink.put(time).put(zone).put(dayFilter).put(pick(rnd, FUZZ_LONG_RANGE_DURATIONS));
+
+        final int slotCount = time.length() - time.replace(",", "").length() + 1;
+        final Predicate<LocalDate> isIncluded = switch (dayFilter) {
+            case "#Sat" -> day -> day.getDayOfWeek() == DayOfWeek.SATURDAY;
+            case "#workday" ->
+                    day -> day.getDayOfWeek() != DayOfWeek.SATURDAY && day.getDayOfWeek() != DayOfWeek.SUNDAY;
+            default -> day -> true;
+        };
+        boolean hasLaterElementBeforeRange = false;
+        boolean hasEarlierElementAfterMergedRange = false;
+        boolean hasEmptyDaysAfterFirstMerge = false;
+        boolean hasDstSplitAfterFirstMerge = false;
+        for (int i = 0; i < elementCount; i++) {
+            if (!isRange[i]) {
+                continue;
+            }
+            for (int j = 0; j < i; j++) {
+                hasLaterElementBeforeRange |= firstDays[j] > lastDays[i];
+            }
+            // the days of the range up to the one that reaches the threshold on its own, and the days
+            // after that one which the day filter leaves without an interval, or on which London
+            // turns the clocks back at 01:00 local time for the second time
+            int intervalCount = 0;
+            for (LocalDate day = today.plusDays(firstDays[i]), last = today.plusDays(lastDays[i]); !day.isAfter(last); day = day.plusDays(1)) {
+                final boolean isMerged = intervalCount >= mergeThreshold;
+                if (isIncluded.test(day)) {
+                    intervalCount += slotCount;
+                } else {
+                    hasEmptyDaysAfterFirstMerge |= isMerged;
+                }
+                hasDstSplitAfterFirstMerge |= isMerged
+                        && dayFilter.isEmpty()
+                        && "@Europe/London".equals(zone)
+                        && time.contains("01:30")
+                        && day.getMonth() == Month.OCTOBER
+                        && day.equals(day.with(TemporalAdjusters.lastInMonth(DayOfWeek.SUNDAY)));
+            }
+            // a merged range, then an element that lies earlier, then another range: the first day of
+            // that range merges with intervals before and after all merged ones
+            if (intervalCount >= mergeThreshold) {
+                for (int j = i + 1; j < elementCount; j++) {
+                    if (!isRange[j] && lastDays[j] < firstDays[i]) {
+                        for (int k = j + 1; k < elementCount; k++) {
+                            hasEarlierElementAfterMergedRange |= isRange[k];
+                        }
+                    }
+                }
+            }
+        }
+        shapes.laterElementBeforeRangeCount += hasLaterElementBeforeRange ? 1 : 0;
+        shapes.earlierElementAfterMergedRangeCount += hasEarlierElementAfterMergedRange ? 1 : 0;
+        shapes.emptyDaysAfterFirstMergeCount += hasEmptyDaysAfterFirstMerge ? 1 : 0;
+        shapes.dstSplitAfterFirstMergeCount += hasDstSplitAfterFirstMerge ? 1 : 0;
+    }
+
+    @Test
+    public void testCompiledPreMergedStaticRunWithoutCalendar() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long monday = driver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final long friday = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long wednesday = driver.parseFloorLiteral("2025-01-22T12:00:00.000000Z");
+        final StringSink sink = new StringSink();
+
+        // 1. Pre-sorted carried static run without calendar: final union merges only $today (3 vs 781).
+        final String carried780 = "[$today, 2025-01-24T[00..12]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, carried780, 0, carried780.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(781, compiled.getElementCount());
+            Assert.assertEquals(781, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            for (long now : new long[]{wednesday, friday, monday}) {
+                final LongList expected = new LongList();
+                IntervalUtils.parseTickExpr(driver, configuration, carried780, 0, carried780.length(), 0, expected, sink, now);
+                final LongList actual = new LongList();
+                final long before = compiled.getFinalUnionIntervalCountForTesting();
+                compiled.evaluate(actual, now);
+                Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+                if (now == monday) {
+                    Assert.assertEquals(3L, compiled.getFinalUnionIntervalCountForTesting() - before);
+                }
+            }
+            // Non-empty outIntervals prefix (outStart > 0) stays intact.
+            final LongList expected = new LongList();
+            expected.add(10L, 20L);
+            IntervalUtils.parseTickExpr(driver, configuration, carried780, 0, carried780.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            actual.add(10L, 20L);
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(3L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // 2. Unsorted multi-element and adjacent static runs pre-merge without altering elemCount or JIT bound.
+        final String twoUnsorted = "[$today, 2025-01-24T[00..04]:[00..59]:00, 2025-01-22T[00..04]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, twoUnsorted, 0, twoUnsorted.length(), 0)) {
+            Assert.assertEquals(601, compiled.getElementCount());
+            Assert.assertEquals(601, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, twoUnsorted, 0, twoUnsorted.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(3L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // Feb 2025 has 28 days, so 2025-[01..03]-[01..28] pre-merges into 2 runs ([Jan 1..28] and
+        // [Feb 1..Mar 28]): maxIntervalCount = 2 + 1 = 3, and Monday 2025-01-27 merges in 4 steps (vs 85).
+        final String adjacentDays = "[$today, 2025-[01..03]-[01..28]]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, adjacentDays, 0, adjacentDays.length(), 0)) {
+            Assert.assertEquals(85, compiled.getElementCount());
+            Assert.assertEquals(3, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, adjacentDays, 0, adjacentDays.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(4L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // 3. Day filter dropping $today leaves out.size() == mergedEnd -> final union is O(1) no-op (0 count).
+        final String dayFiltered = "[$today, 2025-01-24T[00..12]:[00..59]:00]#Fri;1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dayFiltered, 0, dayFiltered.length(), 0)) {
+            final LongList expectedMon = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, dayFiltered, 0, dayFiltered.length(), 0, expectedMon, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expectedMon), intervalToString(driver, actual));
+            Assert.assertEquals(0L, compiled.getFinalUnionIntervalCountForTesting() - before);
+
+            // On Friday, $today survives #Fri and matches parseTickExpr.
+            final LongList expectedFri = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, dayFiltered, 0, dayFiltered.length(), 0, expectedFri, sink, friday);
+            actual.clear();
+            compiled.evaluate(actual, friday);
+            Assert.assertEquals(intervalToString(driver, expectedFri), intervalToString(driver, actual));
+        }
+
+        // 4. Multiple dynamic single vars ($tomorrow, $today, $yesterday) exercise size - mergedEnd > 2 sort path.
+        final String multiDyn = "[$tomorrow, $today, $yesterday, 2025-01-24T[00..12]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, multiDyn, 0, multiDyn.length(), 0)) {
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(driver, configuration, multiDyn, 0, multiDyn.length(), 0, expected, sink, monday);
+            final LongList actual = new LongList();
+            final long before = compiled.getFinalUnionIntervalCountForTesting();
+            compiled.evaluate(actual, monday);
+            Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, actual));
+            Assert.assertEquals(5L, compiled.getFinalUnionIntervalCountForTesting() - before);
+        }
+
+        // 5. At the cap (1,024 static slots + $today): throws when disjoint, succeeds when $today overlaps.
+        final String atCap = "[$today, 2025-01-24T[00..16]:[00..59]:00, 2025-01-24T17:[00..03]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, atCap, 0, atCap.length(), 9)) {
+            final LongList actual = new LongList();
+            try {
+                compiled.evaluate(actual, monday);
+                Assert.fail("Expected maxIntervals error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+                Assert.assertEquals(9, e.getPosition());
+                Assert.assertEquals(0, actual.size());
+            }
+            actual.clear();
+            compiled.evaluate(actual, friday);
+            Assert.assertEquals(1_024, actual.size() / 2);
+        }
+
+        // 6. Single-var overflow rolls back already-emitted static prefix to outStart.
+        final String overflowExpr = "[$today + 999999999d, 2025-01-24T[00..12]:[00..59]:00];1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, overflowExpr, 0, overflowExpr.length(), 13)) {
+            final LongList actual = new LongList();
+            actual.add(3L, 4L);
+            try {
+                compiled.evaluate(actual, monday);
+                Assert.fail("Expected timestamp overflow");
+            } catch (CairoException e) {
+                Assert.assertEquals(13, e.getPosition());
+                Assert.assertEquals(2, actual.size());
+                Assert.assertEquals(3L, actual.getQuick(0));
+                Assert.assertEquals(4L, actual.getQuick(1));
+            }
+        }
     }
 
     @Test
@@ -8102,6 +17698,3459 @@ public class TickExprTest {
         assertCapReadCount(utcDay, 5, "[2024-01-01,2024-01-01T[09:00@+05:00]:[00..59].[0..9]0]");
     }
 
+    @Test
+    public void testDatePreciseDayFilterDroppedIntervalsRespectLimit() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long monday = mondayNow();
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+
+        // 2024-01-07 is Sunday: 24 * 60 * 10 = 14,400 disjoint dropped intervals exceed 12 * 1024 = 12288.
+        final StringBuilder hours22 = new StringBuilder();
+        for (int h = 0; h < 22; h++) {
+            if (h > 0) {
+                hours22.append(',');
+            }
+            if (h < 10) {
+                hours22.append('0');
+            }
+            hours22.append(h).append(":00");
+        }
+        final StringBuilder hours22Zoned = new StringBuilder("00:00@+05:00");
+        for (int h = 1; h < 22; h++) {
+            hours22Zoned.append(',');
+            if (h < 10) {
+                hours22Zoned.append('0');
+            }
+            hours22Zoned.append(h).append(":00");
+        }
+        for (String expr : new String[]{
+                "2024-01-07T[00..23]:[00..59]:[00..09].000#mon",
+                "[2024-01-07T[00..23]:[00..59]:[00..09].000]#mon",
+                "[2024-01-07T[00..23]:[00..59]:[00..09].000#mon]",
+                "[$today..$today + 1d]T[00..23]:[00..59]:[00..09].000#sun",
+                "2024-01-07T[" + hours22 + "]:[00..59].[0..9]0#mon",
+                "2024-01-07T[" + hours22Zoned + "]:[00..59].[0..9]0#mon",
+                "2024-01T[" + hours22 + "]:[00..59].[0..9]0#mon",
+                "[$today, 2024-01-07T[00..23]:[00..59]:[00..09].000]#mon"
+        }) {
+            out.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, new StringSink(), monday);
+                Assert.fail("Expected interval cap error for: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, limitError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 0, out.size());
+            }
+        }
+        // Contradictory business-day range + #sat drops 13,000 disjoint intervals > 12 * 1024.
+        out.clear();
+        final String contradictoryBd = "[$today..$today + 13000bd]T09:00#sat";
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, contradictoryBd, 0, contradictoryBd.length(), 0, out, new StringSink(), monday);
+            Assert.fail("Expected date range cap error for: " + contradictoryBd);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(contradictoryBd, "Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            Assert.assertEquals(0, out.size());
+        }
+        assertCompileTickExprError("[$today, 2024-01-07T[00..23]:[00..59]:[00..09].000]#mon", limitError);
+
+        // Exact 12 * max boundary under small config (threshold=2, max=4 -> max dropped = 48).
+        final CairoConfiguration smallCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        // 48 disjoint dropped intervals pass; 49 fail.
+        out.clear();
+        final String dropped48 = "2024-01-07T00:00:[00..47].000#mon";
+        IntervalUtils.parseTickExpr(driver, smallCfg, dropped48, 0, dropped48.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+
+        out.clear();
+        final String dropped49 = "2024-01-07T00:00:[00..48].000#mon";
+        try {
+            IntervalUtils.parseTickExpr(driver, smallCfg, dropped49, 0, dropped49.length(), 0, out, new StringSink(), monday);
+            Assert.fail("Expected cap error at 49 dropped intervals");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            Assert.assertEquals(0, out.size());
+        }
+
+        // Contiguous dropped intervals coalesce across merge batches even at threshold=2, max=4
+        // (both ascending and descending order).
+        out.clear();
+        final String contiguous = "2024-01-[05..06]T[00..23]:[00..59]#workday";
+        IntervalUtils.parseTickExpr(driver, smallCfg, contiguous, 0, contiguous.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-05T00:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-06T00:00:00.000000Z") - 1, out.getQuick(1));
+
+        final StringBuilder reverseAdjacent = new StringBuilder("2024-01-07T00:[");
+        for (int m = 29; m >= 0; m--) {
+            if (m < 29) {
+                reverseAdjacent.append(',');
+            }
+            if (m < 10) {
+                reverseAdjacent.append('0');
+            }
+            reverseAdjacent.append(m);
+        }
+        reverseAdjacent.append("]#mon");
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, reverseAdjacent, 0, reverseAdjacent.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+
+        // Imprecise month date + zoneless time list + #mon keeps exact hours on Monday rather than
+        // coalescing Jan 1 23:00 with Jan 2 00:00 into a full day (5 Mondays x 2 hours = 10 intervals).
+        final CairoConfiguration lowThresholdCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 16;
+            }
+        };
+        out.clear();
+        final String impreciseMon = "2024-01T[00:00,23:00]#mon;1h";
+        IntervalUtils.parseTickExpr(driver, lowThresholdCfg, impreciseMon, 0, impreciseMon.length(), 0, out, new StringSink(), monday);
+        final LongList expectedImprecise = new LongList();
+        for (LocalDate d = LocalDate.of(2024, 1, 1); d.getMonthValue() == 1; d = d.plusDays(1)) {
+            if (d.getDayOfWeek() == DayOfWeek.MONDAY) {
+                addLocalBlock(expectedImprecise, d.atTime(0, 0), ZoneOffset.UTC, Micros.HOUR_MICROS);
+                addLocalBlock(expectedImprecise, d.atTime(23, 0), ZoneOffset.UTC, Micros.HOUR_MICROS);
+            }
+        }
+        TestUtils.assertEquals(intervalToString(driver, expectedImprecise).toString(), intervalToString(driver, out));
+
+        // max = Integer.MAX_VALUE must not overflow 12L * max.
+        final CairoConfiguration maxIntCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        out.clear();
+        final String underMaxInt = "2024-01-07T00:[00..59]:00.000#mon";
+        IntervalUtils.parseTickExpr(driver, maxIntCfg, underMaxInt, 0, underMaxInt.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+
+        // threshold=3, max=4 (max > threshold, max dropped=48): final checks in parseTickExpr,
+        // expandDateList0, expandDateVariableRange, and compileStaticElement catch tail overflows
+        // after the last incremental merge.
+        final CairoConfiguration highThreshLowMax = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 3;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        out.clear();
+        // Date-precise day filter skips depth==0 merge, so 5 kept Monday intervals fail at the final check.
+        final String finalFive = "2024-01-08T00:00:[00..04].000#mon";
+        try {
+            IntervalUtils.parseTickExpr(driver, highThreshLowMax, finalFive, 0, finalFive.length(), 0, out, new StringSink(), monday);
+            Assert.fail("Expected final cap error for 5 intervals > max 4");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, highThreshLowMax, finalFive, 0, finalFive.length(), 0, out, new StringSink(), monday, 0);
+        Assert.assertEquals(2 * 5, out.size());
+        // Unchecked checks=0 drops intervals with dropTarget=null.
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, highThreshLowMax, "2024-01-07T00:00:[00..04].000#mon", 0, "2024-01-07T00:00:[00..04].000#mon".length(), 0, out, new StringSink(), monday, 0);
+        Assert.assertEquals(0, out.size());
+
+        // Static bracket element whose time-list slots all drop leaves tmp empty with unchecked drops;
+        // a 3-leaf dropped expansion clears hasUncheckedDrops during mergeIncrementally, leaving tmp empty without unchecked drops.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, highThreshLowMax, "[$today, 2024-01-07T[09:00,10:00]]#mon", 0,
+                "[$today, 2024-01-07T[09:00,10:00]]#mon".length(), 0
+        )) {
+            out.clear();
+            compiled.evaluate(out, monday);
+            Assert.assertEquals(2, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, highThreshLowMax, "[$today, 2024-01-07T00:00:[00..02].000]#mon", 0,
+                "[$today, 2024-01-07T00:00:[00..02].000]#mon".length(), 0
+        )) {
+            out.clear();
+            compiled.evaluate(out, monday);
+            Assert.assertEquals(2, out.size());
+        }
+
+        // Date-list imprecise month + time list exercises !ignoreMultiDay single-day filtering (checked and checks=0).
+        out.clear();
+        final String bracketImpreciseTimeList = "[2024-01T[09:00,10:00]]#mon";
+        IntervalUtils.parseTickExpr(driver, configuration, bracketImpreciseTimeList, 0, bracketImpreciseTimeList.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 10, out.size());
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, bracketImpreciseTimeList, 0, bracketImpreciseTimeList.length(), 0, out, new StringSink(), monday, 0);
+        Assert.assertEquals(2 * 10, out.size());
+
+        for (String[] c : new String[][]{
+                {"[2024-01-07T00:00:[00..48].000]#mon", "Bracket expansion produces too many intervals (max 4)"},
+                {"[$today..$today + 50bd]T09:00#sat", "Date range expansion produces too many intervals (max 4)"}
+        }) {
+            out.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, highThreshLowMax, c[0], 0, c[0].length(), 0, out, new StringSink(), monday);
+                Assert.fail("Expected end-of-expansion dropped cap error for: " + c[0]);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(c[0], c[1], e.getFlyweightMessage());
+            }
+        }
+        try (CompiledTickExpression ignore = IntervalUtils.compileTickExpr(
+                driver, highThreshLowMax, "[$today, 2024-01-07T00:00:[00..48].000]#mon", 0,
+                "[$today, 2024-01-07T00:00:[00..48].000]#mon".length(), 0
+        )) {
+            Assert.fail("Expected compileStaticElement dropped cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+
+        // Expanding (imprecise) day filters: non-bracketed, bracketed (isLocalDeferred), and
+        // multi-day imprecise time list still produce exact Monday intervals.
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "2024-01#mon", 0, "2024-01#mon".length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 5, out.size());
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "2024-[01..02]#mon", 0, "2024-[01..02]#mon".length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 9, out.size());
+        out.clear();
+        final String impreciseMultiDay = "2024-01T[09:00,10:00]#mon;48h";
+        IntervalUtils.parseTickExpr(driver, configuration, impreciseMultiDay, 0, impreciseMultiDay.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 5, out.size());
+
+        // Imprecise month bracket with time suffix and nested time-list incremental merge.
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "2024-[01..02]T09:00", 0, "2024-[01..02]T09:00".length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 60, out.size());
+        out.clear();
+        final String nestedTimeList = "2024-01-01T[09:,10:][00:00,00:02,00:04]";
+        IntervalUtils.parseTickExpr(driver, lowThresholdCfg, nestedTimeList, 0, nestedTimeList.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 6, out.size());
+        // Contiguous date variable range triggering deferred flush.
+        out.clear();
+        final String contiguousDays = "[$today..$today + 20d]";
+        IntervalUtils.parseTickExpr(driver, lowThresholdCfg, contiguousDays, 0, contiguousDays.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        // Empty ;0s intervals dropped by day filter, named timezone, or UTC timezone still count against dropped cap.
+        for (String emptyDropped : new String[]{
+                "2024-01-07T00:00:[00..48].000#mon;0s",
+                "2024-01-07T00:00:[00..48].000@America/New_York;0s",
+                "2024-01-07T00:00:[00..48].000@UTC;0s",
+                "2024-01-07T[09:,10:][00..48]:00#mon"
+        }) {
+            out.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, smallCfg, emptyDropped, 0, emptyDropped.length(), 0, out, new StringSink(), monday);
+                Assert.fail("Expected cap error for dropped intervals: " + emptyDropped);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(emptyDropped, "Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+            out.clear();
+            IntervalUtils.parseTickExpr(driver, smallCfg, emptyDropped, 0, emptyDropped.length(), 0, out, new StringSink(), monday, 0);
+            Assert.assertEquals(emptyDropped, 0, out.size());
+        }
+
+        // Compiled IR date-variable ranges also enforce dropped-interval limits (business-day +
+        // contradictory day filter and zero-duration + named timezone) and match parseTickExpr().
+        for (String irDropped : new String[]{
+                "[$today..$today + 50bd]T09:00#sat",
+                "[$today..$today + 50d]T09:00@Europe/London;0h",
+                "[$today..$today + 50d]T09:00@UTC;0h"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCfg, irDropped, 0, irDropped.length(), 0)) {
+                Assert.assertFalse(irDropped, compiled.isParsedOnEvaluation());
+                out.clear();
+                try {
+                    compiled.evaluate(out, monday);
+                    Assert.fail("Expected IR dropped cap error for: " + irDropped);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(irDropped, "Date range expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+                    Assert.assertEquals(irDropped, 0, out.size());
+                }
+            }
+        }
+        for (String hugeIrDropped : new String[]{
+                "[$today..$today + 50000bd]T09:00#sat",
+                "[$today..$today + 50000d]@Europe/London;0h",
+                "[$today..$today + 50000d]@UTC;0h"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, hugeIrDropped, 0, hugeIrDropped.length(), 0)) {
+                Assert.assertFalse(hugeIrDropped, compiled.isParsedOnEvaluation());
+                out.clear();
+                try {
+                    compiled.evaluate(out, monday);
+                    Assert.fail("Expected IR dropped cap error for: " + hugeIrDropped);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(hugeIrDropped, "Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+                    Assert.assertEquals(hugeIrDropped, 0, out.size());
+                }
+            }
+        }
+        // Compiled IR ranges within the dropped cap (unfiltered, day-filtered, mixed drop+keep on same day, clipped start/end, fixed-offset).
+        for (Object[] irWithinCap : new Object[][]{
+                {"[$today..$today + 2d]", 1},
+                {"[$today..$today + 10d]T[09:00,10:00]#sat", 2},
+                {"[$today..$today + 1d]T[09:00,23:30]#mon;-10h", 1},
+                {"[$now..$today + 1d]T00:00", 1},
+                {"[$today..$now + 1d]T00:00", 2},
+                {"[$today..$today + 1d]T09:00@+02:00", 2},
+                {"[$today..$today + 1d]T09:00@+02:00;0h", 2}
+        }) {
+            final String expr = (String) irWithinCap[0];
+            final int expectedCount = (Integer) irWithinCap[1];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCfg, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(expr, 2 * expectedCount, out.size());
+            }
+        }
+        // Two empty day ranges in a single date list preserve the first fallback day; a sole
+        // point-in-time range in a date list with a time suffix validates the time suffix eagerly.
+        out.clear();
+        final long saturday = driver.parseFloorLiteral("2024-01-06T12:00:00.000000Z");
+        final String twoEmptyRanges = "[$today..$today + 0bd, $today..$today + 0bd];1h";
+        IntervalUtils.parseTickExpr(driver, smallCfg, twoEmptyRanges, 0, twoEmptyRanges.length(), 0, out, new StringSink(), saturday);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        final String pointRangeWithTime = "[$now - 1h..$now]T09:00";
+        IntervalUtils.parseTickExpr(driver, smallCfg, pointRangeWithTime, 0, pointRangeWithTime.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        // Static element before a date-variable range exercises suffixTimeUsed=true before range expansion.
+        out.clear();
+        final String staticThenRange = "[2024-01-07, $today..$today + 1d]T09:00#mon";
+        IntervalUtils.parseTickExpr(driver, smallCfg, staticThenRange, 0, staticThenRange.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        // Plain time list inside a date list dropping >= mergeThreshold intervals checks dropped cap
+        // with forceCheck=false and unread limit.
+        out.clear();
+        final String plainTimeListDrops = "[2024-01-07T[09:00,10:00,11:00]]#mon";
+        IntervalUtils.parseTickExpr(driver, lowThresholdCfg, plainTimeListDrops, 0, plainTimeListDrops.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testBracketDepthAcrossTimeLists() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final LongList expectedMinute = new LongList();
+        addLocalBlock(expectedMinute, LocalDateTime.of(2024, 1, 1, 9, 0), ZoneOffset.UTC, Micros.MINUTE_MICROS);
+
+        // Exactly maxBracketDepth (8) bracket groups succeed across chained time lists,
+        // numeric + time-list combinations, and imprecise date + time-list brackets.
+        final String eightTimeLists = "2024-01-01T" + "[@+00:00]".repeat(7) + "[09:00]";
+        assertTickExprIntervals(configuration, expectedMinute, eightTimeLists);
+
+        final String fourNumericFourTimeList = "[2024]-[01]-[01]T[09][@+00:00][@+00:00][@+00:00][:00]";
+        assertTickExprIntervals(configuration, expectedMinute, fourNumericFourTimeList);
+
+        final LongList expectedJan = new LongList();
+        for (int day = 1; day <= 31; day++) {
+            addLocalBlock(expectedJan, LocalDateTime.of(2024, 1, day, 9, 0), ZoneOffset.UTC, Micros.MINUTE_MICROS);
+        }
+        final String eightImprecise = "[2024]-[01]T" + "[@+00:00]".repeat(5) + "[09:00]";
+        assertTickExprIntervals(configuration, expectedJan, eightImprecise);
+
+        // maxBracketDepth + 1 (9) bracket groups fail with exact error message and position,
+        // unwinding out and leaving pooled objects clean.
+        for (String tooDeep : new String[]{
+                "2024-01-01T" + "[@+00:00]".repeat(8) + "[09:00]",
+                "[2024]-[01]-[01]T[09][@+00:00][@+00:00][@+00:00][@+00:00][:00]",
+                "[2024]-[01]-[01]T[@+00:00][09]:[00]:[00].[0][0]",
+                "[2024]-[01]T" + "[@+00:00]".repeat(6) + "[09:00]"
+        }) {
+            out.clear();
+            out.add(10L, 20L);
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, tooDeep, 0, tooDeep.length(), 17, out, new StringSink(), mondayNow());
+                Assert.fail("Expected depth error for " + tooDeep);
+            } catch (SqlException e) {
+                Assert.assertEquals(tooDeep, 17, e.getPosition());
+                Assert.assertEquals(tooDeep, "Too many bracket groups (max 8)", e.getFlyweightMessage().toString());
+            }
+            Assert.assertEquals(tooDeep + " must unwind out", 2, out.size());
+            Assert.assertEquals(10L, out.getQuick(0));
+            Assert.assertEquals(20L, out.getQuick(1));
+        }
+
+        // Custom maxBracketDepth (3): 3 groups succeed, 4 fail.
+        final CairoConfiguration depth3Cfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxBracketDepth() {
+                return 3;
+            }
+        };
+        assertTickExprIntervals(depth3Cfg, expectedMinute, "2024-01-01T[@+00:00][@+00:00][09:00]");
+        assertTickExprErrorAtMonday(depth3Cfg, "2024-01-01T[@+00:00][@+00:00][@+00:00][09:00]", "Too many bracket groups (max 3)");
+
+        // Subsequent valid parse succeeds with zero pooled leaks.
+        assertTickExprIntervals(configuration, expectedMinute, eightTimeLists);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testBracketDepthGetterCallsAndMaxIntRangeEnd() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. IntervalUtils reads getSqlIntervalMaxBracketDepth() per bracket group, not per leaf or per time-list slot.
+        final int[] depthGetterCalls = {0};
+        final CairoConfiguration countingDepthCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxBracketDepth() {
+                depthGetterCalls[0]++;
+                return super.getSqlIntervalMaxBracketDepth();
+            }
+        };
+
+        out.clear();
+        final String singleNumeric1000 = "2024-01-01T00:00:00.[0..999]";
+        IntervalUtils.parseTickExpr(timestampDriver, countingDepthCfg, singleNumeric1000, 0, singleNumeric1000.length(), 0, out, new StringSink(), mondayNow());
+        Assert.assertEquals(2, out.size());
+        Assert.assertTrue("expected O(bracket groups) depth reads (<= 2) for 1,000 leaves, got " + depthGetterCalls[0], depthGetterCalls[0] <= 2);
+
+        depthGetterCalls[0] = 0;
+        out.clear();
+        final String timeList100Slots = "2024-01-01T[" + repeatedValues("09:00", 100) + "]";
+        IntervalUtils.parseTickExpr(timestampDriver, countingDepthCfg, timeList100Slots, 0, timeList100Slots.length(), 0, out, new StringSink(), mondayNow());
+        Assert.assertEquals(2, out.size());
+        Assert.assertTrue("expected O(bracket groups) depth reads (<= 2) for 100 time-list slots, got " + depthGetterCalls[0], depthGetterCalls[0] <= 2);
+
+        // 2. Non-positive maxBracketDepth (0 and -1) rejects both numeric and time-list brackets,
+        //    while syntax errors at the depth limit preserve exact error precedence.
+        for (int maxDepth : new int[]{0, -1}) {
+            final CairoConfiguration zeroCfg = new DefaultCairoConfiguration(".") {
+                @Override
+                public int getSqlIntervalMaxBracketDepth() {
+                    return maxDepth;
+                }
+            };
+            assertTickExprErrorAtMonday(zeroCfg, "2024-01-[01]", "Too many bracket groups (max " + maxDepth + ")");
+            assertTickExprErrorAtMonday(zeroCfg, "2024-01-01T[09:00]", "Too many bracket groups (max " + maxDepth + ")");
+        }
+        assertTickExprErrorAtMonday(configuration, "[1]-[1]-[1]T[1]:[1]:[1].[1][1][bad]", "Expected number in bracket expansion");
+        assertTickExprErrorAtMonday(configuration, "[1]-[1]-[1]T[1]:[1]:[1].[1][1][]", "Empty bracket expansion");
+        assertTickExprErrorAtMonday(configuration, "[1]-[1]-[1]T[1]:[1]:[1].[1][1][09:[00]]", "Nested brackets not supported in time list");
+
+        // 3. rangeEnd == Integer.MAX_VALUE fails cleanly as an invalid date without int-loop wraparound.
+        assertTickExprErrorAtMonday(configuration, "2024-01-01T00:00:00.[2147483647..2147483647]", "Invalid date");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDstGapBracketExpansionRespectsIntervalLimit() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long springNow = driver.parseFloorLiteral("2030-03-10T12:00:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+
+        // 2030-03-10T02:00..02:59:59 is the America/New_York spring-forward DST gap (every slot drops).
+        // Zoneless time list with 22 minutes x 600 disjoint 10ms slots = 13,200 > 12 * 1024 = 12,288.
+        final StringBuilder dstMins22 = new StringBuilder();
+        for (int m = 0; m < 22; m++) {
+            if (m > 0) {
+                dstMins22.append(',');
+            }
+            dstMins22.append("02:");
+            if (m < 10) {
+                dstMins22.append('0');
+            }
+            dstMins22.append(m);
+        }
+        for (String expr : new String[]{
+                "2030-03-10T02:[00..59]:[00..59].[0..9]0@America/New_York",
+                "[2030-03-10T02:[00..59]:[00..59].[0..9]0]@America/New_York",
+                "[2030-03-10T02:[00..59]:[00..59].[0..9]0@America/New_York]",
+                "[$today..$today]T02:[00..59]:[00..59].[0..9]0@America/New_York",
+                "2030-03-10T[" + dstMins22 + "]:[00..59].[0..9]0@America/New_York",
+                "2030-03-10T[02:00@America/New_York,03:00]:[00..59].[0..9][0..9][0..2]0",
+                "2030-03-10T02:00[:00@America/New_York];1s;1m;2000",
+                "2030-03-10T02:[00..59]:[00..59].[0..9]0@America/New_York#Sun",
+                "2030-03-10T02:[00..59]:[00..59].[0..9]0@America/New_York#Mon",
+                "[2030-03-10, 2030-03-10T02:[00..59]:[00..59].[0..9]0]@America/New_York"
+        }) {
+            out.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, new StringSink(), springNow);
+                Assert.fail("Expected interval cap error for: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, limitError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 0, out.size());
+            }
+        }
+
+        // Per-slot zoned time list under outer brackets dropping in DST gaps also stops at cap.
+        final CairoConfiguration smallCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        final String outerDstPerSlot = "2030-03-10T02:[00..59][:00@America/New_York]";
+        out.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, smallCfg, outerDstPerSlot, 0, outerDstPerSlot.length(), 0, out, new StringSink(), springNow);
+            Assert.fail("Expected cap error for per-slot DST gap under outer bracket");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            Assert.assertEquals(0, out.size());
+        }
+
+        // Sub-cap DST gap still returns empty cleanly (both checked and unchecked checks=0).
+        out.clear();
+        final String subCapGap = "2030-03-10T02:[00..09]:[00..09].000@America/New_York";
+        IntervalUtils.parseTickExpr(driver, configuration, subCapGap, 0, subCapGap.length(), 0, out, new StringSink(), springNow);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, subCapGap, 0, subCapGap.length(), 0, out, new StringSink(), springNow, 0);
+        Assert.assertEquals(0, out.size());
+
+        // DST fall-back overlap (2024-11-03T01:00..01:59 in America/New_York repeats twice):
+        // 600 disjoint local slots split into 1,200 UTC slots > 1,024 and still fail.
+        final String fallBackOverCap = "2024-11-03T01:[00..09]:[00..59].000@America/New_York";
+        out.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, fallBackOverCap, 0, fallBackOverCap.length(), 0, out, new StringSink(), springNow);
+            Assert.fail("Expected cap error on DST fall-back split");
+        } catch (SqlException e) {
+            TestUtils.assertEquals(limitError, e.getFlyweightMessage());
+            Assert.assertEquals(0, out.size());
+        }
+
+        // Sub-cap DST fall-back overlap (300 local -> 600 UTC) matches unmerged oracle and Java ZoneId.
+        final String fallBackSubCap = "2024-11-03T01:[00..04]:[00..59].000@America/New_York";
+        assertMatchesUnmergedOracle(256, fallBackSubCap);
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, fallBackSubCap, 0, fallBackSubCap.length(), 0, out, new StringSink(), springNow);
+        Assert.assertEquals(2 * 600, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2024-11-03T05:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-11-03T06:04:59.000999Z"), out.getQuick(out.size() - 1) / (ColumnType.isTimestampNano(timestampType.getTimestampType()) ? 1_000L : 1L) * (ColumnType.isTimestampNano(timestampType.getTimestampType()) ? 1_000L : 1L));
+
+        // Invalid timezone still fails even when day filter dropped all intervals.
+        for (String badTz : new String[]{
+                "2024-01-07T[09:00,10:00]@Invalid/Zone#mon",
+                "[2024-01-07T09:[00..01]]@Invalid/Zone#mon",
+                "2024-01-07T[09:00@+05:00,10:00@+03:00]@Invalid/Zone#mon"
+        }) {
+            out.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, configuration, badTz, 0, badTz.length(), 0, out, new StringSink(), springNow);
+                Assert.fail("Expected invalid timezone error for: " + badTz);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(badTz, "invalid timezone: Invalid/Zone", e.getFlyweightMessage());
+            }
+        }
+
+        // Fixed-offset out-of-range drops at TIMESTAMP_NS boundaries are bounded too (and unchecked checks=0 returns empty).
+        if (ColumnType.isTimestampNano(timestampType.getTimestampType())) {
+            for (String boundExpr : new String[]{
+                    "1677-09-21T01:00:[00..48].000@+05:00",
+                    "2262-04-11T23:00:[00..48].000@-05:00",
+                    "1677-09-21T01:00:[00..48].000@+05:00;0s",
+                    "2262-04-11T23:00:[00..48].000@-05:00;0s"
+            }) {
+                out.clear();
+                try {
+                    IntervalUtils.parseTickExpr(driver, smallCfg, boundExpr, 0, boundExpr.length(), 0, out, new StringSink(), springNow);
+                    Assert.fail("Expected cap error for out-of-range fixed-offset drops: " + boundExpr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(boundExpr, "Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+                }
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, smallCfg, boundExpr, 0, boundExpr.length(), 0, out, new StringSink(), springNow, 0);
+                Assert.assertEquals(0, out.size());
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testEmptyDayRangeRepeatingSuffixValidation() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long saturday = driver.parseFloorLiteral("2024-01-06T12:00:00.000000Z");
+        final long monday = driver.parseFloorLiteral("2024-01-08T12:00:00.000000Z");
+        final String rangeLimitError = "Date range expansion produces too many intervals (max 1024)";
+        final String bracketLimitError = "Bracket expansion produces too many intervals (max 1024)";
+
+        // On an active day (Monday), disjoint repeating suffixes exceeding cap fail in O(1)
+        // before expanding count repeats into the output buffer.
+        for (String[] c : new String[][]{
+                {"[$today..$today + 0bd];1s;1m;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1h;1d;1000000", rangeLimitError},
+                {"[$today..$today + 0bd]T09:00;1s;1m;1025", rangeLimitError},
+                {"[$today..$today + 0bd];-1s;1m;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1s;-1m;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1s;1h;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1s;-2147483648s;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1h;1M;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1s;100000000M;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1h;1y;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1s;10000000y;1025", rangeLimitError},
+                {"[$today..$today + 0bd];1s;1000000000d;1025", rangeLimitError},
+                {"[$today..$today + 0bd];0s;1m;1025", rangeLimitError},
+                {"[$today..$today + 0bd]#mon;1s;1d;14000", rangeLimitError},
+                {"[2024-01-01, 2024-01-02;1h;1d;1000000]", bracketLimitError},
+                {"[2024-01-01;0s, 2024-01-02;1h;1d;1000000]", bracketLimitError}
+        }) {
+            final String expr = c[0];
+            final String expectedErr = c[1];
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected cap error on Monday for: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, expectedErr, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 0, peakOut.size());
+                // Must fail before expanding huge repeat counts into out.
+                Assert.assertTrue(expr + " peak=" + peakOut.peak, peakOut.peak <= 32);
+            }
+        }
+
+        // On Monday, at-cap, merging/zero-step repeats, day-filtered within cap, covered repeats,
+        // and point-in-time ranges succeed; on Saturday empty 0bd range validates in O(len).
+        for (String expr : new String[]{
+                "[$today..$today + 0bd];1s;1m;1",
+                "[$today..$today + 0bd];1s;1m;1024",
+                "[$today..$today + 0bd];1s;1s;2000",
+                "[$today..$today + 0bd];2s;1s;2000",
+                "[$today..$today + 0bd];1s;0s;2000",
+                "[$today..$today + 0bd]#mon;1s;1d;2000",
+                "[2024-01-01;4y, 2024-01-01T09:00;1h;1d;1280]",
+                "[$now..$now + 1h];1s;1m;2000"
+        }) {
+            out.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, new StringSink(), monday);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                compiled.validate(monday);
+            }
+        }
+        // Unchecked checks=0 skips the repeating cap; Saturday empty 0bd validates plain time suffix.
+        out.clear();
+        final String uncheckedRepeat = "[$today..$today + 0bd];1s;1m;1025";
+        IntervalUtils.parseTickExpr(driver, configuration, uncheckedRepeat, 0, uncheckedRepeat.length(), 0, out, new StringSink(), monday, 0);
+        Assert.assertEquals(2 * 1025, out.size());
+        out.clear();
+        final String satPlainTime = "[$today..$today + 0bd]T09:00;1h";
+        IntervalUtils.parseTickExpr(driver, configuration, satPlainTime, 0, satPlainTime.length(), 0, out, new StringSink(), saturday);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        final String hugeOnSat = "[$today..$today + 0bd];1h;1d;1000000";
+        IntervalUtils.parseTickExpr(driver, configuration, hugeOnSat, 0, hugeOnSat.length(), 0, out, new StringSink(), saturday);
+        Assert.assertEquals(0, out.size());
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testNowClipBracketExpansionRespectsIntervalLimit() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long endOfDay = driver.parseFloorLiteral("2024-01-02T23:59:59.999999Z");
+        final long startOfDay = driver.parseFloorLiteral("2024-01-02T00:00:00.000000Z");
+        final long halfPastMidnight = driver.parseFloorLiteral("2024-01-02T00:30:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+
+        // Dense bracket expansions dropped by $now clips fail at the interval cap (> 12 * 1024).
+        final Object[][] overCapCases = {
+                {"[$now-1d..$today-1d]T[00..23]:[00..59]:[00..09].000", endOfDay},
+                {"[$now-1d..$today]T[00..23]:[00..59]:[00..09].000", endOfDay},
+                {"[$now..$today]T[00..23]:[00..59]:[00..09].000", endOfDay},
+                {"[$today..$now]T[00..23]:[00..59]:[00..09].000", startOfDay},
+                {"[$now..$today]T[00:00,00:01]:[00..59].[0..9][0..9][0..2]0", endOfDay},
+                {"[$now..$today]T[00:00@+05:00,00:01]:[00..59].[0..9][0..9][0..2]0", endOfDay},
+                {"[$now..$today]T[00..23]:[00..59]:[00..09].000#mon;-1u", endOfDay},
+                {"[$now..$today]T[00..23]:[00..59]:[00..09].000@America/New_York", endOfDay}
+        };
+        for (Object[] c : overCapCases) {
+            final String expr = (String) c[0];
+            final long now = (Long) c[1];
+            out.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, new StringSink(), now);
+                Assert.fail("Expected interval cap error for: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, limitError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 0, out.size());
+            }
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                try {
+                    compiled.validate(now);
+                    Assert.fail("Expected validate() cap error for: " + expr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(expr, limitError, e.getFlyweightMessage());
+                }
+            }
+        }
+
+        // Contiguous dense expansion clipped by $now merges to 1 interval before clip and succeeds.
+        final String contiguous = "[$now-1d..$today]T[00..23]:[00..59]";
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, contiguous, 0, contiguous.length(), 0, out, new StringSink(), halfPastMidnight);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-01T00:30:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-03T00:00:00.000000Z") - 1, out.getQuick(1));
+
+        // Combined $now clip + negative duration + day filter keeps clip-before-day-filter semantics:
+        // 2024-01-02T01:00;-2h is [2024-01-01T23:00, 2024-01-02T00:59:59], clipped by $now=00:30 on Tue
+        // to [2024-01-02T00:30, 2024-01-02T00:59:59], whose clipped start is Tuesday (not Monday).
+        final String clipNegTue = "[$now..$today]T[00..02]:00#tue;-2h";
+        final String clipNegMon = "[$now..$today]T[00..02]:00#mon;-2h";
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, clipNegTue, 0, clipNegTue.length(), 0, out, new StringSink(), halfPastMidnight);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(halfPastMidnight, out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-02T02:00:00.000000Z") - 1, out.getQuick(1));
+
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, clipNegMon, 0, clipNegMon.length(), 0, out, new StringSink(), halfPastMidnight);
+        Assert.assertEquals(0, out.size());
+
+        // Multi-window UTC clip on DST fall-back day (2024-11-03 America/New_York repeats 01:00..01:59):
+        // [$today..$today + 90m] converts to two UTC windows [MIN, 05:30Z] and [06:00Z, 06:30Z],
+        // exercising clipIntervalsToWindows() multi-window kept + dropped paths (checked and checks=0),
+        // enclosingSteps named/numeric zone caching, and validateTimeSuffix with a zoneless time list.
+        final long fallBackNow = driver.parseFloorLiteral("2024-11-03T01:30:00.000000Z");
+        final String multiWindow = "[$today..$today + 90m]T[05:15@UTC,05:45@UTC,06:15@UTC,08:00@UTC]@America/New_York";
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, multiWindow, 0, multiWindow.length(), 0, out, new StringSink(), fallBackNow);
+        Assert.assertEquals(2 * 2, out.size());
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, multiWindow, 0, multiWindow.length(), 0, out, new StringSink(), fallBackNow, 0);
+        Assert.assertEquals(2 * 2, out.size());
+        // Unchecked $now clip drop (dropTarget == null) and validateTimeSuffix zoneless time list.
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "[$now..$today]T00:00", 0, "[$now..$today]T00:00".length(), 0, out, new StringSink(), endOfDay, 0);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "[$now..$now + 1h]T[09:00,10:00]", 0, "[$now..$now + 1h]T[09:00,10:00]".length(), 0, out, new StringSink(), halfPastMidnight);
+        Assert.assertEquals(2, out.size());
+        final long morning = driver.parseFloorLiteral("2024-01-02T05:30:00.000000Z");
+        final String numericEnclosingClip = "[$now..$today]T[00:00@UTC,12:00@UTC,15:00]@+02:00";
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, numericEnclosingClip, 0, numericEnclosingClip.length(), 0, out, new StringSink(), morning);
+        Assert.assertEquals(2 * 2, out.size());
+        final String compiledClipFixed = "[$now - 1d..$today]T09:00@+02:00";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, compiledClipFixed, 0, compiledClipFixed.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, halfPastMidnight);
+            Assert.assertEquals(2 * 2, out.size());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testIntervalExpansionMaxExpandedLeaves() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration leafCfg = leafLimitConfiguration(8, 16, 64);
+
+        // 1. Static bracket exact boundary: 64 leaves succeed, 65 fail with exact position and unwind.
+        final LongList expected32s = new LongList();
+        addLocalBlock(expected32s, LocalDateTime.of(2024, 1, 1, 9, 0), ZoneOffset.UTC, 32 * Micros.SECOND_MICROS);
+        assertTickExprIntervals(leafCfg, expected32s, "2024-01-01T[09:00,09:00]:[00..31]");
+
+        final String over64 = "[2024-01-01T[09:00,09:00]:[00..31],2024-01-01T09:00:32]";
+        out.clear();
+        out.add(10L, 20L);
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, leafCfg, over64, 0, over64.length(), 23, out, new StringSink(), mondayNow());
+            Assert.fail("Expected leaf limit error");
+        } catch (SqlException e) {
+            Assert.assertEquals(23, e.getPosition());
+            Assert.assertEquals("Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+        }
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(10L, out.getQuick(0));
+        Assert.assertEquals(20L, out.getQuick(1));
+
+        // 2. Nested zoned merge ranges share the enclosing leaf budget and cannot reset it.
+        final LongList expectedZoned = new LongList();
+        addLocalBlock(expectedZoned, LocalDateTime.of(2024, 1, 1, 9, 0), ZoneOffset.ofHours(5), 32 * Micros.SECOND_MICROS);
+        addLocalBlock(expectedZoned, LocalDateTime.of(2024, 1, 2, 9, 0), ZoneOffset.ofHours(5), 32 * Micros.SECOND_MICROS);
+        assertTickExprIntervals(
+                leafCfg,
+                expectedZoned,
+                "[2024-01-01T[09:00@+05:00]:[00..31],2024-01-02T[09:00@+05:00]:[00..31]]"
+        );
+        assertTickExprErrorAtMonday(
+                leafCfg,
+                "[2024-01-01T[09:00@+05:00]:[00..31],2024-01-02T[09:00@+05:00]:[00..32]]",
+                "Interval expansion exceeds maximum leaf count (max 64)"
+        );
+
+        // 3. compileTickExpr shares the leaf budget cumulatively across static elements and
+        // matches parseTickExpr, including bound-only time-list expressions.
+        // 1 ($today) + 31 + 32 = 64 leaves total in parseTickExpr, 63 static leaves in compileTickExpr.
+        final String compile64 = "[$today,2024-01-01T[09:00]:[00..30],2024-01-02T[09:00]:[00..31]]";
+        final LongList parsed64 = new LongList();
+        parseTickExprAtMonday(leafCfg, parsed64, compile64);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compile64, 0, compile64.length(), 0)) {
+            final LongList eval64 = new LongList();
+            compiled.evaluate(eval64, mondayNow());
+            Assert.assertEquals(intervalToString(timestampDriver, parsed64).toString(), intervalToString(timestampDriver, eval64).toString());
+        }
+        // Exactly 64 static leaves (32 + 32) succeed in compileTickExpr.
+        final String compileStatic64 = "[$today,2024-01-01T[09:00]:[00..31],2024-01-02T[09:00]:[00..31]]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileStatic64, 0, compileStatic64.length(), 0)) {
+            final LongList evalStatic64 = new LongList();
+            compiled.evaluate(evalStatic64, mondayNow());
+            Assert.assertEquals(6, evalStatic64.size());
+        }
+        for (String compileOver64 : new String[]{
+                "[$today,2024-01-01T[09:00]:[00..31],2024-01-02T[09:00]:[00..32]]",
+                "[$today,2024-01,2024-02,2024-03]T00:00;1d",
+                "[$today,2024-[01..03]]T00:00;1d"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileOver64, 0, compileOver64.length(), 11)) {
+                Assert.fail("Expected compileTickExpr leaf limit error for " + compileOver64);
+            } catch (SqlException e) {
+                Assert.assertEquals(compileOver64, 11, e.getPosition());
+                Assert.assertEquals(compileOver64, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+            assertTickExprErrorAtMonday(leafCfg, compileOver64, "Interval expansion exceeds maximum leaf count (max 64)");
+        }
+        // Parse-on-evaluation expression (static elements under a time list) enforces the leaf limit
+        // during validate() and evaluate(), matching parseTickExpr.
+        final String parseOnEvalOver64 = "[$today,2024-01-[01..20],2024-02-[01..15]]T[09:00@+05:00,09:00@+05:00];1d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, parseOnEvalOver64, 0, parseOnEvalOver64.length(), 11)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(mondayNow());
+                Assert.fail("Expected validate() leaf limit error");
+            } catch (SqlException e) {
+                Assert.assertEquals(11, e.getPosition());
+                Assert.assertEquals("Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+        }
+        assertTickExprErrorAtMonday(leafCfg, parseOnEvalOver64, "Interval expansion exceeds maximum leaf count (max 64)");
+        // Imprecise dates within budget (31 + 29 = 60 <= 64) succeed in both compiler and parser.
+        final String compileImprecise60 = "[$today,2024-01,2024-02]T00:00;1d";
+        final LongList parsedImprecise = new LongList();
+        parseTickExprAtMonday(leafCfg, parsedImprecise, compileImprecise60);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileImprecise60, 0, compileImprecise60.length(), 0)) {
+            final LongList evalImprecise = new LongList();
+            compiled.evaluate(evalImprecise, mondayNow());
+            Assert.assertEquals(intervalToString(timestampDriver, parsedImprecise).toString(), intervalToString(timestampDriver, evalImprecise).toString());
+        }
+
+        // 4. Date-variable ranges (plain days and business-day ranges with skipped weekends)
+        // enforce the exact same boundary in parseTickExpr and CompiledTickExpression.
+        for (String[] pair : new String[][]{
+                {"$today..$today+63d", "$today..$today+64d"},
+                {"$today..$today+45bd", "$today..$today+46bd"}
+        }) {
+            final String within = pair[0];
+            final String beyond = pair[1];
+            final LongList parsedWithin = new LongList();
+            parseTickExprAtMonday(leafCfg, parsedWithin, within);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, within, 0, within.length(), 0)) {
+                final LongList evalWithin = new LongList();
+                compiled.validate(mondayNow());
+                compiled.evaluate(evalWithin, mondayNow());
+                Assert.assertEquals(within, intervalToString(timestampDriver, parsedWithin).toString(), intervalToString(timestampDriver, evalWithin).toString());
+            }
+
+            assertTickExprErrorAtMonday(leafCfg, beyond, "Interval expansion exceeds maximum leaf count (max 64)");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, beyond, 0, beyond.length(), 19)) {
+                try {
+                    compiled.validate(mondayNow());
+                    Assert.fail("Expected validate() leaf limit error for " + beyond);
+                } catch (SqlException e) {
+                    Assert.assertEquals(beyond, 19, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                final LongList evalOut = new LongList();
+                evalOut.add(7L, 8L);
+                try {
+                    compiled.evaluate(evalOut, mondayNow());
+                    Assert.fail("Expected evaluate() leaf limit error for " + beyond);
+                } catch (CairoException e) {
+                    Assert.assertEquals(beyond, 19, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                Assert.assertEquals(beyond + " must unwind out", 2, evalOut.size());
+                Assert.assertEquals(7L, evalOut.getQuick(0));
+                Assert.assertEquals(8L, evalOut.getQuick(1));
+            }
+        }
+
+        // 5. validateTimeSuffix shares the enclosing leaf budget.
+        final LongList suffixWithin = new LongList();
+        parseTickExprAtMonday(leafCfg, suffixWithin, "[$now,2024-01-01T00:00]T[09:00,09:00]:[00..30]");
+        Assert.assertEquals(4, suffixWithin.size());
+        assertTickExprErrorAtMonday(
+                leafCfg,
+                "[$now,2024-01-01T00:00]T[09:00,09:00]:[00..31]",
+                "Interval expansion exceeds maximum leaf count (max 64)"
+        );
+
+        // 6. Custom CairoConfiguration with <= 0 or < maxIntervalsAfterMerge clamps to maxIntervalsAfterMerge.
+        for (int configured : new int[]{0, -5, 10}) {
+            final CairoConfiguration clampedCfg = leafLimitConfiguration(8, 16, configured);
+            final LongList expected16 = new LongList();
+            addLocalBlock(expected16, LocalDateTime.of(2024, 1, 1, 9, 0), ZoneOffset.UTC, 16 * Micros.SECOND_MICROS);
+            assertTickExprIntervals(clampedCfg, expected16, "2024-01-01T09:00:[00..15]");
+            assertTickExprErrorAtMonday(clampedCfg, "2024-01-01T09:00:[00..16]", "Interval expansion exceeds maximum leaf count (max 16)");
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testMultiSlotCompiledRangeLeafBudget() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration leafCfg = leafLimitConfiguration(8, 16, 64);
+
+        // Multi-slot compiled IR ranges count Math.max(1, timeOverrideCount) work units per
+        // active day and 1 per skipped business-day weekend, matching parseTickExpr exactly.
+        // Plain days: 21 * 3 = 63 <= 64 succeeds; 22 * 3 = 66 > 64 fails.
+        // Business days from Monday: 19 active days * 3 + 6 skipped weekend days = 63 <= 64;
+        // 20 active days * 3 + 6 skipped weekend days = 66 > 64.
+        // Single day var + range: 1 * 3 + 20 * 3 = 63 <= 64; 1 * 3 + 21 * 3 = 66 > 64.
+        // Point-in-time var ($now) + range: 1 + 21 * 3 = 64 <= 64; 1 + 22 * 3 = 67 > 64.
+        for (String[] pair : new String[][]{
+                {"[$today..$today+20d]T[09:00,09:00,09:00];24h", "[$today..$today+21d]T[09:00,09:00,09:00];24h"},
+                {"[$today..$today+18bd]T[09:00,09:00,09:00];24h", "[$today..$today+19bd]T[09:00,09:00,09:00];24h"},
+                {"[$today-1d,$today..$today+19d]T[09:00,09:00,09:00];24h", "[$today-1d,$today..$today+20d]T[09:00,09:00,09:00];24h"},
+                {"[$now,$today..$today+20d]T[09:00,09:00,09:00];24h", "[$now,$today..$today+21d]T[09:00,09:00,09:00];24h"}
+        }) {
+            final String within = pair[0];
+            final String beyond = pair[1];
+            final LongList parsedWithin = new LongList();
+            parseTickExprAtMonday(leafCfg, parsedWithin, within);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, within, 0, within.length(), 0)) {
+                Assert.assertFalse(within + " should compile to IR", compiled.isParsedOnEvaluation());
+                final LongList evalWithin = new LongList();
+                compiled.validate(mondayNow());
+                compiled.evaluate(evalWithin, mondayNow());
+                Assert.assertEquals(within, intervalToString(timestampDriver, parsedWithin).toString(), intervalToString(timestampDriver, evalWithin).toString());
+            }
+
+            assertTickExprErrorAtMonday(leafCfg, beyond, "Interval expansion exceeds maximum leaf count (max 64)");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, beyond, 0, beyond.length(), 13)) {
+                Assert.assertFalse(beyond + " should compile to IR", compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(mondayNow());
+                    Assert.fail("Expected validate() leaf limit error for " + beyond);
+                } catch (SqlException e) {
+                    Assert.assertEquals(beyond, 13, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                final LongList evalOut = new LongList();
+                evalOut.add(7L, 8L);
+                try {
+                    compiled.evaluate(evalOut, mondayNow());
+                    Assert.fail("Expected evaluate() leaf limit error for " + beyond);
+                } catch (CairoException e) {
+                    Assert.assertEquals(beyond, 13, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                Assert.assertEquals(beyond + " must unwind out", 2, evalOut.size());
+                Assert.assertEquals(7L, evalOut.getQuick(0));
+                Assert.assertEquals(8L, evalOut.getQuick(1));
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testRepeatingSuffixRespectsMaxExpandedLeavesAndBreaker() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration leafCfg = leafLimitConfiguration(8, 16, 64);
+
+        // 1. Exact boundaries across bracketed, non-bracketed, multi-leaf, compileStaticElement,
+        //    and compileImpreciseDateWithTime repeating suffixes (overlapping and zero-period).
+        out.clear();
+        parseTickExprAtMonday(leafCfg, out, "2024-01-01T00:00:00");
+        Assert.assertEquals(2, out.size());
+        for (String within : new String[]{
+                "2024-01-01T00:00:00.[0..0];2s;1s;1",
+                "2024-01-01T00:00:00.[0..0];2s;1s;64",
+                "2024-01-01T00:00:00.[0..0];1s;0s;64",
+                "2024-01-01T00:00:00.[0..7];2s;1s;8",
+                "2024-01-01T00:00:00;2s;1s;1",
+                "2024-01-01T00:00:00;2s;1s;64",
+                "2024-01-01T00:00:00;1s;0s;64"
+        }) {
+            out.clear();
+            parseTickExprAtMonday(leafCfg, out, within);
+            Assert.assertTrue(within + " should produce intervals", out.size() >= 2);
+        }
+
+        for (String beyond : new String[]{
+                "2024-01-01T00:00:00.[0..0];2s;1s;65",
+                "2024-01-01T00:00:00.[0..0];1s;0s;65",
+                "2024-01-01T00:00:00.[0..7];2s;1s;9",
+                "2024-01-01T00:00:00;2s;1s;65",
+                "2024-01-01T00:00:00;1s;0s;65",
+                "2024-01-01T00:00:00.[0..0];2s;1s;50000000",
+                "2024-01-01T00:00:00.[0..0];1s;0s;50000000",
+                "2024-01-01T00:00:00.[0..0];2s;1s;2147483647",
+                "2024-01-01T00:00:00;2s;1s;50000000",
+                "2024-01-01T00:00:00;1s;0s;50000000",
+                "2024-01-01T00:00:00;2s;1s;2147483647",
+                "[$today..$today];2s;1s;65",
+                "[$today..$today];1s;0s;50000000"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            peakOut.add(10L, 20L);
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, leafCfg, beyond, 0, beyond.length(), 17, peakOut, new StringSink(), mondayNow());
+                Assert.fail("Expected leaf limit error for " + beyond);
+            } catch (SqlException e) {
+                Assert.assertEquals(beyond, 17, e.getPosition());
+                Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+            Assert.assertEquals(beyond + " must unwind out", 2, peakOut.size());
+            Assert.assertEquals(10L, peakOut.getQuick(0));
+            Assert.assertEquals(20L, peakOut.getQuick(1));
+            Assert.assertTrue(beyond + " must fail before expanding huge repeat into out, peak=" + peakOut.peak, peakOut.peak <= 160);
+        }
+
+        // 2. compileStaticElement (non-bracketed) enforces repeating-suffix work units before
+        //    applyLastEncodedInterval(), and parse-on-eval imprecise date + repeating suffix
+        //    enforces the same budget during validate()/evaluate() and parseTickExpr().
+        final String compileWithinOne = "[$today,2024-01-01T00:00:00;2s;1s;1]";
+        final String compileWithinMax = "[$today,2024-01-01T00:00:00;2s;1s;64]";
+        final String compileImprecisePlain = "[$today,2024-01]T00:00:00;24h";
+        final String parseOnEvalWithin = "[$today,2024-01]T00:00:00;24h;1s;2";
+        try (CompiledTickExpression c0 = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileWithinOne, 0, compileWithinOne.length(), 0);
+             CompiledTickExpression c1 = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileWithinMax, 0, compileWithinMax.length(), 0);
+             CompiledTickExpression cImprecise = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileImprecisePlain, 0, compileImprecisePlain.length(), 0);
+             CompiledTickExpression c2 = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, parseOnEvalWithin, 0, parseOnEvalWithin.length(), 0)) {
+            Assert.assertFalse(c0.isParsedOnEvaluation());
+            Assert.assertFalse(c1.isParsedOnEvaluation());
+            Assert.assertFalse(cImprecise.isParsedOnEvaluation());
+            cImprecise.validate(mondayNow());
+            Assert.assertTrue(c2.isParsedOnEvaluation());
+            c2.validate(mondayNow());
+        }
+        for (String compileBeyond : new String[]{
+                "[$today,2024-01-01T00:00:00;2s;1s;65]",
+                "[$today,2024-01-01T00:00:00;1s;0s;50000000]"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileBeyond, 0, compileBeyond.length(), 21)) {
+                Assert.fail("Expected compileTickExpr leaf limit error for " + compileBeyond);
+            } catch (SqlException e) {
+                Assert.assertEquals(compileBeyond, 21, e.getPosition());
+                Assert.assertEquals(compileBeyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+        }
+        for (String parseOnEvalRepeat : new String[]{
+                "[$today,2024-01]T00:00:00;24h;1s;3",
+                "[$today,2024-01]T00:00:00;24h;0s;10000000"
+        }) {
+            assertTickExprErrorAtMonday(leafCfg, parseOnEvalRepeat, "Interval expansion exceeds maximum leaf count (max 64)");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, parseOnEvalRepeat, 0, parseOnEvalRepeat.length(), 21)) {
+                Assert.assertTrue(parseOnEvalRepeat, compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(mondayNow());
+                    Assert.fail("Expected validate() leaf limit error for " + parseOnEvalRepeat);
+                } catch (SqlException e) {
+                    Assert.assertEquals(parseOnEvalRepeat, 21, e.getPosition());
+                    Assert.assertEquals(parseOnEvalRepeat, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+            }
+        }
+
+        // 3. Custom CairoConfiguration with maxExpandedLeaves < maxIntervalsAfterMerge clamps lazily
+        //    to maxIntervalsAfterMerge on both bracketed and non-bracketed repeating suffixes.
+        final CairoConfiguration clampedCfg = leafLimitConfiguration(8, 16, 10);
+        for (String expr16 : new String[]{"2024-01-01T00:00:00;2s;1s;16", "2024-01-01T00:00:00.[0..0];2s;1s;16"}) {
+            out.clear();
+            parseTickExprAtMonday(clampedCfg, out, expr16);
+            Assert.assertTrue(out.size() >= 2);
+        }
+        assertTickExprErrorAtMonday(clampedCfg, "2024-01-01T00:00:00;2s;1s;17", "Interval expansion exceeds maximum leaf count (max 16)");
+        assertTickExprErrorAtMonday(clampedCfg, "2024-01-01T00:00:00.[0..0];2s;1s;17", "Interval expansion exceeds maximum leaf count (max 16)");
+        assertTickExprErrorAtMonday(clampedCfg, "[2024-01-01T00:00:[00..10],2024-01-01T00:00:00;2s;1s;10]", "Interval expansion exceeds maximum leaf count (max 16)");
+
+        // 4. Disjoint repeating pre-check error precedence applies to both bracketed and bare forms.
+        assertTickExprErrorAtMonday(
+                configuration,
+                "[2024-01-01,2024-01-02;1h;1d;1000000]",
+                "Bracket expansion produces too many intervals (max 1024)"
+        );
+        assertTickExprErrorAtMonday(
+                leafCfg,
+                "2024-01-01T00:00:00;1s;1m;65",
+                "Interval expansion produces too many intervals (max 16)"
+        );
+
+        // 5. Repeating suffixes crossing 1,024 work units poll the circuit breaker before expanding,
+        //    and succeed when the caller passes a null breaker or a breaker that does not trip.
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver, configuration, "2024-01-01T00:00:00;2s;1s;1024", 0, 30, 0,
+                out, new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, null
+        );
+        Assert.assertTrue(out.size() >= 2);
+        for (String repeatCase : new String[]{
+                "2024-01-01T00:00:00;2s;1s;1024",
+                "2024-01-01T00:00:00.[0..0];2s;1s;1024"
+        }) {
+            final TrippingCircuitBreaker passingBreaker = new TrippingCircuitBreaker(2, true);
+            out.clear();
+            IntervalUtils.parseTickExpr(
+                    timestampDriver, configuration, repeatCase, 0, repeatCase.length(), 0,
+                    out, new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, passingBreaker
+            );
+            Assert.assertEquals(repeatCase, 1, passingBreaker.checkCount);
+            Assert.assertEquals(repeatCase, 2, out.size());
+        }
+        for (boolean isCancel : new boolean[]{true, false}) {
+            for (String repeatCase : new String[]{
+                    "2024-01-01T00:00:00;2s;1s;1024",
+                    "2024-01-01T00:00:00.[0..0];2s;1s;1024"
+            }) {
+                final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(1, isCancel);
+                out.clear();
+                out.add(9L, 10L);
+                try {
+                    IntervalUtils.parseTickExpr(
+                            timestampDriver, configuration, repeatCase, 0, repeatCase.length(), 0,
+                            out, new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, breaker
+                    );
+                    Assert.fail("Expected circuit breaker interruption for " + repeatCase);
+                } catch (CairoException e) {
+                    Assert.assertTrue(repeatCase, e.isInterruption());
+                    Assert.assertEquals(repeatCase, isCancel, e.isCancellation());
+                }
+                Assert.assertEquals(repeatCase, 1, breaker.checkCount);
+                Assert.assertEquals(repeatCase + " must unwind out", 2, out.size());
+                Assert.assertEquals(9L, out.getQuick(0));
+                Assert.assertEquals(10L, out.getQuick(1));
+            }
+            final TrippingCircuitBreaker compileBreaker = new TrippingCircuitBreaker(1, isCancel);
+            final String compileRepeat = "[$today,2024-01-01T00:00:00;2s;1s;1024]";
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, compileRepeat, 0, compileRepeat.length(), 0, compileBreaker)) {
+                Assert.fail("Expected compileTickExpr circuit breaker interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            Assert.assertEquals(1, compileBreaker.checkCount);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testPeriodicRepeatCapWrappingAndBoundedExpansion() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long monday = mondayNow();
+
+        // 1. decodePeriodCount() / encodeInterval() preserve all 32 bits without 24-bit wraparound.
+        final LongList encoded = new LongList();
+        for (int count : new int[]{1, 16_777_215, 16_777_216, 16_777_217, 20_971_520, 2_134_900_736, Integer.MAX_VALUE}) {
+            encoded.clear();
+            IntervalUtils.encodeInterval(100L, 200L, 1, 'd', count, IntervalOperation.INTERSECT, encoded);
+            Assert.assertEquals(count, IntervalUtils.decodePeriodCount(encoded, 0));
+        }
+
+        // Wrapped 24-bit counts fail cleanly across bare, bracketed, and compiled static forms.
+        for (String[] c : new String[][]{
+                {"2018-01-10T10:30;1s;1d;16777216", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;16777217", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;20971520", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;2134900736", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;2147483647", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;2s;1s;16777216", "Interval expansion exceeds maximum leaf count (max 4194304)"},
+                {"2018-01-10T10:30;2s;1s;20971520", "Interval expansion exceeds maximum leaf count (max 4194304)"},
+                {"2018-01-10T10:30;1s;0s;20971520", "Interval expansion exceeds maximum leaf count (max 4194304)"},
+                {"[2018-01-10T10:30;1s;1d;16777216]", "Bracket expansion produces too many intervals (max 1024)"},
+                {"[2018-01-10T10:30;1s;1d;16778240]", "Bracket expansion produces too many intervals (max 1024)"},
+                {"[2018-01-10T10:30;1s;1d;20971520]", "Bracket expansion produces too many intervals (max 1024)"}
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            peakOut.add(7L, 8L);
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, c[0], 0, c[0].length(), 11, peakOut, new StringSink(), monday);
+                Assert.fail("Expected rejection for " + c[0]);
+            } catch (SqlException e) {
+                Assert.assertEquals(c[0], 11, e.getPosition());
+                TestUtils.assertEquals(c[0], c[1], e.getFlyweightMessage());
+            }
+            Assert.assertEquals(c[0] + " must unwind out", 2, peakOut.size());
+            Assert.assertEquals(7L, peakOut.getQuick(0));
+            Assert.assertEquals(8L, peakOut.getQuick(1));
+            Assert.assertTrue(c[0] + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // 2. Bare non-bracket periodic strings enforce max.intervals.after.merge with exact boundaries.
+        out.clear();
+        final String bareExact = "2018-01-10T10:30;1s;1d;1024";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareExact, 0, bareExact.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 1_024, out.size());
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2018-01-10T10:30:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(timestampDriver.addDays(out.getQuick(0), 1_023), out.getQuick(out.size() - 2));
+
+        for (String bareOver : new String[]{
+                "2018-01-10T10:30;1s;1d;1025",
+                "2018-01-10T10:30;1s;1d;1000000",
+                "2018-01-10T10:30;1s;1d;4194304",
+                "2018-01-10T10:30;1s;1d;4194305",
+                "2018-01-10;1s;1d;1025",
+                "2018-01-10T10:30;1s;-1d;1025",
+                "2018-01-10T10:30@UTC;1s;1d;1025",
+                "2018-01-10T10:30#mon;1s;1d;1000000"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            peakOut.add(3L, 4L);
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, bareOver, 0, bareOver.length(), 5, peakOut, new StringSink(), monday);
+                Assert.fail("Expected cap error for " + bareOver);
+            } catch (SqlException e) {
+                Assert.assertEquals(bareOver, 5, e.getPosition());
+                TestUtils.assertEquals(bareOver, "Interval expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(bareOver + " must unwind out", 2, peakOut.size());
+            Assert.assertTrue(bareOver + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Overlapping / zero-period bare repeats coalesce in-place and still succeed.
+        final CairoConfiguration smallRepeatCfg = leafLimitConfiguration(2, 4, 200);
+        for (String bareMerge : new String[]{
+                "2018-01-10T10:30;2s;1s;2000",
+                "2018-01-10T10:30;1s;1s;2000",
+                "2018-01-10T10:30;1s;0s;2000",
+                "2018-01-10T10:30;2s;-1s;2000",
+                "2018-01-10T10:30;2h;1h;2000",
+                "2018-01-10T10:30;2m;1m;2000",
+                "2018-01-10T10:30;2d;1d;2000"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, bareMerge, 0, bareMerge.length(), 0, peakOut, new StringSink(), monday);
+            Assert.assertEquals(bareMerge, 2, peakOut.size());
+            Assert.assertTrue(bareMerge + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+        for (String calMerge : new String[]{
+                "2018-01-01;32d;1M;20",
+                "2018-01-01;32d;-1M;20",
+                "2018-01-01;367d;1y;20",
+                "2018-01-01;367d;-1y;20"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, calMerge, 0, calMerge.length(), 0, peakOut, new StringSink(), monday);
+            Assert.assertEquals(calMerge, 2, peakOut.size());
+            Assert.assertTrue(calMerge + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Calendar near-adjacent bypass (29d;1M and 365d;1y) stops at the exact disjoint limit.
+        // 2024-01-01;29d;1M;5 merges Feb+Mar into 4 disjoint intervals (exact cap=4), while ;6 has 5 (>4).
+        out.clear();
+        final String exactCalBoundary = "2024-01-01;29d;1M;5";
+        IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, exactCalBoundary, 0, exactCalBoundary.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 4, out.size());
+        for (String calOver : new String[]{
+                "2024-01-01;29d;1M;6",
+                "2024-01-01;29d;1M;60",
+                "2024-01-01;29d;-1M;60",
+                "2024-01-01;365d;1y;60",
+                "2024-01-01;365d;-1y;60"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, calOver, 0, calOver.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected calendar repeat cap error for " + calOver);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(calOver, "Interval expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(calOver, 0, peakOut.size());
+            Assert.assertTrue(calOver + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Bare day filter, DST fall-back doubling, DST spring-forward drops, unchecked (checks=0), and lenient (8x).
+        out.clear();
+        final String bareMonExact = "2024-01-01T09:00#mon;1h;1d;7168";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareMonExact, 0, bareMonExact.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 1_024, out.size());
+        assertTickExprErrorAtMonday(configuration, "2024-01-01T09:00#mon;1h;1d;7169", "Interval expansion produces too many intervals (max 1024)");
+
+        out.clear();
+        final String bareSatDroppedOk = "2024-01-06T09:00#mon;1h;7d;2000";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareSatDroppedOk, 0, bareSatDroppedOk.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+        assertTickExprErrorAtMonday(configuration, "2024-01-06T09:00#mon;1h;7d;13000", "Interval expansion produces too many intervals (max 1024)");
+
+        out.clear();
+        final String bareDstFallbackOk = "2024-11-03T01:00:00@America/New_York;1s;2s;512";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareDstFallbackOk, 0, bareDstFallbackOk.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 1_024, out.size());
+        assertTickExprErrorAtMonday(configuration, "2024-11-03T01:00:00@America/New_York;1s;2s;600", "Interval expansion produces too many intervals (max 1024)");
+
+        out.clear();
+        final String bareDstSpringDrop = "2030-03-10T02:00:00@America/New_York;1s;2s;100";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareDstSpringDrop, 0, bareDstSpringDrop.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+
+        out.clear();
+        final String bareUnchecked = "2018-01-10T10:30;1s;1d;1025";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareUnchecked, 0, bareUnchecked.length(), 0, out, new StringSink(), monday, 0);
+        Assert.assertEquals(2 * 1_025, out.size());
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareUnchecked, 0, bareUnchecked.length(), 0, out, new StringSink(), monday, IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT);
+        Assert.assertEquals(2 * 1_025, out.size());
+        final String bareLenientOver = "2018-01-10T10:30;1s;1d;8193";
+        final PeakLongList lenientPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, bareLenientOver, 0, bareLenientOver.length(), 0, lenientPeak, new StringSink(), monday, IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT);
+            Assert.fail("Expected lenient cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Interval expansion produces too many intervals (max 8192)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("lenient peak=" + lenientPeak.peak, lenientPeak.peak <= 32);
+
+        // 3. Covering elements: disjoint wide elements reject in O(1), genuine covering elements stream in bounded memory.
+        for (String disjointWide : new String[]{
+                "[2025, 2018-01-10T10:30;1s;2s;4194302]",
+                "[2015, 2018-01-10T10:30;1s;2s;4194302]",
+                "[2025, 2018-01-10T10:30;1s;-2s;4194302]",
+                "[2025, 2018-01-10T10:30;1s;2s;4194302]@America/New_York",
+                "[2025, 2018-01-[10]T10:30;1s;2s;4194302]",
+                "[2025, 2018-01-10T[10:30];1s;2s;4194302]",
+                "[2018-01-01;10d, 2018-01-10T10:30;1s;2s;4194302]",
+                "[2018-01-09, 2018-01-10T00:00:00;1s;2s;4194302]",
+                "[2018-01-09;0s, 2018-01-10T00:00:00;1s;2s;4194302]",
+                "[2025, 2018-01-10T10:30;1s;1M;1500]",
+                "[2025, 2018-01-10T10:30;1s;-1M;1500]",
+                "[2025, 2018-01-10T10:30;1s;1y;1500]",
+                "[2025, 2018-01-10T10:30;1s;-1y;1500]"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, disjointWide, 0, disjointWide.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected O(1) cap rejection for " + disjointWide);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(disjointWide, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(disjointWide, 0, peakOut.size());
+            Assert.assertTrue(disjointWide + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Overflowing series-envelope bounds fall back safely and still fail in bounded chunked memory.
+        final String[] overflowCases = timestampType == TestTimestampType.MICRO
+                ? new String[]{
+                        "[2018, 2018-01-10T10:30;1s;100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;-100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;10000000y;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-2147483648s;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000d;60]",
+                        "[2018, 9999-01-01;1s;10000000d;60]",
+                        "[2018, 0001-01-01;1s;-10000000d;60]",
+                        "[2024-01-01;29d;1M;60]",
+                        "[2024-01-01;365d;1y;60]"
+                }
+                : new String[]{
+                        "[2018, 2018-01-10T10:30;1s;100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;-100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;10000000y;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-2147483648s;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000d;60]",
+                        "[2018, 2260-01-01;1s;1000d;60]",
+                        "[2018, 1680-01-01;1s;-1000d;60]",
+                        "[2018, 2262-04-11T12:00:00;1s;2s;60]@UTC",
+                        "[2018, 1677-09-22T00:00:00;1s;-2s;60]@UTC",
+                        "[2017, 2262-04-11T23:47:16.854775807, 2018-01-10T10:30;1s;2s;60]",
+                        "[2024-01-01;29d;1M;60]",
+                        "[2024-01-01;365d;1y;60]"
+                };
+        for (String overflowEnv : overflowCases) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, overflowEnv, 0, overflowEnv.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected bounded rejection for " + overflowEnv);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(overflowEnv, "Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(overflowEnv, 0, peakOut.size());
+            Assert.assertTrue(overflowEnv + " peak=" + peakOut.peak, peakOut.peak <= 160);
+        }
+        if (timestampType == TestTimestampType.NANO) {
+            // Coalescing near Long.MAX_VALUE in appendRepeatInterval without overflow.
+            final String maxHiRepeat = "2262-04-11T23:47:16.854775806;1n;0s;6";
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, maxHiRepeat, 0, maxHiRepeat.length(), 0, out, new StringSink(), monday);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(Long.MAX_VALUE - 1, out.getQuick(1));
+        }
+        for (String hugeCalBypass : timestampType == TestTimestampType.MICRO
+                ? new String[]{"[2024-01-01;29d;1M;20000]", "[2024-01-01;365d;1y;20000]"}
+                : new String[]{"[2024-01-01;29d;1M;20000]"}) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, hugeCalBypass, 0, hugeCalBypass.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected bounded rejection for " + hugeCalBypass);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(hugeCalBypass, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(hugeCalBypass, 0, peakOut.size());
+            Assert.assertTrue(hugeCalBypass + " peak=" + peakOut.peak, peakOut.peak <= 8_192);
+        }
+
+        // Genuinely covered huge repeats succeed in bounded memory (both zoneless, zoned, time-list, and negative step).
+        for (String[] covered : new String[][]{
+                {"[2018, 2018-01-10T10:30;1s;2s;100000]", "2018"},
+                {"[2018, 2018-12-10T10:30;1s;-2s;100000]", "2018"},
+                {"[2018, 2018-01-10T10:30;1s;2s;100000]@America/New_York", "2018@America/New_York"},
+                {"[2018, 2018-01-10T[10:30];1s;2s;100000]", "2018"},
+                {"[2018-01-01;4y, 2018-01-01T09:00;1h;1d;1460]#mon", "2018-01-01#mon;4y"}
+        }) {
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, covered[1], 0, covered[1].length(), 0, expected, new StringSink(), monday);
+            final PeakLongList peakOut = new PeakLongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, covered[0], 0, covered[0].length(), 0, peakOut, new StringSink(), monday);
+            Assert.assertEquals(covered[0], expected, peakOut);
+            Assert.assertTrue(covered[0] + " peak=" + peakOut.peak, peakOut.peak <= 4_096);
+        }
+
+        // Covered repeats dropped by day filter still fail at 12 * max in bounded memory.
+        final PeakLongList droppedCoverPeak = new PeakLongList();
+        final String droppedCoverExpr = "[2018-01-01;4y, 2018-01-06T09:00;1h;7d;20000]#mon";
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, droppedCoverExpr, 0, droppedCoverExpr.length(), 0, droppedCoverPeak, new StringSink(), monday);
+            Assert.fail("Expected dropped-interval cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("droppedCoverPeak=" + droppedCoverPeak.peak, droppedCoverPeak.peak <= 4_096);
+
+        // Top-level field expansion (pendingSteps == null) exercises capped, coalescing, and sub-cap repeat paths.
+        final String fieldSubCap = "2024-[01]-01;1y;1d;3";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, fieldSubCap, 0, fieldSubCap.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        final String fieldCoalesced = "2024-[01]-01;1y;1d;60";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, fieldCoalesced, 0, fieldCoalesced.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        final String fieldCalBypass = "2024-[01]-01;29d;1M;60";
+        final PeakLongList fieldPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, fieldCalBypass, 0, fieldCalBypass.length(), 0, fieldPeak, new StringSink(), monday);
+            Assert.fail("Expected top-level field expansion capped repeat error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("fieldPeak=" + fieldPeak.peak, fieldPeak.peak <= 160);
+
+        // Deferred local step (imprecise day filter) exercises hasOwnScope in chunked expansion.
+        final String deferredLocalRepeat = "[2018-01-01, 2018-01;29d;1M;60]#mon";
+        final PeakLongList deferredPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, deferredLocalRepeat, 0, deferredLocalRepeat.length(), 0, deferredPeak, new StringSink(), monday);
+            Assert.fail("Expected deferred-local repeat cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("deferredPeak=" + deferredPeak.peak, deferredPeak.peak <= 160);
+
+        final CairoConfiguration calSmallCfg = new DefaultCairoConfiguration(".") {
+            private final DefaultFactoryProvider fp = new DefaultFactoryProvider() {
+                @Override
+                public TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                    return () -> TestTickCalendarService.INSTANCE;
+                }
+            };
+
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return fp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxExpandedLeaves() {
+                return 200;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        // Element-level tick calendar isolates the repeating element in its own merge scope.
+        final String elemCalDisjoint = "[2025-01-02, 2025-01-02T15:00;1s;2s;60#XNYS]";
+        final PeakLongList elemCalDisjointPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, elemCalDisjoint, 0, elemCalDisjoint.length(), 0, elemCalDisjointPeak, new StringSink(), monday);
+            Assert.fail("Expected element-calendar disjoint repeat cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("elemCalDisjointPeak=" + elemCalDisjointPeak.peak, elemCalDisjointPeak.peak <= 16);
+
+        final String elemCalChunked = "[2025-01-02, 2025-01-02;29d;1M;60#XNYS]";
+        final PeakLongList elemCalChunkedPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, elemCalChunked, 0, elemCalChunked.length(), 0, elemCalChunkedPeak, new StringSink(), monday);
+            Assert.fail("Expected element-calendar chunked repeat cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("elemCalChunkedPeak=" + elemCalChunkedPeak.peak, elemCalChunkedPeak.peak <= 160);
+
+        // Element-level tick calendar with overlapping repeats coalesces within its own scope and filters cleanly.
+        final String elemCalOverlapping = "[2025-01-02;1d;1h;6#XNYS]";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, elemCalOverlapping, 0, elemCalOverlapping.length(), 0, out, new StringSink(), monday);
+        final LongList expectedElemCal = new LongList();
+        IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, "2025-01-02#XNYS", 0, "2025-01-02#XNYS".length(), 0, expectedElemCal, new StringSink(), monday);
+        Assert.assertEquals(expectedElemCal, out);
+
+        // 4. Compiled static periodic elements reject without oversized allocation and stream genuine covers.
+        for (String compiledOver : new String[]{
+                "[$today, 2018-01-10T10:30;1s;1d;4194304]",
+                "[$today, 2018-01-10T10:30;1s;1d;20971519]",
+                "[$today, 2025, 2018-01-10T10:30;1s;2s;4194302]",
+                "[$today, 2025, 2018-01-10T10:30;1s;2s;4194302]@America/New_York",
+                "[$today, 2024-01-06T09:00;1h;7d;13000]#mon"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, configuration, compiledOver, 0, compiledOver.length(), 0)) {
+                Assert.fail("Expected compile cap error for " + compiledOver);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(compiledOver, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertTrue(compiledOver + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledOver + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Calendar near-adjacent bypass in compiled static rejects in bounded chunked memory.
+        for (String compiledCalOver : new String[]{
+                "[$today, 2018-01-01;29d;1M;60]",
+                "[$today, 2024-01-01;365d;1y;60]"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, smallRepeatCfg, compiledCalOver, 0, compiledCalOver.length(), 0)) {
+                Assert.fail("Expected compiled calendar cap error for " + compiledCalOver);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(compiledCalOver, "Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+            Assert.assertTrue(compiledCalOver + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledCalOver + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Genuinely covered compiled static periodic elements compile to IR and evaluate cleanly in bounded memory.
+        for (String[] compiledCovered : new String[][]{
+                {"[$today, 2018, 2018-01-10T10:30;1s;2s;100000]", "[2024-01-08, 2018]"},
+                {"[$today, 2018, 2018-01-10T10:30;1s;2s;100000]@America/New_York", "[2024-01-08, 2018]@America/New_York"}
+        }) {
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, compiledCovered[1], 0, compiledCovered[1].length(), 0, expected, new StringSink(), monday);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, compiledCovered[0], 0, compiledCovered[0].length(), 0)) {
+                Assert.assertFalse(compiledCovered[0], compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(compiledCovered[0], expected, out);
+            }
+            Assert.assertTrue(compiledCovered[0] + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledCovered[0] + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Compiled static periodic element with list-level day filter enforces the dropped-interval cap in chunked expansion.
+        final String compiledDroppedRepeat = "[2024-01-01;2y, 2024-01-02T09:00;1s;7d;60, $today]#mon";
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, smallRepeatCfg, compiledDroppedRepeat, 0, compiledDroppedRepeat.length(), 0)) {
+            Assert.fail("Expected compiled static dropped-interval cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+
+        // 5. Imprecise static element with ';' under a list time override falls back to parse-on-eval
+        //    instead of expanding uncapped in compileImpreciseDateWithTime().
+        for (String[] impreciseRepeat : new String[][]{
+                {"[$today, 2024-01;1s;1d;16777215]T09:30", "Invalid date: 2024-01;1s;1d;16777215"},
+                {"[$today, 2024-01;1s;1d;2]T09:30", "Invalid date: 2024-01;1s;1d;2"},
+                {"[$today, 2024-[01];1s;1d;16777215]T09:30", "Count not a number"}
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, impreciseRepeat[0], 0, impreciseRepeat[0].length(), 7)) {
+                Assert.assertTrue(impreciseRepeat[0], compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(monday);
+                    Assert.fail("Expected validate() error for " + impreciseRepeat[0]);
+                } catch (SqlException e) {
+                    Assert.assertEquals(impreciseRepeat[0], 7, e.getPosition());
+                    TestUtils.assertEquals(impreciseRepeat[0], impreciseRepeat[1], e.getFlyweightMessage());
+                }
+            }
+            Assert.assertTrue(impreciseRepeat[0] + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testTickExprCircuitBreakerCancellationAndTimeout() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String[] parseCases = {
+                "2024-01-01T[00..23]:[00..59]",
+                "[2024-01-01T[00..23]:[00..59],2024-01-02]",
+                "$today..$today+1500d",
+                "20[20..25]-[01..12]T00:00;1d",
+                "2024-01T[00..23]:[00..59]"
+        };
+        final String[] compileCases = {
+                "[$today,2024-01-01T[00..23]:[00..59]]",
+                "[$today,2020-01,2020-02,2020-03,2020-04,2020-05,2020-06,2020-07,2020-08,2020-09,2020-10,2020-11,2020-12,2021-01,2021-02,2021-03,2021-04,2021-05,2021-06,2021-07,2021-08,2021-09,2021-10,2021-11,2021-12,2022-01,2022-02,2022-03,2022-04,2022-05,2022-06,2022-07,2022-08,2022-09,2022-10,2022-11,2022-12]T00:00;1d"
+        };
+
+        for (boolean isCancel : new boolean[]{true, false}) {
+            for (String expr : parseCases) {
+                final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(1, isCancel);
+                out.clear();
+                out.add(1L, 2L);
+                try {
+                    IntervalUtils.parseTickExpr(
+                            timestampDriver, configuration, expr, 0, expr.length(), 0,
+                            out, new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, breaker
+                    );
+                    Assert.fail("Expected interruption for " + expr);
+                } catch (CairoException e) {
+                    Assert.assertTrue(expr, e.isInterruption());
+                    Assert.assertEquals(expr, isCancel, e.isCancellation());
+                }
+                Assert.assertEquals(expr, 1, breaker.checkCount);
+                Assert.assertEquals(expr + " must unwind out", 2, out.size());
+                Assert.assertEquals(1L, out.getQuick(0));
+                Assert.assertEquals(2L, out.getQuick(1));
+            }
+
+            // parseTickExprAndIntersect propagates circuit-breaker interruption as well.
+            final TrippingCircuitBreaker intersectBreaker = new TrippingCircuitBreaker(1, isCancel);
+            final String intersectExpr = "2024-01-01T[00..23]:[00..59]";
+            out.clear();
+            out.add(0L, Long.MAX_VALUE);
+            try {
+                IntervalUtils.parseTickExprAndIntersect(
+                        timestampDriver, configuration, intersectExpr, out, 0,
+                        new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, intersectBreaker
+                );
+                Assert.fail("Expected interruption for parseTickExprAndIntersect");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            Assert.assertEquals(1, intersectBreaker.checkCount);
+
+            // compileTickExpr propagates interruption without falling back.
+            for (String expr : compileCases) {
+                final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(1, isCancel);
+                try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(
+                        timestampDriver, configuration, expr, 0, expr.length(), 0, breaker)) {
+                    Assert.fail("Expected compileTickExpr interruption for " + expr);
+                } catch (CairoException e) {
+                    Assert.assertTrue(expr, e.isInterruption());
+                    Assert.assertEquals(expr, isCancel, e.isCancellation());
+                }
+                Assert.assertEquals(expr, 1, breaker.checkCount);
+            }
+        }
+
+        // Subsequent valid parse with NOOP breaker succeeds with zero pooled object leaks.
+        out.clear();
+        parseTickExprAtMonday(configuration, out, "2024-01-01T[00..23]:[00..59]");
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testUnionAppendedIntervalsScratchAndMergeCadence() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+
+        // 1. Deterministic merge cadence: growth-triggered merging stays O(leaves / threshold)
+        // for static brackets, zone-less time-list suffixes, and bracketed date-variable ranges.
+        Assert.assertEquals(256, configuration.getSqlIntervalIncrementalMergeThreshold());
+        // 4 * 60 * 16 = 3,840 leaves -> 15 threshold unions + entry assert + final check = 17
+        Assert.assertEquals(17, countMaxIntervalsGetterCalls("2024-01-01T[00..03]:[00..59]:[00..15]"));
+        // 1,020 disjoint seconds + 1,000 duplicate zone-less time-list suffix slots (1 leaf each):
+        // merges every 256 growth (~9 cap reads), never once per slot (1,000+).
+        final String probe2a = "[2024-01-01T[00..16]:[00..59]:00,2024-01-01T[" + repeatedValues("09:00", 1_000) + "]:[00]]";
+        final int probe2aCalls = countMaxIntervalsGetterCalls(probe2a);
+        Assert.assertTrue("expected <= 15 cap reads for zone-less time list, got " + probe2aCalls, probe2aCalls <= 15);
+        // 300 disjoint seconds + 401 days with a 1-leaf numeric bracket: merges adaptively
+        // (~5 cap reads), never once per day (401+).
+        final String probe2b = "[2023-[01..12]-[01..25]T00:00:00,$today..$today+400d]T[00..00]:00";
+        final int probe2bCalls = countMaxIntervalsGetterCalls(probe2b);
+        Assert.assertTrue("expected <= 15 cap reads for bracketed date range, got " + probe2bCalls, probe2bCalls <= 15);
+
+        // 2. Out-of-order descending unions write into off-out scratch so out never doubles
+        // during unions, and oversized scratch buffers are trimmed after large merges.
+        final String descending = "[2024-01-01T[16,15,14,13,12,11,10,09]:[00..59]:00,2024-01-01T[08,07,06,05,04,03,02,01]:[00..59]:00]";
+        final PeakLongList peakOut = new PeakLongList();
+        parseTickExprAtMonday(configuration, peakOut, descending);
+        Assert.assertEquals(2 * 960, peakOut.size());
+        Assert.assertTrue("peak longs " + peakOut.peak, peakOut.peak <= 2 * (1_024 + 256 + 16));
+
+        final CairoConfiguration highCapCfg = leafLimitConfiguration(256, 5_000, 100_000);
+        final LongList largeOut = new LongList();
+        parseTickExprAtMonday(
+                highCapCfg,
+                largeOut,
+                "[2024-01-02T[00..19]:[00..59]:00,2024-01-01T[00..19]:[00..59]:00]"
+        );
+        Assert.assertEquals(2 * 2_400, largeOut.size());
+        Assert.assertTrue("union scratch capacity must trim <= 4096, was " + IntervalUtils.getUnionScratchCapacityForTesting(),
+                IntervalUtils.getUnionScratchCapacityForTesting() <= 4_096);
+        Assert.assertTrue("time suffix scratch capacity must trim <= 4096, was " + IntervalUtils.getTimeSuffixIntervalsCapacityForTesting(),
+                IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // 3. Seeded random oracle comparing unionAppendedIntervals() against a plain-Java
+        // sort-and-merge reference across ascending, descending, interleaved, duplicate,
+        // touching, and Long.MIN_VALUE / Long.MAX_VALUE boundary intervals.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final LongList actual = new LongList();
+        for (int iter = 0; iter < 200; iter++) {
+            actual.clear();
+            final int prefixPairs = rnd.nextInt(4);
+            for (int i = 0; i < prefixPairs; i++) {
+                actual.add(-100L - i, -50L - i);
+            }
+            final int startIndex = actual.size();
+
+            // Build sorted, disjoint merged prefix [startIndex, mergedEnd)
+            final int mergedCount = rnd.nextInt(40);
+            final long[] baseIntervals = new long[mergedCount * 2];
+            long cursor = -500L + rnd.nextInt(50);
+            for (int i = 0; i < mergedCount; i++) {
+                final long lo = cursor;
+                final long hi = lo + rnd.nextInt(5);
+                baseIntervals[i * 2] = lo;
+                baseIntervals[i * 2 + 1] = hi;
+                actual.add(lo, hi);
+                cursor = hi + 2L + rnd.nextInt(8);
+            }
+            final int mergedEnd = actual.size();
+
+            // Build unsorted tail with duplicates, overlaps, touching edges, and extreme values
+            final int tailCount = rnd.nextInt(60);
+            final long[] all = new long[(mergedCount + tailCount) * 2];
+            System.arraycopy(baseIntervals, 0, all, 0, baseIntervals.length);
+            for (int i = 0; i < tailCount; i++) {
+                final long lo;
+                final long hi;
+                final int kind = rnd.nextInt(10);
+                if (kind == 0) {
+                    lo = Long.MIN_VALUE;
+                    hi = Long.MIN_VALUE + rnd.nextInt(3);
+                } else if (kind == 1) {
+                    hi = Long.MAX_VALUE;
+                    lo = Long.MAX_VALUE - rnd.nextInt(3);
+                } else if (kind == 2 && mergedCount > 0) {
+                    // Exact duplicate or touching neighbor of an existing interval
+                    final int pick = rnd.nextInt(mergedCount);
+                    lo = baseIntervals[pick * 2] + rnd.nextInt(3) - 1;
+                    hi = Math.max(lo, baseIntervals[pick * 2 + 1] + rnd.nextInt(3) - 1);
+                } else {
+                    lo = -600L + rnd.nextInt(1_500);
+                    hi = lo + rnd.nextInt(12);
+                }
+                all[(mergedCount + i) * 2] = lo;
+                all[(mergedCount + i) * 2 + 1] = hi;
+                actual.add(lo, hi);
+            }
+
+            IntervalUtils.unionAppendedIntervalsForTesting(actual, startIndex, mergedEnd);
+
+            // Verify prefix [0, startIndex) is untouched
+            for (int i = 0; i < prefixPairs; i++) {
+                Assert.assertEquals(-100L - i, actual.getQuick(i * 2));
+                Assert.assertEquals(-50L - i, actual.getQuick(i * 2 + 1));
+            }
+
+            // Compute plain-Java reference union over all pairs
+            final int totalPairs = mergedCount + tailCount;
+            final long[][] refPairs = new long[totalPairs][2];
+            for (int i = 0; i < totalPairs; i++) {
+                refPairs[i][0] = all[i * 2];
+                refPairs[i][1] = all[i * 2 + 1];
+            }
+            Arrays.sort(refPairs, (a, b) -> {
+                int cmp = Long.compare(a[0], b[0]);
+                return cmp != 0 ? cmp : Long.compare(a[1], b[1]);
+            });
+            final LongList expected = new LongList();
+            for (int i = 0; i < totalPairs; i++) {
+                final long lo = refPairs[i][0];
+                final long hi = refPairs[i][1];
+                if (expected.size() == 0) {
+                    expected.add(lo, hi);
+                } else {
+                    final long prevHi = expected.getQuick(expected.size() - 1);
+                    if (prevHi == Long.MAX_VALUE || lo <= prevHi || lo == prevHi + 1) {
+                        if (hi > prevHi) {
+                            expected.setQuick(expected.size() - 1, hi);
+                        }
+                    } else {
+                        expected.add(lo, hi);
+                    }
+                }
+            }
+
+            Assert.assertEquals("iter=" + iter, expected.size(), actual.size() - startIndex);
+            for (int i = 0; i < expected.size(); i++) {
+                Assert.assertEquals("iter=" + iter + " idx=" + i, expected.getQuick(i), actual.getQuick(startIndex + i));
+            }
+        }
+        // Keep timestampDriver used cleanly
+        Assert.assertNotNull(timestampDriver);
+    }
+
+    @Test
+    public void testParsedSuffixErrorPrecedenceAndBreakerInterruption() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Bracket syntax errors precede suffix parsing (lazy leaf-1 parse).
+        assertTickParseError("2025-01-[abc];1x", now, "Expected number in bracket expansion");
+        assertTickParseError("2025-01-[5..1];1x", now, "Range must be ascending: 5..1");
+
+        // Invalid semicolon counts include the expanded first-leaf date in the message.
+        assertTickParseError("2025-01-[01..02];1h;1d", now, "Invalid interval format: 2025-01-01;1h;1d");
+        assertTickParseError("2025-01-[01..02];1h;1d;2;3", now, "Invalid interval format (too many semicolons): 2025-01-01;1h;1d;2;3");
+
+        // Repeating suffix error precedence: period -> count -> count > 0 -> date -> duration -> periodType.
+        assertTickParseError("2025-99-[01..02];1h;xd;2", now, "Period not a number");
+        assertTickParseError("2025-99-[01..02];1h;1d;x", now, "Count not a number");
+        assertTickParseError("2025-99-[01..02];1h;1d;0", now, "Count must be positive");
+        assertTickParseError("2025-99-[01..02];1x;1d;2", now, "Invalid date: 2025-99-01");
+        assertTickParseError("2025-01-[01..02];1x;1d;2", now, "Invalid duration unit: x");
+        assertTickParseError("2025-01-[01..02];1h;1x;2", now, "Unknown period: x at 1");
+
+        // Duration syntax errors and overflow-before-later-syntax-error precedence on leaf 1.
+        assertTickParseError("2025-01-[01..02];h", now, "Expected number before unit 'h'");
+        assertTickParseError("2025-01-[01..02];999999999999999h", now, "Duration not a number: 999999999999999");
+        assertTickParseError("2025-01-[01..02];1x", now, "Invalid duration unit: x");
+        assertTickParseError("2025-01-[01..02];123", now, "Missing unit at end of duration");
+        assertTickParseError("2025-01-[01..02];999999999y1x", now, "outside valid");
+        assertTickParseError("2025-01-[01..02]T09:00:00Z;1x", now, "Invalid duration unit: x");
+
+        // Leaf 1 valid, leaf 2 invalid date.
+        assertTickParseError("2025-02-[28..29];1h", now, "Invalid date: 2025-02-29");
+
+        // Circuit breaker interrupts long durations even below 1,024 leaves across all parser and compiler loops.
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        final String longParts1s = "1s".repeat(2_048);
+        final String longZeros1s = "0".repeat(20_000) + "1s";
+        final String longParts1M = "1M".repeat(2_048);
+        for (boolean isCancel : new boolean[]{true, false}) {
+            // 1. Bracket expansion leaf-1 semicolon scan (char mask) & duration part mask
+            assertTickBreakerTrips("2025-01-[01..05];" + longZeros1s, now, 1, isCancel, out, sink);
+            assertTickBreakerTrips("2025-01-[01..05];" + longParts1s, now, 1, isCancel, out, sink);
+            // 2. Bracket expansion leaf-2 variable duration apply (part mask)
+            assertTickBreakerTrips("2025-01-[01..02];" + longParts1M, now, 3, isCancel, out, sink);
+            // 3. Non-bracketed parseIntervalSuffix / addDuration
+            assertTickBreakerTrips("2025-01-01;" + longZeros1s, now, 1, isCancel, out, sink);
+            assertTickBreakerTrips("2025-01-01;" + longParts1s, now, 1, isCancel, out, sink);
+            // 4. Empty range validateDurationSuffix / validateDuration
+            assertTickBreakerTrips("[$now-1h..$now];" + longZeros1s, now, 1, isCancel, out, sink);
+            assertTickBreakerTrips("[$now-1h..$now];" + longParts1s, now, 1, isCancel, out, sink);
+            // 5. compileTickExpr compileDurationParts
+            final TrippingCircuitBreaker compileCharBreaker = new TrippingCircuitBreaker(1, isCancel);
+            try {
+                IntervalUtils.compileTickExpr(driver, configuration, "$today;" + longZeros1s, 0, 7 + longZeros1s.length(), 0, compileCharBreaker);
+                Assert.fail("Expected compileDurationParts char-mask interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            final TrippingCircuitBreaker compilePartBreaker = new TrippingCircuitBreaker(1, isCancel);
+            try {
+                IntervalUtils.compileTickExpr(driver, configuration, "$today;" + longParts1s, 0, 7 + longParts1s.length(), 0, compilePartBreaker);
+                Assert.fail("Expected compileDurationParts part-mask interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            // 6. compileProbeOnlyTickExpr propagates compileDurationParts interruption
+            final TrippingCircuitBreaker probeBreaker = new TrippingCircuitBreaker(1, isCancel);
+            final String probeExpr = "$todayT[09..10]:00;" + longParts1s;
+            try {
+                IntervalUtils.compileTickExpr(driver, configuration, probeExpr, 0, probeExpr.length(), 0, probeBreaker);
+                Assert.fail("Expected compileProbeOnlyTickExpr interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            // 7. Split-tail scan in ParsedIntervalSuffix.appendSplitTailTo interrupts cleanly
+            assertTickBreakerTrips("2025-01-[01..02]T[09:00;1h];" + "0".repeat(20_000) + "1d;1", now, 1, isCancel, out, sink);
+        }
+
+        // Non-tripping passes > 16,384 chars / > 1,024 parts verify every circuit-breaker poll returns normally.
+        final String nonBracketZeros = "2025-01-24T15:00;" + longZeros1s;
+        assertSameIntervals(nonBracketZeros, "2025-01-24T15:00;1s", now);
+        final String nonBracketParts = "2025-01-24T15:00;" + longParts1s;
+        assertSameIntervals(nonBracketParts, "2025-01-24T15:00;2048s", now);
+        final String pointRangeZeros = "[$now-1h..$now];" + longZeros1s;
+        assertSameIntervals(pointRangeZeros, "[$now-1h..$now]", now);
+        final String pointRangeParts = "[$now-1h..$now];" + longParts1s;
+        assertSameIntervals(pointRangeParts, "[$now-1h..$now]", now);
+        final String pointRangeRepZeros = "[$now-1h..$now];1s;" + "0".repeat(20_000) + "1d;1";
+        assertSameIntervals(pointRangeRepZeros, "[$now-1h..$now]", now);
+        final String splitTailZeros = "2025-01-[01..02]T[09:00;1h];" + "0".repeat(20_000) + "1d;1";
+        assertSameIntervals(splitTailZeros, "2025-01-[01..02]T[09:00;1h];1d;1", now);
+        try (CompiledTickExpression compiledZeros = IntervalUtils.compileTickExpr(
+                driver, configuration, "$today;" + longZeros1s, 0, 7 + longZeros1s.length(), 0
+        )) {
+            out.clear();
+            compiledZeros.evaluate(out, now);
+            final LongList expected = new LongList();
+            parseTickExprAt("$today;1s", now, expected, sink);
+            Assert.assertEquals(expected, out);
+        }
+        // Explicit null circuitBreaker falls back to NOOP_CIRCUIT_BREAKER in both parseTickExpr and compileTickExpr.
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "2025-01-[01..02];1h", 0, 19, 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL, null);
+        Assert.assertEquals(4, out.size());
+        try (CompiledTickExpression compiledNullCb = IntervalUtils.compileTickExpr(
+                driver, configuration, "$today;1h", 0, 9, 0, null
+        )) {
+            out.clear();
+            compiledNullCb.evaluate(out, now);
+            Assert.assertEquals(2, out.size());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testParsedSuffixFoldingSemanticsAndEdgeCases() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Empty duration produces [dayStart, dayStart - 1] matching single-leaf parsing on every leaf.
+        final LongList out = new LongList();
+        final LongList ref = new LongList();
+        final StringSink sink = new StringSink();
+        parseTickExprAt("2025-01-[01..03];", now, out, sink);
+        Assert.assertEquals(6, out.size());
+        for (int i = 0; i < 3; i++) {
+            final long dayStart = driver.parseFloorLiteral("2025-01-0" + (i + 1) + "T00:00:00.000000Z");
+            Assert.assertEquals(dayStart, out.getQuick(i * 2));
+            Assert.assertEquals(dayStart - 1L, out.getQuick(i * 2 + 1));
+        }
+
+        // 2. Negative and mixed-sign fixed durations match single-leaf parsing exactly.
+        assertSameIntervals("2025-01-[01..03]T12:00;+1h-3h+30m", "2025-01-[01..03]T12:00;-90m", now);
+        assertSameIntervals("2025-01-[01..03]T12:00;-2h", "2025-01-[01..03]T12:00;-120m", now);
+
+        // 3. Per-part nanosecond truncation in MICRO vs exact nanosecond sum in NANO.
+        parseTickExprAt("2025-01-[01..03]T00:00;500n500n", now, out, sink);
+        parseTickExprAt("2025-01-01T00:00;500n500n", now, ref, sink);
+        Assert.assertEquals(ref.getQuick(0), out.getQuick(0));
+        Assert.assertEquals(ref.getQuick(1), out.getQuick(1));
+        // Second leaf agrees with single-leaf parse.
+        parseTickExprAt("2025-01-02T00:00;500n500n", now, ref, sink);
+        Assert.assertEquals(ref.getQuick(0), out.getQuick(2));
+        Assert.assertEquals(ref.getQuick(1), out.getQuick(3));
+        parseTickExprAt("2025-01-[01..03]T00:00;1500n1500n", now, out, sink);
+        parseTickExprAt("2025-01-02T00:00;1500n1500n", now, ref, sink);
+        Assert.assertEquals(ref.getQuick(0), out.getQuick(2));
+        Assert.assertEquals(ref.getQuick(1), out.getQuick(3));
+
+        // 4. Calendar units (M, y) preserve day-of-month clamping non-associativity.
+        parseTickExprAt("2024-01-[30..31];1M1M", now, out, sink);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-30T00:00:00.000000Z"), out.getQuick(0));
+        // 2024 is leap year: Jan 31 + 1M = Feb 29, + 1M = Mar 29 (exclusive end -> Mar 28 23:59:59.999999/999)
+        Assert.assertEquals(driver.parseFloorLiteral("2024-03-29T00:00:00.000000Z") - 1L, out.getQuick(1));
+
+        // 5. Mixed fixed runs + calendar units + trailing fixed run (and calendar-first).
+        final String mixed = "2024-01-[30..31];" + "1s".repeat(500) + "1M" + "1s".repeat(500) + "1y" + "1s".repeat(500);
+        assertSameIntervals(mixed, "2024-01-[30..31];500s1M500s1y500s", now);
+        assertSameIntervals("2024-01-[30..31];1M" + "1s".repeat(500), "2024-01-[30..31];1M500s", now);
+
+        // 6. Overflow-from-0 fixed-unit fallback in NANO: +100000d + 100000d overflows Long.MAX_VALUE from 0,
+        //    but from 1700-01-01 (~-8.5e18 ns) both intermediate and final results stay in range.
+        if (isNano) {
+            parseTickExprAt("1700-01-[01..02];+100000d+100000d", now, out, sink);
+            parseTickExprAt("1700-01-01;+100000d+100000d", now, ref, sink);
+            final long expectedLo = ref.getQuick(0);
+            parseTickExprAt("1700-01-02;+100000d+100000d", now, ref, sink);
+            final long expectedHi = ref.getQuick(1);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(expectedLo, out.getQuick(0));
+            Assert.assertEquals(expectedHi, out.getQuick(1));
+        }
+
+        // 7. Leaf-2+ overflow detection on folded fixed-delta, fixed-run-before/after-calendar, and raw calendar step.
+        if (isNano) {
+            // Fixed-delta upper overflow on leaf 2 (2262-04-11 + 1d > Long.MAX_VALUE)
+            assertTickParseError("2262-04-[10..11];1d", now, "outside valid");
+            // Fixed-delta lower underflow on leaf 2 (1677-09-22 - 1d < Long.MIN_VALUE + 1)
+            assertTickParseError("1677-09-[23,22];-1d", now, "outside valid");
+            // Mixed calendar + fixed-run overflow on leaf 2 (runMax check inside variableParts)
+            assertTickParseError("2262-03-[10..11];1M1d", now, "outside valid");
+            // Mixed calendar + negative fixed-run underflow on leaf 2 (runMin check inside variableParts)
+            assertTickParseError("1677-10-[23,22];-1M-1d", now, "outside valid");
+            // Raw calendar step overflow on leaf 2
+            assertTickParseError("2262-03-[11..12];1M", now, "outside valid");
+        } else {
+            // Fixed-delta upper overflow on leaf 2 (1970-01-01 + 106,751,991d fits; Jan 02 overflows)
+            assertTickParseError("1970-01-[01..02];106751991d", now, "outside valid");
+            // Fixed-delta lower underflow on leaf 2 (1970-01-02 - 106,751,992d fits; Jan 01 underflows)
+            assertTickParseError("1970-01-[02,01];-106751992d", now, "outside valid");
+            // Mixed calendar + fixed-run upper overflow on leaf 2
+            assertTickParseError("1970-01-[01..02];1M106751960d", now, "outside valid");
+            // Mixed calendar + fixed-run lower underflow on leaf 2
+            assertTickParseError("1970-02-[02,01];-1M-106751992d", now, "outside valid");
+            // Raw calendar step overflow on leaf 2
+            assertTickParseError("1970-01-[01..02];106751965d1M", now, "outside valid");
+        }
+
+        // 8. ISO 'Z' dates taking parseAnyFormat() fallback in parseRangeWithSuffix() (both leaf 1 and leaf 2+).
+        assertSameIntervals("2025-01-[01..03]T09:00:00Z;" + "1s".repeat(200), "2025-01-[01..03]T09:00:00Z;200s", now);
+        assertSameIntervals("2025-01-[01..03]T09:00:00Z;1M1h", "2025-01-[01..03]T09:00:00Z;1M60m", now);
+        // DURATION_VALIDATE_ONLY on ISO 'Z' date with tick calendar own-extent mode (via public compileTickExpr).
+        final CairoConfiguration calCfg = calendarConfiguration();
+        final String isoZCalOk = "[$today,2025-01-[02..03]T15:00:00Z]#XNYS;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calCfg, isoZCalOk, 0, isoZCalOk.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertTrue(out.size() >= 2);
+        }
+        // Trigger HDR_PARSE_FIRST_BIT (isDateListDurationAfterCalendar = true) on ISO 'Z' dates so
+        // parseRangeWithSuffix() runs DURATION_VALIDATE_ONLY on leaf 1 and DURATION_SKIP on leaves 2..N.
+        final CairoConfiguration smallCalCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calCfg.getFactoryProvider();
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        final String isoZParseFirst = "[$today,2025-01-[02..03]T[15:00:00Z,16:00:00Z,17:00:00Z]]#XNYS;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCalCfg, isoZParseFirst, 0, isoZParseFirst.length(), 0)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected HDR_PARSE_FIRST_BIT interval limit error");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Bracket expansion produces too many intervals (max 4)");
+            }
+        }
+        // DURATION_VALIDATE_ONLY with invalid duration on ISO 'Z' date fails cleanly (compileDurationParts returns -1).
+        final String isoZCalBad = "[$today,2025-01-[02..03]T15:00:00Z]#XNYS;1x";
+        try {
+            IntervalUtils.compileTickExpr(driver, calCfg, isoZCalBad, 0, isoZCalBad.length(), 0);
+            Assert.fail("Expected invalid duration unit on ISO Z DURATION_VALIDATE_ONLY");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Invalid duration unit: x");
+        }
+
+        // 9. Repeating suffixes across all 6 period types with multiple leaves and leading-zero padding.
+        for (char periodType : new char[]{'y', 'M', 'd', 'h', 'm', 's'}) {
+            final String shortRep = "2025-01-[01..03]T09:00;10m;1" + periodType + ";2";
+            final String paddedRep = "2025-01-[01..03]T09:00;" + "1m".repeat(10) + ";" + "0".repeat(200) + "1" + periodType + ";" + "0".repeat(200) + "2";
+            assertSameIntervals(paddedRep, shortRep, now);
+        }
+
+        // 10. Per-element semicolons, non-zero slice offsets with @tz + ;duration, and split trailing tails.
+        assertSameIntervals("[2025-01-[01..03]T09:00;" + "1m".repeat(60) + ", 2025-01-05]", "[2025-01-[01..03]T09:00;1h, 2025-01-05]", now);
+        assertTickParseError("[2025-01-[01..03];1h];2h", now, "Invalid interval format: 2025-01-01;1h;2h");
+        assertTickParseError("[2024-01T[09:00];1h, $today]T10:00", now, "Expected number before unit 'T'");
+        assertSameIntervals("2025-01-01T[09:00;1h,14:00]", "[2025-01-01T09:00;1h,2025-01-01T14:00]", now);
+        assertTickParseError("2025-01-01T[09:00;1h,14:00];2h", now, "Invalid interval format: 2025-01-01T09:00;1h;2h");
+        assertTickParseError("2025-01-01T[09:00;1h]:[00..01];2h", now, "Invalid interval format: 2025-01-01T09:00;1h:[00..01];2h");
+        // Non-zero slice offset (e.g. SQL literal slice starting after opening quote) with @TZ and ;duration.
+        for (String inner : new String[]{
+                "2024-01-[12..13]T23:00@UTC;1h",
+                "2024-01-[12..13]T23:00@Europe/London;" + "1m".repeat(60),
+                "2024-01-12T23:00@UTC;1h",
+                "2024-01-12T23:00@Europe/London#Fri;1h"
+        }) {
+            final String padded = "prefix'" + inner + "'suffix";
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, padded, 7, 7 + inner.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            final LongList expectedSlice = new LongList();
+            parseTickExprAt(inner, now, expectedSlice, sink);
+            Assert.assertEquals("Non-zero lo slice mismatch for: " + inner, expectedSlice, out);
+        }
+        // Split trailing ';period;count' and ';count' tails appended onto per-slot/per-element semicolons
+        // scan the long trailing tail once across all leaves and preserve exact error messages on bad tails.
+        final String splitPeriodCount = ";" + "0".repeat(4_000) + "1d;" + "0".repeat(4_000) + "2";
+        final String splitCount = ";" + "0".repeat(4_000) + "2";
+        assertTrailingReadsBounded(configuration, "2025-01-[01..28]T[09:00;1h,10:00;1h]", ";1d;2", splitPeriodCount, now, 6);
+        assertTrailingReadsBounded(configuration, "2025-01-[01..28]T[09:00;1h;1d,10:00;1h;1d]", ";2", splitCount, now, 6);
+        assertTrailingReadsBounded(configuration, "[2025-01-01;1h,2025-01-02;1h,2025-01-03;1h,2025-01-04;1h,2025-01-05;1h]", ";1d;2", splitPeriodCount, now, 6);
+        assertTrailingReadsBounded(configuration, "[2025-01-01;1h;1d,2025-01-02;1h;1d,2025-01-03;1h;1d]", ";2", splitCount, now, 6);
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];1x;2", now, "Unknown period: x");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];1d;0", now, "Count must be positive");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];1d;2;3", now, "Invalid interval format (too many semicolons):");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];bad;2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h;1d];bad", now, "Count not a number");
+        // compileStaticElement with per-element semicolon + list duration fails cleanly.
+        try {
+            final String badCompiled = "[$today, 2025-01-[01..02];1h];2h";
+            IntervalUtils.compileTickExpr(driver, configuration, badCompiled, 0, badCompiled.length(), 0);
+            Assert.fail("Expected compile error for double semicolon on static element");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Invalid interval format:");
+        }
+        // compileStaticElement with per-element semicolon and no list duration works cleanly.
+        assertCompiledTickExpr("[$today, 2025-01-[01..03]T09:00;" + "1m".repeat(60) + "]");
+
+        // 11. Oversized variableParts (> 4096 longs) trims on release and leaves subsequent parses clean.
+        final String oversizedCalendar = "2025-01-[01..02];" + "1M".repeat(4_200);
+        if (!isNano) {
+            // 4,200 months = 350 years (in range for MICRO; exceeds NANO 2262 bound)
+            assertSameIntervals(oversizedCalendar, "2025-01-[01..02];4200M", now);
+        } else {
+            // Alternating +1M-1M stays in NANO range while emitting > 4,096 variableParts entries.
+            assertSameIntervals("2025-01-[01..02];" + "1M-1M".repeat(2_200) + "1M", "2025-01-[01..02];1M", now);
+        }
+        assertSameIntervals("2025-01-[01..03]T09:00;1h", "2025-01-[01..03]T09:00;60m", now);
+
+        // 12. Underscore separators, mid-token signs, empty split-tail period, zero split-tail count,
+        // bracketed/unmatched ']' in depth-0 semicolon scans, imprecise date tails, and calendar paths.
+        assertSameIntervals("2025-01-[01..03];1_000s", "2025-01-[01..03];1000s", now);
+        assertTickParseError("2025-01-[01..02];1-2h", now, "Invalid duration unit: -");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h];;2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1d];0", now, "Count must be positive");
+        assertTickParseError("[2025-01-24;1h[00;1d]];2", now, "Period not a number");
+        assertTickParseError("[2025-01-24]T09:00]", now, "Invalid date:");
+        assertTickParseError("[2025-01-24;1h]T09:00];2h", now, "Invalid interval format:");
+        assertSameIntervals("2025-01-01T[09:00,10:00]:[00..01];1h", "[2025-01-01T09:00:00;1h,2025-01-01T09:00:01;1h,2025-01-01T10:00:00;1h,2025-01-01T10:00:01;1h]", now);
+        assertSameIntervals("2025-01-01T[09:00@UTC,10:00]:[00..01];1h", "[2025-01-01T09:00:00;1h,2025-01-01T09:00:01;1h,2025-01-01T10:00:00;1h,2025-01-01T10:00:01;1h]", now);
+        assertSameIntervals("2024-[01..02]", "[2024-01,2024-02]", now);
+        assertTickParseError("2024-[01..02]T", now, "Invalid date:");
+        assertTickParseError("2024-[01..02]Tx", now, "Invalid date:");
+        assertTickParseError("2024-[01..02]x", now, "Invalid date:");
+        assertSameIntervals("2024-[01..02]T09:00", "[2024-01,2024-02]T09:00", now);
+        assertSameIntervals("2024-[01..02];6h", "[2024-01,2024-02];6h", now);
+        assertSameIntervals("2025-01-24T15:00:00Z;1h", "2025-01-24T15:00;1h", now);
+        assertSameIntervals("2025-01-24T15:00@UTC", "2025-01-24T15:00", now);
+        assertSameIntervals("[$now]T15:00:00Z;1h", "[$now];1h", now);
+
+        // Tick calendar & compileTickExpr paths with single/zero surviving intervals, empty ranges,
+        // bare date vars, bare imprecise dates, and static elements with/without brackets.
+        final long tradingNow = driver.parseFloorLiteral("2025-01-24T15:00:00.000000Z");
+        final long saturday = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        for (String calExpr : new String[]{
+                "[2025-01-24]#XNYS;1h",
+                "[2025-01-24]#XNYS",
+                "$today#XNYS;1h",
+                "$today#XNYS",
+                "$todayT15:00:00Z#XNYS;1h",
+                "2025-01T15:00#XNYS;1h",
+                "2025-01T15:00#XNYS",
+                "2025-01-24T15:00#XNYS;1h",
+                "2025-01-24T15:00@UTC#XNYS;1h",
+                "2025-01-24T15:00#XNYS",
+                "2025-01-[24..25]T15:00#XNYS",
+                "2025-01-[24..25]T15:00#XNYS;1h",
+                "[2025-01-24#XNYS];1h",
+                "[$now..$now+1h#XNYS];1h",
+                "[$now..$now+1h#XNYS]",
+                "[$today..$today+1d];1h",
+                "[$today..$today+1d#XNYS];1h"
+        }) {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, calExpr, 0, calExpr.length(), 0, out, sink, tradingNow, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertTrue("Expected non-empty intervals for: " + calExpr, out.size() >= 2);
+        }
+        // Weekend / dropped-all calendar paths validate durations via validateDuration / validateDurationSuffix.
+        for (String emptyCalExpr : new String[]{
+                "2025-01-25T15:00#XNYS;1h",
+                "2025-01-[25..26]T15:00#XNYS;1h",
+                "[$today..$today+0bd];1h",
+                "[$today..$today+0bd#XNYS];1h",
+                "[$today..$today+0bd];1h;1d;2",
+                "[$today..$today+0bd]#XNYS;" + "0".repeat(20_000) + "1s",
+                "[$today..$today+0bd]#XNYS;" + "1s".repeat(2_048)
+        }) {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, emptyCalExpr, 0, emptyCalExpr.length(), 0, out, sink, saturday, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals("Expected empty intervals for: " + emptyCalExpr, 0, out.size());
+        }
+        // compileTickExpr static elements: imprecise without brackets, precise with time, and calendar own-extent.
+        for (String compExpr : new String[]{
+                "[$today, 2025-01]T09:00;1h",
+                "[$today, 2025-01-24]T09:00;1h",
+                "[$today, 2025-01-24]#XNYS;1h"
+        }) {
+            final LongList parsed = new LongList();
+            final LongList eval = new LongList();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, compExpr, 0, compExpr.length(), 0, parsed, sink, tradingNow, IntervalUtils.TICK_CHECK_ALL);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calCfg, compExpr, 0, compExpr.length(), 0)) {
+                compiled.evaluate(eval, tradingNow);
+            }
+            Assert.assertEquals("Compiled vs parsed mismatch for: " + compExpr, parsed, eval);
+        }
+        // compileTickExpr static element with per-slot semicolon inside brackets (depth-1 ';').
+        final String compiledSlotSemi = "[$today, 2025-01-24T[15:00;1h]]#XNYS";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calCfg, compiledSlotSemi, 0, compiledSlotSemi.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, tradingNow);
+            Assert.assertEquals(2, out.size());
+        }
+        // DURATION_VALIDATE_ONLY error paths in parseRangeWithSuffix (with and without element brackets).
+        for (String badCalCompiled : new String[]{
+                "[$today, 2025-01-[02..03]T15:00]#XNYS;1x",
+                "[$today, 2025-01-24]#XNYS;1x"
+        }) {
+            try {
+                IntervalUtils.compileTickExpr(driver, calCfg, badCalCompiled, 0, badCalCompiled.length(), 0);
+                Assert.fail("Expected invalid duration unit for: " + badCalCompiled);
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Invalid duration unit: x");
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testCalendarDurationWorkBudgetAndProbeOnlyBounds() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration leafCfg = leafLimitConfiguration(8, 16, 64);
+        final long monday = mondayNow();
+
+        // 1. ParsedIntervalSuffix bracket expansion charges unfolded stepCount per leaf.
+        // Single-step ';1M' and folded fixed runs stay at 1 unit/leaf (64 succeed, 65 fail).
+        assertTickExprIntervals(
+                leafCfg,
+                parseExpected(driver, "2024-01-01T09:00:[00..31];1M", monday),
+                "2024-01-01T[09:00,09:00]:[00..31];1M"
+        );
+        assertTickExprIntervals(
+                leafCfg,
+                parseExpected(driver, "2024-01-01T09:00:[00..31];200s", monday),
+                "2024-01-01T[09:00,09:00]:[00..31];" + "1s".repeat(200)
+        );
+        // Two-step calendar duration ';1M1y' charges 2 units/leaf: 32 * 2 = 64 succeeds, 33 * 2 = 66 fails.
+        assertTickExprIntervals(
+                leafCfg,
+                parseExpected(driver, "2024-01-01T09:00:[00..31];1M1y", monday),
+                "2024-01-01T09:00:[00..31];1M1y"
+        );
+        {
+            final LongList target = new LongList();
+            target.add(10L, 20L);
+            final String over = "2024-01-01T09:00:[00..32];1M1y";
+            try {
+                IntervalUtils.parseTickExpr(driver, leafCfg, over, 0, over.length(), 17, target, new StringSink(), monday);
+                Assert.fail("Expected calendar duration leaf budget error");
+            } catch (SqlException e) {
+                Assert.assertEquals(17, e.getPosition());
+                Assert.assertEquals("Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+            Assert.assertEquals(2, target.size());
+            Assert.assertEquals(10L, target.getQuick(0));
+            Assert.assertEquals(20L, target.getQuick(1));
+        }
+        // Leaf-1 exceeding budget directly unwinds cleanly; syntax/unknown-unit error keeps precedence.
+        assertTickExprErrorAtMonday(
+                leafCfg,
+                "2024-01-[01..02];" + "1M-1M".repeat(33),
+                "Interval expansion exceeds maximum leaf count (max 64)"
+        );
+        assertTickExprErrorAtMonday(
+                leafCfg,
+                "2024-01-[01..02];" + "1M-1M".repeat(20) + "1x",
+                "Invalid duration unit: x"
+        );
+
+        // 2. CompiledTickExpression IR ranges, business-day ranges, single vars, pre-merged static+vars,
+        // and lenient mode enforce the exact same duration step budget.
+        for (String[] pair : new String[][]{
+                {"$today..$today+31d;1M1y", "$today..$today+32d;1M1y"},
+                // Business days from Monday: 25bd -> 26 active days * 2 + 8 weekend days * 1 = 60 <= 64;
+                // 27bd -> 28 active days * 2 + 10 weekend days * 1 = 66 > 64.
+                {"$today..$today+25bd;1M1y", "$today..$today+27bd;1M1y"},
+                // Single-var list: 4 * 16 = 64 <= 64; 5 * 16 = 80 > 64.
+                {"[$today,$today+1d,$today+2d,$today+3d];" + "1M-1M".repeat(8),
+                        "[$today,$today+1d,$today+2d,$today+3d,$today+4d];" + "1M-1M".repeat(8)},
+                // Pre-merged static run + single vars (non-empty static intervals so hasPreMergedStaticRun holds):
+                // within: 4 * 16 = 64 <= 64 (both compiled and parsed);
+                // beyond: compile 2 * 24 = 48 <= 64, runtime 3 * 24 = 72 > 64.
+                {"[2024-01-01,2024-01-03,$today,$today+1d];" + "1M-1M".repeat(7) + "1M1d",
+                        "[2024-01-01,2024-01-03,$today,$today+1d,$today+2d];" + "1M-1M".repeat(11) + "1M1d"},
+                // Point-level $now with multi-step calendar duration (emitSingleVar point path):
+                // 32 <= 64 succeeds; 66 > 64 fails.
+                {"$now;" + "1M-1M".repeat(16), "$now;" + "1M-1M".repeat(33)},
+                // Point-level $now without duration hitting budget after an active day range:
+                {"[$today..$today+62d,$now]", "[$today..$today+63d,$now]"}
+        }) {
+            final String within = pair[0];
+            final String beyond = pair[1];
+            final LongList parsedWithin = new LongList();
+            parseTickExprAtMonday(leafCfg, parsedWithin, within);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, within, 0, within.length(), 0)) {
+                final LongList evalWithin = new LongList();
+                compiled.validate(monday);
+                compiled.evaluate(evalWithin, monday);
+                Assert.assertEquals(within, intervalToString(driver, parsedWithin).toString(), intervalToString(driver, evalWithin).toString());
+            }
+
+            assertTickExprErrorAtMonday(leafCfg, beyond, "Interval expansion exceeds maximum leaf count (max 64)");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, beyond, 0, beyond.length(), 23)) {
+                try {
+                    compiled.validate(monday);
+                    Assert.fail("Expected validate() leaf budget error for " + beyond);
+                } catch (SqlException e) {
+                    Assert.assertEquals(beyond, 23, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                final LongList evalOut = new LongList();
+                evalOut.add(7L, 8L);
+                try {
+                    compiled.evaluate(evalOut, monday);
+                    Assert.fail("Expected evaluate() leaf budget error for " + beyond);
+                } catch (CairoException e) {
+                    Assert.assertEquals(beyond, 23, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                Assert.assertEquals(beyond + " strict unwind", 2, evalOut.size());
+                Assert.assertEquals(7L, evalOut.getQuick(0));
+                Assert.assertEquals(8L, evalOut.getQuick(1));
+
+                // Lenient evaluation rolls back without throwing.
+                compiled.init(null, tickContext(monday, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+                compiled.evaluate(evalOut);
+                Assert.assertEquals(beyond + " lenient unwind", 2, evalOut.size());
+                Assert.assertEquals(7L, evalOut.getQuick(0));
+                Assert.assertEquals(8L, evalOut.getQuick(1));
+            }
+        }
+
+        // Empty day-level range fallback validation enforces calendar-step budget (0, 1, and 2 distinct time offsets)
+        // and leaves single-step fixed durations unchanged.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, "[$today+2d..$today];1h", 0, "[$today+2d..$today];1h".length(), 0)) {
+            compiled.validate(monday);
+        }
+        IntervalUtils.parseTickExpr(driver, leafCfg, "[$today+2d..$today];1h", 0, "[$today+2d..$today];1h".length(), 0, new LongList(), new StringSink(), monday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+        for (String[] pair : new String[][]{
+                {"[$today+2d..$today];" + "1M-1M".repeat(32), "[$today+2d..$today];" + "1M-1M".repeat(32) + "1M"},
+                {"[$today+2d..$today]T09:00;" + "1M-1M".repeat(32), "[$today+2d..$today]T09:00;" + "1M-1M".repeat(32) + "1M"},
+                {"[$today+2d..$today]T[09:00,10:00];" + "1M-1M".repeat(16), "[$today+2d..$today]T[09:00,10:00];" + "1M-1M".repeat(17)}
+        }) {
+            final String within = pair[0];
+            final String beyond = pair[1];
+            final LongList parsedWithin = new LongList();
+            IntervalUtils.parseTickExpr(driver, leafCfg, within, 0, within.length(), 0, parsedWithin, new StringSink(), monday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+            Assert.assertEquals(0, parsedWithin.size());
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, within, 0, within.length(), 0)) {
+                compiled.validate(monday);
+            }
+            try {
+                IntervalUtils.parseTickExpr(driver, leafCfg, beyond, 0, beyond.length(), 19, new LongList(), new StringSink(), monday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+                Assert.fail("Expected parseTickExpr empty-range leaf budget error for " + beyond);
+            } catch (SqlException e) {
+                Assert.assertEquals(19, e.getPosition());
+                Assert.assertEquals("Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, beyond, 0, beyond.length(), 19)) {
+                try {
+                    compiled.validate(monday);
+                    Assert.fail("Expected validate() empty-range leaf budget error for " + beyond);
+                } catch (SqlException e) {
+                    Assert.assertEquals(19, e.getPosition());
+                    Assert.assertEquals("Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                final LongList evalOut = new LongList();
+                evalOut.add(5L, 6L);
+                compiled.init(null, tickContext(monday, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+                compiled.evaluate(evalOut);
+                Assert.assertEquals(2, evalOut.size());
+                Assert.assertEquals(5L, evalOut.getQuick(0));
+                Assert.assertEquals(6L, evalOut.getQuick(1));
+            }
+        }
+
+        // ISO 'Z' dates fall through parseInterval() to parseAnyFormat() in parseRangeWithSuffix().
+        assertTickExprIntervals(
+                leafCfg,
+                parseExpected(driver, "2024-01-[01..03]T09:00:00Z;1M", monday),
+                "2024-01-[01..03]T09:00:00Z;1M"
+        );
+        assertTickExprIntervals(
+                leafCfg,
+                parseExpected(driver, "2024-01-[01..03]T09:00:00Z;1M-1M1d", monday),
+                "2024-01-[01..03]T09:00:00Z;1M-1M1d"
+        );
+        assertTickExprErrorAtMonday(
+                leafCfg,
+                "2024-01-[01..31]T09:00:00Z;1M-1M1M",
+                "Interval expansion exceeds maximum leaf count (max 64)"
+        );
+        // Empty duration suffix (partCount == 0 -> variableStepCount == 0) on multi-leaf bracket expansion.
+        assertTickExprIntervals(
+                leafCfg,
+                parseExpected(driver, "2024-01-[01..03];", monday),
+                "2024-01-[01..03];"
+        );
+
+        // Circuit breaker interruption inside chargeWorkUnits() unwinds out cleanly.
+        final String rangeBreakerExpr = "$today..$today+2000d;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, rangeBreakerExpr, 0, rangeBreakerExpr.length(), 0)) {
+            final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(1, true);
+            compiled.init(null, tickContext(monday, breaker, false));
+            final LongList out = new LongList();
+            out.add(11L, 22L);
+            try {
+                compiled.evaluate(out);
+                Assert.fail("Expected interruption from chargeWorkUnits()");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertTrue(e.isCancellation());
+            }
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(11L, out.getQuick(0));
+            Assert.assertEquals(22L, out.getQuick(1));
+        }
+
+        // 3. Probe-only compilation deduplicates repeated elements, polls breaker, and caps distinct elements.
+        final String dupProbeExpr = "[" + "$today,".repeat(200) + "$today];" + "1s".repeat(500) + ";1d;2";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, dupProbeExpr, 0, dupProbeExpr.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertFalse(compiled.hasFixedDurationDeltaForTesting());
+            Assert.assertEquals(1, compiled.getDurationStepCountForTesting());
+            final Interval bounds = new Interval();
+            Assert.assertTrue(compiled.computeProbeBounds(monday, bounds));
+            Assert.assertTrue(compiled.computeProbeBounds((SqlExecutionContext) null, bounds));
+        }
+        // Probe-only non-repeating (ISO 'Z' time override) with valid and oversized duration, and repeating oversized duration.
+        final String probeIsoValid = "$todayT15:00:00Z@+02:00#workday;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, probeIsoValid, 0, probeIsoValid.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(1, compiled.getDurationStepCountForTesting());
+            Assert.assertTrue(compiled.computeProbeBounds(monday, new Interval()));
+        }
+        final String probeIsoOversized = "$todayT15:00:00Z;" + "1M".repeat(4_100);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, probeIsoOversized, 0, probeIsoOversized.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(0, compiled.getDurationStepCountForTesting());
+            Assert.assertFalse(compiled.computeProbeBounds(monday, new Interval()));
+        }
+        final String probeRepeatOversized = "$today;" + "1M".repeat(4_100) + ";1d;2";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, probeRepeatOversized, 0, probeRepeatOversized.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(0, compiled.getDurationStepCountForTesting());
+            Assert.assertFalse(compiled.computeProbeBounds(monday, new Interval()));
+        }
+        // Probe-only compile polls circuit breaker on both char count (> 16384) and parsed element count (> 1024),
+        // succeeds when untripped, and deduplicates range elements too.
+        final String probeManyDups = "[" + "$today,".repeat(2_500) + "$today];1h;1d;2";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, probeManyDups, 0, probeManyDups.length(), 0)) {
+            Assert.assertTrue(compiled.computeProbeBounds(monday, new Interval()));
+        }
+        try {
+            IntervalUtils.compileTickExpr(driver, configuration, probeManyDups, 0, probeManyDups.length(), 0, new TrippingCircuitBreaker(1, true));
+            Assert.fail("Expected interruption in compileProbeOnlyVarElements()");
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isInterruption());
+        }
+        final String probeWideWs = "[$today + " + " ".repeat(17_000) + "1d];1h;1d;2";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, probeWideWs, 0, probeWideWs.length(), 0)) {
+            Assert.assertTrue(compiled.computeProbeBounds(monday, new Interval()));
+        }
+        try {
+            IntervalUtils.compileTickExpr(driver, configuration, probeWideWs, 0, probeWideWs.length(), 0, new TrippingCircuitBreaker(1, true));
+            Assert.fail("Expected char-mask interruption in compileProbeOnlyVarElements()");
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isInterruption());
+        }
+        final String probeDupRange = "[$today..$today+1d,$today..$today+1d];1h;1d;2";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, probeDupRange, 0, probeDupRange.length(), 0)) {
+            Assert.assertTrue(compiled.computeProbeBounds(monday, new Interval()));
+        }
+        // > maxIntervalsAfterMerge (16) distinct elements in probe-only falls back to IR-less (computeProbeBounds == false).
+        final StringBuilder manyDistinctProbe = new StringBuilder("[");
+        for (int i = 0; i < 17; i++) {
+            if (i > 0) {
+                manyDistinctProbe.append(',');
+            }
+            manyDistinctProbe.append("$today+").append(i).append('d');
+        }
+        manyDistinctProbe.append("];1h;1d;2");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, manyDistinctProbe, 0, manyDistinctProbe.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertFalse(compiled.computeProbeBounds(monday, new Interval()));
+        }
+
+        // 4. computeProbeBounds(SqlExecutionContext, Interval) respects circuit breaker, covers all IR shapes, and fails closed.
+        final String probeBreakerExpr = "$today;" + "1M-1M".repeat(1_024);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, probeBreakerExpr, 0, probeBreakerExpr.length(), 0)) {
+            for (boolean isCancel : new boolean[]{true, false}) {
+                final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(1, isCancel);
+                try {
+                    compiled.computeProbeBounds(tickContext(monday, breaker, false), new Interval());
+                    Assert.fail("Expected computeProbeBounds interruption");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isInterruption());
+                    Assert.assertEquals(isCancel, e.isCancellation());
+                }
+            }
+        }
+        // Cover TAG_STATIC, point TAG_RANGE, day TAG_RANGE (same day and multi-day), time overrides, numeric/named TZ,
+        // day filter, and fail-closed overflow/over-budget exits in computeProbeBounds().
+        for (String expr : new String[]{
+                "[2024-01-01,$today..$today+2d,$today..$today,$now-1h..$now,$now..$now]T09:00@+02:00#workday;1h",
+                "[$today..$today+2d,$today..$today,$now-1h..$now,$now..$now]T[09:00,10:00]@+02:00#workday;1h",
+                "[2024-01-01,$today]@America/New_York;1M",
+                "$today@+01:00"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                final Interval bounds = new Interval();
+                Assert.assertTrue(expr, compiled.computeProbeBounds(monday, bounds));
+                Assert.assertTrue(expr, bounds.getLo() <= bounds.getHi());
+            }
+        }
+        final long nearMax = Long.MAX_VALUE - driver.fromHours(1);
+        final long maxFullDayNow = driver.startOfDay(Long.MAX_VALUE, 0) - driver.fromDays(1);
+        for (Object[] overflowCase : new Object[][]{
+                {"$now@-05:00", nearMax},
+                {"$now@America/New_York", nearMax},
+                {"$now#workday", nearMax},
+                {"$now@+05:00;1h;1d;1", nearMax},
+                {"$today+1000000000d", nearMax},
+                {"$today..$today+1000000000d", nearMax},
+                {"$now..$now+1000000000d", nearMax},
+                {"$today;999999999y", nearMax},
+                {"$now-1h..$now;999999999y", monday},
+                {"$today..$today+1d;999999999y", monday},
+                {"$today-50d..$today;10d", maxFullDayNow}
+        }) {
+            final String overflowProbe = (String) overflowCase[0];
+            final long probeNow = (long) overflowCase[1];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, overflowProbe, 0, overflowProbe.length(), 0)) {
+                Assert.assertFalse(overflowProbe, compiled.computeProbeBounds(probeNow, new Interval()));
+            }
+        }
+        // Over-budget computeProbeBounds returns false on single-var, point-range, start-day range, and end-day range.
+        for (String overProbe : new String[]{
+                "[$today,$today+1d,$today+2d,$today+3d];" + "1M-1M".repeat(10),
+                "[$now-1h..$now];" + "1M-1M".repeat(33),
+                "[$today..$today+2d];" + "1M-1M".repeat(33),
+                "[$today..$today+2d];" + "1M-1M".repeat(20)
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCfg, overProbe, 0, overProbe.length(), 0)) {
+                Assert.assertFalse(overProbe, compiled.computeProbeBounds(tickContext(monday, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, false), new Interval()));
+            }
+        }
+        // High element count (> 1024) polls circuit breaker in both computeProbeBounds() and getMaxIntervalCount().
+        final CairoConfiguration wideCfg = new DefaultCairoConfiguration(configuration.getDbRoot()) {
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 2_048;
+            }
+        };
+        final StringBuilder wideVars = new StringBuilder("[");
+        for (int i = 0; i < 1_100; i++) {
+            if (i > 0) {
+                wideVars.append(',');
+            }
+            wideVars.append("$today+").append(i).append('d');
+        }
+        wideVars.append(']');
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, wideCfg, wideVars, 0, wideVars.length(), 0)) {
+            Assert.assertEquals(0, compiled.getDurationStepCountForTesting());
+            Assert.assertEquals(1_100, compiled.getMaxIntervalCount(2_048));
+            Assert.assertEquals(1_100, compiled.getNormalIntervalCount(2_048));
+            Assert.assertTrue(compiled.computeProbeBounds(tickContext(monday, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, false), new Interval()));
+            try {
+                compiled.computeProbeBounds(tickContext(monday, new TrippingCircuitBreaker(1, true), false), new Interval());
+                Assert.fail("Expected element-loop interruption in computeProbeBounds()");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+            }
+            try {
+                compiled.getMaxIntervalCount(2_048, new TrippingCircuitBreaker(1, true));
+                Assert.fail("Expected element-loop interruption in getMaxIntervalCount()");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testCompiledTickExprFoldedDurationRunsAndOversizedFallback() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long jan31Leap = driver.parseFloorLiteral("2024-01-31T12:00:00.000000Z");
+
+        // 1. Mixed calendar + fixed runs fold fixed runs into IR while matching parseTickExpr across leap clamping.
+        final Object[][] foldedCases = {
+                {"$today", 0, false},
+                {"$today;" + "1s".repeat(500), 1, true},
+                {"$today;1h-2h", 1, true},
+                {"$today;1M1M1M1M", 4, false},
+                {"$today;1M" + "1s".repeat(500), 2, false},
+                {"$today;" + "1s".repeat(500) + "1M", 2, false},
+                {"$today;1y" + "1s".repeat(500), 2, false},
+                {"$today;" + "1s".repeat(200) + "1M" + "1s".repeat(200) + "1y" + "1s".repeat(200), 5, false},
+                {"[$today..$today+5d];1M" + "1s".repeat(500), 2, false}
+        };
+        for (Object[] tc : foldedCases) {
+            final String expr = (String) tc[0];
+            final int expectedSteps = (int) tc[1];
+            final boolean expectedFixed = (boolean) tc[2];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(expr, expectedFixed, compiled.hasFixedDurationDeltaForTesting());
+                Assert.assertEquals(expr, expectedSteps, compiled.getDurationStepCountForTesting());
+                assertCompiledMatchesParsed(compiled, expr, jan31Leap);
+            }
+        }
+
+        // Folded fixed run and calendar step overflow inside applyFoldedDuration() fail identically on compiled and parsed paths.
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long overflowPosNow = driver.parseFloorLiteral(isNano ? "2024-01-31T12:00:00.000000Z" : "2200-01-31T12:00:00.000000Z");
+        final long overflowNegNow = driver.parseFloorLiteral(isNano ? "1960-01-31T12:00:00.000000Z" : "1800-01-31T12:00:00.000000Z");
+        final String bigDays = isNano ? "106000d" : "106700000d";
+        final String mixedOverflowPos = "$today;1M" + bigDays;
+        final String mixedOverflowNeg = "$today;-1M-" + bigDays;
+        final String calOverflow = "$today;1s99999999y";
+        final String rangeErr = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        for (Object[] ov : new Object[][]{
+                {mixedOverflowPos, overflowPosNow},
+                {mixedOverflowNeg, overflowNegNow},
+                {calOverflow, overflowPosNow}
+        }) {
+            final String expr = (String) ov[0];
+            final long evalNow = (long) ov[1];
+            try {
+                parseTickExprWithNow(driver, expr, 0, expr.length(), 7, new LongList(), evalNow);
+                Assert.fail("Expected parseTickExpr overflow for " + expr);
+            } catch (SqlException e) {
+                Assert.assertEquals(expr, 7, e.getPosition());
+                TestUtils.assertEquals(expr, rangeErr, e.getFlyweightMessage());
+            }
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 7)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(evalNow);
+                    Assert.fail("Expected validate() overflow for " + expr);
+                } catch (SqlException e) {
+                    Assert.assertEquals(expr, 7, e.getPosition());
+                    TestUtils.assertEquals(expr, rangeErr, e.getFlyweightMessage());
+                }
+                final LongList evalOut = new LongList();
+                evalOut.add(1L, 2L);
+                try {
+                    compiled.evaluate(evalOut, evalNow);
+                    Assert.fail("Expected evaluate() overflow for " + expr);
+                } catch (CairoException e) {
+                    Assert.assertEquals(expr, 7, e.getPosition());
+                    TestUtils.assertEquals(expr, rangeErr, e.getFlyweightMessage());
+                }
+                Assert.assertEquals(expr, 2, evalOut.size());
+            }
+        }
+        // Leaf 1 succeeds (caches variableParts), leaf 2 overflows inside ParsedIntervalSuffix.applyDuration().
+        final String leaf2Overflow = isNano
+                ? "[2024-01-01,2260-01-01];1s5y"
+                : "[2024-01-01,2200-01-01];1M" + bigDays;
+        assertTickExprErrorAtMonday(configuration, leaf2Overflow, rangeErr);
+
+        // 2. Oversized calendar duration (> 4096 IR words) falls back cleanly across raw, pre-raw run, and trailing run boundaries.
+        for (String oversizedDyn : new String[]{
+                "$today;" + "1M-1M".repeat(2_100),
+                "$today;" + "1M-1M".repeat(2_047) + "1s1M",
+                "$today;" + "1M-1M".repeat(2_047) + "1s"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, oversizedDyn, 0, oversizedDyn.length(), 0)) {
+                Assert.assertTrue(oversizedDyn, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(oversizedDyn, 0, compiled.getDurationStepCountForTesting());
+                assertCompiledMatchesParsed(compiled, oversizedDyn, jan31Leap);
+            }
+        }
+        // Unknown unit before and after > 4096 calendar parts still reports the exact unknown-unit error.
+        assertFailsLikeBindVariable("$today;1x1s", jan31Leap, "Invalid duration unit: x");
+        final String oversizedBad = "$today;" + "1M-1M".repeat(2_100) + "1x";
+        assertFailsLikeBindVariable(oversizedBad, jan31Leap, "Invalid duration unit: x");
+
+        // 3. Overflowing fixed parts (partDelta == LONG_NULL or nextDelta == LONG_NULL) emit raw steps and exercise applyFixedDurationExact().
+        final String bigFixedSingle = "[$today,$today+1d];2000000000d";
+        final String bigFixedOverflowSum = "[$today,$today+1d];1s1000000000d1000000000d";
+        final String bigFixedRunOverflow = "[$today,$today+1d];+106751d";
+        final String bigFixedRunNegOverflow = "[$today,$today-1d];-106751d";
+        final String bigFixedMultiRunNormal = "[$today-100000d,$today-100001d];+100000d+100000d";
+        final String bigFixedMultiRunOverflow = "[$today+10000d,$today+10001d];+100000d+100000d";
+        final String bigFixedMultiRunNegOverflow = "[$today-10000d,$today-10001d];-100000d-100000d";
+        for (String expr : new String[]{
+                bigFixedSingle,
+                bigFixedOverflowSum,
+                bigFixedRunOverflow,
+                bigFixedRunNegOverflow,
+                bigFixedMultiRunNormal,
+                bigFixedMultiRunOverflow,
+                bigFixedMultiRunNegOverflow,
+                "[$today,$today+1d];" + "1s".repeat(10)
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                final int maxCnt = compiled.getMaxIntervalCount(16);
+                Assert.assertTrue(expr, maxCnt >= 1 && maxCnt <= 16);
+                Assert.assertTrue(expr, compiled.getLeanIntervalCount(maxCnt) >= 1);
+            }
+        }
+        // Lean interval count with variable-length duration and bridgeable static intervals (with/without duration).
+        for (String expr : new String[]{
+                "[$today,$today+1d]@America/New_York;1M",
+                "[2024-01-01,2024-01-05,$today]",
+                "[2024-01-01,2024-01-05,$today];1h"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                final int maxCnt = compiled.getMaxIntervalCount(16);
+                Assert.assertTrue(expr, maxCnt >= 1);
+                Assert.assertTrue(expr, compiled.getLeanIntervalCount(maxCnt) >= 1);
+            }
+        }
+
+        // 4. getMaxIntervalCount(cap, cb) covers day/slot/fixed-point/$now paths (including both-ends-repeated DST) and respects breaker.
+        for (String expr : new String[]{
+                "$today@America/New_York",
+                "$today@America/New_York;1h",
+                "$todayT[01:00,02:00]@America/New_York",
+                "$todayT[01:00,02:00]@America/New_York;1h",
+                "$todayT[01:00,02:00]@America/New_York;1M",
+                "$todayT01:30@America/New_York;15m",
+                "$todayT01:30@America/New_York;1M",
+                "$todayT01:30@America/New_York;365d",
+                "$today+1h@America/New_York",
+                "$today+1h@America/New_York;1h",
+                "$now@America/New_York",
+                "$now@America/New_York;1h",
+                "$now@America/New_York;1M"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue(expr, compiled.getMaxIntervalCount(16) >= 1);
+                Assert.assertTrue(expr, compiled.getMaxIntervalCount(16, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) >= 1);
+            }
+        }
+        final String dstCalBreakerExpr = "$todayT[01:00,02:00]@America/New_York;" + "1M-1M".repeat(1_024);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dstCalBreakerExpr, 0, dstCalBreakerExpr.length(), 0)) {
+            try {
+                compiled.getMaxIntervalCount(16, new TrippingCircuitBreaker(1, true));
+                Assert.fail("Expected getMaxIntervalCount() interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertTrue(e.isCancellation());
+            }
+        }
+
+        // 5. Bare-var compileElements() with timeOverrideCount > maxIntervalsAfterMerge reads folded TAG_FIXED_RUN.
+        final CairoConfiguration tinyCapCfg = new DefaultCairoConfiguration(configuration.getDbRoot()) {
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        final String bareSlots = "$todayT[09:00,09:02,09:04,09:06,09:08]";
+        final String bareFoldedMerge = bareSlots + ";" + "1m".repeat(10);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyCapCfg, bareFoldedMerge, 0, bareFoldedMerge.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(1, compiled.getDurationStepCountForTesting());
+            assertCompiledMatchesParsed(compiled, bareFoldedMerge, jan31Leap);
+        }
+        // Non-fixed duration (1-word and 4-word non-TAG_FIXED_RUN) and overflowing fixed duration fall back cleanly.
+        final String bareOverflowPos = isNano ? ";+106751d20h" : ";+106751991d";
+        final String bareNegSlots = "$todayT[00:00@+05:00,00:02@+05:00,00:04@+05:00,00:06@+05:00,00:08@+05:00]";
+        final String bareOverflowNeg = isNano ? ";-106751d20h" : ";-106751991d";
+        for (String fallbackBare : new String[]{
+                bareSlots + ";1M",
+                bareSlots + ";1M1M1M1M",
+                bareSlots + bareOverflowPos,
+                bareNegSlots + bareOverflowNeg
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyCapCfg, fallbackBare, 0, fallbackBare.length(), 0)) {
+                Assert.assertTrue(fallbackBare, compiled.isParsedOnEvaluation());
+            }
+        }
+        // Bare slots without duration exceeding cap fail at compile time.
+        try {
+            IntervalUtils.compileTickExpr(driver, tinyCapCfg, bareSlots, 0, bareSlots.length(), 0);
+            Assert.fail("Expected bare time slots > cap failure");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Bracket expansion produces too many intervals (max 4)");
+        }
+
+        // Own-extent calendar list with oversized calendar duration falls back cleanly without assertion failures.
+        final CairoConfiguration calCfg = calendarConfiguration();
+        final long tradingNow = driver.parseFloorLiteral("2025-01-24T15:00:00.000000Z");
+        final String oversizedCalList = "[$today,2025-01-[23..24]]#XNYS;" + "1M-1M".repeat(2_100);
+        final LongList parsedCal = new LongList();
+        IntervalUtils.parseTickExpr(driver, calCfg, oversizedCalList, 0, oversizedCalList.length(), 0, parsedCal, new StringSink(), tradingNow, IntervalUtils.TICK_CHECK_ALL);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calCfg, oversizedCalList, 0, oversizedCalList.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            final LongList evalCal = new LongList();
+            compiled.evaluate(evalCal, tradingNow);
+            Assert.assertEquals(parsedCal, evalCal);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testTrailingSuffixParsedOnceAcrossExpansionSites() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String suf2000s = ";" + "1s".repeat(2_000);
+        final String sufZeros2000s = ";" + "0".repeat(4_000) + "2000s";
+        final String sufRepeat = ";2000s;" + "0".repeat(4_000) + "1d;1";
+        final String suf2000m = ";" + "1m".repeat(2_000);
+        final String sufZeros2d = ";" + "0".repeat(4_000) + "2d";
+
+        // 1. Numeric bracket expansion (40,320 leaves): multi-part, 1-part leading zeros, repeat, and zoned.
+        final String bracketPrefix = "2025-01-[01..28]T[00..23]:[00..59]";
+        assertTrailingReadsBounded(configuration, bracketPrefix, ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix, ";2000s", sufZeros2000s, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix, ";2000s", sufRepeat, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix + "@America/New_York", ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix + "@America/New_York", ";2000s", sufZeros2000s, now, 6);
+
+        // 2. Time-list bracket (1,440 slots) and time-list with nested suffix brackets (120 leaves).
+        final StringBuilder tlBuilder = new StringBuilder("2025-01-01T[");
+        for (int h = 0; h < 24; h++) {
+            for (int m = 0; m < 60; m++) {
+                if (h > 0 || m > 0) {
+                    tlBuilder.append(',');
+                }
+                if (h < 10) {
+                    tlBuilder.append('0');
+                }
+                tlBuilder.append(h).append(':');
+                if (m < 10) {
+                    tlBuilder.append('0');
+                }
+                tlBuilder.append(m);
+            }
+        }
+        tlBuilder.append(']');
+        final String tlPrefix = tlBuilder.toString();
+        assertTrailingReadsBounded(configuration, tlPrefix, ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(configuration, tlPrefix, ";2000s", sufZeros2000s, now, 6);
+        assertTrailingReadsBounded(configuration, "2025-01-01T[09:00,14:00]:[00..59]", ";2000s", suf2000s, now, 6);
+
+        // 3. Date-variable range (2,000 days) and bracketed date-variable range (720 leaves).
+        assertTrailingReadsBounded(configuration, "[$today-1999d..$today]T00:00", ";2000m", suf2000m, now, 6);
+        assertTrailingReadsBounded(configuration, "[$today-1999d..$today]T00:00", ";2d", sufZeros2d, now, 6);
+        assertTrailingReadsBounded(configuration, "[$today-29d..$today]T[00..23]:00", ";2000s", suf2000s, now, 6);
+
+        // 4. Imprecise month expansion with time override (3,653 days) and bare duration (91 days).
+        assertTrailingReadsBounded(configuration, "[2020..2029]-[01..12]T00:00", ";2000m", suf2000m, now, 6);
+        assertTrailingReadsBounded(configuration, "[2020..2029]-[01..12]T00:00", ";2d", sufZeros2d, now, 6);
+        assertTrailingReadsBounded(configuration, "2024-[01..03]", ";2000s", suf2000s, now, 6);
+
+        // 5. Multi-element date list (28 elements).
+        final StringBuilder dlBuilder = new StringBuilder("[");
+        for (int d = 1; d <= 28; d++) {
+            if (d > 1) {
+                dlBuilder.append(',');
+            }
+            dlBuilder.append("2025-01-");
+            if (d < 10) {
+                dlBuilder.append('0');
+            }
+            dlBuilder.append(d);
+        }
+        dlBuilder.append("]T00:00");
+        assertTrailingReadsBounded(configuration, dlBuilder.toString(), ";2000m", suf2000m, now, 6);
+
+        // 6. compileTickExpr static bracket element, imprecise static date, and #XNYS own-extent DURATION_SKIP.
+        assertCompiledTrailingReadsBounded(configuration, "[$today,2025-01-[01..28]T[00..23]:[00..59]]", ";2000s", suf2000s, now, 8);
+        assertCompiledTrailingReadsBounded(configuration, "[$today,2025-01-[01..28]T[00..23]:[00..59]]", ";2000s", sufZeros2000s, now, 8);
+        assertCompiledTrailingReadsBounded(configuration, "[$today,2020-[01..12]]T00:00", ";2000m", suf2000m, now, 8);
+        final CairoConfiguration calCfg = calendarConfiguration();
+        assertCompiledTrailingReadsBounded(calCfg, "[$today,2025-01-[01..28]T[00..23]:[00..59]]#XNYS", ";2000s", suf2000s, now, 8);
+        assertCompiledTrailingReadsBounded(calCfg, "[$today,2025-01-[01..28]T[00..23]:[00..59]]#XNYS", ";2000s", sufZeros2000s, now, 8);
+
+        // 7. Post-calendar applyDurationToIntervals (multiple surviving trading sessions in Jan 2025).
+        assertTrailingReadsBounded(calCfg, "2025-01-[01..28]#XNYS", ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(calCfg, "2025-01-[01..28]#XNYS", ";2000s", sufZeros2000s, now, 6);
+
+        // 8. Empty day-level range fallback validateTimeSuffix with long duration.
+        final String emptyRangePrefix = "[$today+5d..$today]T[00..23]:00";
+        final String emptyExpr = emptyRangePrefix + suf2000s;
+        final CountingCharSequence countedEmpty = new CountingCharSequence(emptyExpr, emptyRangePrefix.length());
+        final LongList emptyOut = new LongList();
+        final StringSink sink = new StringSink();
+        IntervalUtils.parseTickExpr(
+                driver, configuration, countedEmpty, 0, countedEmpty.length(), 0,
+                emptyOut, sink, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT
+        );
+        Assert.assertEquals(0, emptyOut.size());
+        Assert.assertTrue(
+                "expected O(suffixLen) trailing reads for validateTimeSuffix, got " + countedEmpty.trailingReads,
+                countedEmpty.trailingReads <= 6L * suf2000s.length()
+        );
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testInnerBracketAndSlotSuffixParsedOnce() throws Exception {
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final long now = driver.parseFloorLiteral("2025-01-24T15:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String dur2000d = ";" + "1d".repeat(2_000);
+        final String durZeros4d = ";" + "0".repeat(4_000) + "4d";
+        final String spaces4k = " ".repeat(4_000);
+        final String zeros4k = "0".repeat(4_000);
+
+        // 1. In-slot ;duration under outer date brackets (the #1664 time-list slot case)
+        final String p3k = "[2020..2029]-[01..12]-[01..28]T[09:00";
+        final String ref2000d = "[2020..2029]-[01..12]-[01..28]T[09:00];2000d";
+        final String ref4d = "[2020..2029]-[01..12]-[01..28]T[09:00];4d";
+        assertSliceReadsBounded(configuration, p3k + dur2000d + "]", ref2000d, p3k.length(), p3k.length() + dur2000d.length(), now, 12);
+        assertSliceReadsBounded(configuration, p3k + durZeros4d + "]", ref4d, p3k.length(), p3k.length() + durZeros4d.length(), now, 12);
+
+        // Multi-slot with mixed per-slot durations and plain slots
+        final String mixedHead = "[2020..2029]-[01..12]-[01..28]T[09:00";
+        final String mixedExpr = mixedHead + dur2000d + ", 10:00;4d, 14:00" + durZeros4d + "]";
+        final String mixedRef = "[2020..2029]-[01..12]-[01..28]T[09:00;2000d,10:00;4d,14:00;4d]";
+        assertSliceReadsBounded(configuration, mixedExpr, mixedRef, mixedHead.length(), mixedHead.length() + dur2000d.length(), now, 12);
+
+        // In-slot repeat and split trailing ;period;count / ;count tails
+        final String inSlotRep = dur2000d + ";1d;1";
+        assertSliceReadsBounded(configuration, p3k + inSlotRep + "]", ref2000d, p3k.length(), p3k.length() + inSlotRep.length(), now, 12);
+        final String splitTailPC = ";" + "0".repeat(2_000) + "1d;" + "0".repeat(2_000) + "1";
+        assertSliceReadsBounded(configuration, p3k + dur2000d + "]" + splitTailPC, ref2000d, p3k.length(), p3k.length() + dur2000d.length(), now, 12);
+        final String splitTailC = ";" + "0".repeat(2_000) + "1";
+        assertSliceReadsBounded(configuration, p3k + dur2000d + ";1d]" + splitTailC, ref2000d, p3k.length(), p3k.length() + dur2000d.length(), now, 12);
+
+        // Non-bracket tail after ']' combined with in-slot ';'
+        assertSliceReadsBounded(configuration, p3k + dur2000d + "]1d", "[2020..2029]-[01..12]-[01..28]T[09:00];2001d", p3k.length(), p3k.length() + dur2000d.length(), now, 12);
+
+        // Per-slot timezone (@America/New_York) with in-slot ;duration (verifies DST + cached TZ)
+        assertSliceReadsBounded(
+                configuration,
+                p3k + dur2000d + "@America/New_York]",
+                "[2020..2029]-[01..12]-[01..28]T[09:00@America/New_York];2000d",
+                p3k.length(),
+                p3k.length() + dur2000d.length(),
+                now,
+                12
+        );
+
+        // Calendar-unit in-slot duration (text parsed once into variableParts)
+        final String calSlotDur = ";" + "1M-1M".repeat(200) + "4d";
+        assertSliceReadsBounded(
+                configuration,
+                "2025-[01..03]-[01..28]T[09:00" + calSlotDur + "]",
+                "2025-[01..03]-[01..28]T[09:00];" + "1M-1M".repeat(200) + "4d",
+                "2025-[01..03]-[01..28]T[09:00".length(),
+                "2025-[01..03]-[01..28]T[09:00".length() + calSlotDur.length(),
+                now,
+                12
+        );
+
+        // Full 3,024,000-leaf #1664 claim trigger in MICRO (years 1000..9999 exceed NANO 1677..2262)
+        if (!isNano) {
+            final String p3m = "[1000..9999]-[01..12]-[01..28]T[09:00";
+            assertSliceReadsBounded(
+                    configuration,
+                    p3m + dur2000d + "]",
+                    "[1000..9999]-[01..12]-[01..28]T[09:00];2000d",
+                    p3m.length(),
+                    p3m.length() + dur2000d.length(),
+                    now,
+                    12
+            );
+        }
+
+        // 2. Whitespace-padded time-list and whitespace/zero-padded numeric brackets under outer brackets
+        assertSliceReadsBounded(configuration, p3k + spaces4k + "];4d", ref4d, p3k.length(), p3k.length() + spaces4k.length(), now, 12);
+        final String numHead = "[2020..2029]-[01..12]-[01..28]T[";
+        assertSliceReadsBounded(configuration, numHead + spaces4k + "09]:00;4d", ref4d, numHead.length(), numHead.length() + spaces4k.length(), now, 12);
+        assertSliceReadsBounded(configuration, numHead + zeros4k + "9]:00;4d", ref4d, numHead.length(), numHead.length() + zeros4k.length(), now, 12);
+        final String tlNumHead = "[2020..2029]-[01..12]-[01..28]T[09:00]:[";
+        assertSliceReadsBounded(
+                configuration,
+                tlNumHead + zeros4k + "0];4d",
+                "[2020..2029]-[01..12]-[01..28]T09:00:00;4d",
+                tlNumHead.length(),
+                tlNumHead.length() + zeros4k.length(),
+                now,
+                12
+        );
+        // Leading-zero all-zeros numeric bracket value parses as 0
+        assertSameIntervals("2025-01-[01..03]T09:[" + "0".repeat(200) + "0]", "2025-01-[01..03]T09:00", now);
+
+        // 3. Date-variable range and date-list shared bracket suffix caching
+        final String dvrNumHead = "[$today-1999d..$today]T[";
+        assertSliceReadsBounded(
+                configuration,
+                dvrNumHead + zeros4k + "9]:00;4d",
+                "[$today-1999d..$today]T09:00;4d",
+                dvrNumHead.length(),
+                dvrNumHead.length() + zeros4k.length(),
+                now,
+                12
+        );
+        final String dvrTlHead = "[$today-1999d..$today]T[09:00";
+        assertSliceReadsBounded(
+                configuration,
+                dvrTlHead + spaces4k + "];4d",
+                "[$today-1999d..$today]T09:00;4d",
+                dvrTlHead.length(),
+                dvrTlHead.length() + spaces4k.length(),
+                now,
+                12
+        );
+        final StringBuilder dlDays = new StringBuilder("[");
+        for (int d = 1; d <= 28; d++) {
+            if (d > 1) {
+                dlDays.append(',');
+            }
+            dlDays.append("2025-01-");
+            if (d < 10) {
+                dlDays.append('0');
+            }
+            dlDays.append(d);
+        }
+        dlDays.append(']');
+        final String dlNumHead = dlDays + "T[";
+        assertSliceReadsBounded(
+                configuration,
+                dlNumHead + zeros4k + "9]:00;4d",
+                dlDays + "T09:00;4d",
+                dlNumHead.length(),
+                dlNumHead.length() + zeros4k.length(),
+                now,
+                12
+        );
+        final String dlTlHead = dlDays + "T[09:00";
+        assertSliceReadsBounded(
+                configuration,
+                dlTlHead + spaces4k + "];4d",
+                dlDays + "T09:00;4d",
+                dlTlHead.length(),
+                dlTlHead.length() + spaces4k.length(),
+                now,
+                12
+        );
+
+        // Date-list element and compileTickExpr static element wrapping outer brackets + in-slot ;duration
+        final String dlWrapHead = "[" + p3k;
+        assertSliceReadsBounded(configuration, dlWrapHead + dur2000d + "]]", ref2000d, dlWrapHead.length(), dlWrapHead.length() + dur2000d.length(), now, 12);
+        assertCompiledSliceReadsBounded(
+                configuration,
+                "[$today," + p3k + dur2000d + "]]",
+                "[$today," + ref2000d + "]",
+                "[$today,".length() + p3k.length(),
+                "[$today,".length() + p3k.length() + dur2000d.length(),
+                now,
+                12
+        );
+
+        // 4. Per-element #XNYS with trailing ;duration parsed once across multiple surviving trading days/elements
+        final CairoConfiguration calCfg = calendarConfiguration();
+        final String suf2000s = ";" + "1s".repeat(2_000);
+        assertTrailingReadsBounded(calCfg, "[$today-20d..$today#XNYS]T15:00", ";2000d", dur2000d, now, 8);
+        assertTrailingReadsBounded(calCfg, "[$today-20d..$today#XNYS]T15:00", ";2000s", suf2000s, now, 8);
+        final StringBuilder calDl = new StringBuilder("[");
+        for (int d = 1; d <= 28; d++) {
+            if (d > 1) {
+                calDl.append(',');
+            }
+            calDl.append("2025-01-");
+            if (d < 10) {
+                calDl.append('0');
+            }
+            calDl.append(d).append("#XNYS");
+        }
+        calDl.append("]T15:00");
+        assertTrailingReadsBounded(calCfg, calDl.toString(), ";2000s", suf2000s, now, 8);
+        // Mixed non-calendar + per-element #XNYS with repeating suffix must still fail on #XNYS element
+        try {
+            final LongList out = new LongList();
+            final StringSink sink = new StringSink();
+            final String mixedCalRepeat = "[2025-01-24, 2025-01-24#XNYS]T15:00;1h;1d;2";
+            IntervalUtils.parseTickExpr(driver, calCfg, mixedCalRepeat, 0, mixedCalRepeat.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected Expected number before unit ';' on per-element #XNYS with repeating suffix");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Expected number before unit ';'");
+        }
+
+        // 5. Brackets after ';' inside a time-list slot are not expanded (consistent with depth-0 ';')
+        assertTickParseError("[2020..2029]-[01..12]-[01..28]T[09:00" + dur2000d + "][1..1]d", now, "Expected number before unit '['");
+        assertTickParseError("[2020..2029]-[01..12]-[01..28]T[09:00;1d][1..1]" + "1d".repeat(2_000), now, "Expected number before unit '['");
+        assertTickParseError("2025-01-01T[09:00;1d][0..9][0..9]d", now, "Expected number before unit '['");
+        assertTickParseError("2025-01-01T[09:00;1][1..1]d", now, "Invalid duration unit: [");
+        assertTickParseError("2025-01-01T[09:00, 14:00;1h]:[00..01]", now, "Expected number before unit ':'");
+
+        // 6. Error precedence, late-leaf overflow, oversized scratch trimming (> 32 slots), and circuit breakers
+        assertTickParseError("[2025..2026]-[99..99]-[01,bad]", now, "Invalid date: 2025-99-01");
+        assertTickParseError("[2025..2026]-[99..99]-[01x]", now, "Invalid date: 2025-99-01");
+        assertTickParseError("2025-01-[01..02]T[99:99;1x]", now, "Invalid date: 2025-01-01T99:99");
+        assertTickParseError("2025-01-[01..02]T[09:00;1x]", now, "Invalid duration unit: x");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;bad;2]", now, "Period not a number");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1d;0]", now, "Count must be positive");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1q];2", now, "Unknown period: q");
+        assertTickParseError("2025-01-[01..02]T[09:00;1x;1q];2", now, "Invalid duration unit: x");
+        assertTickParseError("2025-01-[01..02]T[09:00;1d@Invalid/Zone]", now, "invalid timezone: Invalid/Zone");
+        assertTickParseError("2025-01-[01..02]T[0100]", now, "Military time format not supported");
+        assertTickParseError("2025-01-[01..02]T[09:00,,10:00]", now, "Empty element in time list");
+        assertTickParseError("2025-01-[01..02]T[09:[00]]", now, "Nested brackets not supported in time list");
+
+        // Overflow on a later leaf after leaf 1 succeeds and folds the in-slot duration
+        final String overflowError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final long day1Start = driver.parseFloorLiteral("2025-01-01T09:00:00.000000Z");
+        final int daysFittingDay1Only = (int) ((Long.MAX_VALUE - day1Start) / driver.fromDays(1));
+        assertTickParseError("2025-01-[01..02]T[09:00;" + daysFittingDay1Only + "d]", now, overflowError);
+
+        // Oversized time-list (> 32 slots) exercises slot-list trimming on clear() and leaves subsequent parses clean
+        final StringBuilder manySlots = new StringBuilder("2025-01-[01..02]T[");
+        for (int s = 0; s < 40; s++) {
+            if (s > 0) {
+                manySlots.append(',');
+            }
+            manySlots.append("09:");
+            if (s < 10) {
+                manySlots.append('0');
+            }
+            manySlots.append(s).append(";2d");
+        }
+        manySlots.append(']');
+        assertSameIntervals(manySlots.toString(), "2025-01-[01..02]T09:00;2d39m", now);
+
+        // Circuit breaker checks inside visit-1 bracket scans (spaces/zeros in numeric & time-list brackets)
+        final LongList cbOut = new LongList();
+        final StringSink cbSink = new StringSink();
+        for (boolean isCancel : new boolean[]{true, false}) {
+            assertTickBreakerTrips("2025-01-01T[" + " ".repeat(20_000) + "09]:00", now, 1, isCancel, cbOut, cbSink);
+            assertTickBreakerTrips("2025-01-01T[" + "0".repeat(20_000) + "9]:00", now, 1, isCancel, cbOut, cbSink);
+            assertTickBreakerTrips("2025-01-01T[09:00" + " ".repeat(20_000) + "]", now, 1, isCancel, cbOut, cbSink);
+            assertTickBreakerTrips("2025-01-01T[09:00;" + "1d".repeat(10_000) + "]", now, 1, isCancel, cbOut, cbSink);
+        }
+
+        // Multi-threaded concurrent parses share zero mutable state and leak zero pooled objects
+        final int threadCount = 4;
+        final CountDownLatch startLatch = new CountDownLatch(1);
+        final AtomicReference<Throwable> threadErr = new AtomicReference<>();
+        final Thread[] threads = new Thread[threadCount];
+        final LongList expectedConc = new LongList();
+        parseTickExprAt(ref2000d, now, expectedConc, cbSink);
+        final String concExpr = p3k + dur2000d + "]";
+        for (int t = 0; t < threadCount; t++) {
+            threads[t] = new Thread(() -> {
+                try {
+                    startLatch.await();
+                    final int tPooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                    final LongList localOut = new LongList();
+                    final StringSink localSink = new StringSink();
+                    for (int iter = 0; iter < 5; iter++) {
+                        localOut.clear();
+                        localSink.clear();
+                        IntervalUtils.parseTickExpr(driver, configuration, concExpr, 0, concExpr.length(), 0, localOut, localSink, now, IntervalUtils.TICK_CHECK_ALL);
+                        Assert.assertEquals(expectedConc, localOut);
+                    }
+                    Assert.assertEquals(tPooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+                } catch (Throwable th) {
+                    threadErr.compareAndSet(null, th);
+                }
+            });
+            threads[t].start();
+        }
+        startLatch.countDown();
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        if (threadErr.get() != null) {
+            throw new AssertionError("Concurrent parse failed", threadErr.get());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testBracketCacheEdgeCasesAndCoverage() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-15T16:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final LongList out = new LongList();
+        final LongList expected = new LongList();
+        final StringSink sink = new StringSink();
+
+        // 1. Cached numeric bracket military-time check, zero-length prefix hit, and 1-char time-list prefix
+        assertTickParseError("2025-01-01T[09:00:00.,09:00T][100]", now, "Military time format not supported");
+        assertSameIntervals("[@+00:00,@+01:00][2024]-01-01", "[2024-01-01@+00:00,2024-01-01@+01:00]", now);
+        assertTickParseError("T[09:00]", now, "Invalid date: T09:00");
+
+        // 2. Numeric bracket whitespace, ranges, leading zeros on range end, and syntax errors
+        assertSameIntervals("2025-01-[01, ]", "2025-01-01", now);
+        assertSameIntervals("2025-01-[ 01 .. 02 , 03 ]", "[2025-01-01,2025-01-02,2025-01-03]", now);
+        assertSameIntervals("2025-01-[01..00002]", "2025-01-[01..02]", now);
+        assertTickParseError("2025-01-[]", now, "Empty bracket expansion");
+        assertTickParseError("2025-01-[a]", now, "Expected number in bracket expansion");
+        assertTickParseError("2025-01-[999999999999]", now, "Expected number in bracket expansion");
+        assertTickParseError("2025-01-[01..]", now, "Expected number after '..'");
+        assertTickParseError("2025-01-[01..999999999999]", now, "Expected number after '..'");
+        assertTickParseError("2025-01-[05..01]", now, "Range must be ascending: 5..1");
+        assertTickParseError("2025-01-[01;02]", now, "Expected ',' or end of bracket");
+        assertTickParseError("2025-01-[01.02]", now, "Expected ',' or end of bracket");
+
+        // 3. 16,384+ char scan loops hit every CIRCUIT_BREAKER_CHAR_MASK poll while staying fast and cancellable
+        final String ws16k = " ".repeat(16_500);
+        final String zeros16k = "0".repeat(16_500);
+        assertSameIntervals(
+                "2025-01-[" + ws16k + zeros16k + "1" + ws16k + ".." + ws16k + zeros16k + "2" + ws16k + "]",
+                "2025-01-[01..02]",
+                now
+        );
+        assertSameIntervals(
+                "2025-01-[01..02]T[" + ws16k + "09:00" + ws16k + "]",
+                "2025-01-[01..02]T09:00",
+                now
+        );
+        assertSameIntervals(
+                "2025-01-[01..02]T[09:00;" + "1d".repeat(8_250) + "];" + zeros16k + "1d;2",
+                "2025-01-[01..02]T09:00;8250d;1d;2",
+                now
+        );
+        assertTickBreakerTrips("2025-01-01" + ws16k + "[01]", now, 1, true, out, sink);
+        assertTickBreakerTrips("2025-01-01T[09:00]" + ws16k + "[01]", now, 1, true, out, sink);
+        assertTickBreakerTrips("2025-01-01T[09:00;1h];" + zeros16k + "1d;2", now, 1, true, out, sink);
+        assertTickParseError("2025-01-01" + ws16k + "[01]", now, "Invalid date:");
+        assertTickParseError("2025-01-01T[09:00]" + ws16k + "[01]", now, "Invalid date:");
+
+        // 4. Date list, date variable range, and calendar shared-cache branches
+        assertSameIntervals("[2025-01-01,2025-01-02]T[09,10]:[00,30]", "[2025-01-01T09:00,2025-01-01T09:30,2025-01-01T10:00,2025-01-01T10:30,2025-01-02T09:00,2025-01-02T09:30,2025-01-02T10:00,2025-01-02T10:30]", now);
+        assertSameIntervals("[2025-01-01T08:00,2025-01-02]T[09:00]", "[2025-01-01T08:00,2025-01-02T09:00]", now);
+        assertSameIntervals("[2025-01,2025-02-01]T[09:00]", "[2025-01-[01..31]T09:00,2025-02-01T09:00]", now);
+        assertTickParseError("[2025,2026-01-01]T[09:00]", now, "Invalid date: 2025-01T09:00");
+        assertSameIntervals("[2025-01-[01..02],2025-02-[01..02]]T[09:00]", "[2025-01-01T09:00,2025-01-02T09:00,2025-02-01T09:00,2025-02-02T09:00]", now);
+        assertSameIntervals("[2025-01-01;1h,2025-01-02;2h]", "[2025-01-01T00:00;1h,2025-01-02T00:00;2h]", now);
+        assertSameIntervals("[2025-01-01;1h,2025-01-02;1h];1d;2", "[2025-01-01;1h;1d;2,2025-01-02;1h;1d;2]", now);
+        assertSameIntervals("[2025-01-01;1h;1d,2025-01-02;1h;1d];2", "[2025-01-01;1h;1d;2,2025-01-02;1h;1d;2]", now);
+        assertTickParseError("[2025-01-01;1h,2025-01-02];2h", now, "Invalid interval format: 2025-01-01;1h;2h");
+        assertTickParseError("[2025-01-01;1h,2025-01-02]T[09:00]", now, "Expected number before unit 'T'");
+        assertSameIntervals("[$today..$today+1d];1h", "[2025-01-15;1h,2025-01-16;1h]", now);
+        assertSameIntervals("[$today..$today+1d]T[09:00,10:00]:[00,30]", "[2025-01-15T09:00:00,2025-01-15T09:00:30,2025-01-15T10:00:00,2025-01-15T10:00:30,2025-01-16T09:00:00,2025-01-16T09:00:30,2025-01-16T10:00:00,2025-01-16T10:00:30]", now);
+        assertTickParseError("[$today..$today+1d@bad@UTC]", now, "Invalid date: 2025-01-15@bad");
+        assertTickParseError("[$today..$today+1d@[01][02]@UTC]", now, "Invalid date: 2025-01-15@0102");
+        assertTickParseError("[$today..$today+1d@[01]@UTC]T[09:00]", now, "Invalid date: 2025-01-15@01T09:00");
+        assertSameIntervals("[$now-1h..$now]T[09:00];1d", "[$now-1h..$now]", now);
+        out.clear();
+        expected.clear();
+        final String discardOnlyTl = "[$now-1h..$now]T[09:00,10:00];1d";
+        IntervalUtils.parseTickExpr(driver, configuration, discardOnlyTl, 0, discardOnlyTl.length(), 0, out, sink, now, 0);
+        parseTickExprAt("[$now-1h..$now]", now, expected, sink);
+        Assert.assertEquals(expected, out);
+
+        // Compile mode calls 3-arg isTimeListBracket
+        final CompiledTickExpression compiledTl = IntervalUtils.compileTickExpr(driver, configuration, "[$today]T[09:00,10:00]", 0, "[$today]T[09:00,10:00]".length(), 0);
+        Assert.assertNotNull(compiledTl);
+        out.clear();
+        compiledTl.evaluate(out, now);
+        expected.clear();
+        parseTickExprAt("[2025-01-15T09:00,2025-01-15T10:00]", now, expected, sink);
+        Assert.assertEquals(expected, out);
+
+        // Calendar paths: two ranges sharing caches, list-level calendar, point-in-time range calendar, incremental merge + non-monotone duration
+        final CairoConfiguration calCfg = calendarConfiguration();
+        out.clear();
+        expected.clear();
+        final String twoCalRanges = "[$today..$today+1d#XNYS,$today+2d..$today+3d#XNYS]T[09:00];1h";
+        IntervalUtils.parseTickExpr(driver, calCfg, twoCalRanges, 0, twoCalRanges.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        final String singleCalRange = "[$today..$today+3d#XNYS]T[09:00];1h";
+        IntervalUtils.parseTickExpr(driver, calCfg, singleCalRange, 0, singleCalRange.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(expected, out);
+
+        out.clear();
+        expected.clear();
+        final String calListNoDur = "[2025-01-02#XNYS,2025-01-03#XNYS]";
+        IntervalUtils.parseTickExpr(driver, calCfg, calListNoDur, 0, calListNoDur.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        final String calListGlobal = "[2025-01-02,2025-01-03]#XNYS";
+        IntervalUtils.parseTickExpr(driver, calCfg, calListGlobal, 0, calListGlobal.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(expected, out);
+
+        out.clear();
+        expected.clear();
+        final String calRangeNoDur = "[$today..$today+1d#XNYS]";
+        IntervalUtils.parseTickExpr(driver, calCfg, calRangeNoDur, 0, calRangeNoDur.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        final String calRangeGlobal = "[2025-01-15,2025-01-16]#XNYS";
+        IntervalUtils.parseTickExpr(driver, calCfg, calRangeGlobal, 0, calRangeGlobal.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(expected, out);
+
+        out.clear();
+        expected.clear();
+        final String pitCalNoDur = "[$now-2h..$now#XNYS]";
+        IntervalUtils.parseTickExpr(driver, calCfg, pitCalNoDur, 0, pitCalNoDur.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2025-01-15T14:30:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(now, out.getQuick(1));
+
+        out.clear();
+        final String pitCalWithDur = "[$now-2h..$now#XNYS];30m";
+        IntervalUtils.parseTickExpr(driver, calCfg, pitCalWithDur, 0, pitCalWithDur.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2025-01-15T14:30:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2025-01-15T16:30:00.000000Z"), out.getQuick(1));
+
+        // List-level #XNYS with incremental merge + calendar-unit duration (;1M) covers finishListCalendarFilter deferred duration path
+        final CairoConfiguration lowThresholdCalCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calCfg.getFactoryProvider();
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 4;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 10;
+            }
+        };
+        out.clear();
+        expected.clear();
+        final String calLowThreshExpr = "[$today-12d..$today]T15:00#XNYS;1M";
+        IntervalUtils.parseTickExpr(driver, lowThresholdCalCfg, calLowThreshExpr, 0, calLowThreshExpr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        IntervalUtils.parseTickExpr(driver, calCfg, calLowThreshExpr, 0, calLowThreshExpr.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(expected, out);
+        Assert.assertTrue(out.size() >= 2);
+
+        // isDurationAfterCalendar == true with in-slot ';' and trailing ';' in compileStaticElement
+        try {
+            final String calSlotClash = "[$today,2025-01-02T[09:00;1h]]#XNYS;2h";
+            IntervalUtils.compileTickExpr(driver, calCfg, calSlotClash, 0, calSlotClash.length(), 0);
+            Assert.fail("Expected Invalid interval format");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Invalid interval format: 2025-01-02T09:00;1h;2h");
+        }
+
+        // 5. Imprecise date + time list (startLen == 0 vs > 0), time-list slot steps, split-tail errors, and incremental merge
+        assertSameIntervals("2024-01T[09:00,10:00]", "2024-01-[01..31]T[09:00,10:00]", now);
+        assertSameIntervals("[2024]-[01]T[@+00:00][09:00]", "2024-01-[01..31]T09:00@+00:00", now);
+        assertSameIntervals("2025-01-01T[09:00,   ]", "2025-01-01T09:00", now);
+        assertTickParseError("2025-01-01T[09:00@Bad;1h]", now, "invalid timezone: Bad;1h");
+        assertTickParseError("2025-01-01T[09:00@Bad@+01:00]", now, "invalid timezone: Bad@+01:00");
+        assertSameIntervals("2025-01-[01..02]T[09:00;1d]1d;1d;2", "2025-01-[01..02]T09:00;2d;1d;2", now);
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1d;2];3", now, "Invalid interval format (too many semicolons)");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;d];2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;bad1d];2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1x];2", now, "Unknown period: x");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h];1d;2;3", now, "Invalid interval format (too many semicolons)");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h];d;2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h];1x;2", now, "Unknown period: x");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h];1d;0", now, "Count must be positive");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h];bad1d;2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1d];0", now, "Count must be positive");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1d];abc", now, "Count not a number");
+
+        // Enclosing TZ + day filter + clipped range with per-slot TZ (fixed offset, named TZ, and UTC)
+        assertSameIntervals("2025-01-[01..06]T[09:00,10:00]@+02:00#wd", "[2025-01-01,2025-01-02,2025-01-03,2025-01-06]T[09:00,10:00]@+02:00", now);
+        assertSameIntervals("[$today..$today+12h]T[09:30@+01:00,11:45@+03:00,10:00]@+02:00", "[2025-01-15T08:00,2025-01-15T08:30,2025-01-15T08:45]", now);
+        assertSameIntervals("[$today..$today+12h]T[14:00@+01:00,10:00]@America/New_York", "[2025-01-15T13:00,2025-01-15T15:00]", now);
+        assertSameIntervals("[$today..$today+12h]T[10:00@+01:00,10:00]", "[2025-01-15T09:00,2025-01-15T10:00]", now);
+
+        // Day-filtered empty slots (own TZ and inherited global TZ) + suffix-bracket drops + per-slot incremental merge
+        out.clear();
+        parseTickExprAt("2025-01-04T[09:00@+01:00]#Mon", now, out, sink);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        parseTickExprAt("2025-01-04T[09:00]@+02:00#Mon", now, out, sink);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        parseTickExprAt("2025-01-04T[09:00]:[00..59]#Mon", now, out, sink);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        expected.clear();
+        final String tlMergeExpr = "2025-01-01T[09:00@+00:00,09:01@+00:00,09:02@+00:00,09:03@+00:00,10:00@+00:00]:[00,01,02,03];2s";
+        IntervalUtils.parseTickExpr(driver, lowThresholdCalCfg, tlMergeExpr, 0, tlMergeExpr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        parseTickExprAt(tlMergeExpr, now, expected, sink);
+        Assert.assertEquals(expected, out);
+
+        // 6. BracketExpansionCache oversized retention trimming (> 16 levels and > 4096 numeric range entries)
+        final CairoConfiguration deepDepthCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxBracketDepth() {
+                return 20;
+            }
+        };
+        out.clear();
+        expected.clear();
+        final String deepExpr = "2025-01-01T" + "[@+00:00]".repeat(17) + "[09:00]";
+        IntervalUtils.parseTickExpr(driver, deepDepthCfg, deepExpr, 0, deepExpr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        parseTickExprAt("2025-01-01T09:00@+00:00", now, expected, sink);
+        Assert.assertEquals(expected, out);
+
+        final StringBuilder hugeNumBracket = new StringBuilder("2025-01-[");
+        for (int k = 0; k < 4_100; k++) {
+            if (k > 0) {
+                hugeNumBracket.append(',');
+            }
+            hugeNumBracket.append('1');
+        }
+        hugeNumBracket.append(']');
+        assertSameIntervals(hugeNumBracket.toString(), "2025-01-01", now);
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
     // Appends the date variable in a random spelling, which the IR encodes as the variable: the name
     // in a random case, spaces around the operator and before the unit, a leading zero, an
     // underscore in an offset of 10 or more, bd in any case, and - for an offset of 0 half the time
@@ -8180,6 +21229,13 @@ public class TickExprTest {
         }
     }
 
+    private static void appendTwoDigits(StringSink sink, long value) {
+        if (value < 10) {
+            sink.put('0');
+        }
+        sink.put(value);
+    }
+
     private static int countMondays(LocalDate from, LocalDate to) {
         int mondayCount = 0;
         for (LocalDate day = from; !day.isAfter(to); day = day.plusDays(1)) {
@@ -8188,6 +21244,18 @@ public class TickExprTest {
             }
         }
         return mondayCount;
+    }
+
+    private static long countWeekdays(long loDay, long hiDay) {
+        final long totalDays = hiDay - loDay + 1;
+        final long fullWeeks = totalDays / 7;
+        long count = fullWeeks * 5;
+        for (long day = loDay + fullWeeks * 7; day <= hiDay; day++) {
+            if (Math.floorMod(day + 3, 7) < 5) {
+                count++;
+            }
+        }
+        return count;
     }
 
     // The time list values MM:SS of the first count even seconds from 00:00: 00:00,00:02,...
@@ -8218,6 +21286,157 @@ public class TickExprTest {
         int month = driver.getMonthOfYear(timestamp);
         int day = driver.getDayOfMonth(timestamp);
         return String.format("%04d-%02d-%02d", year, month, day);
+    }
+
+    /**
+     * Returns whether a generated expression has an element with a timezone of
+     * {@link #FUZZ_MALFORMED_ELEMENT_ZONES}, which no other part of a generated expression holds.
+     */
+    static boolean hasMalformedElementZone(String expression) {
+        for (String zone : FUZZ_MALFORMED_ELEMENT_ZONES) {
+            if (expression.contains(zone)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether a generated expression has a day filter after the first ';', which no
+     * generated duration holds, so the day filter follows the duration.
+     */
+    static boolean hasMisplacedDayFilter(String expression) {
+        final int semicolon = expression.indexOf(';');
+        return semicolon >= 0 && expression.indexOf('#', semicolon) >= 0;
+    }
+
+    /**
+     * Returns whether the text after the first ';' of a generated expression, up to a day filter
+     * after it, is one of {@link #FUZZ_REJECTED_SUFFIXES}: no other part of a generated expression
+     * holds a ';'.
+     */
+    static boolean hasRejectedSuffix(String expression) {
+        final int semicolon = expression.indexOf(';');
+        if (semicolon < 0) {
+            return false;
+        }
+        final int dayFilter = expression.indexOf('#', semicolon);
+        final String suffix = expression.substring(semicolon, dayFilter < 0 ? expression.length() : dayFilter);
+        for (String rejected : FUZZ_REJECTED_SUFFIXES) {
+            if (rejected.equals(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether a generated date list has a static element with a time part of its own that
+     * starts with a bracket, such as {@code 2024-01T[09:00]}, and a single time after the list, such
+     * as {@code T09:00}.
+     */
+    private static boolean hasStaticElementBracketedTimeUnderListTime(String expression) {
+        final String list = expression.trim();
+        if (list.isEmpty() || list.charAt(0) != '[') {
+            return false;
+        }
+        boolean hasBracketedTime = false;
+        int depth = 0;
+        int elementStart = 1;
+        for (int i = 1, n = list.length(); i < n; i++) {
+            final char c = list.charAt(i);
+            if (c == '[') {
+                depth++;
+            } else if (c == ']' && depth > 0) {
+                depth--;
+            } else if (depth == 0 && (c == ',' || c == ']')) {
+                final String element = list.substring(elementStart, i).trim();
+                hasBracketedTime |= !element.startsWith("$") && element.contains("T[");
+                if (c == ']') {
+                    return hasBracketedTime && i + 2 < n && list.charAt(i + 1) == 'T' && Character.isDigit(list.charAt(i + 2));
+                }
+                elementStart = i + 1;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether a generated expression ends with a duration of
+     * {@link #FUZZ_UNKNOWN_UNIT_DURATIONS}, as each one does that holds such a duration and is not
+     * malformed.
+     */
+    static boolean hasUnknownDurationUnit(String expression) {
+        for (String duration : FUZZ_UNKNOWN_UNIT_DURATIONS) {
+            if (expression.endsWith(duration)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether a generated expression holds a shift of {@link #FUZZ_UNKNOWN_UNIT_SHIFTS} or a
+     * range end of {@link #FUZZ_UNKNOWN_UNIT_RANGE_ENDS}, which no other part of a generated
+     * expression holds.
+     */
+    static boolean hasUnknownOffsetUnit(String expression) {
+        for (String shift : FUZZ_UNKNOWN_UNIT_SHIFTS) {
+            if (expression.contains(shift)) {
+                return true;
+            }
+        }
+        for (String rangeEnd : FUZZ_UNKNOWN_UNIT_RANGE_ENDS) {
+            if (expression.contains(rangeEnd)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns a configuration with the given number of intervals after which a date range merges each
+     * day's intervals into the ones so far, and the given limit on the merged intervals.
+     */
+    private static CairoConfiguration intervalLimitConfiguration(int mergeThreshold, int maxIntervals) {
+        return new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return mergeThreshold;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return maxIntervals;
+            }
+        };
+    }
+
+    private static CairoConfiguration leafLimitConfiguration(int mergeThreshold, int maxIntervals, int maxExpandedLeaves) {
+        return new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return mergeThreshold;
+            }
+
+            @Override
+            public int getSqlIntervalMaxExpandedLeaves() {
+                return maxExpandedLeaves;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return maxIntervals;
+            }
+        };
+    }
+
+    /**
+     * Returns the minute at the time of the day, an interval at microsecond precision, after a
+     * comma.
+     */
+    private static String minute(String date, String time) {
+        return ",{lo=" + date + 'T' + time + ":00.000000Z, hi=" + date + 'T' + time + ":59.999999Z}";
     }
 
     // The time list values HH:MM of count minutes of a day stepMinutes apart from 00:00
@@ -8258,6 +21477,41 @@ public class TickExprTest {
         );
     }
 
+    private static String parseWithChecks(TimestampDriver timestampDriver, String expression, long now, int checks) {
+        return parseWithChecks(timestampDriver, configuration, expression, now, checks);
+    }
+
+    private static String parseWithChecks(TimestampDriver timestampDriver, CairoConfiguration configuration, String expression, long now, int checks) {
+        final LongList intervals = new LongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0, intervals, new StringSink(), now, checks);
+            return intervalToString(timestampDriver, intervals).toString();
+        } catch (SqlException e) {
+            return "error: " + e.getFlyweightMessage();
+        }
+    }
+
+    private static String pick(Rnd rnd, String[] values) {
+        return values[rnd.nextInt(values.length)];
+    }
+
+    /**
+     * Adds, for each day from first to last that isIncluded accepts, or for every day when it is
+     * null, the intervals [day + bounds[0], day + bounds[1]], [day + bounds[2], day + bounds[3]] and
+     * so on, in the units of the timestamp type.
+     */
+    private void addDayIntervals(LongList out, LocalDate first, LocalDate last, Predicate<LocalDate> isIncluded, long... bounds) {
+        final TimestampDriver driver = timestampType.getDriver();
+        for (LocalDate day = first; !day.isAfter(last); day = day.plusDays(1)) {
+            if (isIncluded == null || isIncluded.test(day)) {
+                final long dayStart = driver.fromDays((int) day.toEpochDay());
+                for (int i = 0; i < bounds.length; i += 2) {
+                    out.add(dayStart + bounds[i], dayStart + bounds[i + 1]);
+                }
+            }
+        }
+    }
+
     // n copies of the value, separated by commas
     private static String repeatedValues(String value, int n) {
         final StringBuilder values = new StringBuilder();
@@ -8265,6 +21519,35 @@ public class TickExprTest {
             values.append(k == 0 ? "" : ",").append(value);
         }
         return values.toString();
+    }
+
+    private static SqlExecutionContext tickContext(long now, SqlExecutionCircuitBreaker circuitBreaker, boolean isLenient) {
+        return (SqlExecutionContext) Proxy.newProxyInstance(
+                SqlExecutionContext.class.getClassLoader(),
+                new Class<?>[]{SqlExecutionContext.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getNow", "getMicrosecondTimestamp", "getNanosecondTimestamp" -> now;
+                    case "getCircuitBreaker" -> circuitBreaker;
+                    case "isBackgroundJob" -> isLenient;
+                    case "getTickEvaluationMode" -> IntervalUtils.TICK_EVAL_DEFAULT;
+                    default -> {
+                        final Class<?> rt = method.getReturnType();
+                        if (rt == boolean.class) {
+                            yield false;
+                        }
+                        if (rt == byte.class) {
+                            yield (byte) 0;
+                        }
+                        if (rt == int.class) {
+                            yield 0;
+                        }
+                        if (rt == long.class) {
+                            yield 0L;
+                        }
+                        yield null;
+                    }
+                }
+        );
     }
 
     // The count date variables $today-0d,$today-{stepDays}d,..., stepDays days apart
@@ -8365,14 +21648,14 @@ public class TickExprTest {
         }
     }
 
-    // Adds the local day in the zone as one interval whose ends convert on their own, at the earlier
-    // offset where a local time occurs twice, as the time zone conversion of tick expressions takes
-    // it. Unlike addLocalDays, the day ends before the repeated hour of a clock change that follows it.
+    // Adds the local day in the zone as one interval: the instants whose local time falls on the day,
+    // as the time zone conversion of tick expressions takes it, from the start of the day to the start
+    // of the next day, so a day covers both occurrences of a repeated hour of a clock change that
+    // follows it.
     private void addZonedLocalDay(LongList intervals, LocalDate day, ZoneId zone) {
         final TimestampDriver timestampDriver = timestampType.getDriver();
-        intervals.add(timestampDriver.fromMicros(ZonedDateTime.ofLocal(day.atStartOfDay(), zone, null).toEpochSecond() * Micros.SECOND_MICROS));
-        intervals.add(timestampDriver.fromMicros(ZonedDateTime.ofLocal(day.atTime(23, 59, 59), zone, null).toEpochSecond() * Micros.SECOND_MICROS)
-                + timestampDriver.fromSeconds(1) - 1);
+        intervals.add(timestampDriver.fromMicros(day.atStartOfDay(zone).toEpochSecond() * Micros.SECOND_MICROS));
+        intervals.add(timestampDriver.fromMicros(day.plusDays(1).atStartOfDay(zone).toEpochSecond() * Micros.SECOND_MICROS) - 1);
     }
 
     private void assertBracketInterval(String expected, String interval) throws SqlException {
@@ -8410,6 +21693,24 @@ public class TickExprTest {
                         : expected,
                 intervalToString(timestampDriver, out)
         );
+    }
+
+    /**
+     * Asserts that the compiled form rejects the expression as it compiles, with exactly the error,
+     * at the position of the expression.
+     */
+    private void assertCompileError(String expression, String expectedError) {
+        assertCompileError(expression, 0, expectedError);
+    }
+
+    private void assertCompileError(String expression, int positionOffset, String expectedError) {
+        try {
+            IntervalUtils.compileTickExpr(timestampType.getDriver(), configuration, expression, 0, expression.length(), 7).close();
+            Assert.fail("Should throw SqlException for: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+            Assert.assertEquals(expression, 7 + positionOffset, e.getPosition());
+        }
     }
 
     // Expects the number of reads of the cap, one per incremental union, one per check of the
@@ -8454,6 +21755,23 @@ public class TickExprTest {
         TestUtils.assertEquals(intervalToString(timestampDriver, expected).toString(), intervalToString(timestampDriver, out));
     }
 
+    private void assertCompiledImpreciseMatchesParsed(String expression, String nowStr, int expectedCount) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowStr);
+        final LongList parsed = new LongList();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, parsed, now);
+        Assert.assertEquals(expression, expectedCount, parsed.size() / 2);
+
+        final LongList compiledOut = new LongList();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, now);
+        }
+        final String expectedText = intervalToString(timestampDriver, parsed).toString();
+        TestUtils.assertEquals(expression, expectedText, intervalToString(timestampDriver, compiledOut));
+    }
+
     // Expects compileTickExpr() to fail with the cap error of the configuration at position 0
     private void assertCompiledOverMaxIntervals(CairoConfiguration cfg, String expression) {
         final int maxIntervals = cfg.getSqlIntervalMaxIntervalsAfterMerge();
@@ -8467,6 +21785,93 @@ public class TickExprTest {
     }
 
     /**
+     * Asserts that the compiled form validates the expression and evaluates it to the intervals,
+     * from its IR when it has one, or by parsing it on every evaluation.
+     */
+    private void assertCompiledEvaluatesTo(String expected, String expression, long now, boolean hasIr) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            Assert.assertEquals(expression, !hasIr, compiled.isParsedOnEvaluation());
+            compiled.validate(now);
+            out.clear();
+            compiled.evaluate(out, now);
+            TestUtils.assertEquals(expression, expected, intervalToString(timestampDriver, out));
+        }
+    }
+
+    /**
+     * Asserts that the parser, which SQL uses for a bind variable, and the compiled form, which
+     * keeps its IR, evaluate the expression to the single interval [lo, hi], which is given at the
+     * precision of the timestamp type.
+     */
+    private void assertCompiledIrValidateAndEvaluateFail(
+            TimestampDriver timestampDriver,
+            String expr,
+            long now,
+            String expectedError
+    ) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+            Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 7, e.getPosition());
+            }
+            try {
+                compiled.evaluate(new LongList(), now);
+                Assert.fail("evaluate should fail: " + expr);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expr, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 7, e.getPosition());
+            }
+        }
+    }
+
+    private void assertCompiledIrValidateFails(
+            TimestampDriver timestampDriver,
+            String expr,
+            long now,
+            String expectedError
+    ) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+            Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expr, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expr, 7, e.getPosition());
+            }
+        }
+    }
+
+    private void assertCompiledIrWithNow(String expression, String nowTimestamp, String lo, String hi) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowTimestamp);
+        final String expected = "[{lo=" + lo + ", hi=" + hi + "}]";
+        out.clear();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out, now);
+        final String parsed = intervalToString(timestampDriver, out).toString();
+        out.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            compiled.evaluate(out, now);
+            Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
+        }
+        // one assertion over both paths, so a failure shows the result of each
+        TestUtils.assertEquals(
+                expression,
+                "parsed: " + expected + "\ncompiled: " + expected,
+                "parsed: " + parsed + "\ncompiled: " + intervalToString(timestampDriver, out)
+        );
+    }
+
+    /**
      * Asserts that an expression containing date variables:
      * 1. Produces a dynamic model when going through RuntimeIntervalModelBuilder
      * 2. Produces the same intervals via CompiledTickExpression as the static parseTickExpr path
@@ -8475,7 +21880,7 @@ public class TickExprTest {
         // Verify the builder produces a dynamic model
         RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
         builder.of(timestampType.getTimestampType(), 0, configuration);
-        builder.intersectIntervals(expression, 0, expression.length(), 0);
+        builder.intersectIntervals(expression, 0, expression.length(), 0, false);
         try (RuntimeIntrinsicIntervalModel m = builder.build()) {
             Assert.assertFalse("Expression should produce dynamic model: " + expression, m.isStatic());
         }
@@ -8511,6 +21916,35 @@ public class TickExprTest {
                         intervalToString(timestampDriver, staticResult).toString(),
                         intervalToString(timestampDriver, dynamicResult)
                 );
+            }
+        }
+    }
+
+    /**
+     * Asserts that the parse path and the compiled path agree for each expression at every
+     * 5 minutes of the 24 hours from {@code from}.
+     */
+    private void assertCompiledTickExprEvery5Minutes(String from, String... expressions) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long start = timestampDriver.parseFloorLiteral(from);
+        final LongList parsed = new LongList();
+        final LongList compiled = new LongList();
+        for (String expression : expressions) {
+            try (CompiledTickExpression compiledExpr = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                for (int i = 0; i <= 288; i++) {
+                    final long now = start + timestampDriver.fromMinutes(5 * i);
+                    parsed.clear();
+                    parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, parsed, now);
+                    compiled.clear();
+                    compiledExpr.evaluate(compiled, now);
+                    sink.clear();
+                    sink.put(expression).put(" at now=");
+                    timestampDriver.append(sink, now);
+                    final String message = sink.toString();
+                    final String parsedText = intervalToString(timestampDriver, parsed);
+                    TestUtils.assertEquals(message, parsedText, intervalToString(timestampDriver, compiled));
+                }
             }
         }
     }
@@ -8590,6 +22024,121 @@ public class TickExprTest {
     }
 
     /**
+     * Asserts that the compiled form of withinLimit evaluates to [day + lo, day + hi] for each day
+     * from firstDay to lastDay, after the intervals that the list holds before it, and that
+     * overLimit fails with the error at the position of the expression, as the parser does, and
+     * leaves the list as it found it, every time it evaluates, and as it validates.
+     */
+    private void assertDateRangeLimit(
+            CairoConfiguration configuration,
+            String withinLimit,
+            String overLimit,
+            long now,
+            LocalDate firstDay,
+            LocalDate lastDay,
+            long lo,
+            long hi,
+            String expectedError
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        // the intervals of another expression, which the list holds before these
+        final LongList head = new LongList();
+        head.add(1L, 2L);
+        head.add(5L, 6L);
+        final String headText = intervalToString(driver, head).toString();
+        final LongList expected = new LongList();
+        expected.addAll(head);
+        addDayIntervals(expected, firstDay, lastDay, null, lo, hi);
+        final String expectedText = intervalToString(driver, expected).toString();
+        try (
+                CompiledTickExpression within = IntervalUtils.compileTickExpr(driver, configuration, withinLimit, 0, withinLimit.length(), 7);
+                CompiledTickExpression over = IntervalUtils.compileTickExpr(driver, configuration, overLimit, 0, overLimit.length(), 7)
+        ) {
+            Assert.assertFalse(withinLimit, within.isParsedOnEvaluation());
+            Assert.assertFalse(overLimit, over.isParsedOnEvaluation());
+            for (int i = 0; i < 2; i++) {
+                out.clear();
+                out.addAll(head);
+                within.evaluate(out, now);
+                TestUtils.assertEquals(withinLimit, expectedText, intervalToString(driver, out));
+                out.clear();
+                out.addAll(head);
+                try {
+                    over.evaluate(out, now);
+                    Assert.fail(overLimit);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(overLimit, expectedError, e.getFlyweightMessage());
+                    Assert.assertEquals(overLimit, 7, e.getPosition());
+                }
+                TestUtils.assertEquals(overLimit, headText, intervalToString(driver, out));
+            }
+            within.validate(now);
+            try {
+                over.validate(now);
+                Assert.fail(overLimit);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(overLimit, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(overLimit, 7, e.getPosition());
+            }
+        }
+        // the parser, which a bind variable takes
+        out.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, overLimit, 0, overLimit.length(), 7, out, new StringSink(), now);
+            Assert.fail(overLimit);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(overLimit, expectedError, e.getFlyweightMessage());
+            Assert.assertEquals(overLimit, 7, e.getPosition());
+        }
+    }
+
+    /**
+     * Asserts that the compiled form of the expression evaluates through its IR to the expected
+     * intervals, twice, and that the merges after the days of its date ranges count the expected
+     * number of intervals each time, see CompiledTickExpression#getRangeMergeIntervalCountForTesting.
+     */
+    private void assertDateRangeMergeCount(
+            CairoConfiguration configuration,
+            String expression,
+            long now,
+            LongList expected,
+            long expectedMergeCount
+    ) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampType.getDriver(), configuration, expression, 0, expression.length(), 0)) {
+            assertDateRangeMergeCount(compiled, expression, now, expected, expectedMergeCount);
+        }
+    }
+
+    private void assertDateRangeMergeCount(CompiledTickExpression compiled, String expression, long now, LongList expected, long expectedMergeCount) {
+        final TimestampDriver driver = timestampType.getDriver();
+        Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
+        final String expectedText = intervalToString(driver, expected).toString();
+        for (int i = 0; i < 2; i++) {
+            final long countBefore = compiled.getRangeMergeIntervalCountForTesting();
+            out.clear();
+            compiled.evaluate(out, now);
+            final long mergeCount = compiled.getRangeMergeIntervalCountForTesting() - countBefore;
+            TestUtils.assertEquals(expression, expectedText, intervalToString(driver, out));
+            Assert.assertEquals(expression, expectedMergeCount, mergeCount);
+        }
+    }
+
+    /**
+     * Asserts how many merges after the days of the date ranges of the expression, and in its final
+     * union, found their new intervals out of order in one evaluation of its compiled form, see
+     * CompiledTickExpression#getUnsortedMergeCountForTesting.
+     */
+    private void assertDateRangeUnsortedMergeCount(CairoConfiguration configuration, String expression, long now, long expectedCount) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampType.getDriver(), configuration, expression, 0, expression.length(), 0)) {
+            Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
+            final long countBefore = compiled.getUnsortedMergeCountForTesting();
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(expression, expectedCount, compiled.getUnsortedMergeCountForTesting() - countBefore);
+        }
+    }
+
+    /**
      * Asserts date variable interval with a randomized "now" timestamp.
      * The expectedBuilder function receives the random "now" and TimestampDriver to build the expected result.
      */
@@ -8662,6 +22211,62 @@ public class TickExprTest {
     }
 
     /**
+     * Asserts that the parser, which SQL uses for a bind variable, and the compiled form, which SQL
+     * uses for a literal, fail on the expression at the given "now" with exactly the error, at the
+     * position of the expression. The compiled form compiles, fails as the SQL that holds it is
+     * validated, and fails when it evaluates, where it keeps what the caller appended before. It
+     * parses the expression when it evaluates.
+     */
+    private void assertFailsLikeBindVariable(String expression, long now, String expectedError) throws SqlException {
+        assertFailsLikeBindVariable(expression, now, 0, expectedError);
+    }
+
+    private void assertFailsLikeBindVariable(
+            String expression,
+            long now,
+            int positionOffset,
+            String expectedError
+    ) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        sink.clear();
+        sink.put(expression).put(" at ");
+        timestampDriver.append(sink, now);
+        final String context = sink.toString();
+        final int expectedPosition = 7 + positionOffset;
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 7, out, now);
+            Assert.fail("parse should fail: " + context);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
+            Assert.assertEquals(context, expectedPosition, e.getPosition());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + context);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(context, expectedPosition, e.getPosition());
+            }
+            out.clear();
+            out.add(1L, 2L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("evaluation should fail: " + context);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(context, expectedPosition, e.getPosition());
+            }
+            Assert.assertEquals(context, 2, out.size());
+            Assert.assertEquals(context, 1, out.getQuick(0));
+            Assert.assertEquals(context, 2, out.getQuick(1));
+            Assert.assertTrue(context, compiled.isParsedOnEvaluation());
+        }
+    }
+
+    /**
      * Asserts that an imprecise tick expression produces the same intervals
      * as its explicit day-range equivalent.
      */
@@ -8699,6 +22304,411 @@ public class TickExprTest {
             Assert.fail();
         } catch (SqlException ignore) {
         }
+    }
+
+    /**
+     * Asserts that the interval model rejects the expression when the SQL compiles, with the
+     * position of the expression.
+     */
+    private void assertIntervalModelError(String expression, String expectedError) {
+        final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
+        builder.of(timestampType.getTimestampType(), 0, configuration);
+        try {
+            builder.intersectIntervals(expression, 0, expression.length(), 42, false);
+            Assert.fail("Should throw SqlException at compile time: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+            Assert.assertEquals(42, e.getPosition());
+        }
+    }
+
+    /**
+     * Asserts that the expression, a date list with the range as its first element, adds no
+     * interval at the "now" of the range, at every check level that lets the range through: one
+     * that starts after it ends fails on its order under the range order check, at the expression
+     * position. The compiled form validates it, and evaluates it to the same.
+     */
+    private void assertNoIntervalRangeAddsNoInterval(NoIntervalRange range, String expression) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(range.now());
+        for (int checks : TICK_CHECK_LEVELS) {
+            if (range.isReversed() && (checks & IntervalUtils.TICK_CHECK_RANGE_ORDER) != 0) {
+                assertParseFails(expression, now, checks, 7, RANGE_ORDER_ERROR);
+            } else {
+                assertParsed("[]", expression, now, checks);
+            }
+        }
+        final String context = expression + " at " + range.now();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            compiled.validate(now);
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.assertFalse(context, range.isReversed());
+                Assert.assertEquals(context, 0, out.size());
+            } catch (CairoException e) {
+                Assert.assertTrue(context, range.isReversed());
+                TestUtils.assertEquals(context, RANGE_ORDER_ERROR, e.getFlyweightMessage());
+                Assert.assertEquals(context, 7, e.getPosition());
+            }
+        }
+    }
+
+    /**
+     * Asserts that the parser and the compiled form fail on the expression, a date list with the
+     * range as its first element, at the "now" of the range, with exactly the error, at the
+     * position of the expression, at every check level that lets the range through: one that
+     * starts after it ends fails on its order under the range order check, at the expression
+     * position. The compiled form parses the expression on every evaluation, fails as the SQL that
+     * holds it is validated, and when it evaluates, where it keeps what the caller appended before.
+     */
+    private void assertNoIntervalRangeFails(NoIntervalRange range, String expression, String expectedError) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(range.now());
+        for (int checks : TICK_CHECK_LEVELS) {
+            if (range.isReversed() && (checks & IntervalUtils.TICK_CHECK_RANGE_ORDER) != 0) {
+                assertParseFails(expression, now, checks, 7, RANGE_ORDER_ERROR);
+            } else {
+                assertParseFails(expression, now, checks, 7, expectedError);
+            }
+        }
+        final String context = expression + " at " + range.now();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            Assert.assertTrue(context, compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + context);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(context, 7, e.getPosition());
+            }
+            out.clear();
+            out.add(1L, 2L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("evaluation should fail: " + context);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(context, range.isReversed() ? RANGE_ORDER_ERROR : expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(context, 7, e.getPosition());
+            }
+            Assert.assertEquals(context, 2, out.size());
+            Assert.assertEquals(context, 1, out.getQuick(0));
+            Assert.assertEquals(context, 2, out.getQuick(1));
+        }
+    }
+
+    /**
+     * Asserts that the parser rejects the expression at 2024-01-02T10:00Z with exactly the error, at
+     * the position of the expression.
+     */
+    private void assertParseError(String expression, String expectedError) {
+        assertParseError(expression, 0, expectedError);
+    }
+
+    private void assertParseError(String expression, int positionOffset, String expectedError) {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        out.clear();
+        try {
+            parseTickExprWithNow(
+                    timestampDriver,
+                    expression,
+                    0,
+                    expression.length(),
+                    7,
+                    out,
+                    timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z")
+            );
+            Assert.fail("parse should fail: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+            Assert.assertEquals(expression, 7 + positionOffset, e.getPosition());
+        }
+    }
+
+    /**
+     * Asserts that the parser fails on the expression with the checks, with exactly the error at the
+     * position, and keeps what the caller appended before. The expression has the position 7.
+     */
+    private void assertParseFails(String expression, long now, int checks, int position, String expectedError) {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final String context = expression + " [checks=" + checks + ']';
+        out.clear();
+        out.add(1L, 2L);
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 7, out, sink, now, checks);
+            Assert.fail("parse should fail: " + context);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(context, expectedError, e.getFlyweightMessage());
+            Assert.assertEquals(context, position, e.getPosition());
+        }
+        Assert.assertEquals(context, 2, out.size());
+        Assert.assertEquals(context, 1, out.getQuick(0));
+        Assert.assertEquals(context, 2, out.getQuick(1));
+    }
+
+    /**
+     * Asserts that the parser fails on the expression with exactly the error, at the position of
+     * the expression, with every combination of the checks that depend on "now".
+     */
+    private void assertParseFailsAtEveryCheckLevel(String expression, long now, String expectedError) {
+        for (int checks : TICK_CHECK_LEVELS) {
+            assertParseFails(expression, now, checks, 7, expectedError);
+        }
+    }
+
+    private void assertParsed(String expected, String expression, long now, int checks) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 7, out, sink, now, checks);
+        TestUtils.assertEquals(expression, expected, intervalToString(timestampDriver, out));
+    }
+
+    /**
+     * Asserts that both the parse path ({@code parseTickExpr}) and the compiled path
+     * ({@link CompiledTickExpression#evaluate}) produce the expected intervals for the given "now".
+     */
+    private void assertParsedAndCompiledErrorWithNow(String expression, String nowTimestamp, String expectedError) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowTimestamp);
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out, now);
+            Assert.fail("parse should fail: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+        }
+        out.clear();
+        final CompiledTickExpression compiled;
+        try {
+            compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0);
+        } catch (SqlException e) {
+            // the compiler rejects a list whose date variable elements or fixed dates alone exceed the
+            // interval cap, with the error of the parser
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+            return;
+        }
+        try (compiled) {
+            compiled.evaluate(out, now);
+            Assert.fail("evaluation should fail: " + expression);
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+        }
+    }
+
+    /**
+     * Asserts that the parser fails on the expression with exactly the error, at the position of
+     * the expression, at every check level, and that the compiled form rejects it: building the IR
+     * fails with exactly the error of the IR, or, where the IR does not represent the expression and
+     * irError is null, the form that parses it on every evaluation fails like the bind variable.
+     */
+    private void assertParsedAndCompiledFail(String expression, long now, String parserError, String irError) throws SqlException {
+        assertParseFailsAtEveryCheckLevel(expression, now, parserError);
+        final boolean isParsedOnEvaluation;
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampType.getDriver(), configuration, expression, 0, expression.length(), 7)) {
+            isParsedOnEvaluation = compiled.isParsedOnEvaluation();
+        } catch (SqlException e) {
+            TestUtils.assertEquals(expression, irError, e.getFlyweightMessage());
+            Assert.assertEquals(expression, 7, e.getPosition());
+            return;
+        }
+        Assert.assertTrue(expression, isParsedOnEvaluation);
+        assertFailsLikeBindVariable(expression, now, parserError);
+    }
+
+    /**
+     * Asserts that both the parser and the compiled form reject the expression, the compiled form
+     * when it compiles or when it evaluates. SQL parses a bind variable and compiles a literal with a
+     * date variable, so the two must fail on the same expressions.
+     */
+    private void assertParsedAndCompiledRejectedWithNow(String expression, String nowTimestamp, String expectedError) {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowTimestamp);
+        String parsed;
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out, now);
+            parsed = intervalToString(timestampDriver, out).toString();
+        } catch (SqlException e) {
+            parsed = "error: " + e.getFlyweightMessage();
+        }
+        String compiled;
+        try (CompiledTickExpression compiledExpr = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            out.clear();
+            try {
+                compiledExpr.evaluate(out, now);
+                compiled = intervalToString(timestampDriver, out).toString();
+            } catch (CairoException e) {
+                compiled = "error: " + e.getFlyweightMessage();
+            }
+        } catch (SqlException e) {
+            compiled = "error: " + e.getFlyweightMessage();
+        }
+        // one assertion over both paths, so a failure shows the result of each
+        final String message = expression + " at " + nowTimestamp + ", expected both to fail with '" + expectedError
+                + "'\nparsed: " + parsed + "\ncompiled: " + compiled;
+        Assert.assertTrue(message, parsed.startsWith("error: ") && parsed.contains(expectedError)
+                && compiled.startsWith("error: ") && compiled.contains(expectedError));
+    }
+
+    private void assertParsedAndCompiledWithNow(String expected, String expression, String nowTimestamp) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowTimestamp);
+        final String expectedForType = ColumnType.isTimestampNano(timestampType.getTimestampType())
+                ? expected.replace("00Z", "00000Z").replace("99Z", "99999Z")
+                : expected;
+
+        out.clear();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, out, now);
+        final String parsed = intervalToString(timestampDriver, out).toString();
+
+        out.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            compiled.evaluate(out, now);
+        }
+        final String compiled = intervalToString(timestampDriver, out).toString();
+
+        // one assertion over both paths, so a failure shows the result of each
+        TestUtils.assertEquals(
+                expression,
+                "parsed: " + expectedForType + "\ncompiled: " + expectedForType,
+                "parsed: " + parsed + "\ncompiled: " + compiled
+        );
+    }
+
+    /**
+     * Asserts that the parser parses the expression with the configuration as it parses the list
+     * without one of its elements, at every check level, where the levels with the interval limit
+     * check fail with the error, and that the compiled form, which parses the expression on every
+     * evaluation, fails with it as the SQL that holds it is validated, at the position of the
+     * expression.
+     */
+    private void assertParsedAsWithoutElement(CairoConfiguration configuration, String expression, String withoutElement, long now, String limitError) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        for (int checks : TICK_CHECK_LEVELS) {
+            final String expected = parseWithChecks(timestampDriver, configuration, withoutElement, now, checks);
+            if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0) {
+                TestUtils.assertEquals(withoutElement, "error: " + limitError, expected);
+            }
+            TestUtils.assertEquals(expression + " [checks=" + checks + ']', expected, parseWithChecks(timestampDriver, configuration, expression, now, checks));
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            Assert.assertTrue(expression, compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expression);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expression, limitError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+        }
+    }
+
+    private void assertParsedAtEveryCheckLevel(String expected, String expression, long now) throws SqlException {
+        for (int checks : TICK_CHECK_LEVELS) {
+            assertParsed(expected, expression, now, checks);
+        }
+    }
+
+    /**
+     * Asserts that parsing and evaluating {@code expression} under {@code cfg} produces bit-for-bit
+     * identical intervals to a single-pass unmerged parse, yields {@code expectedIntervalCount}
+     * intervals, runs on the parse-on-evaluation path when compiled, and keeps the incremental
+     * date-variable-range merge count within {@code [minMergeCount, maxMergeCount]}.
+     */
+    private void assertParsedDateVarRangeMatchesUnmerged(
+            CairoConfiguration cfg,
+            String expression,
+            long now,
+            int expectedIntervalCount,
+            long minMergeCount,
+            long maxMergeCount
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final LongList expected = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expression, 0, expression.length(), 0, expected, sink, now);
+        Assert.assertEquals(expression, expectedIntervalCount, expected.size() / 2);
+
+        // 1. Direct parseTickExpr() path (bind variables)
+        final long parseCountBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, cfg, expression, 0, expression.length(), 0, out, sink, now);
+        final long parseMergeCount = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - parseCountBefore;
+        Assert.assertEquals(expression, expected.size(), out.size());
+        for (int i = 0, n = expected.size(); i < n; i++) {
+            Assert.assertEquals(expression + " [" + i + "]", expected.getQuick(i), out.getQuick(i));
+        }
+        Assert.assertTrue(
+                expression + " parse mergeCount=" + parseMergeCount + " not in [" + minMergeCount + ", " + maxMergeCount + "]",
+                parseMergeCount >= minMergeCount && parseMergeCount <= maxMergeCount
+        );
+
+        // 2. CompiledTickExpression parse-on-evaluation path (SQL literals)
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expression, 0, expression.length(), 0)) {
+            Assert.assertTrue(expression, compiled.isParsedOnEvaluation());
+            final long evalCountBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+            out.clear();
+            compiled.evaluate(out, now);
+            final long evalMergeCount = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - evalCountBefore;
+            Assert.assertEquals(expression, expected.size(), out.size());
+            for (int i = 0, n = expected.size(); i < n; i++) {
+                Assert.assertEquals(expression + " eval[" + i + "]", expected.getQuick(i), out.getQuick(i));
+            }
+            Assert.assertTrue(
+                    expression + " eval mergeCount=" + evalMergeCount + " not in [" + minMergeCount + ", " + maxMergeCount + "]",
+                    evalMergeCount >= minMergeCount && evalMergeCount <= maxMergeCount
+            );
+        }
+    }
+
+    private void assertParsedIntervalCount(int expectedCount, String expression, String nowTimestamp, int checks) throws SqlException {
+        out.clear();
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowTimestamp);
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0, out, sink, now, checks);
+        Assert.assertEquals(expression, expectedCount, out.size() / 2);
+    }
+
+    private void assertParsedWithChecks(String expected, String expression, String nowTimestamp, int checks) throws SqlException {
+        out.clear();
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowTimestamp);
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0, out, sink, now, checks);
+        TestUtils.assertEquals(
+                expression,
+                ColumnType.isTimestampNano(timestampType.getTimestampType())
+                        ? expected.replace("00Z", "00000Z").replace("99Z", "99999Z")
+                        : expected,
+                intervalToString(timestampDriver, out)
+        );
+    }
+
+    private void assertParsedWithChecksFails(String expression, String nowTimestamp, int checks, String expectedError) {
+        out.clear();
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral(nowTimestamp);
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0, out, sink, now, checks);
+            Assert.fail("parse should fail: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+        }
+        // the parser unwinds what it appended
+        Assert.assertEquals(0, out.size());
+    }
+
+    /**
+     * Asserts that the parser fails on the expression, a date and a text after it, with the error
+     * that it shows from the first ';' on: the date is the one that it shows before that ';'.
+     */
+    private void assertReferenceSuffixFails(String expression, long now, String date, String expectedError) {
+        assertParseFails(expression, now, IntervalUtils.TICK_CHECK_ALL, 7, expectedError.replace(": ;", ": " + date + ";"));
     }
 
     private void assertMatchesUnmergedOracle(String... intervals) throws SqlException {
@@ -8763,6 +22773,60 @@ public class TickExprTest {
                         : expected,
                 intervalToString(timestampDriver, out)
         );
+    }
+
+    private void assertValidateFails(String expression, long now, String expectedError) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampType.getDriver(), configuration, expression, 0, expression.length(), 7)) {
+            compiled.validate(now);
+            Assert.fail("validate should fail: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+            Assert.assertEquals(expression, 7, e.getPosition());
+        }
+    }
+
+    /**
+     * Asserts that the compiled form, which parses the expression on every evaluation, fails as the
+     * SQL that holds it is validated against the "now", with exactly the error, at the position of
+     * the expression.
+     */
+    private void assertValidateFailsWith(String expression, long now, String expectedError) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampType.getDriver(), configuration, expression, 0, expression.length(), 7)) {
+            Assert.assertTrue(expression, compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expression);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+        }
+    }
+
+    /**
+     * Returns a duration that takes the timestamp to the null timestamp, Long.MIN_VALUE, which
+     * TimestampDriver.add() also returns for a unit that it does not add: in days, seconds and the
+     * rest, each of which fits an int, and whose running sum stays above the null timestamp until
+     * the last part.
+     */
+    private String durationToNull(long timestamp) {
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final BigInteger second = BigInteger.valueOf(isNano ? 1_000_000_000L : 1_000_000L);
+        final BigInteger day = second.multiply(BigInteger.valueOf(86_400L));
+        final BigInteger[] days = BigInteger.valueOf(timestamp).subtract(BigInteger.valueOf(Long.MIN_VALUE)).divideAndRemainder(day);
+        final BigInteger[] seconds = days[1].divideAndRemainder(second);
+        return "-" + days[0] + "d-" + seconds[0] + "s-" + seconds[1] + (isNano ? "n" : "u");
+    }
+
+    /**
+     * Returns intervals given at microsecond precision at the precision of the timestamp type.
+     */
+    private String forTimestampType(String expected) {
+        return ColumnType.isTimestampNano(timestampType.getTimestampType())
+                ? expected.replace("00Z", "00000Z").replace("99Z", "99999Z")
+                : expected;
     }
 
     private void assertTickExprAtMonday(CairoConfiguration cfg, String expected, String interval) throws SqlException {
@@ -8851,9 +22915,207 @@ public class TickExprTest {
         }
     }
 
+    private void assertCompiledSliceReadsBounded(
+            CairoConfiguration cfg,
+            String expr,
+            String expectedExpr,
+            int sliceLo,
+            int sliceHi,
+            long now,
+            int maxMultiplier
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final LongList expected = new LongList();
+        final LongList actual = new LongList();
+        try (CompiledTickExpression shortCompiled = IntervalUtils.compileTickExpr(driver, cfg, expectedExpr, 0, expectedExpr.length(), 0)) {
+            shortCompiled.evaluate(expected, now);
+        }
+        final CountingCharSequence counted = new CountingCharSequence(expr, sliceLo, sliceHi);
+        try (CompiledTickExpression longCompiled = IntervalUtils.compileTickExpr(driver, cfg, counted, 0, counted.length(), 0)) {
+            longCompiled.evaluate(actual, now);
+        }
+        Assert.assertEquals(expectedExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(expectedExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+        final long maxAllowed = (long) maxMultiplier * (sliceHi - sliceLo);
+        Assert.assertTrue(
+                "compiled slice reads exceeded O(sliceLen) for " + expectedExpr + ": reads=" + counted.trailingReads + ", limit=" + maxAllowed,
+                counted.trailingReads <= maxAllowed
+        );
+    }
+
+    private void assertCompiledTrailingReadsBounded(
+            CairoConfiguration cfg,
+            String prefix,
+            String shortSuffix,
+            String longSuffix,
+            long now,
+            int maxMultiplier
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final String shortExpr = prefix + shortSuffix;
+        final String longExpr = prefix + longSuffix;
+        final LongList expected = new LongList();
+        final LongList actual = new LongList();
+        try (CompiledTickExpression shortCompiled = IntervalUtils.compileTickExpr(driver, cfg, shortExpr, 0, shortExpr.length(), 0)) {
+            shortCompiled.evaluate(expected, now);
+        }
+        final CountingCharSequence counted = new CountingCharSequence(longExpr, prefix.length());
+        try (CompiledTickExpression longCompiled = IntervalUtils.compileTickExpr(driver, cfg, counted, 0, counted.length(), 0)) {
+            longCompiled.evaluate(actual, now);
+        }
+        Assert.assertEquals(shortExpr + " vs " + longExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(shortExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+        final long maxAllowed = (long) maxMultiplier * longSuffix.length();
+        Assert.assertTrue(
+                "compiled trailing reads exceeded O(suffixLen) for " + prefix + ": reads=" + counted.trailingReads + ", limit=" + maxAllowed,
+                counted.trailingReads <= maxAllowed
+        );
+    }
+
+    private void assertSameIntervals(String actualExpr, String expectedExpr, long now) throws SqlException {
+        final LongList actual = new LongList();
+        final LongList expected = new LongList();
+        final StringSink sink = new StringSink();
+        parseTickExprAt(actualExpr, now, actual, sink);
+        parseTickExprAt(expectedExpr, now, expected, sink);
+        Assert.assertEquals(actualExpr + " vs " + expectedExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(actualExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+    }
+
+    private void assertSliceReadsBounded(
+            CairoConfiguration cfg,
+            String expr,
+            String expectedExpr,
+            int sliceLo,
+            int sliceHi,
+            long now,
+            int maxMultiplier
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final LongList expected = new LongList();
+        final LongList actual = new LongList();
+        final StringSink sink = new StringSink();
+        IntervalUtils.parseTickExpr(driver, cfg, expectedExpr, 0, expectedExpr.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        sink.clear();
+        final CountingCharSequence counted = new CountingCharSequence(expr, sliceLo, sliceHi);
+        IntervalUtils.parseTickExpr(driver, cfg, counted, 0, counted.length(), 0, actual, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(expectedExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(expectedExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+        final long maxAllowed = (long) maxMultiplier * (sliceHi - sliceLo);
+        Assert.assertTrue(
+                "slice reads exceeded O(sliceLen) for " + expectedExpr + ": reads=" + counted.trailingReads + ", limit=" + maxAllowed,
+                counted.trailingReads <= maxAllowed
+        );
+    }
+
+    private void assertTickBreakerTrips(
+            String expr,
+            long now,
+            int tripAtCheck,
+            boolean isCancel,
+            LongList out,
+            StringSink sink
+    ) throws SqlException {
+        final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(tripAtCheck, isCancel);
+        out.clear();
+        sink.clear();
+        try {
+            IntervalUtils.parseTickExpr(
+                    timestampType.getDriver(), configuration, expr, 0, expr.length(), 0,
+                    out, sink, now, IntervalUtils.TICK_CHECK_ALL, breaker
+            );
+            Assert.fail("Expected circuit-breaker interruption for len=" + expr.length());
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isInterruption());
+            Assert.assertEquals(isCancel, e.isCancellation());
+        }
+        Assert.assertEquals(tripAtCheck, breaker.checkCount);
+    }
+
+    private void assertTickParseError(String expr, long now, String expectedFragment) {
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        try {
+            IntervalUtils.parseTickExpr(
+                    timestampType.getDriver(), configuration, expr, 0, expr.length(), 0,
+                    out, sink, now, IntervalUtils.TICK_CHECK_ALL
+            );
+            Assert.fail("Expected SqlException containing '" + expectedFragment + "' for: " + expr);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedFragment);
+        }
+    }
+
+    private void assertTrailingReadsBounded(
+            CairoConfiguration cfg,
+            String prefix,
+            String shortSuffix,
+            String longSuffix,
+            long now,
+            int maxMultiplier
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final String shortExpr = prefix + shortSuffix;
+        final String longExpr = prefix + longSuffix;
+        final LongList expected = new LongList();
+        final LongList actual = new LongList();
+        final StringSink sink = new StringSink();
+        IntervalUtils.parseTickExpr(driver, cfg, shortExpr, 0, shortExpr.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        sink.clear();
+        final CountingCharSequence counted = new CountingCharSequence(longExpr, prefix.length());
+        IntervalUtils.parseTickExpr(driver, cfg, counted, 0, counted.length(), 0, actual, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(shortExpr + " vs " + longExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(shortExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+        final long maxAllowed = (long) maxMultiplier * longSuffix.length();
+        Assert.assertTrue(
+                "trailing reads exceeded O(suffixLen) for " + prefix + ": reads=" + counted.trailingReads + ", limit=" + maxAllowed,
+                counted.trailingReads <= maxAllowed
+        );
+    }
+
+    private CairoConfiguration calendarConfiguration() {
+        final FactoryProvider calFp = new DefaultFactoryProvider() {
+            @Override
+            public TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        return new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFp;
+            }
+        };
+    }
+
     // 2024-01-08T01:00, a Monday
     private long mondayNow() {
         return timestampType.getDriver().fromMicros(MONDAY_NOW_MICROS);
+    }
+
+    private LongList parseExpected(TimestampDriver driver, String expr, long now) throws SqlException {
+        final LongList res = new LongList();
+        IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, res, new StringSink(), now, IntervalUtils.TICK_CHECK_ALL);
+        return res;
+    }
+
+    private void parseTickExprAt(String expr, long now, LongList out, StringSink sink) throws SqlException {
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(
+                timestampType.getDriver(), configuration, expr, 0, expr.length(), 0,
+                out, sink, now, IntervalUtils.TICK_CHECK_ALL
+        );
     }
 
     private void parseTickExprAtMonday(CairoConfiguration cfg, LongList intervals, String interval) throws SqlException {
@@ -8874,6 +23136,514 @@ public class TickExprTest {
     @FunctionalInterface
     interface DateVariableExpectedBuilder {
         String build(long now, TimestampDriver driver, TestTimestampType tsType);
+    }
+
+    /**
+     * Checks tick expressions against the contract of
+     * {@link DateExpressionEvaluator#containsDateVariable}: an expression whose intervals depend on
+     * "now" holds a date variable. SQL evaluates a detected expression through
+     * {@link CompiledTickExpression}, which must agree with the parser on a well-formed expression:
+     * one that it compiles evaluates to the intervals of the parser at every "now", and one that it
+     * rejects fails to parse at every "now".
+     * <p>
+     * The two validate some expressions in different ways, which the checker counts as malformed,
+     * and of which it only requires a detected date variable.
+     * <p>
+     * A time part of the list that the grammar rejects counts as well-formed: the two reject it, the
+     * parser also after an element that keeps its own time and ignores it. A duration with a unit
+     * that the timestamp drivers do not add counts as well-formed: the two agree on it, as the
+     * compiled form parses such an expression when it evaluates. So do a day filter after the
+     * duration, a text after the first ';' that the parser rejects after every element, such as one
+     * with a ';' more, which both reject, and a time part of an element: the compiled form parses an
+     * expression with a static element with a time part of its own under a time of the list when it
+     * evaluates. A time part of an element with a slot that has a timezone
+     * of its own counts as malformed: under a timezone of the list, the compiled form converts the
+     * slot by both timezones, and the parser by its own. A timezone of an element that does not
+     * parse counts as well-formed: the compiled form parses an expression with an element with a
+     * timezone of its own on every evaluation, and so does a day filter of an element that does not
+     * parse. The repeating interval of the parser, a duration, a period and a count, also counts as
+     * well-formed: the compiled form parses it on every evaluation. Empty day-level ranges (such as
+     * a business-day range starting on a weekend) still validate the list's time and duration
+     * suffixes, so the parser and compiled form agree at every "now".
+     */
+    private static class DateVariableDetectionChecker {
+        private static final String ERROR = "error";
+        private static final int MAX_REPORTED_FAILURES = 20;
+        // the interval merge threshold and limit of both forms
+        private final CairoConfiguration configuration;
+        private final StringSink failures = new StringSink();
+        private final LongList intervals = new LongList();
+        private final long[] nows = new long[FUZZ_NOWS.length];
+        private final StringSink parseSink = new StringSink();
+        private final String[] parsed = new String[FUZZ_NOWS.length];
+        private final TimestampDriver timestampDriver;
+        private int checkCount;
+        private int compiledCount;
+        private int failureCount;
+        // expressions with a day filter after the duration, which failed on both forms at every "now"
+        private int misplacedDayFilterErrorCount;
+        private int nowDependentCount;
+        // compiled expressions with a static element whose time part starts with a bracket, under a
+        // single time of the list, which parse on every evaluation
+        private int staticElementBracketedTimeParsedCount;
+        // compiled expressions with an offset unit that the drivers do not add, which failed at some "now"
+        private int unknownOffsetUnitErrorCount;
+        // compiled expressions with a duration unit that the drivers do not add, which failed at some "now"
+        private int unknownUnitErrorCount;
+
+        DateVariableDetectionChecker(TimestampDriver timestampDriver, CairoConfiguration configuration) {
+            this.timestampDriver = timestampDriver;
+            this.configuration = configuration;
+            for (int i = 0; i < FUZZ_NOWS.length; i++) {
+                nows[i] = timestampDriver.parseFloorLiteral(FUZZ_NOWS[i]);
+            }
+        }
+
+        void assertNoFailures() {
+            LOG.info().$("date variable detection fuzz done [expressions=").$(checkCount)
+                    .$(", nowDependent=").$(nowDependentCount)
+                    .$(", compiled=").$(compiledCount)
+                    .$(", unknownUnitErrors=").$(unknownUnitErrorCount)
+                    .$(", unknownOffsetUnitErrors=").$(unknownOffsetUnitErrorCount)
+                    .$(", misplacedDayFilterErrors=").$(misplacedDayFilterErrorCount)
+                    .$(", staticElementBracketedTimeParsed=").$(staticElementBracketedTimeParsedCount)
+                    .$(", failures=").$(failureCount)
+                    .I$();
+            if (failureCount > 0) {
+                Assert.fail(failureCount + " of " + checkCount + " tick expressions failed, the first "
+                        + Math.min(failureCount, MAX_REPORTED_FAILURES) + ":\n" + failures);
+            }
+            Assert.assertTrue("no expression depended on now", nowDependentCount > 0);
+            Assert.assertTrue("no expression compiled", compiledCount > 0);
+            Assert.assertTrue("no expression with an unknown duration unit failed", unknownUnitErrorCount > 0);
+            Assert.assertTrue("no expression with an unknown offset unit failed", unknownOffsetUnitErrorCount > 0);
+            Assert.assertTrue("no expression with a day filter after the duration failed", misplacedDayFilterErrorCount > 0);
+            Assert.assertTrue(
+                    "no expression with a static element with a bracketed time part under a time of the list parsed on evaluation",
+                    staticElementBracketedTimeParsedCount > 0
+            );
+        }
+
+        /**
+         * @param isMalformed whether the expression holds a part that the grammar rejects
+         */
+        void check(String expression, boolean isMalformed) {
+            checkCount++;
+            final int pooledObjectsInUse = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            try {
+                check0(expression, isMalformed);
+            } catch (AssertionError | RuntimeException e) {
+                throw new AssertionError("tick expression: " + expression, e);
+            }
+            // every parse, compile and evaluation returned the pooled objects it took, also those
+            // that failed
+            final int keptCount = IntervalUtils.getPooledObjectsInUseCountForTesting() - pooledObjectsInUse;
+            if (keptCount != 0) {
+                fail(expression, "keeps " + keptCount + " pooled objects in use");
+            }
+        }
+
+        private void check0(String expression, boolean isMalformed) {
+            boolean isNowDependent = false;
+            for (int i = 0; i < nows.length; i++) {
+                parsed[i] = parse(expression, nows[i]);
+                isNowDependent |= !parsed[i].equals(parsed[0]);
+            }
+            if (isNowDependent) {
+                nowDependentCount++;
+            }
+            if (!DateExpressionEvaluator.containsDateVariable(expression, 0, expression.length())) {
+                if (isNowDependent) {
+                    for (int i = 1; i < nows.length; i++) {
+                        if (!parsed[i].equals(parsed[0])) {
+                            fail(expression, "holds no date variable, but parses to " + parsed[0] + " at " + FUZZ_NOWS[0]
+                                    + " and to " + parsed[i] + " at " + FUZZ_NOWS[i]);
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            if (isMalformed) {
+                return;
+            }
+            final CompiledTickExpression compiled;
+            try {
+                compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0);
+            } catch (SqlException | CairoException e) {
+                for (int i = 0; i < nows.length; i++) {
+                    if (!ERROR.equals(parsed[i])) {
+                        fail(expression, "does not compile [error=" + e.getFlyweightMessage() + "], but parses to "
+                                + parsed[i] + " at " + FUZZ_NOWS[i]);
+                        return;
+                    }
+                }
+                if (hasMisplacedDayFilter(expression)) {
+                    misplacedDayFilterErrorCount++;
+                }
+                return;
+            }
+            compiledCount++;
+            try (compiled) {
+                if (compiled.isParsedOnEvaluation() && hasStaticElementBracketedTimeUnderListTime(expression)) {
+                    staticElementBracketedTimeParsedCount++;
+                }
+                boolean hasError = false;
+                boolean isAlwaysError = true;
+                for (int i = 0; i < nows.length; i++) {
+                    intervals.clear();
+                    String evaluated;
+                    try {
+                        compiled.evaluate(intervals, nows[i]);
+                        evaluated = intervalToString(timestampDriver, intervals).toString();
+                    } catch (CairoException e) {
+                        evaluated = ERROR;
+                    }
+                    if (!evaluated.equals(parsed[i])) {
+                        fail(expression, "evaluates to " + evaluated + ", but parses to " + parsed[i] + " at " + FUZZ_NOWS[i]);
+                        return;
+                    }
+                    hasError |= ERROR.equals(evaluated);
+                    isAlwaysError &= ERROR.equals(evaluated);
+                }
+                if (hasError && hasUnknownDurationUnit(expression)) {
+                    unknownUnitErrorCount++;
+                }
+                if (hasError && hasUnknownOffsetUnit(expression)) {
+                    unknownOffsetUnitErrorCount++;
+                }
+                if (isAlwaysError && hasMisplacedDayFilter(expression)) {
+                    misplacedDayFilterErrorCount++;
+                }
+            }
+        }
+
+        private void fail(String expression, String reason) {
+            if (failureCount++ < MAX_REPORTED_FAILURES) {
+                failures.put(expression).put(": ").put(reason).put('\n');
+            }
+        }
+
+        private String parse(String expression, long now) {
+            intervals.clear();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0,
+                        intervals, parseSink, now);
+                return intervalToString(timestampDriver, intervals).toString();
+            } catch (SqlException | CairoException e) {
+                return ERROR;
+            }
+        }
+    }
+
+    /**
+     * Checks date lists with a date variable range of either kind whose element has a timezone and
+     * a day filter or tick calendar of its own, among other elements, against the same suffix on a
+     * list of the range alone. At every "now" of the checker, with all the checks, the date list
+     * selects what the list of the range alone selects, with the timezone of the element, or else
+     * the one of the list, then the suffix of the element after the time part of the list and
+     * before its duration, together with what the list of the other elements selects with the
+     * time part, timezone and duration of the list. The compiled form of the date list selects the
+     * same, and the IR of the list of the range alone, where it has one, agrees with the parser.
+     * Every start of a range lies before every end at any "now", and a range spans at most five
+     * days, so no list fails. A negative duration turns a short interval into one that ends before
+     * it starts, and the union of such intervals depends on their order, so the checker joins two
+     * lists, and compares an IR with the parser, only where every interval ends after it starts.
+     */
+    static class ElementSuffixChecker {
+        private static final String[] DAY_ENDS = {"$today", "$tomorrow", "$today + 2d"};
+        private static final String[] DAY_STARTS = {"$today", "$yesterday", "$today - 2d"};
+        // the timezones of an element: those of the list, then offsets that a timezone which ran on
+        // into the day filter of its element took for UTC or GMT, or failed on
+        private static final String[] ELEMENT_ZONES = {"", "@+02:00", "@Europe/London", "@America/New_York", "@UTC+05", "@utc-03", "@GMT+05", "@Z", "@+05", "@-05", "@05"};
+        private static final int FIRST_ZONE_READ_INTO_SUFFIX = 4;
+        private static final String[] OTHER_ELEMENTS = {"$today", "$now", "$yesterday + 3h", "2024-01-05", "2025-01-24", "$tomorrow..$today + 2d", "$now - 5h..$now - 4h"};
+        private static final String[] POINT_ENDS = {"$now", "$NOW + 1h", "$Now + 45m", "$now + 1d"};
+        private static final String[] POINT_STARTS = {"$now - 2h", "$NOW - 30m", "$now - 1d", "$now - 90s", "$yesterday + 30m", "$yesterday + 23h"};
+        private final CairoConfiguration configuration;
+        private final String[] dayRangeDurations;
+        private final LongList intervals = new LongList();
+        private final String[] nowTexts;
+        private final long[] nows;
+        private final StringSink parseSink = new StringSink();
+        private final String[] pointRangeDurations;
+        // the number of expressions that the checker compared, for each suffix of the element
+        private final int[] suffixCounts;
+        private final String[] suffixes;
+        private final TimestampDriver timestampDriver;
+        // the shapes that the checker compared
+        int clippedDayRangeWithSlotZoneCount;
+        int dayRangeWithTimeListCount;
+        int droppedCount;
+        int irCount;
+        int keptCount;
+        int listZoneWithSuffixCount;
+        int otherElementsCount;
+        int pointInTimeRangeCount;
+        int startDayIsNotEndDayCount;
+        int zoneBeforeSuffixCount;
+        private int checkCount;
+
+        /**
+         * @param suffixes            the day filters or tick calendars of the element, with their '#'
+         * @param dayRangeDurations   the durations of the list of a range with a whole day at one end
+         * @param pointRangeDurations the durations of the list of a range between two points in time
+         */
+        ElementSuffixChecker(
+                TimestampDriver timestampDriver,
+                CairoConfiguration configuration,
+                String[] suffixes,
+                String[] dayRangeDurations,
+                String[] pointRangeDurations,
+                String[] nows
+        ) {
+            this.timestampDriver = timestampDriver;
+            this.configuration = configuration;
+            this.suffixes = suffixes;
+            this.dayRangeDurations = dayRangeDurations;
+            this.pointRangeDurations = pointRangeDurations;
+            this.nowTexts = nows;
+            this.nows = new long[nows.length];
+            for (int i = 0; i < nows.length; i++) {
+                this.nows[i] = timestampDriver.parseFloorLiteral(nows[i]);
+            }
+            this.suffixCounts = new int[suffixes.length];
+        }
+
+        /**
+         * Asserts that the checker compared each suffix, and each shape that both the day filters
+         * and the tick calendars make.
+         */
+        void assertEveryShape() {
+            for (int i = 0; i < suffixes.length; i++) {
+                Assert.assertTrue("suffix " + suffixes[i], suffixCounts[i] > 0);
+            }
+            Assert.assertTrue("a range between two points in time with a suffix", pointInTimeRangeCount > 0);
+            Assert.assertTrue("a range that its suffix drops", droppedCount > 0);
+            Assert.assertTrue("a range that its suffix keeps", keptCount > 0);
+            Assert.assertTrue("a suffix after the timezone of the list", listZoneWithSuffixCount > 0);
+            Assert.assertTrue("other elements", otherElementsCount > 0);
+            Assert.assertTrue("a range of days with a time list", dayRangeWithTimeListCount > 0);
+            Assert.assertTrue("a range of days that a point in time clips, with a time list slot that has a timezone", clippedDayRangeWithSlotZoneCount > 0);
+            Assert.assertTrue("an IR", irCount > 0);
+        }
+
+        void check(Rnd rnd) throws SqlException {
+            checkCount++;
+            // two points in time, a day and a point in time, or two days
+            final int kind = rnd.nextInt(4);
+            final boolean isPointInTime = kind < 2;
+            final boolean isClipped = kind == 2;
+            final boolean isDayStart = kind == 3 || (isClipped && rnd.nextBoolean());
+            final String start = pick(rnd, isDayStart ? DAY_STARTS : POINT_STARTS);
+            final String end = pick(rnd, kind == 3 || (isClipped && !isDayStart) ? DAY_ENDS : POINT_ENDS);
+            final String range = start + ".." + end;
+            final int zoneIndex = rnd.nextInt(ELEMENT_ZONES.length);
+            final String zone = ELEMENT_ZONES[zoneIndex];
+            final int suffixIndex = rnd.nextInt(suffixes.length);
+            final String suffix = suffixes[suffixIndex];
+            final String time = pick(rnd, FUZZ_TIMES);
+            final String listZone = pick(rnd, FUZZ_ZONES);
+            final String duration = pick(rnd, isPointInTime ? pointRangeDurations : dayRangeDurations);
+            // up to two other elements, before or after the range
+            final int otherCount = rnd.nextInt(3);
+            final int rangeIndex = rnd.nextInt(otherCount + 1);
+            final StringBuilder list = new StringBuilder("[");
+            final StringBuilder others = new StringBuilder("[");
+            for (int i = 0; i <= otherCount; i++) {
+                if (i > 0) {
+                    list.append(", ");
+                }
+                if (i == rangeIndex) {
+                    list.append(range).append(zone).append(suffix);
+                } else {
+                    final String other = pick(rnd, OTHER_ELEMENTS);
+                    list.append(other);
+                    others.append(others.length() > 1 ? ", " : "").append(other);
+                }
+            }
+            final String expression = list + "]" + time + listZone + duration;
+            final String rangeZone = zone.isEmpty() ? listZone : zone;
+            final String rangeList = "[" + range + "]" + time + rangeZone + suffix + duration;
+            final String otherList = otherCount > 0 ? others + "]" + time + listZone + duration : null;
+
+            final boolean hasSuffix = !suffix.isEmpty();
+            suffixCounts[suffixIndex]++;
+            pointInTimeRangeCount += isPointInTime && hasSuffix ? 1 : 0;
+            zoneBeforeSuffixCount += zoneIndex >= FIRST_ZONE_READ_INTO_SUFFIX && hasSuffix ? 1 : 0;
+            listZoneWithSuffixCount += zone.isEmpty() && !listZone.isEmpty() && hasSuffix ? 1 : 0;
+            dayRangeWithTimeListCount += !isPointInTime && time.indexOf('[') >= 0 && (hasSuffix || !zone.isEmpty()) ? 1 : 0;
+            clippedDayRangeWithSlotZoneCount += isClipped && !zone.isEmpty() && hasSuffix && time.indexOf('@') >= 0 ? 1 : 0;
+
+            CompiledTickExpression compiledRangeList = null;
+            try {
+                compiledRangeList = IntervalUtils.compileTickExpr(timestampDriver, configuration, rangeList, 0, rangeList.length(), 0);
+            } catch (SqlException e) {
+                // SQL rejects this list as it compiles, so it has no IR to compare
+            }
+            try (
+                    CompiledTickExpression ignore = compiledRangeList;
+                    CompiledTickExpression compiledExpression = IntervalUtils.compileTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0)
+            ) {
+                for (int i = 0; i < nows.length; i++) {
+                    final long now = nows[i];
+                    final String context = expression + " at " + nowTexts[i];
+                    final LongList parsed = parse(expression, now, context);
+                    final LongList rangeParsed = parse(rangeList, now, context);
+                    LongList expected = rangeParsed;
+                    if (otherList != null) {
+                        final LongList otherParsed = parse(otherList, now, context);
+                        if (isWellFormed(rangeParsed) && isWellFormed(otherParsed)) {
+                            expected = union(rangeParsed, otherParsed);
+                            otherElementsCount++;
+                        } else {
+                            expected = null;
+                        }
+                    }
+                    if (expected != null) {
+                        final String expectedText = intervalToString(timestampDriver, expected).toString();
+                        TestUtils.assertEquals(
+                                context + "\nthe range alone: " + rangeList + (otherList != null ? "\nthe other elements: " + otherList : ""),
+                                expectedText,
+                                intervalToString(timestampDriver, parsed)
+                        );
+                    }
+                    final String parsedText = intervalToString(timestampDriver, parsed).toString();
+                    if (compiledExpression.isParsedOnEvaluation() || isWellFormed(parsed)) {
+                        intervals.clear();
+                        compiledExpression.evaluate(intervals, now);
+                        TestUtils.assertEquals(context + ", compiled", parsedText, intervalToString(timestampDriver, intervals));
+                    }
+                    if (compiledRangeList != null && !compiledRangeList.isParsedOnEvaluation() && isWellFormed(rangeParsed)) {
+                        final String rangeParsedText = intervalToString(timestampDriver, rangeParsed).toString();
+                        intervals.clear();
+                        compiledRangeList.evaluate(intervals, now);
+                        TestUtils.assertEquals(rangeList + " at " + nowTexts[i] + ", through its IR", rangeParsedText, intervalToString(timestampDriver, intervals));
+                        irCount++;
+                    }
+                    if (hasSuffix) {
+                        if (rangeParsed.size() > 0) {
+                            keptCount++;
+                        } else if (parse("[" + range + "]" + time + rangeZone + duration, now, context).size() > 0) {
+                            droppedCount++;
+                        }
+                        if (isPointInTime) {
+                            final LongList unfiltered = parse("[" + range + "]", now, context);
+                            if (timestampDriver.startOfDay(unfiltered.getQuick(0), 0) != timestampDriver.startOfDay(unfiltered.getQuick(1), 0)) {
+                                startDayIsNotEndDayCount++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        void log(String suffixKind) {
+            LOG.info().$("element suffix fuzz done [suffixes=").$(suffixKind)
+                    .$(", expressions=").$(checkCount)
+                    .$(", pointInTimeRanges=").$(pointInTimeRangeCount)
+                    .$(", dropped=").$(droppedCount)
+                    .$(", kept=").$(keptCount)
+                    .$(", startDayIsNotEndDay=").$(startDayIsNotEndDayCount)
+                    .$(", zoneBeforeSuffix=").$(zoneBeforeSuffixCount)
+                    .$(", listZoneWithSuffix=").$(listZoneWithSuffixCount)
+                    .$(", otherElements=").$(otherElementsCount)
+                    .$(", dayRangeWithTimeList=").$(dayRangeWithTimeListCount)
+                    .$(", clippedDayRangeWithSlotZone=").$(clippedDayRangeWithSlotZoneCount)
+                    .$(", ir=").$(irCount)
+                    .I$();
+        }
+
+        private static boolean isWellFormed(LongList intervals) {
+            for (int i = 0, n = intervals.size(); i < n; i += 2) {
+                if (intervals.getQuick(i) > intervals.getQuick(i + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Returns the union of two lists of intervals: the intervals of both, sorted by start, each
+         * joined to the one before it where the two overlap or touch.
+         */
+        private static LongList union(LongList a, LongList b) {
+            final ArrayList<long[]> all = new ArrayList<>();
+            for (LongList list : new LongList[]{a, b}) {
+                for (int i = 0, n = list.size(); i < n; i += 2) {
+                    all.add(new long[]{list.getQuick(i), list.getQuick(i + 1)});
+                }
+            }
+            all.sort(Comparator.comparingLong(interval -> interval[0]));
+            final LongList union = new LongList();
+            for (long[] interval : all) {
+                final int n = union.size();
+                if (n > 0 && interval[0] <= union.getQuick(n - 1) + 1) {
+                    union.setQuick(n - 1, Math.max(union.getQuick(n - 1), interval[1]));
+                } else {
+                    union.add(interval[0], interval[1]);
+                }
+            }
+            return union;
+        }
+
+        private LongList parse(String expression, long now, String context) {
+            final LongList result = new LongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0, result, parseSink, now);
+            } catch (SqlException e) {
+                throw new AssertionError(expression + " fails, checking " + context + ": " + e.getFlyweightMessage());
+            }
+            return result;
+        }
+    }
+
+    /**
+     * The shapes of the expressions of testCompiledDateRangeMergeFuzz(), which the generator counts
+     * from its own choices.
+     */
+    private static class LongRangeShapes {
+        // a range in London whose 01:30 comes twice on a day the clocks go back, after its first merge
+        int dstSplitAfterFirstMergeCount;
+        // a range that merged, then an element that lies earlier, then a range
+        int earlierElementAfterMergedRangeCount;
+        // a range whose day filter leaves days without an interval after its first merge
+        int emptyDaysAfterFirstMergeCount;
+        // an element that lies later than a range, before it in the list
+        int laterElementBeforeRangeCount;
+    }
+
+    /**
+     * A day filter, the text after its '#', and the days that it holds.
+     */
+    private record DayFilter(String text, Set<DayOfWeek> days) {
+    }
+
+    /**
+     * A date variable range that adds no interval at {@code now}, whether it starts after it ends
+     * there, the first day of a range of days, null for a range between two points in time, and a
+     * range of the same kind that adds intervals at 2024-01-02T10:00Z.
+     */
+    private record NoIntervalRange(String range, String now, String firstDay, boolean isReversed, String forwardRange) {
+        boolean isPointInTime() {
+            return firstDay == null;
+        }
+    }
+
+    /**
+     * An expression with an element that keeps its own time, where ? stands for the time part of
+     * the list, the intervals that it selects at 2024-01-02T10:00Z at microsecond precision, and
+     * whether the IR of the compiled form represents it with a time part that the IR represents.
+     */
+    private record OwnTimeElement(String expression, String intervals, boolean hasIr) {
+    }
+
+    /**
+     * A range between two points in time, the intervals that it selects at microsecond precision,
+     * and whether the IR of the compiled form represents it, rather than parsing it on every
+     * evaluation.
+     */
+    private record PointInTimeRange(String expression, String intervals, boolean hasIr) {
     }
 
     // An element of a date list: a date variable, or the range from start to end when end is not null
@@ -8909,6 +23679,137 @@ public class TickExprTest {
         public void checkCapacity(int capacity) {
             peak = Math.max(peak, capacity);
             super.checkCapacity(capacity);
+        }
+    }
+
+    private static final class CountingCharSequence implements CharSequence {
+        private final String delegate;
+        private final int sliceHi;
+        private final int sliceLo;
+        long trailingReads;
+
+        CountingCharSequence(String delegate, int suffixStart) {
+            this(delegate, suffixStart, delegate.length());
+        }
+
+        CountingCharSequence(String delegate, int sliceLo, int sliceHi) {
+            this.delegate = delegate;
+            this.sliceLo = sliceLo;
+            this.sliceHi = sliceHi;
+        }
+
+        @Override
+        public char charAt(int index) {
+            if (index >= sliceLo && index < sliceHi) {
+                trailingReads++;
+            }
+            return delegate.charAt(index);
+        }
+
+        @Override
+        public int length() {
+            return delegate.length();
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return delegate.subSequence(start, end);
+        }
+
+        @Override
+        public String toString() {
+            return delegate;
+        }
+    }
+
+    private static final class TrippingCircuitBreaker implements SqlExecutionCircuitBreaker {
+        private final boolean isCancel;
+        private final int tripAtCheck;
+        int checkCount;
+
+        TrippingCircuitBreaker(int tripAtCheck, boolean isCancel) {
+            this.tripAtCheck = tripAtCheck;
+            this.isCancel = isCancel;
+        }
+
+        @Override
+        public void cancel() {
+        }
+
+        @Override
+        public boolean checkIfTripped() {
+            return checkCount >= tripAtCheck;
+        }
+
+        @Override
+        public void clearCancelledFlag(AtomicBoolean expected) {
+        }
+
+        @Override
+        public AtomicBoolean getCancelledFlag() {
+            return null;
+        }
+
+        @Override
+        public long getFd() {
+            return -1L;
+        }
+
+        @Override
+        public int getState() {
+            return checkCount >= tripAtCheck ? (isCancel ? STATE_CANCELLED : STATE_TIMEOUT) : STATE_OK;
+        }
+
+        @Override
+        public int getState(long millis, long fd) {
+            return getState();
+        }
+
+        @Override
+        public long getTimeout() {
+            return -1L;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return true;
+        }
+
+        @Override
+        public boolean isTimerSet() {
+            return true;
+        }
+
+        @Override
+        public void resetTimer() {
+        }
+
+        @Override
+        public void setCancelledFlag(AtomicBoolean cancelledFlag) {
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTripped() {
+            statefulThrowExceptionIfTrippedTimeThrottled();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            statefulThrowExceptionIfTrippedTimeThrottled();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+            if (++checkCount >= tripAtCheck) {
+                if (isCancel) {
+                    throw CairoException.queryCancelled();
+                }
+                throw CairoException.nonCritical().put("timeout").setInterruption(true);
+            }
+        }
+
+        @Override
+        public void unsetTimer() {
         }
     }
 }

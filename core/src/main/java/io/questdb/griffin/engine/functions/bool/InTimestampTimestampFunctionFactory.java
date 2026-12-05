@@ -30,12 +30,14 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -110,8 +112,40 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 CharSequence right = rightFn.getStrA(null);
                 if (right != null && DateExpressionEvaluator.containsDateVariable(right, 0, right.length())) {
                     TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+                    if (sqlExecutionContext.isCompilingWorkerClone()) {
+                        // The primary compile already validated and authorized this identical AST.
+                        // Defer TICK IR compilation so worker clones that inherit intervals via
+                        // offerStateTo() skip compileTickExpr(), while clones whose ancestor does
+                        // not propagate offerStateTo() compile lazily on first init().
+                        assert sqlExecutionContext.allowNonDeterministicFunctions();
+                        return new EqTimestampCompiledTickExprFunction(
+                                args.getQuick(0),
+                                driver,
+                                configuration,
+                                right.toString(),
+                                argPositions.getQuick(1)
+                        );
+                    }
                     CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                            driver, configuration, right, 0, right.length(), argPositions.getQuick(1));
+                            driver, configuration, right, 0, right.length(), argPositions.getQuick(1), sqlExecutionContext.getCircuitBreaker());
+                    if (!sqlExecutionContext.isBackgroundJob()) {
+                        // the SQL that the engine runs on its own was validated when its user compiled it
+                        try {
+                            compiled.validate(sqlExecutionContext);
+                        } catch (Throwable th) {
+                            Misc.free(compiled);
+                            throw th;
+                        }
+                    }
+                    if (!sqlExecutionContext.allowNonDeterministicFunctions()) {
+                        Misc.free(compiled);
+                        final String dateVar = DateExpressionEvaluator.firstDateVariableName(right, 0, right.length());
+                        throw SqlException.nonDeterministicColumn(
+                                argPositions.getQuick(1),
+                                dateVar != null ? dateVar : "$now",
+                                sqlExecutionContext.isLiveViewCompile() ? "live view" : "materialized view"
+                        );
+                    }
                     return new EqTimestampCompiledTickExprFunction(args.getQuick(0), compiled);
                 }
                 final EqTimestampStrConstantFunction func = new EqTimestampStrConstantFunction(
@@ -119,7 +153,8 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         timestampType,
                         right,
                         argPositions.getQuick(1),
-                        configuration
+                        configuration,
+                        sqlExecutionContext.getCircuitBreaker()
                 );
                 if (func.intervals.size() == 0) {
                     // The expression holds no instant, e.g. '2024-01-06#workday', where the day
@@ -148,7 +183,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         if (intervalSearch) {
-            return new EqTimestampStrFunction(args.get(0), args.get(1), timestampType, configuration);
+            return new EqTimestampStrFunction(args.get(0), args.get(1), timestampType, argPositions.getQuick(1), configuration);
         }
 
         // have to copy, args is mutable
@@ -223,14 +258,40 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class EqTimestampCompiledTickExprFunction extends NegatableBooleanFunction implements UnaryFunction {
-        private final CompiledTickExpression compiledExpr;
+    private static class EqTimestampCompiledTickExprFunction extends NegatableBooleanFunction implements UnaryFunction, ExpiryPolicyFunction {
+        private final CairoConfiguration configuration;
+        private final TimestampDriver driver;
+        private final String expression;
         private final LongList intervals = new LongList();
         private final Function left;
+        private final int rightPosition;
+        private CompiledTickExpression compiledExpr;
+        private boolean isExpiryPolicy;
+        private boolean isStateInherited;
 
         public EqTimestampCompiledTickExprFunction(Function left, CompiledTickExpression compiledExpr) {
+            assert compiledExpr != null;
             this.left = left;
             this.compiledExpr = compiledExpr;
+            this.driver = null;
+            this.configuration = null;
+            this.expression = null;
+            this.rightPosition = 0;
+        }
+
+        public EqTimestampCompiledTickExprFunction(
+                Function left,
+                TimestampDriver driver,
+                CairoConfiguration configuration,
+                String expression,
+                int rightPosition
+        ) {
+            assert driver != null && configuration != null && expression != null;
+            this.left = left;
+            this.driver = driver;
+            this.configuration = configuration;
+            this.expression = expression;
+            this.rightPosition = rightPosition;
         }
 
         @Override
@@ -245,15 +306,65 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            final boolean inherited = isStateInherited;
+            isStateInherited = false;
             UnaryFunction.super.init(symbolTableSource, executionContext);
-            intervals.clear();
-            compiledExpr.init(symbolTableSource, executionContext);
-            compiledExpr.evaluate(intervals);
+            if (!inherited) {
+                intervals.clear();
+                if (compiledExpr == null) {
+                    final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            driver, configuration, expression, 0, expression.length(), rightPosition, executionContext.getCircuitBreaker());
+                    if (isExpiryPolicy) {
+                        compiled.setExpiryPolicy(true);
+                    }
+                    compiledExpr = compiled;
+                }
+                compiledExpr.init(symbolTableSource, executionContext);
+                compiledExpr.evaluate(intervals);
+            }
+        }
+
+        // Override required: UnaryFunction.isConstant() delegates to left.isConstant(),
+        // which would fold constant-LHS date-variable TICK expressions at compile time
+        // before init() populates intervals.
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        // Override required: UnaryFunction.isEquivalentTo() compares only left, which
+        // would merge distinct TICK expressions over the same LHS in batch WINDOW JOINs.
+        @Override
+        public boolean isEquivalentTo(Function other) {
+            return this == other;
         }
 
         @Override
-        public boolean isThreadSafe() {
-            return false;
+        public boolean isNonDeterministic() {
+            return true;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return left.isConstantOrRuntimeConstant();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof EqTimestampCompiledTickExprFunction target) {
+                target.intervals.clear();
+                target.intervals.addAll(intervals);
+                target.isStateInherited = true;
+            }
+            UnaryFunction.super.offerStateTo(that);
+        }
+
+        @Override
+        public void setExpiryPolicy(boolean isExpiryPolicy) {
+            this.isExpiryPolicy = isExpiryPolicy;
+            if (compiledExpr != null) {
+                compiledExpr.setExpiryPolicy(isExpiryPolicy);
+            }
         }
 
         @Override
@@ -275,11 +386,23 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 int leftTimestampType,
                 CharSequence right,
                 int rightPosition,
-                CairoConfiguration configuration
+                CairoConfiguration configuration,
+                SqlExecutionCircuitBreaker circuitBreaker
         ) throws SqlException {
             this.left = left;
             final StringSink sink = new StringSink();
-            IntervalUtils.parseTickExprAndIntersect(ColumnType.getTimestampDriver(leftTimestampType), configuration, right, intervals, rightPosition, sink);
+            final TimestampDriver driver = ColumnType.getTimestampDriver(leftTimestampType);
+            IntervalUtils.parseTickExprAndIntersect(
+                    driver,
+                    configuration,
+                    right,
+                    intervals,
+                    rightPosition,
+                    sink,
+                    driver.getTicks(),
+                    IntervalUtils.TICK_CHECK_ALL,
+                    circuitBreaker
+            );
         }
 
         @Override
@@ -302,19 +425,35 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class EqTimestampStrFunction extends NegatableBooleanFunction implements BinaryFunction {
+    private static class EqTimestampStrFunction extends NegatableBooleanFunction implements BinaryFunction, ExpiryPolicyFunction {
         private final CairoConfiguration configuration;
         private final LongList intervals = new LongList();
         private final Function left;
         private final Function right;
+        private final int rightPosition;
         private final TimestampDriver timestampDriver;
         private final StringSink sink = new StringSink();
+        private int checks = IntervalUtils.TICK_CHECK_ALL;
+        private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        // see setExpiryPolicy()
+        private boolean isExpiryPolicy;
+        // set where IntervalUtils.isTickEvaluationLenient() holds, and for the values of an EXPIRE ROWS
+        // policy: a value that does not parse acts as null there instead of failing
+        private boolean isLenient;
+        private long now;
 
-        public EqTimestampStrFunction(Function left, Function right, int timestampType, CairoConfiguration configuration) {
+        public EqTimestampStrFunction(Function left, Function right, int timestampType, int rightPosition, CairoConfiguration configuration) {
             this.left = left;
             this.right = right;
+            this.rightPosition = rightPosition;
             this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
             this.configuration = configuration;
+        }
+
+        @Override
+        public void close() {
+            circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            BinaryFunction.super.close();
         }
 
         @Override
@@ -329,10 +468,22 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             }
             intervals.clear();
             try {
-                // we are ignoring exception contents here, so we do not need the exact position
-                IntervalUtils.parseTickExprAndIntersect(timestampDriver, configuration, timestampAsString, intervals, 0, sink);
+                IntervalUtils.parseTickExprAndIntersect(timestampDriver, configuration, timestampAsString, intervals, rightPosition, sink, now, checks, circuitBreaker);
             } catch (SqlException e) {
-                return negated;
+                if (isLenient) {
+                    // An engine job has no caller to report to, and WAL apply would suspend the table
+                    // on an UPDATE that the client was told succeeded. A cursor that the compiler
+                    // holds to inspect a query hands nobody its rows. A reader of a table can change
+                    // neither its EXPIRE ROWS policy nor its rows. The value acts as null, as NOT IN,
+                    // which negates IN, then agrees with a null value too.
+                    return negated;
+                }
+                // A value that does not parse fails the query, the way a literal does. The parser can
+                // point into the value, which is not part of the SQL text.
+                throw (e.isWalRecoverable()
+                        ? CairoException.partitionManipulationRecoverable()
+                        : CairoException.nonCritical())
+                        .position(rightPosition).put(e.getFlyweightMessage());
             }
             return negated != isInIntervals(intervals, ts);
         }
@@ -348,8 +499,33 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            BinaryFunction.super.init(symbolTableSource, executionContext);
+            circuitBreaker = executionContext.getCircuitBreaker();
+            // a value resolves its date variables against the "now" of the query, as a literal does
+            now = executionContext.getNow(timestampDriver.getTimestampType());
+            // the values of an EXPIRE ROWS policy evaluate leniently, see ExpiryPolicyFunction
+            isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
+            final boolean checkRangeOrder = !isExpiryPolicy && IntervalUtils.isTickRangeOrderChecked(executionContext);
+            // the interval limit still applies, as nothing checked the value before;
+            // contexts that disallow non-deterministic functions (materialized/live view refresh)
+            // have no query "now" and must not resolve date variables against epoch 0
+            final int disallowDateVars = !isExpiryPolicy && !executionContext.allowNonDeterministicFunctions()
+                    ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
+                    : 0;
+            checks = (checkRangeOrder ? IntervalUtils.TICK_CHECK_ALL : IntervalUtils.TICK_CHECK_INTERVAL_LIMIT)
+                    | disallowDateVars
+                    | IntervalUtils.tickWalRecoverableRangeOrderFlag(executionContext);
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
+        }
+
+        @Override
+        public void setExpiryPolicy(boolean isExpiryPolicy) {
+            this.isExpiryPolicy = isExpiryPolicy;
         }
 
         @Override
@@ -454,13 +630,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     }
 
     private static class InTimestampRuntimeConstIntervalFunction extends NegatableBooleanFunction
-            implements BinaryFunction {
+            implements BinaryFunction, ExpiryPolicyFunction {
         private final TimestampDriver driver;
         private final Function intervalFunc;
         private final int intervalFuncPos;
         private final LongList intervals = new LongList();
         private final Function left;
         private final StringSink sink = new StringSink();
+        // see setExpiryPolicy()
+        private boolean isExpiryPolicy;
 
         public InTimestampRuntimeConstIntervalFunction(Function left, Function intervalFunc, int timestampType, int intervalFuncPos) {
             this.left = left;
@@ -498,7 +676,46 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             switch (intervalFunc.getType()) {
                 case ColumnType.STRING:
                 case ColumnType.VARCHAR:
-                    IntervalUtils.parseTickExprAndIntersect(driver, executionContext.getCairoEngine().getConfiguration(), intervalFunc.getStrA(null), intervals, 0, sink);
+                    // The value resolves its date variables against the "now" of the query, as a
+                    // literal does. In an engine job, and in a cursor that the compiler holds to
+                    // inspect a query, see IntervalUtils.isTickEvaluationLenient(), a range that
+                    // starts after it ends adds no interval, and a value that does not parse acts as
+                    // null rather than failing: WAL apply would otherwise suspend the table on an
+                    // UPDATE that the client was told succeeded. So does a value that an EXPIRE ROWS
+                    // policy computes, see ExpiryPolicyFunction. The interval limit still applies,
+                    // as nothing checked the value.
+                    final boolean isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
+                    final boolean checkRangeOrder = !isExpiryPolicy && IntervalUtils.isTickRangeOrderChecked(executionContext);
+                    final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
+                    final long now = executionContext.getNow(driver.getTimestampType());
+                    final int disallowDateVars = !isExpiryPolicy && !executionContext.allowNonDeterministicFunctions()
+                            ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
+                            : 0;
+                    final int checks = (checkRangeOrder ? IntervalUtils.TICK_CHECK_ALL : IntervalUtils.TICK_CHECK_INTERVAL_LIMIT)
+                            | disallowDateVars
+                            | IntervalUtils.tickWalRecoverableRangeOrderFlag(executionContext);
+                    try {
+                        IntervalUtils.parseTickExprAndIntersect(
+                                driver,
+                                configuration,
+                                intervalFunc.getStrA(null),
+                                intervals,
+                                intervalFuncPos,
+                                sink,
+                                now,
+                                checks,
+                                executionContext.getCircuitBreaker()
+                        );
+                    } catch (SqlException e) {
+                        if (isLenient) {
+                            intervals.clear();
+                            IntervalUtils.parseTickExprAndIntersect(driver, configuration, null, intervals, intervalFuncPos, sink, now, checks);
+                            break;
+                        }
+                        // the parser can point into the value, which is not part of the SQL text
+                        e.setPosition(intervalFuncPos);
+                        throw e;
+                    }
                     break;
                 default:
                     throw SqlException
@@ -511,6 +728,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
+        }
+
+        @Override
+        public void setExpiryPolicy(boolean isExpiryPolicy) {
+            this.isExpiryPolicy = isExpiryPolicy;
         }
 
         @Override

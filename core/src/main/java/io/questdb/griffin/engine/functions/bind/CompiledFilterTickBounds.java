@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.bind;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.CompiledTickExpression;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.Micros;
@@ -52,7 +53,10 @@ public class CompiledFilterTickBounds {
     private final boolean isDate;
     private final int maxIntervalCount;
     private final int timestampType;
+    private byte evaluatedFlags;
     private long evaluatedNow;
+    // the intervals that the expression yielded at the last evaluation, without the padding
+    private int intervalCount;
     private boolean isEvaluated;
 
     /**
@@ -82,22 +86,36 @@ public class CompiledFilterTickBounds {
         return bounds.getQuick(index);
     }
 
+    /**
+     * Returns the number of intervals that the expression yielded at the last {@link #init}, before
+     * the padding.
+     */
+    public int getIntervalCount() {
+        return intervalCount;
+    }
+
     public int getMaxIntervalCount() {
         return maxIntervalCount;
     }
 
     public void init(SqlExecutionContext executionContext) {
         final long now = executionContext.getNow(timestampType);
-        if (isEvaluated && now == evaluatedNow) {
+        final byte evalFlags = (byte) ((IntervalUtils.isTickEvaluationLenient(executionContext) ? 1 : 0)
+                | (IntervalUtils.isTickRangeOrderChecked(executionContext) ? 2 : 0));
+        if (isEvaluated && now == evaluatedNow && evalFlags == evaluatedFlags) {
             // Another slot of this expression evaluated it for this execution already. The result
-            // depends on "now" only. No "now" value can serve as the "not evaluated" marker, since
-            // tests run at 0, hence the flag.
+            // depends on "now", leniency, and range-order enforcement only (the serializer sets
+            // isExpiryPolicy once at construction). No "now" value can serve as the "not evaluated"
+            // marker, since tests run at 0, hence the flag.
             return;
         }
         isEvaluated = false;
-        // evaluate() appends.
+        // evaluate() appends. init() reads "now", leniency, and range-order mode from the context,
+        // see IntervalUtils.isTickEvaluationLenient() and isTickRangeOrderChecked(), as it does
+        // for the Java filter.
         bounds.clear();
-        compiledExpr.evaluate(bounds, now);
+        compiledExpr.init(null, executionContext);
+        compiledExpr.evaluate(bounds);
         final int intervalCount = bounds.size() / 2;
         if (intervalCount > maxIntervalCount) {
             // getMaxIntervalCount() got the bound wrong. Dropping the extra intervals would drop rows.
@@ -123,7 +141,9 @@ public class CompiledFilterTickBounds {
         for (int i = intervalCount; i < maxIntervalCount; i++) {
             bounds.add(EMPTY_INTERVAL_LO, EMPTY_INTERVAL_HI);
         }
+        this.intervalCount = intervalCount;
         evaluatedNow = now;
+        evaluatedFlags = evalFlags;
         isEvaluated = true;
     }
 }

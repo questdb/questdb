@@ -28,10 +28,12 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Part of implicit rule optimizer.
@@ -97,6 +99,13 @@ public class IntrinsicModel implements Mutable {
         return runtimeIntervalBuilder.isBetweenBoundaryFunctionConsumed();
     }
 
+    /**
+     * Returns true when the interval conditions so far select no timestamp at all.
+     */
+    public boolean isIntervalSetEmpty() {
+        return runtimeIntervalBuilder.isEmptySet();
+    }
+
     public void intersectEmpty() {
         runtimeIntervalBuilder.intersectEmpty();
         intrinsicValue = FALSE;
@@ -106,8 +115,19 @@ public class IntrinsicModel implements Mutable {
         runtimeIntervalBuilder.intersect(lo, hi);
     }
 
-    public void intersectIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        runtimeIntervalBuilder.intersectIntervals(seq, lo, lim, position);
+    /**
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void intersectIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        runtimeIntervalBuilder.intersectIntervals(seq, lo, lim, position, isExpiryPolicy, executionContext);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
@@ -134,8 +154,12 @@ public class IntrinsicModel implements Mutable {
         }
     }
 
-    public void intersectRuntimeIntervals(Function intervalFunction, int functionPosition) {
-        runtimeIntervalBuilder.intersectRuntimeIntervals(intervalFunction, functionPosition);
+    /**
+     * @param isExpiryPolicy whether the function belongs to an EXPIRE ROWS policy of a table, see
+     *                       {@link RuntimeIntervalModelBuilder#intersectRuntimeIntervals(Function, int, boolean)}
+     */
+    public void intersectRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
+        runtimeIntervalBuilder.intersectRuntimeIntervals(intervalFunction, functionPosition, isExpiryPolicy);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
@@ -182,6 +206,7 @@ public class IntrinsicModel implements Mutable {
             TimestampDriver.TimestampAddMethod addMethod,
             int offset,
             boolean isInjective,
+            long minTimestamp,
             long maxTimestamp
     ) throws SqlException {
         if (other.intrinsicValue == FALSE) {
@@ -197,6 +222,7 @@ public class IntrinsicModel implements Mutable {
                 addMethod,
                 offset,
                 isInjective,
+                minTimestamp,
                 maxTimestamp
         );
         // The builder can reach an empty set inside the merge (an empty source interval list shifts
@@ -210,6 +236,27 @@ public class IntrinsicModel implements Mutable {
 
     public void of(int timestampType, int partitionBy, CairoConfiguration configuration) {
         this.runtimeIntervalBuilder.of(timestampType, partitionBy, configuration);
+    }
+
+    /**
+     * @param isTickExprValidated see {@link RuntimeIntervalModelBuilder#of(int, int, CairoConfiguration, boolean)}
+     */
+    public void of(
+            int timestampType,
+            int partitionBy,
+            CairoConfiguration configuration,
+            boolean isTickExprValidated,
+            boolean isNonDeterministicAllowed,
+            boolean isLiveViewCompile
+    ) {
+        this.runtimeIntervalBuilder.of(
+                timestampType,
+                partitionBy,
+                configuration,
+                isTickExprValidated,
+                isNonDeterministicAllowed,
+                isLiveViewCompile
+        );
     }
 
     public void setBetweenBoundary(long timestamp) {
@@ -244,15 +291,30 @@ public class IntrinsicModel implements Mutable {
         }
     }
 
-    public void subtractIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        runtimeIntervalBuilder.subtractIntervals(seq, lo, lim, position);
+    /**
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void subtractIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        runtimeIntervalBuilder.subtractIntervals(seq, lo, lim, position, isExpiryPolicy, executionContext);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
     }
 
-    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition) {
-        runtimeIntervalBuilder.subtractRuntimeIntervals(intervalFunction, functionPosition);
+    /**
+     * @param isExpiryPolicy whether the function is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link RuntimeIntervalModelBuilder#subtractRuntimeIntervals(Function, int, boolean)}
+     */
+    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
+        runtimeIntervalBuilder.subtractRuntimeIntervals(intervalFunction, functionPosition, isExpiryPolicy);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
@@ -271,8 +333,19 @@ public class IntrinsicModel implements Mutable {
         runtimeIntervalBuilder.union(lo, hi);
     }
 
-    public void unionIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        runtimeIntervalBuilder.unionIntervals(seq, lo, lim, position);
+    /**
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void unionIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        runtimeIntervalBuilder.unionIntervals(seq, lo, lim, position, isExpiryPolicy, executionContext);
     }
 
     public void unionRuntimeTimestamp(Function function, int functionPosition) {

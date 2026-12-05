@@ -233,7 +233,7 @@ public class NanosFormatUtils {
             throw NumericException.INSTANCE;
         }
 
-        if (year > 1677 && year < 2262) {
+        if (year >= 1677 && year <= 2262) {
             boolean leap = CommonUtils.isLeapYear(year);
 
             // wrong month
@@ -277,15 +277,19 @@ public class NanosFormatUtils {
 
             // calculate year, month, and day of ISO week
             if (week != -1) {
-                long firstDayOfIsoWeekNanos = Nanos.yearNanos(year, CommonUtils.isLeapYear(year)) +
-                        (week - 1) * Nanos.WEEK_NANOS +
-                        getIsoYearDayOffset(year) * Nanos.DAY_NANOS;
+                long firstDayOfIsoWeekNanos = Nanos.validateParsedNanos(
+                        year,
+                        Nanos.yearNanosRaw(year, leap)
+                                + (week - 1) * Nanos.WEEK_NANOS
+                                + getIsoYearDayOffset(year) * Nanos.DAY_NANOS
+                );
                 month = Nanos.getMonthOfYear(firstDayOfIsoWeekNanos);
                 year += (week == 1 && getIsoYearDayOffset(year) < 0) ? -1 : 0;
-                day = Nanos.getDayOfMonth(firstDayOfIsoWeekNanos, year, month, CommonUtils.isLeapYear(year));
+                leap = CommonUtils.isLeapYear(year);
+                day = Nanos.getDayOfMonth(firstDayOfIsoWeekNanos, year, month, leap);
             }
 
-            long outNanos = Nanos.yearNanos(year, leap)
+            long outNanos = Nanos.yearNanosRaw(year, leap)
                     + Nanos.monthOfYearNanos(month, leap)
                     + (long) (day - 1) * Nanos.DAY_NANOS
                     + (long) hour * Nanos.HOUR_NANOS
@@ -296,12 +300,18 @@ public class NanosFormatUtils {
                     + nanos;
 
             if (timezone > -1) {
-                outNanos -= locale.getZoneRules(timezone, RESOLUTION_NANOS).getOffset(outNanos, year);
+                long lookupNanos = outNanos;
+                if (year == 1677 && (outNanos >= 0 || outNanos == Numbers.LONG_NULL)) {
+                    lookupNanos = Long.MIN_VALUE + 1;
+                } else if (year == 2262 && outNanos <= 0) {
+                    lookupNanos = Long.MAX_VALUE;
+                }
+                outNanos -= locale.getZoneRules(timezone, RESOLUTION_NANOS).getOffset(lookupNanos, year);
             } else if (offsetMinutes > Long.MIN_VALUE) {
                 outNanos -= offsetMinutes * Nanos.MINUTE_NANOS;
             }
 
-            return outNanos;
+            return Nanos.validateParsedNanos(year, outNanos);
         }
 
         throw NumericException.INSTANCE;

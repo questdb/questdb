@@ -110,12 +110,16 @@ public final class Micros {
                 _y += 1;
             }
         }
+        if (_y < -290_308) {
+            return Long.MIN_VALUE;
+        }
         int _d = getDayOfMonth(micros, y, m, l);
         int maxDay = CommonUtils.getDaysPerMonth(_m, CommonUtils.isLeapYear(_y));
         if (_d > maxDay) {
             _d = maxDay;
         }
-        return toMicros(_y, _m, _d) + getTimeMicros(micros);
+        long res = toMicros(_y, _m, _d) + getTimeMicros(micros);
+        return _y == -290_308 && res >= 0 ? Long.MIN_VALUE : res;
     }
 
     public static long addNanos(long micros, int nanos) {
@@ -152,27 +156,28 @@ public final class Micros {
         }
 
         int y = getYear(micros);
+        long targetYear = (long) y + years;
+        if (targetYear < -290_308) {
+            return Long.MIN_VALUE;
+        }
+        int ny = (int) targetYear;
         boolean leap1 = CommonUtils.isLeapYear(y);
-        boolean leap2 = CommonUtils.isLeapYear(y + years);
+        boolean leap2 = CommonUtils.isLeapYear(ny);
         int m = getMonthOfYear(micros, y, leap1);
         int d = getDayOfMonth(micros, y, m, leap1);
         int maxDay = CommonUtils.getDaysPerMonth(m, leap2);
         if (d > maxDay) {
             d = maxDay;
         }
-        return yearMicros(y + years, leap2)
+        long res = yearMicrosRaw(ny, leap2)
                 + monthOfYearMicros(m, leap2)
                 + (d - 1) * DAY_MICROS
                 + getTimeMicros(micros);
+        return ny == -290_308 && res >= 0 ? Long.MIN_VALUE : res;
     }
 
     public static long ceilDD(long micros) {
-        int y = getYear(micros);
-        boolean l = CommonUtils.isLeapYear(y);
-        int m = getMonthOfYear(micros, y, l);
-        return yearMicros(y, l)
-                + monthOfYearMicros(m, l)
-                + (getDayOfMonth(micros, y, m, l)) * DAY_MICROS;
+        return floorDD(micros) + DAY_MICROS;
     }
 
     public static long ceilHH(long micros) {
@@ -191,7 +196,7 @@ public final class Micros {
         int y = getYear(micros);
         boolean l = CommonUtils.isLeapYear(y);
         int m = getMonthOfYear(micros, y, l);
-        return yearMicros(y, l)
+        return yearMicrosRaw(y, l)
                 + monthOfYearMicros(m, l)
                 + (CommonUtils.getDaysPerMonth(m, l)) * DAY_MICROS;
     }
@@ -215,7 +220,7 @@ public final class Micros {
     public static long ceilYYYY(long micros) {
         int y = getYear(micros);
         boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l)
+        return yearMicrosRaw(y, l)
                 + monthOfYearMicros(12, l)
                 + (DAYS_PER_MONTH[11]) * DAY_MICROS;
     }
@@ -352,7 +357,8 @@ public final class Micros {
     public static long floorMM(long micros) {
         int y = getYear(micros);
         boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l) + monthOfYearMicros(getMonthOfYear(micros, y, l), l);
+        long monthStart = yearMicrosRaw(y, l) + monthOfYearMicros(getMonthOfYear(micros, y, l), l);
+        return micros < 0 && monthStart > 0 ? Long.MIN_VALUE : monthStart;
     }
 
     @SuppressWarnings("unused")
@@ -379,12 +385,12 @@ public final class Micros {
         final int offsetMonth = getMonthOfYear(offset, offsetYear, isOffsetLeap);
         // inlined getDayOfMonth(), as in Nanos.floorMM(long, int, long), where the call measured slower in the
         // TIMESTAMP_NS month floor benchmark
-        final int offsetDay = (int) ((offset - yearMicros(offsetYear, isOffsetLeap)
+        final int offsetDay = (int) ((offset - yearMicrosRaw(offsetYear, isOffsetLeap)
                 - monthOfYearMicros(offsetMonth, isOffsetLeap)) / DAY_MICROS) + 1;
         final long offsetTime = getTimeMicros(offset);
         final int year = getYear(micros);
         final boolean isLeap = CommonUtils.isLeapYear(year);
-        final long yearStart = yearMicros(year, isLeap);
+        final long yearStart = yearMicrosRaw(year, isLeap);
         final int month = getMonthOfYear(micros, year, isLeap);
         final long months = 12L * (year - offsetYear) + month - offsetMonth;
         final long monthsPastBucket = months % stride;
@@ -423,7 +429,8 @@ public final class Micros {
         final int y = EPOCH_YEAR_0 + (int) Math.floorDiv(m, 12);
         final int mm = Math.floorMod(m, 12);
         final boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l) + (mm > 0 ? monthOfYearMicros(mm + 1, l) : 0);
+        final long monthStart = yearMicrosRaw(y, l) + (mm > 0 ? monthOfYearMicros(mm + 1, l) : 0);
+        return micros < 0 && monthStart > 0 ? Long.MIN_VALUE : monthStart;
     }
 
     public static long floorMS(long micros) {
@@ -495,7 +502,8 @@ public final class Micros {
         int monthOfYear = getMonthOfYear(micros, year, leapYear);
         int q = (monthOfYear - 1) / 3;
         int month = (3 * q) + 1;
-        return yearMicros(year, leapYear) + monthOfYearMicros(month, leapYear);
+        final long quarterStart = yearMicrosRaw(year, leapYear) + monthOfYearMicros(month, leapYear);
+        return micros < 0 && quarterStart > 0 ? Long.MIN_VALUE : quarterStart;
     }
 
     public static long floorSS(long micros) {
@@ -581,7 +589,7 @@ public final class Micros {
         final int offsetMonth = getMonthOfYear(offset, offsetYear, isOffsetLeap);
         // inlined getDayOfMonth(), as in Nanos.floorMM(long, int, long), where the call measured slower in the
         // TIMESTAMP_NS month floor benchmark
-        final int offsetDay = (int) ((offset - yearMicros(offsetYear, isOffsetLeap)
+        final int offsetDay = (int) ((offset - yearMicrosRaw(offsetYear, isOffsetLeap)
                 - monthOfYearMicros(offsetMonth, isOffsetLeap)) / DAY_MICROS) + 1;
         final long offsetTime = getTimeMicros(offset);
         final int year = getYear(micros);
@@ -593,7 +601,7 @@ public final class Micros {
         }
         if (yearsPastBucket == 0) {
             final boolean isLeap = CommonUtils.isLeapYear(year);
-            final long yearStart = yearMicros(year, isLeap);
+            final long yearStart = yearMicrosRaw(year, isLeap);
             final long bucketInYear = monthOfYearMicros(offsetMonth, isLeap)
                     + (Math.min(offsetDay, CommonUtils.getDaysPerMonth(offsetMonth, isLeap)) - 1) * DAY_MICROS
                     + offsetTime;
@@ -627,7 +635,7 @@ public final class Micros {
     }
 
     public static int getDayOfMonth(long micros, int year, int month, boolean leap) {
-        long yearMicros = yearMicros(year, leap);
+        long yearMicros = yearMicrosRaw(year, leap);
         yearMicros += monthOfYearMicros(month, leap);
         return (int) ((micros - yearMicros) / DAY_MICROS) + 1;
     }
@@ -667,7 +675,7 @@ public final class Micros {
     public static int getDayOfYear(long micros) {
         int year = getYear(micros);
         boolean leap = CommonUtils.isLeapYear(year);
-        long yearStart = yearMicros(year, leap);
+        long yearStart = yearMicrosRaw(year, leap);
         return (int) ((micros - yearStart) / DAY_MICROS) + 1;
     }
 
@@ -686,7 +694,7 @@ public final class Micros {
     public static int getDoy(long micros) {
         final int year = getYear(micros);
         final boolean leap = CommonUtils.isLeapYear(year);
-        final long yearStart = yearMicros(year, leap);
+        final long yearStart = yearMicrosRaw(year, leap);
         return (int) ((micros - yearStart) / DAY_MICROS) + 1;
     }
 
@@ -785,7 +793,7 @@ public final class Micros {
      * @return month of year
      */
     public static int getMonthOfYear(long micros, int year, boolean leap) {
-        int i = (int) (((micros - yearMicros(year, leap)) / 1000) >> 10);
+        int i = (int) (((micros - yearMicrosRaw(year, leap)) / 1000) >> 10);
         return leap
                 ? ((i < 182 * 84375)
                    ? ((i < 91 * 84375)
@@ -815,8 +823,8 @@ public final class Micros {
         int aMonth = getMonthOfYear(a, aYear, aLeap);
         int bMonth = getMonthOfYear(b, bYear, bLeap);
 
-        long aResidual = a - yearMicros(aYear, aLeap) - monthOfYearMicros(aMonth, aLeap);
-        long bResidual = b - yearMicros(bYear, bLeap) - monthOfYearMicros(bMonth, bLeap);
+        long aResidual = a - yearMicrosRaw(aYear, aLeap) - monthOfYearMicros(aMonth, aLeap);
+        long bResidual = b - yearMicrosRaw(bYear, bLeap) - monthOfYearMicros(bMonth, bLeap);
         long months = 12L * (bYear - aYear) + (bMonth - aMonth);
 
         if (aResidual > bResidual) {
@@ -922,29 +930,15 @@ public final class Micros {
     }
 
     public static int getYear(long micros) {
-        // Initial year estimate relative to 1970
-        // Use a reasonable approximation of days per year to avoid overflow
-        // 365.25 days per year approximation
-        int yearsSinceEpoch = (int) (micros / AVG_YEAR_MICROS);
-        int yearEstimate = 1970 + yearsSinceEpoch;
-
-        // Handle negative years appropriately
-        if (micros < 0 && yearEstimate >= 1970) {
-            yearEstimate = 1969;
-        }
-
-        // Calculate year start
+        // Floor-divide so negative timestamps stay within one year of yearEstimate.
+        int yearEstimate = 1970 + (int) Math.floorDiv(micros, AVG_YEAR_MICROS);
         boolean leap = CommonUtils.isLeapYear(yearEstimate);
-        long yearStart = yearMicros(yearEstimate, leap);
+        long yearStart = yearMicrosRaw(yearEstimate, leap);
 
-        // Check if we need to adjust
         long diff = micros - yearStart;
-
         if (diff < 0) {
-            // We're in the previous year
             yearEstimate--;
         } else {
-            // Check if we're in the next year
             long yearLength = leap ? YEAR_MICROS_LEAP : YEAR_MICROS_NONLEAP;
             if (diff >= yearLength) {
                 yearEstimate++;
@@ -1040,7 +1034,7 @@ public final class Micros {
     }
 
     public static long toMicros(int y, boolean leap, int m, int d, int h, int mi) {
-        return yearMicros(y, leap) + monthOfYearMicros(m, leap) + (d - 1) * DAY_MICROS + h * HOUR_MICROS + mi * MINUTE_MICROS;
+        return yearMicrosRaw(y, leap) + monthOfYearMicros(m, leap) + (d - 1) * DAY_MICROS + h * HOUR_MICROS + mi * MINUTE_MICROS;
     }
 
     public static long toMicros(
@@ -1055,7 +1049,7 @@ public final class Micros {
             int micros
     ) {
         int minDay = Math.min(day, CommonUtils.getDaysPerMonth(month, leap)) - 1;
-        return yearMicros(y, leap)
+        return yearMicrosRaw(y, leap)
                 + monthOfYearMicros(month, leap)
                 + minDay * DAY_MICROS
                 + hour * HOUR_MICROS
@@ -1072,12 +1066,12 @@ public final class Micros {
             int day
     ) {
         int maxDay = Math.min(day, CommonUtils.getDaysPerMonth(month, leap)) - 1;
-        return yearMicros(y, leap) + monthOfYearMicros(month, leap) + maxDay * DAY_MICROS;
+        return yearMicrosRaw(y, leap) + monthOfYearMicros(month, leap) + maxDay * DAY_MICROS;
     }
 
     public static long toMicros(int y, int m, int d) {
         boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l) + monthOfYearMicros(m, l) + (d - 1) * DAY_MICROS;
+        return yearMicrosRaw(y, l) + monthOfYearMicros(m, l) + (d - 1) * DAY_MICROS;
     }
 
     public static String toString(long micros) {
@@ -1153,6 +1147,25 @@ public final class Micros {
      * @return epoch offset in micros.
      */
     public static long yearMicros(int year, boolean leap) {
+        long days = yearEpochDays(year, leap);
+        long micros = days * DAY_MICROS;
+        if (days < 0 & micros > 0) {
+            return Long.MIN_VALUE;
+        }
+        return micros;
+    }
+
+    /**
+     * Returns the unclamped 64-bit modular microsecond offset of {@code year-01-01T00:00:00Z}.
+     * For year -290308, whose start precedes {@link Long#MIN_VALUE}, the value wraps positive so
+     * subtracting it from a representable -290308 timestamp (or adding an in-year offset that
+     * reaches {@code [Long.MIN_VALUE + 1, -290308-12-31]}) yields the exact offset by two's-complement arithmetic.
+     */
+    public static long yearMicrosRaw(int year, boolean leap) {
+        return yearEpochDays(year, leap) * DAY_MICROS;
+    }
+
+    private static long yearEpochDays(int year, boolean leap) {
         int leapYears = year / 100;
         if (year < 0) {
             leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
@@ -1162,13 +1175,7 @@ public final class Micros {
                 leapYears--;
             }
         }
-
-        long days = year * 365L + (leapYears - DAYS_0000_TO_1970);
-        long micros = days * DAY_MICROS;
-        if (days < 0 & micros > 0) {
-            return Long.MIN_VALUE;
-        }
-        return micros;
+        return year * 365L + (leapYears - DAYS_0000_TO_1970);
     }
 
     private static long getRemainderMicros(long micros, long interval) {

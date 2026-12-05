@@ -12,8 +12,8 @@ ir[0]                          header (flags)
 ir[1]                          numericTzOffset
 ir[2]                          element count
 ir[3]                          time override count     (T)
-ir[4]                          duration part count     (D)
-ir[5 .. 5+D)                   duration parts          (D longs)
+ir[4]                          duration word count     (D)
+ir[5 .. 5+D)                   duration section        (D longs: folded fixed runs and raw steps)
 ir[5+D .. 5+D+3T)              time override triples   (T triples, 3 longs each)
 ir[5+D+3T .. end)              elements                (variable-length)
 ```
@@ -24,16 +24,76 @@ Each count takes a whole slot, so no count overflows its slot.
 
 ```
 bit 63                                                              bit 0
-          ┤DWE┤          ┤dayMask┤
- [63 .. 24] [23] [22 .. 7] [6 .. 0]
+         ┤PO ┤┤BO ┤┤PF ┤     ┤DWE┤          ┤dayMask┤
+ [63 .. 28] [27] [26] [25] [24] [23] [22 .. 7] [6 .. 0]
 ```
 
 | Bits    | Name                     | Description                              |
 |---------|--------------------------|------------------------------------------|
+| 27      | `probeOnly`              | `evaluate()` parses the list; the IR only supplies `computeProbeBounds()` |
+| 26      | `boundOnly`              | `evaluate()` parses the list, the IR only bounds it, see below |
+| 25      | `parseFirst`             | `evaluate()` parses the list first, see below |
 | 23      | `hasDurationWithExchange`| Duration applied after exchange schedule |
 | 6 – 0   | `dayFilterMask`         | Bitmask of allowed days (Mon=bit 0, Sun=bit 6) |
 
-Bits 63–24 and 22–7 are reserved (zero).
+Bits 63–28, 24 and 22–7 are reserved (zero).
+
+## Expressions Parsed on Evaluation
+
+`compileTickExpr()` returns an expression without IR when the IR cannot hold
+it or bound it, see `compileMode()`: numeric brackets in the time
+(`T[09..17]:30`), brackets after a time list, a repeating interval suffix
+(`;1h;1d;3`, or any second `;`), an element with its own timezone or day filter
+(`[$today#Mon]`), a static element under a time list or with a time of its own
+under a time override, a month or year element with a duration outside the
+forms the IR expands, or a time list with per-slot timezones combined with a
+tick calendar or a date range. It does the same for an offset or duration unit
+that the timestamp driver does not add, and for a time override that
+`parseInterval()` rejects but `parseTickExpr()` accepts (such as an ISO `Z` or
+numeric offset suffix like `T15:00:00Z` or `T15:00:00+01:00`). `evaluate()`
+parses such an expression against the "now" of the query, as it parses a bind
+variable.
+
+A list with a tick calendar whose only `;` starts its duration compiles each
+fixed date directly with its own extent in its STATIC entries (validating
+unknown duration units without adding the duration to static dates): the tick
+calendar cuts the fixed date itself, and the duration extends what the sessions
+keep, once. Only when those own extents exceed the interval cap does the
+compiler fall back to building an IR whose fixed dates are windows as long as
+the duration and set `parseFirst`: `evaluate()` parses the list as its bind
+variable, and evaluates the window IR only where the evaluation is lenient and
+the parse fails. If building that window IR overflows timestamp bounds on a
+fixed date, `compileTickExpr()` returns a parse-on-evaluation expression without
+IR (`ir == null`).
+
+The compiler sets `probeOnly` for a parse-on-evaluation expression whose
+elements are all dynamic date variables without per-element filters, timezones,
+or durations, and whose global duration/repeat suffix parses cleanly (e.g.
+`$todayT15:00:00Z#XNYS;1h` or `$today#Sat;1h;1d;2`): `evaluate()` parses the
+expression as its bind variable, JIT interval count bounds treat it like an
+expression without IR, and `computeProbeBounds()` uses its dynamic elements,
+duration, repeat stride, timezone, and day/calendar metadata to bound
+compile-time monotonic inversion. When an expression falls back to no IR
+(`ir == null`), `computeProbeBounds()` returns `false` so monotonic inversion
+keeps its residual row filter.
+
+The compiler sets `boundOnly` for a time list whose slots carry their own
+timezone (e.g. `[$today]T[09:00@Europe/London,10:00@America/New_York]`) over
+single date variables without a tick calendar: `evaluate()` parses the
+expression as its bind variable so DST conversion and day filtering run per
+slot in the parser, while the IR's time-override triples supply each slot's
+timezone to bound its intervals for the JIT filter (see "Interval Count Bound").
+
+The compiler flushes each static segment of a list before the next distinct
+day-iterating date variable range (and at the end of the list) where the first
+static element of that segment stood, so each range's interval limit check
+counts only the fixed dates before it, as `parseTickExpr()` does. When static
+segments split by ranges together exceed the interval cap even after unioning
+the overflowing segment, the list falls back to parse-on-evaluation (or
+`parseFirst` in a calendar list) so the IR never holds more than the cap of
+STATIC entries.
+
+`isParsedOnEvaluation()` tells these forms apart from an evaluated IR.
 
 ## Timezone Offset — `ir[1]`
 
@@ -44,21 +104,46 @@ Named timezones (e.g. `Europe/London`) are stored separately as a
 `TimeZoneRules` object reference on the `CompiledTickExpression` instance, since
 DST rules cannot be encoded as a single long.
 
-## Duration Parts — `ir[5 .. 5+D)`
+## Duration Section — `ir[5 .. 5+D)`
 
-Each duration part (e.g. the `6h30m` in `;6h30m`) is encoded as one long:
+`compileDurationParts()` folds consecutive fixed-length units (`n`, `u`, `T`,
+`s`, `m`, `h`, `d`, `w`) whose running tick sum stays within
+`[-Long.MAX_VALUE, Long.MAX_VALUE]` into a 4-long `TAG_FIXED_RUN` record, and
+encodes calendar units (`M`, `y`) and overflowing fixed parts as 1-long raw
+steps. When the folded section exceeds `MAX_RETAINED_SCRATCH_CAPACITY` (4096
+longs), `compileTickExpr()` falls back to parse-on-evaluation (`ir == null`) so
+cached IR never pins an oversized array.
+
+### Folded Fixed Run — 4 longs (`entry < 0`, bit 63 = 1)
+
+```
+ir[i + 0] = TAG_FIXED_RUN      (1L << 63)
+ir[i + 1] = minTimestamp       (Long.MIN_VALUE + 1L) - minPrefixSum
+ir[i + 2] = maxTimestamp       Long.MAX_VALUE - maxPrefixSum
+ir[i + 3] = delta              total tick delta of the run
+```
+
+Any timestamp inside `[minTimestamp, maxTimestamp]` stays within timestamp
+bounds across every intermediate part of the run, so applying the run checks
+two bounds and adds `delta`.
+
+### Raw Step — 1 long (`entry >= 0`, bit 63 = 0)
 
 ```
 bit 63                                    bit 0
                    ┤── unit ──┤           ┤──── value ────┤
  [63 .. 48]        [47     32]  [31 .. 0]
-   (unused)          char         int
+   (zero)            char         int
 ```
 
 | Bits    | Field  | Description                              |
 |---------|--------|------------------------------------------|
-| 47 – 32 | `unit` | Duration unit char (`h`, `m`, `s`, `d`, `M`, `y`, etc.) |
+| 47 – 32 | `unit` | Duration unit char (`M`, `y`, or an overflowing fixed unit) |
 | 31 – 0  | `value`| Duration amount (signed int stored as 32-bit pattern) |
+
+`CompiledTickExpression.applyFoldedDuration()` evaluates this format for both
+the IR and `IntervalUtils.ParsedIntervalSuffix`, and `evaluate()` charges
+multi-step unfolded durations against the `maxExpandedLeaves` work budget.
 
 ## Time Override Triples — `ir[5+D .. 5+D+3T)`
 
@@ -68,21 +153,19 @@ as three consecutive longs:
 ```
 ir[offset + 0] = timeOffset       offset from midnight (in driver units)
 ir[offset + 1] = precisionWidth   width derived from string precision
-ir[offset + 2] = zoneMatch        result of dateLocale.matchZone(), or Long.MIN_VALUE
+ir[offset + 2] = zoneMatch        Long.MIN_VALUE (global TZ), Long.MAX_VALUE (numeric per-slot offset),
+                                  or dateLocale.matchZone() result (named per-slot TZ)
 ```
 
 For example, `T09:30` produces `timeOffset = micros(9h30m)` from epoch midnight
 and `precisionWidth = micros(1 minute) - 1` (minute precision).
 
-Numeric timezone offsets (e.g. `@+05:00`) are pre-applied to `timeOffset` at
-compile time (adjusting both `timeOffset` and `precisionWidth`), so
-`zoneMatch = Long.MIN_VALUE`.
-
-Named timezones (e.g. `@Europe/London`) store the raw `matchZone()` result in
-`zoneMatch`. At construction time, the `CompiledTickExpression` resolves each
-non-`MIN_VALUE` entry to a `TimeZoneRules` object via
-`dateLocale.getZoneRules()`, and at runtime applies `driver.toUTC()` when the
-actual date is known (for correct DST handling).
+A time list with per-slot timezones sets `boundOnly`, so `evaluate()` parses it
+instead of running the IR. `getMaxIntervalCount()` reads `zoneMatch` for each
+slot: `Long.MAX_VALUE` (numeric offset, e.g. `@+05:00`) never repeats and
+counts one interval, `Long.MIN_VALUE` inherits the global `tzRules`, and any
+other value resolves the slot's `TimeZoneRules` via
+`dateLocale.getZoneRules()` to count repeated times of day for that slot.
 
 ## Elements
 
@@ -105,18 +188,19 @@ occupies bits 59–0, leaving bits 63–60 free for tag/flags:
 
 ```
 bit 63                                                              bit 0
- ┤tag/flags┤varType┤BD┤      ┤── offsetUnit ──┤          ┤──── offsetValue ────┤
- [63    60] [59 58] [57] [56] [55          40]  [39 .. 32] [31                0]
+ ┤tag/flags┤varType┤BD┤HO┤── offsetUnit ──┤          ┤──── offsetValue ────┤
+ [63    60] [59 58] [57][56][55         40]  [39 .. 32] [31                0]
 ```
 
 | Bits    | Field          | Description                              |
 |---------|----------------|------------------------------------------|
 | 59 – 58 | `varType`     | `0`=NOW, `1`=TODAY, `2`=TOMORROW, `3`=YESTERDAY |
 | 57      | `isBusinessDays` | Offset is in business days            |
+| 56      | `hasOffset`   | Offset is present (distinguishes no offset from unit `\0`) |
 | 55 – 40 | `offsetUnit`  | Unit char (`h`, `d`, `M`, etc.) or `0` if no offset |
 | 31 – 0  | `offsetValue` | Signed int offset amount (stored as 32-bit pattern) |
 
-Bits 63–60 and 56 and 39–32 are available for element-level flags.
+Bits 63–60 and 39–32 are available for element-level flags.
 
 ### SINGLE_VAR — 1 long
 
@@ -125,7 +209,7 @@ long[0]:  [63-62] = 00 (TAG_SINGLE_VAR)
           [59-0]  = encoded expr
 ```
 
-At runtime, `evaluateExpr(long)` decodes the variable type and offset, computes
+At runtime, `DateExpressionEvaluator.evaluateEncoded` decodes the variable type and offset, computes
 the base timestamp (`$now` → now, `$today` → start of day, etc.), then applies
 the offset.
 
@@ -139,9 +223,11 @@ long[2]:  hi  (interval end, fully resolved at compile time)
 
 The compiler applies the time override, the duration, the day filter and the
 timezone to the intervals of the static elements, so each STATIC entry holds an
-interval of a fixed date after the day filter, in UTC. The compiler writes the
-STATIC entries after the date variable elements. The exchange schedule applies
-at run time, to the whole list.
+interval of a fixed date after the day filter, in UTC. The compiler flushes
+each static segment before the next distinct date variable range (and at the
+end of the list) in place of the first static element of that segment, among
+the date variable elements. The exchange schedule applies at run time, to the
+whole list.
 
 ### RANGE — 2 longs
 
@@ -163,7 +249,7 @@ Computed once in the constructor from the counts:
 
 ```
 durationOff      = 5
-toOff            = 5 + durationPartCount
+toOff            = 5 + durationWordCount
 elemOff          = toOff + timeOverrideCount * 3
 ```
 
@@ -175,18 +261,25 @@ These cannot be encoded in `long[]` and remain as object references:
 |--------------------|--------------------|--------------------------------------|
 | `timestampDriver`  | `TimestampDriver`  | Always (micro or nano driver)        |
 | `tzRules`          | `TimeZoneRules`    | Global named timezone (e.g. `@Europe/London`) |
-| `elemTzRules`      | `TimeZoneRules[]`  | Per-element named timezones in time list entries |
 | `exchangeSchedule` | `LongList`         | Exchange calendar (e.g. `#NYSE`)     |
 
-The `expression` string is also kept for `toPlan()` display only.
+The `expression` string serves `toPlan()`, and `evaluate()` parses it for an
+expression parsed on evaluation.
 
 ## Evaluate Algorithm
+
+An expression parsed on evaluation skips these phases, see above.
 
 ```
 1. Walk elements (elemOff → end of ir):
    - SINGLE_VAR: decode expr → evaluate → emit day/point interval
    - STATIC:     skip
-   - RANGE:      decode both exprs → evaluate → emit day-by-day or single interval
+   - RANGE:      decode both exprs → evaluate → emit day-by-day or single interval;
+                 once the list holds the merge threshold of intervals, merge them
+                 on each day where the merged and the new ones together exceed
+                 the interval cap, where it applies, which fails on the day the
+                 parser fails, and otherwise once the new ones are as many as
+                 the merged ones
 
 2. Apply day filter (bitmask check on day-of-week of each lo)
 
@@ -219,7 +312,7 @@ an upper bound on the interval count that holds for every "now".
 | Element    | Bound                                                        |
 |------------|--------------------------------------------------------------|
 | STATIC     | all entries together: runs plus empty intervals (see below)  |
-| SINGLE_VAR | `max(1, T)`                                                  |
+| SINGLE_VAR | `max(1, T)`, up to three times that under a named timezone with clock changes (whole days count 1 unless midnight repeats, then 2 or 3 by `getMinRepeatGap()`) |
 | RANGE      | 1 if contiguous (see below), otherwise no bound              |
 
 The compiler writes one STATIC entry per bracket leaf, day or list value, or
@@ -236,11 +329,33 @@ no time override, duration, day filter or named timezone. `emitRange()` then
 emits one interval or a run of adjacent whole days, which phase 5 merges into
 one.
 
-For the date variable elements, the day filter only drops intervals and the
-timezone conversion maps each interval to one, so phases 2 and 3 never raise
-their count, and phase 5 only joins intervals. The method returns -1 (no bound)
-for an exchange calendar, for an offset or duration unit the timestamp driver
-does not know, for any other range, and when the sum exceeds `cap`.
+For the date variable elements, the day filter only drops intervals, and a
+numeric offset maps each interval to one. A named timezone with clock changes
+converts an interval that starts or ends inside a repeated hour to up to two
+when its fixed-length span stays within `getMinRepeatGap()`, or up to three
+when both ends can fall inside two different clock changes or its duration
+holds variable-length months/years or exceeds a year
+(for time lists with per-slot timezones, each slot checks its own timezone
+rules or inherits the global zone if omitted, while a numeric per-slot offset
+counts one);
+a whole day stays whole (bound 1) when the zone never repeats local midnight,
+counts 2 where a clock change falls back across midnight (or repeats a full day),
+and counts 3 only if two such clock changes can lie within a day of each other
+(`getMinRepeatGap() < 1 day`). A fixed-day variable shifted by a sub-day unit
+(`$today + 9h`) always lands at a constant local time of day and checks its
+exact endpoints via `countIntervals()`; only `$now` assumes an arbitrary time of
+day. Phase 5 only joins intervals. The method returns -1 (no bound) for an
+expression without IR or with `parseFirst` or `probeOnly`, for an exchange calendar, for any
+other range, and when the sum exceeds `cap`. A list with `boundOnly` gets the
+bound of its IR: the parse yields no more intervals than the IR bound.
+
+`getNormalIntervalCount(cap)` computes the same bound without timezone repeat
+multipliers so `CompiledFilterIRSerializer` gates `cairo.sql.jit.max.in.list.size.threshold`
+on the normal-day interval count while compiling the worst-case fallback up to
+`3 * threshold`. `getLeanIntervalCount(maxIntervalCount)` returns each IN's
+normal-day check count `k` (`1 <= k <= maxIntervalCount`); when `k < maxIntervalCount`,
+`writeLeanFilter()` trims the trailing padded checks and `CompiledFilterLeanSelector`
+selects the lean function whenever every lean-eligible IN emits at most its limit `k`.
 
 ## Compile-Time Construction
 
@@ -251,8 +366,10 @@ does not know, for any other range, and when the sum exceeds `cap`.
 2. Append duration parts at `ir[5..5+D)`
 3. Append time override triples at `ir[5+D..5+D+3T)`
 4. Append elements at `ir[5+D+3T..)`: the distinct date variable elements in
-   list order, then the STATIC entries of the list
-5. Write the header at `ir[0]` and the counts at `ir[2..5)`
+   list order, flushing each static segment in place of its first static
+   element before the next distinct range and at the end of the list
+5. Write the header at `ir[0]` and the counts at `ir[2..5)`, with `boundOnly`
+   for a time list with per-slot timezones
 
 The compiler collects the intervals of the static elements of a list in a
 scratch list before it writes them. Each static element, and each day of a

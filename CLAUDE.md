@@ -237,7 +237,11 @@ when it is missing.
   method or a configuration property) or prove the path unreachable.
 - write all tests using assertMemoryLeak(). This isn't needed for narrow unit
   tests that don't allocate native memory, or for a test whose only statement
-  is an `assertQuery(...)` chain, which runs its own leak check.
+  is an `assertQuery(...)` chain, which runs its own leak check: put its DDL in
+  `.ddl(...)` and set static state, such as the clock, ahead of the chain. Wrap
+  in `assertMemoryLeak()`, and add `.noLeakCheck()` to the chains inside, only
+  when several statements share one leak-check scope; outside a wrapper,
+  `.noLeakCheck()` leaves the chain with no leak check.
 - assert query results with the fluent `assertQuery(query)` builder
   (`AbstractCairoTest.assertQuery(...)`): `assertQuery(sql).returns(expected)`.
   Chain factory-property assertions as the query warrants — `.timestamp(...)`,

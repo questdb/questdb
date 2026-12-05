@@ -40,6 +40,8 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.model.AliasTranslator;
+import io.questdb.griffin.model.CompiledTickExpression;
+import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.IntervalUtils;
@@ -168,6 +170,7 @@ public final class WhereClauseParser implements Mutable {
     // node's output, which can exceed the driver's designated-timestamp ceiling by the accumulated
     // shifts; the wrap guard must fall back to Long.MAX_VALUE there. Mirrors
     // MonotonicTimestampFunction.shiftInputCeiling, which asks the same question of a function chain.
+    private long andOffsetInputFloor;
     private boolean isInsideAndOffset;
     private boolean noIndex;
     private CharSequence preferredKeyColumn;
@@ -246,6 +249,7 @@ public final class WhereClauseParser implements Mutable {
         timestamp = null;
         preferredKeyColumn = null;
         expressionNodePool = null;
+        andOffsetInputFloor = 0L;
         isInsideAndOffset = false;
         resolvedBoundFunc = null;
         allKeyValuesAreKnown = true;
@@ -344,7 +348,14 @@ public final class WhereClauseParser implements Mutable {
 
         IntrinsicModel model = models.next();
         int timestampType = timestampTypeOf(m, reader);
-        model.of(timestampType, partitionByOf(reader), executionContext.getCairoEngine().getConfiguration());
+        model.of(
+                timestampType,
+                partitionByOf(reader),
+                executionContext.getCairoEngine().getConfiguration(),
+                !executionContext.isBackgroundJob() && !executionContext.isCompilingWorkerClone(),
+                executionContext.allowNonDeterministicFunctions(),
+                executionContext.isLiveViewCompile()
+        );
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(timestampType);
         try {
 
@@ -619,6 +630,17 @@ public final class WhereClauseParser implements Mutable {
         }
     }
 
+    private static char parseUnitToken(CharSequence unitToken) {
+        final int len = unitToken != null ? unitToken.length() : 0;
+        if (len == 3 && unitToken.charAt(0) == '\'' && unitToken.charAt(2) == '\'') {
+            return unitToken.charAt(1);
+        }
+        if (len == 1) {
+            return unitToken.charAt(0);
+        }
+        return 0;
+    }
+
     /**
      * The partition scheme the extracted intervals will be evaluated against, or
      * {@link PartitionBy#NONE} when there is no reader to ask.
@@ -744,19 +766,8 @@ public final class WhereClauseParser implements Mutable {
             return false;  // Reject bind variables, columns, etc.
         }
         CharSequence unitToken = unitNode.token;
-        if (unitToken == null || unitToken.isEmpty()) {
-            return false;  // Reject empty tokens
-        }
-        char unit;
-        int len = unitToken.length();
-        if (len == 3 && unitToken.charAt(0) == '\'' && unitToken.charAt(2) == '\'') {
-            // Quoted single char: 'h'
-            unit = unitToken.charAt(1);
-        } else if (len == 1) {
-            // Unquoted single char: h
-            unit = unitToken.charAt(0);
-        } else {
-            // Reject multi-char tokens like 'ms', ':v', etc.
+        final char unit = parseUnitToken(unitToken);
+        if (unit == 0) {
             return false;
         }
 
@@ -783,6 +794,30 @@ public final class WhereClauseParser implements Mutable {
             return false;
         }
 
+        // An inner predicate whose timestamp operand is a non-literal expression (e.g. ts - K,
+        // ts + K, ts::TIMESTAMP_NS, to_timezone(ts, ...)) would otherwise enter
+        // analyzeMonotonicTimestamp() with a bare column leaf, hiding the enclosing and_offset
+        // shift(s) from shiftInputFloor(), shiftInputCeiling(), hasOpenLowerCastUnderflow(), and
+        // isNested checks. At the outermost wrapper, rebuild the full dateadd(...) AST in place
+        // and delegate once to removeAndIntrinsics() so the real TimestampAdd function sits at
+        // the leaf of the monotonic chain and every wrap, cast, and timezone guard matches the
+        // un-pushed spelling.
+        if (!isInsideAndOffset && isNonLiteralTimestampPredicate(predicate)) {
+            rebuildAndOffsetResidual(node, predicate, unitToken, -offsetValue);
+            return removeAndIntrinsics(
+                    timestampDriver,
+                    translator,
+                    model,
+                    node,
+                    m,
+                    functionParser,
+                    metadata,
+                    executionContext,
+                    isKeyColumnSuppressed,
+                    reader
+            );
+        }
+
         // Calendar months and years clamp the day of month - addMonths(2022-03-31, -1) and
         // addMonths(2022-03-28, -1) both land on 2022-02-28 - so the shift stops being injective and
         // cannot be inverted by shifting the bounds back. It also stops being MONOTONE: the clamp
@@ -796,12 +831,27 @@ public final class WhereClauseParser implements Mutable {
         // Create a temporary model to extract intervals from the inner predicate
         IntrinsicModel tempModel = models.next();
         int timestampType = timestampTypeOf(m, reader);
-        tempModel.of(timestampType, partitionByOf(reader), executionContext.getCairoEngine().getConfiguration());
+        tempModel.of(
+                timestampType,
+                partitionByOf(reader),
+                executionContext.getCairoEngine().getConfiguration(),
+                !executionContext.isBackgroundJob() && !executionContext.isCompilingWorkerClone(),
+                executionContext.allowNonDeterministicFunctions(),
+                executionContext.isLiveViewCompile()
+        );
 
         // Process the inner predicate recursively
         final boolean isNestedAndOffset = isInsideAndOffset;
+        final long prevAndOffsetFloor = andOffsetInputFloor;
+        final long shiftInputCeiling = isNestedAndOffset
+                ? Long.MAX_VALUE
+                : timestampDriver.getMaxDesignatedTimestamp();
+        final long nextAndOffsetFloor = isInjective
+                ? MonotonicTimestampFunction.shiftedFloor(prevAndOffsetFloor, addMethod.add(0, -offsetValue), shiftInputCeiling)
+                : Long.MIN_VALUE + 1;
         boolean isExtracted;
         isInsideAndOffset = true;
+        andOffsetInputFloor = nextAndOffsetFloor;
         try {
             isExtracted = removeAndIntrinsics(
                     timestampDriver,
@@ -817,6 +867,7 @@ public final class WhereClauseParser implements Mutable {
             );
         } finally {
             isInsideAndOffset = isNestedAndOffset;
+            andOffsetInputFloor = prevAndOffsetFloor;
         }
 
         if (tempModel.intrinsicValue == IntrinsicModel.FALSE) {
@@ -845,10 +896,7 @@ public final class WhereClauseParser implements Mutable {
             // Only the outermost wrapper shifts the designated timestamp itself, so only it may use
             // the driver's storage ceiling to decide whether the forward dateadd can wrap a real row
             // into the requested range.
-            final long shiftInputCeiling = isNestedAndOffset
-                    ? Long.MAX_VALUE
-                    : timestampDriver.getMaxDesignatedTimestamp();
-            if (model.mergeIntervalModelWithAddMethod(tempModel, addMethod, offsetValue, isInjective, shiftInputCeiling)) {
+            if (model.mergeIntervalModelWithAddMethod(tempModel, addMethod, offsetValue, isInjective, prevAndOffsetFloor, shiftInputCeiling)) {
                 if (isExtracted && isInjective) {
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
@@ -1276,9 +1324,9 @@ public final class WhereClauseParser implements Mutable {
                         }
                     } else {
                         if (!isNegated) {
-                            model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                            model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                         } else {
-                            model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                            model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                         }
                     }
                     in.intrinsicValue = IntrinsicModel.TRUE;
@@ -1291,9 +1339,9 @@ public final class WhereClauseParser implements Mutable {
                             if (func.isConstant()) {
                                 CharSequence funcVal = func.getStrA(null);
                                 if (!isNegated) {
-                                    model.intersectIntervals(funcVal, 0, funcVal.length(), inArg.position);
+                                    model.intersectIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy, executionContext);
                                 } else {
-                                    model.subtractIntervals(funcVal, 0, funcVal.length(), inArg.position);
+                                    model.subtractIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy, executionContext);
                                 }
                                 final Function ownedFunc = func;
                                 func = null;
@@ -1302,9 +1350,9 @@ public final class WhereClauseParser implements Mutable {
                                 final Function ownedFunc = func;
                                 func = null;
                                 if (!isNegated) {
-                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position);
+                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 } else {
-                                    model.subtractRuntimeIntervals(ownedFunc, inArg.position);
+                                    model.subtractRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 }
                             } else {
                                 final Function ownedFunc = func;
@@ -1331,9 +1379,9 @@ public final class WhereClauseParser implements Mutable {
                                 final Function ownedFunc = func;
                                 func = null;
                                 if (!isNegated) {
-                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position);
+                                    model.intersectRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 } else {
-                                    model.subtractRuntimeIntervals(ownedFunc, inArg.position);
+                                    model.subtractRuntimeIntervals(ownedFunc, inArg.position, inArg.isExpiryPolicy);
                                 }
                                 in.intrinsicValue = IntrinsicModel.TRUE;
                                 return true;
@@ -1670,6 +1718,9 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) {
+        // Outermost analyzeAndOffset() rebuilds non-literal timestamp predicates into dateadd(...)
+        // before setting isInsideAndOffset, so monotonic inversion never runs under a hidden shift.
+        assert !isInsideAndOffset;
         Function head = compileMonotonicChain(operandNode, functionParser, metadata, executionContext);
         if (head == null) {
             return false;
@@ -1827,6 +1878,18 @@ public final class WhereClauseParser implements Mutable {
      * {@code in()} semantics rather than a single point. The interval is inverted onto the
      * timestamp axis for partition pruning while the predicate is kept as a residual row filter
      * unless the inversion is exact, so a wider-than-exact inversion can never drop matching rows.
+     * <p>
+     * A TICK expression with a date variable resolves against the time of each execution, so
+     * {@link TimestampMonotonicInverter} inverts it when the scan opens. Where every function of
+     * the chain inverts any intervals exactly, the scan selects exactly the rows that the
+     * predicate holds for, and no residual filter remains, see {@link #isTickInversionExact}.
+     * An {@code EXPIRE ROWS} policy keeps its residual filter so a cached read neither fails
+     * with a synthetic error position nor drops matches under lenient evaluation if the clock
+     * later moves past the chain's invertible range. Otherwise the predicate stays a residual
+     * filter, as for any runtime bound. A date-variable literal that
+     * {@link IntervalUtils#compileTickExpr} rejects never falls back to the static compile-time
+     * inversion below; returning {@code false} leaves it to the residual {@code in()} filter so
+     * it fails with the same error as plain {@code ts IN}.
      */
     private boolean analyzeMonotonicTimestampInInterval(
             IntrinsicModel model,
@@ -1837,7 +1900,10 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) {
-        final Function head = compileMonotonicChain(operandNode, functionParser, metadata, executionContext);
+        // Outermost analyzeAndOffset() rebuilds non-literal timestamp predicates into dateadd(...)
+        // before setting isInsideAndOffset, so monotonic inversion never runs under a hidden shift.
+        assert !isInsideAndOffset;
+        Function head = compileMonotonicChain(operandNode, functionParser, metadata, executionContext);
         if (head == null) {
             return false;
         }
@@ -1848,6 +1914,55 @@ public final class WhereClauseParser implements Mutable {
                 return false;
             }
             final TimestampDriver outDriver = ColumnType.getTimestampDriver(outType);
+            if (DateExpressionEvaluator.containsDateVariable(inArg.token, 1, inArg.token.length() - 1)) {
+                if (!executionContext.allowNonDeterministicFunctions()) {
+                    // Leave as a residual filter so InTimestampTimestampFunctionFactory validates
+                    // and rejects the date variable with the standard non-deterministic error.
+                    return false;
+                }
+                CompiledTickExpression tickExpr = null;
+                try {
+                    tickExpr = IntervalUtils.compileTickExpr(
+                            outDriver,
+                            executionContext.getCairoEngine().getConfiguration(),
+                            inArg.token,
+                            1,
+                            inArg.token.length() - 1,
+                            inArg.position,
+                            executionContext.getCircuitBreaker()
+                    );
+                    tickExpr.setExpiryPolicy(inArg.isExpiryPolicy);
+                    if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
+                        return false;
+                    }
+                    // Keep the residual filter for EXPIRE ROWS policies so a cached plan
+                    // neither fails a read nor drops matches under lenient evaluation if
+                    // the clock later moves past the monotonic chain's invertible range.
+                    final boolean isExact = !inArg.isExpiryPolicy && isTickInversionExact(head, tickExpr, executionContext);
+                    final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(head, tickExpr, outDriver, isExact, inArg.position);
+                    // ownership transferred to the inverter
+                    head = null;
+                    tickExpr = null;
+                    model.intersectMonotonicTimestamp(inverter);
+                    if (isExact) {
+                        node.intrinsicValue = IntrinsicModel.TRUE;
+                        return true;
+                    }
+                    // the inversion may select more rows than the predicate holds for, or none it
+                    // can narrow the scan to, so the predicate stays a residual filter
+                    return false;
+                } catch (SqlException | CairoException e) {
+                    if (e instanceof CairoException ce && ce.isInterruption()) {
+                        throw ce;
+                    }
+                    // Never fall back to compile-time static parsing for a date-variable literal:
+                    // leaving the predicate as a residual filter reports the same compile error
+                    // as plain ts IN instead of freezing the query plan to the compile-time clock.
+                    return false;
+                } finally {
+                    Misc.free(tickExpr);
+                }
+            }
             tempInIntervals.clear();
             try {
                 IntervalUtils.parseTickExpr(
@@ -1858,9 +1973,15 @@ public final class WhereClauseParser implements Mutable {
                         inArg.token.length() - 1,
                         inArg.position,
                         tempInIntervals,
-                        intervalSink
+                        intervalSink,
+                        outDriver.getTicks(),
+                        IntervalUtils.TICK_CHECK_ALL,
+                        executionContext.getCircuitBreaker()
                 );
             } catch (SqlException | CairoException e) {
+                if (e instanceof CairoException ce && ce.isInterruption()) {
+                    throw ce;
+                }
                 return false;
             }
             // only a single resolved interval is inverted; lists/day-filters fall back to a row filter
@@ -1884,6 +2005,9 @@ public final class WhereClauseParser implements Mutable {
             }
             return false;
         } catch (CairoException e) {
+            if (e.isInterruption()) {
+                throw e;
+            }
             return false;
         } finally {
             Misc.free(head);
@@ -1959,7 +2083,7 @@ public final class WhereClauseParser implements Mutable {
                         node.intrinsicValue = IntrinsicModel.FALSE;
                         return false;
                     }
-                    model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position);
+                    model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position, b.isExpiryPolicy, executionContext);
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
                 }
@@ -2715,6 +2839,7 @@ public final class WhereClauseParser implements Mutable {
         preferredKeyColumn = state.preferredKeyColumn;
         noIndex = state.noIndex;
         isConstFunction = state.isConstFunction;
+        andOffsetInputFloor = state.andOffsetInputFloor;
         isInsideAndOffset = state.isInsideAndOffset;
         resolvedBoundConst = state.resolvedBoundConst;
         resolvedBoundFunc = state.resolvedBoundFunc;
@@ -2768,6 +2893,7 @@ public final class WhereClauseParser implements Mutable {
         state.preferredKeyColumn = preferredKeyColumn;
         state.noIndex = noIndex;
         state.isConstFunction = isConstFunction;
+        state.andOffsetInputFloor = andOffsetInputFloor;
         state.isInsideAndOffset = isInsideAndOffset;
         state.resolvedBoundConst = resolvedBoundConst;
         state.resolvedBoundFunc = resolvedBoundFunc;
@@ -3043,9 +3169,9 @@ public final class WhereClauseParser implements Mutable {
                 } else {
                     // Constant string - treat as interval (e.g., '2018-01-01' spans full day)
                     if (leftFirst) {
-                        model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                        model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                     } else {
-                        model.unionIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                        model.unionIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                     }
                 }
             } else {
@@ -3216,6 +3342,49 @@ public final class WhereClauseParser implements Mutable {
         return isIdentity;
     }
 
+    private boolean isNonLiteralTimestampExpr(ExpressionNode expr) {
+        return expr.type != ExpressionNode.LITERAL && referencesTimestamp(expr);
+    }
+
+    private boolean isNonLiteralTimestampPredicate(ExpressionNode predicate) {
+        // Unwrap nested well-formed and_offset wrappers to inspect the innermost predicate.
+        ExpressionNode inner = predicate;
+        while (inner.type == ExpressionNode.FUNCTION
+                && Chars.equalsIgnoreCase(inner.token, "and_offset")
+                && inner.args.size() == 3) {
+            final ExpressionNode innerPred = inner.args.getQuick(2);
+            final ExpressionNode unitNode = inner.args.getQuick(1);
+            final ExpressionNode offsetNode = inner.args.getQuick(0);
+            if (unitNode.type != ExpressionNode.CONSTANT
+                    || parseUnitToken(unitNode.token) == 0
+                    || offsetNode.type != ExpressionNode.CONSTANT) {
+                return false;
+            }
+            // Both unit and offset are constants, so the outer referencesTimestamp() check
+            // guarantees innerPred still references the designated timestamp.
+            assert referencesTimestamp(innerPred);
+            try {
+                Numbers.parseInt(offsetNode.token);
+            } catch (NumericException e) {
+                return false;
+            }
+            inner = innerPred;
+        }
+        assert inner.token != null;
+        return switch (intrinsicOps.get(inner.token)) {
+            case INTRINSIC_OP_EQUAL,
+                 INTRINSIC_OP_GREATER,
+                 INTRINSIC_OP_GREATER_EQ,
+                 INTRINSIC_OP_LESS,
+                 INTRINSIC_OP_LESS_EQ -> isNonLiteralTimestampExpr(inner.lhs) || isNonLiteralTimestampExpr(inner.rhs);
+            case INTRINSIC_OP_BETWEEN -> isNonLiteralTimestampExpr(inner.args.getLast());
+            case INTRINSIC_OP_IN -> inner.paramCount == 2
+                    && inner.rhs.type == ExpressionNode.CONSTANT
+                    && isNonLiteralTimestampExpr(inner.lhs);
+            default -> false;
+        };
+    }
+
     private boolean isNull(ExpressionNode node) {
         return node == null || isNullKeyword(node.token);
     }
@@ -3282,6 +3451,76 @@ public final class WhereClauseParser implements Mutable {
         }
 
         return false;
+    }
+
+    /**
+     * Returns whether the chain that {@code head} starts inverts the intervals of
+     * {@code tickExpr} exactly whenever the scan opens, so that the predicate needs no residual
+     * filter: every function of the chain must invert any finite intervals exactly, any inner
+     * sub-chain behind a function that can widen a finite lower bound to {@link Numbers#LONG_NULL}
+     * (e.g. a non-zero-origin floor) must invert {@code [LONG_NULL, finiteHi]} exactly too, and
+     * the intervals at the execution context's current clock must invert exactly. That rules out
+     * an overflow at the ends of the range when the query runs, unless the chain shifts the
+     * timestamp by centuries and the query runs long after it compiles, when the inverter fails
+     * the query. This checks the expression as in() would as the query compiles; an expression
+     * that fails the check keeps in() as the residual filter, which fails the query as it did.
+     */
+    private boolean isTickInversionExact(
+            Function head,
+            CompiledTickExpression tickExpr,
+            SqlExecutionContext executionContext
+    ) {
+        boolean hasOpenLowerWidener = false;
+        Function f = head;
+        while (f instanceof MonotonicTimestampFunction m) {
+            if (!m.isExactForFiniteIntervals(intervalScratch)) {
+                return false;
+            }
+            hasOpenLowerWidener |= m.widensLowerBoundToOpen();
+            f = m.getTimestampArg();
+        }
+        if (hasOpenLowerWidener) {
+            f = head;
+            while (f instanceof MonotonicTimestampFunction m) {
+                final Function arg = m.getTimestampArg();
+                if (m.widensLowerBoundToOpen() && arg instanceof MonotonicTimestampFunction) {
+                    tempInIntervals.clear();
+                    tempInIntervals.add(Numbers.LONG_NULL, 0L);
+                    if (TimestampMonotonicInverter.invertTickIntervals(arg, tempInIntervals, intervalScratch) != MonotonicTimestampFunction.EXACT) {
+                        return false;
+                    }
+                }
+                f = arg;
+            }
+        }
+        if (!tickExpr.computeProbeBounds(executionContext, intervalScratch)) {
+            return false;
+        }
+        tempInIntervals.clear();
+        try {
+            tickExpr.validate(executionContext, tempInIntervals);
+        } catch (SqlException e) {
+            return false;
+        }
+        long envLo = intervalScratch.getLo();
+        long envHi = intervalScratch.getHi();
+        for (int i = 0, n = tempInIntervals.size(); i < n; i += 2) {
+            final long lo = tempInIntervals.getQuick(i);
+            final long hi = tempInIntervals.getQuick(i + 1);
+            if (lo <= hi) {
+                envLo = Math.min(envLo, lo);
+                envHi = Math.max(envHi, hi);
+            }
+        }
+        // Closed TICK ends at Long.MIN_VALUE or Long.MAX_VALUE would masquerade as open-lower /
+        // open-upper sentinels in probeTickInversionExact(), bypassing limit checks and masking
+        // interior ends.
+        if (envLo == Numbers.LONG_NULL || envHi == Long.MAX_VALUE) {
+            return false;
+        }
+        tempInIntervals.clear();
+        tempInIntervals.add(envLo, envHi);
+        return probeTickInversionExact(head, tempInIntervals);
     }
 
     private boolean isTimestamp(ExpressionNode n) {
@@ -3443,6 +3682,32 @@ public final class WhereClauseParser implements Mutable {
             scalarBoundCompileCaches.add(cache);
         }
         cache.put(compiled);
+    }
+
+    private boolean probeTickInversionExact(Function head, LongList intervals) {
+        assert intervals.size() == 2;
+        Function f = head;
+        while (f instanceof MonotonicTimestampFunction m) {
+            final long prevLo = intervals.getQuick(0);
+            final long prevHi = intervals.getQuick(intervals.size() - 1);
+            if (m.invertTimestampIntervals(intervals, 0, intervalScratch) != MonotonicTimestampFunction.EXACT) {
+                return false;
+            }
+            final Function arg = m.getTimestampArg();
+            if (intervals.size() == 0 && arg instanceof MonotonicTimestampFunction) {
+                // This layer returned EXACT (so it did not overflow), but mapped the probe
+                // interval to the empty set (e.g. a DST spring-forward gap in to_timezone(),
+                // a sub-bucket interval in timestamp_floor()/timestamp_ceil(), a sub-microsecond
+                // interval in ::timestamp_ns, or hi < origin in an offset floor). Carry the
+                // bounding span into arg's timestamp domain so inner layers are still probed
+                // instead of short-circuiting as EXACT.
+                final int outType = f.getType();
+                final TimestampDriver argDriver = ColumnType.getTimestampDriver(arg.getType());
+                intervals.add(argDriver.from(prevLo, outType), argDriver.from(prevHi, outType));
+            }
+            f = arg;
+        }
+        return true;
     }
 
     private void processArgument(
@@ -4159,6 +4424,9 @@ public final class WhereClauseParser implements Mutable {
         final int savedIntrinsicValue = model.intrinsicValue;
         if (extractOrTimestampIntervals(timestampDriver, model, node, true, functionParser, metadata, executionContext)) {
             orIntrinsicNodes.clear();
+            // The first branch seeds the union with an intersection, which marks the model FALSE
+            // when that branch selects nothing. The union of all the branches decides instead.
+            model.intrinsicValue = model.isIntervalSetEmpty() ? IntrinsicModel.FALSE : savedIntrinsicValue;
             return true;
         }
         revertNodes(orIntrinsicNodes);
@@ -4324,6 +4592,7 @@ public final class WhereClauseParser implements Mutable {
         private final ObjList<Function> tmpFunctions = new ObjList<>();
         private boolean allKeyExcludedValuesAreKnown;
         private boolean allKeyValuesAreKnown;
+        private long andOffsetInputFloor;
         private boolean isConstFunction;
         private boolean isInsideAndOffset;
         private boolean noIndex;

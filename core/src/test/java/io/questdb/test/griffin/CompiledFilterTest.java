@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TickCalendarServiceFactory;
@@ -35,12 +36,17 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
+import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.TestTickCalendarService;
@@ -71,6 +77,18 @@ public class CompiledFilterTest extends AbstractCairoTest {
             s\tc\tsk
             a\t1\t7
             b\t2\t18
+            """;
+    // two days that touch, which merge into one interval, so the JIT runs its lean filter
+    private static final String TWO_DAYS = "'[$yesterday, $today]'";
+    private static final String TWO_DAYS_GROUPS_5 = """
+            s\tc\tsk
+            a\t1\t5
+            b\t1\t4
+            """;
+    private static final String TWO_DAYS_GROUPS_8 = """
+            s\tc\tsk
+            a\t1\t7
+            b\t1\t8
             """;
 
     @Before
@@ -426,6 +444,9 @@ public class CompiledFilterTest extends AbstractCairoTest {
             assertFollowsClock(topK + constant + " ORDER BY k DESC LIMIT 2", true, QueryAssertion::expectSize, jan2024(8), keys(10, 9), jan2024(5), keys(10, 9));
             assertFollowsClock(topK + "'$today..$today+3bd' ORDER BY k DESC LIMIT 2", false, QueryAssertion::expectSize, jan2024(8), keys(11, 10), jan2024(5), keys(10, 9));
             assertFollowsClock(topK + DAYS_AROUND_TODAY + " ORDER BY k DESC LIMIT 2", true, QueryAssertion::expectSize, jan2024(8), keys(10, 8), jan2024(5), keys(7, 5));
+            // Two days that touch merge into one interval, so the lean filter runs.
+            assertFollowsClock(groupBy + TWO_DAYS + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), TWO_DAYS_GROUPS_8, jan2024(5), TWO_DAYS_GROUPS_5);
+            assertFollowsClock(topK + TWO_DAYS + " ORDER BY k DESC LIMIT 2", true, QueryAssertion::expectSize, jan2024(8), keys(8, 7), jan2024(5), keys(5, 4));
         });
     }
 
@@ -450,6 +471,8 @@ public class CompiledFilterTest extends AbstractCairoTest {
             assertFollowsClock(query + constant + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), expected5, jan2024(5), expected5);
             assertFollowsClock(query + "'$today..$today+3bd' ORDER BY s", false, QueryAssertion::expectSize, jan2024(8), expected8, jan2024(5), expected5);
             assertFollowsClock(query + DAYS_AROUND_TODAY + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), DAYS_AROUND_TODAY_GROUPS_8, jan2024(5), DAYS_AROUND_TODAY_GROUPS_5);
+            // the lean filter
+            assertFollowsClock(query + TWO_DAYS + " ORDER BY s", true, QueryAssertion::expectSize, jan2024(8), TWO_DAYS_GROUPS_8, jan2024(5), TWO_DAYS_GROUPS_5);
         });
     }
 
@@ -490,6 +513,24 @@ public class CompiledFilterTest extends AbstractCairoTest {
                             a\t7
                             """
             );
+            // the lean filter
+            assertFollowsClock(
+                    query + TWO_DAYS + " LATEST ON ts PARTITION BY s",
+                    true,
+                    QueryAssertion::expectSize,
+                    jan2024(8),
+                    """
+                            s\tk
+                            a\t7
+                            b\t8
+                            """,
+                    jan2024(5),
+                    """
+                            s\tk
+                            b\t4
+                            a\t5
+                            """
+            );
         });
     }
 
@@ -527,6 +568,25 @@ public class CompiledFilterTest extends AbstractCairoTest {
                             """
             );
             assertWindowJoinUsesCompiledFilter(query + DAYS_AROUND_TODAY, true);
+            // the lean filter
+            assertFollowsClock(
+                    query + TWO_DAYS,
+                    false,
+                    QueryAssertion::noRandomAccess,
+                    jan2024(8),
+                    """
+                            k\tsv
+                            7\t1.0
+                            8\t2.0
+                            """,
+                    jan2024(5),
+                    """
+                            k\tsv
+                            4\t2.0
+                            5\t1.0
+                            """
+            );
+            assertWindowJoinUsesCompiledFilter(query + TWO_DAYS, true);
             assertFollowsClock(
                     query + "'$today..$today+3bd'",
                     false,
@@ -549,6 +609,400 @@ public class CompiledFilterTest extends AbstractCairoTest {
                             """
             );
             assertWindowJoinUsesCompiledFilter(query + "'$today..$today+3bd'", false);
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalLeanFilterFollowsClock() throws Exception {
+        // The JIT compiles a lean filter, with one range check for each IN that it checks with more,
+        // and runs it where each such IN yields one interval at most, as the padding fills the other
+        // checks. London repeats 01:00 to 02:00 BST on 2024-10-27, which splits the slot at 01:30,
+        // and the hour before 02:30Z on that day, in two, and the full filter runs there. Two days
+        // that touch merge into one interval on any day.
+        assertMemoryLeak(() -> {
+            createFallBackTable();
+            final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct26Now = Micros.toMicros(2024, 10, 26, 2, 30);
+            final long oct27Now = Micros.toMicros(2024, 10, 27, 2, 30);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                final String slot = c + " IN '$todayT01:30@Europe/London'";
+                assertFilterFollowsClock(slot, true, oct26, keys(1), oct27, keys(4, 6));
+                assertLeanSelectionFollowsClock(slot, oct26, true, oct27, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + slot, true, oct26, 1, oct27, 2);
+
+                final String notSlot = c + " NOT IN '$todayT01:30@Europe/London'";
+                assertFilterFollowsClock(notSlot, true, oct27, keys(1, 2, 3, 5, 7, 8), oct26, keys(2, 3, 4, 5, 6, 7, 8));
+                assertLeanSelectionFollowsClock(notSlot, oct27, false, oct26, true);
+
+                final String now = c + " IN '$now - 1h@Europe/London;1h'";
+                assertFilterFollowsClock(now, true, oct26Now, keys(1), oct27Now, keys(4, 6));
+                assertLeanSelectionFollowsClock(now, oct26Now, true, oct27Now, false);
+
+                final String days = c + " IN '[$yesterday, $today]'";
+                assertFilterFollowsClock(days, true, oct26, keys(1, 2), oct27, keys(1, 2, 3, 4, 5, 6, 7, 8));
+                assertLeanSelectionFollowsClock(days, oct26, true, oct27, true);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + days, true, oct26, 2, oct27, 8);
+
+                // Two such INs: the lean filter runs only where each of them yields one interval.
+                final String both = slot + " OR " + days;
+                assertFilterFollowsClock(both, true, oct26, keys(1, 2), oct27, keys(1, 2, 3, 4, 5, 6, 7, 8));
+                assertLeanSelectionFollowsClock(both, oct26, true, oct27, false);
+
+                // Mixed multi-IN: an always-multi-interval IN does not poison lean selection for
+                // the DST-splitting IN beside it.
+                final String mixed = slot + " OR " + c + " IN '[$today]T[09:00,11:00]@Europe/London'";
+                assertFilterFollowsClock(mixed, true, oct26, keys(1, 2), oct27, keys(4, 6, 7, 8));
+                assertLeanSelectionFollowsClock(mixed, oct26, true, oct27, false);
+            }
+        });
+    }
+
+    @Test
+    public void testDateVariableMultiSlotLeanFilterFollowsClock() throws Exception {
+        // Multi-element zoned TICK expressions that double under DST repeat bounds compile a k-slot
+        // lean filter for normal days and run the full filter only when clock changes split them.
+        // Expressions with 6..10 normal-day intervals also stay on JIT by gating the IN list
+        // threshold on the normal-day count.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x
+                    SELECT k, t::DATE, t, t::TIMESTAMP_NS, timestamp_sequence('2024-01-01T00:00:00.000000Z'::TIMESTAMP, 1000)
+                    FROM (
+                        -- 2024-10-26 normal day in Europe/London (BST = UTC+1)
+                        SELECT 1 k, '2024-10-26T00:10:00.000000Z'::TIMESTAMP t UNION ALL
+                        SELECT 2,   '2024-10-26T00:20:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 3,   '2024-10-26T00:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 4,   '2024-10-26T00:40:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 5,   '2024-10-26T00:55:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 6,   '2024-10-26T13:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 7,   '2024-10-26T16:00:00.000000Z'::TIMESTAMP UNION ALL
+                        -- 2024-10-27 fall-back day in Europe/London (01:00-02:00 occurs at 00:xxZ and 01:xxZ)
+                        SELECT 8,   '2024-10-27T00:10:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 9,   '2024-10-27T01:10:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 10,  '2024-10-27T00:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 11,  '2024-10-27T01:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 12,  '2024-10-27T00:55:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 13,  '2024-10-27T01:55:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 14,  '2024-10-27T13:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 15,  '2024-10-27T16:00:00.000000Z'::TIMESTAMP UNION ALL
+                        -- 2024-02-05 normal winter day (London=UTC, NY=UTC-5, Tokyo=UTC+9)
+                        SELECT 16,  '2024-02-04T15:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 17,  '2024-02-04T16:00:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 18,  '2024-02-04T17:00:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 19,  '2024-02-05T14:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 20,  '2024-02-05T17:00:00.000000Z'::TIMESTAMP UNION ALL
+                        -- 1951-09-09 Asia/Tokyo last historical fall-back (00:00-01:00 repeats at 14:xxZ and 15:xxZ on Sep 8)
+                        SELECT 21,  '1951-09-08T14:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 22,  '1951-09-08T15:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 23,  '1951-09-08T16:00:00.000000Z'::TIMESTAMP
+                    )
+                    """);
+            final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct26Now = Micros.toMicros(2024, 10, 26, 2, 10);
+            final long oct27Now = Micros.toMicros(2024, 10, 27, 2, 10);
+            final long feb05 = Micros.toMicros(2024, 2, 5, 12, 0);
+            final long sep09_1951 = Micros.toMicros(1951, 9, 9, 12, 0);
+
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                // 4-slot repeated-hour list (4 -> 8 checks): lean on Oct 26, full on Oct 27.
+                final String fourSlots = c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'";
+                assertFilterFollowsClock(fourSlots, true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(fourSlots, oct26, true, oct27, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + fourSlots, true, oct26, 4, oct27, 4);
+
+                // 2-day repeated-hour list (2 -> 4 checks): lean on Oct 26, full on Oct 27.
+                final String twoDaysSlot = c + " IN '[$yesterday, $today]T01:30@Europe/London'";
+                assertFilterFollowsClock(twoDaysSlot, true, oct26, keys(3), oct27, keys(3, 10, 11));
+                assertLeanSelectionFollowsClock(twoDaysSlot, oct26, true, oct27, false);
+
+                // Multi-element $now list (2 -> 4 checks): lean on Oct 26, full on Oct 27.
+                final String nowList = c + " IN '[$now - 2h, $now - 1h]@Europe/London;30m'";
+                assertFilterFollowsClock(nowList, true, oct26Now, keys(1, 2, 3), oct27Now, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(nowList, oct26Now, true, oct27Now, false);
+
+                // Asia/Tokyo historical-only DST (4 -> 7 checks): lean in 2024, full on 1951-09-09.
+                final String tokyoSlots = c + " IN '[$today]T[00:30,00:40,00:50,01:00]@Asia/Tokyo'";
+                assertFilterFollowsClock(tokyoSlots, true, feb05, keys(16, 17), sep09_1951, keys(21, 22, 23));
+                assertLeanSelectionFollowsClock(tokyoSlots, feb05, true, sep09_1951, false);
+
+                // America/New_York 12:00 (1883 repeat, 2 -> 4 checks): lean on modern days.
+                final String nyNoon = c + " IN '[$yesterday, $today]T12:00@America/New_York'";
+                assertFilterFollowsClock(nyNoon, true, feb05, keys(18, 20), oct27, keys(7, 15));
+                assertLeanSelectionFollowsClock(nyNoon, feb05, true, oct27, true);
+
+                // Fixed sub-day shift ($today + 9h;1h): exact bound 2, no lean filter needed.
+                final String nyPlus9h = c + " IN '[$yesterday + 9h, $today + 9h]@America/New_York;1h'";
+                assertFilterFollowsClock(nyPlus9h, true, feb05, keys(19), oct27, keys(6, 14));
+                assertLeanSelectionFollowsClock(nyPlus9h, feb05, false, oct27, false);
+
+                // 6-slot repeated-hour list (normal=6 <= 10, max=12): stays on JIT with 6-slot lean!
+                final String sixSlots = c + " IN '[$today]T[01:05,01:10,01:20,01:30,01:40,01:55]@Europe/London'";
+                assertFilterFollowsClock(sixSlots, true, oct26, keys(1, 2, 3, 4, 5), oct27, keys(8, 9, 10, 11, 12, 13));
+                assertLeanSelectionFollowsClock(sixSlots, oct26, true, oct27, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + sixSlots, true, oct26, 5, oct27, 6);
+
+                // Composite WHERE with 6-slot repeated-hour IN keeps Async JIT Filter for the whole clause.
+                final String compositeSix = "(k > 0 AND k < 100) AND " + sixSlots;
+                assertFilterFollowsClock(compositeSix, true, oct26, keys(1, 2, 3, 4, 5), oct27, keys(8, 9, 10, 11, 12, 13));
+                assertLeanSelectionFollowsClock(compositeSix, oct26, true, oct27, false);
+
+                // 10-slot repeated-hour list (normal=10 <= 10, max=20): stays on JIT with 10-slot lean.
+                final String tenSlots = c + " IN '[$today]T[01:05,01:10,01:15,01:20,01:25,01:30,01:35,01:40,01:45,01:55]@Europe/London'";
+                assertFilterFollowsClock(tenSlots, true, oct26, keys(1, 2, 3, 4, 5), oct27, keys(8, 9, 10, 11, 12, 13));
+                assertLeanSelectionFollowsClock(tenSlots, oct26, true, oct27, false);
+
+                // Mixed multi-IN with distinct lean limits (1 and 4) plus a non-lean IN (2).
+                final String multiLean = c + " IN '$todayT01:30@Europe/London' OR "
+                        + fourSlots + " OR " + c + " IN '[$today]T[09:00,11:00]@Europe/London'";
+                assertFilterFollowsClock(multiLean, true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(multiLean, oct26, true, oct27, false);
+
+                // Partial weekday filter combined with DST doubling stays lean on active normal days
+                // (4 <= 4) and switches to full on the fall-back Sunday (8 > 4); excluded days (0 <= 4)
+                // also stay lean.
+                final String weekendSlots = c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London#Sat,Sun'";
+                assertFilterFollowsClock(weekendSlots, true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(weekendSlots, oct26, true, oct27, false);
+                assertCountFollowsClock(
+                        "SELECT count() FROM x WHERE " + c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London#Sun'",
+                        true, oct26, 0, oct27, 4
+                );
+            }
+
+            // Native JIT allocation check: fixed sub-day non-repeated list compiles only 2 functions
+            // (no lean pair), while multi-slot repeated-hour list compiles 4 (full + lean pair).
+            setCurrentMicros(feb05);
+            final long jitBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+            try (RecordCursorFactory factory = select("SELECT k FROM x WHERE tm IN '[$yesterday + 9h, $today + 9h]@America/New_York;1h'")) {
+                Assert.assertTrue(factory.usesCompiledFilter());
+                Assert.assertEquals(2, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+            }
+            Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+            try (RecordCursorFactory factory = select("SELECT k FROM x WHERE tm IN '[$today]T[01:05,01:10,01:20,01:30,01:40,01:55]@Europe/London'")) {
+                Assert.assertTrue(factory.usesCompiledFilter());
+                Assert.assertEquals(4, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+            }
+            Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+            // Extreme threshold values: Integer.MAX_VALUE must not overflow threshold * 3, and
+            // threshold = 1 still allows a single DST-splitting slot while declining 2-slot lists.
+            setProperty(PropertyKey.CAIRO_SQL_JIT_MAX_IN_LIST_SIZE_THRESHOLD, Integer.MAX_VALUE);
+            assertFilterFollowsClock("tm IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+            setProperty(PropertyKey.CAIRO_SQL_JIT_MAX_IN_LIST_SIZE_THRESHOLD, 1);
+            assertFilterFollowsClock("tm IN '$todayT01:30@Europe/London'", true, oct26, keys(3), oct27, keys(10, 11));
+            assertFilterFollowsClock("tm IN '[$yesterday, $today]T01:30@Europe/London'", false, oct26, keys(3), oct27, keys(3, 10, 11));
+        });
+    }
+
+    @Test
+    public void testDateVariableStructurallyMultiIntervalSkipsDeadLeanFilter() throws Exception {
+        // Structurally disjoint multi-interval expressions always emit >= 2 intervals on normal
+        // days, so JIT compilation skips dead lean functions (2 NATIVE_JIT functions for
+        // filter + count-only instead of 4) while returning identical rows across all JIT modes.
+        assertMemoryLeak(() -> {
+            createFallBackTable();
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct28 = Micros.toMicros(2024, 10, 28, 12, 0);
+            setCurrentMicros(oct27);
+
+            final String[] multiSlotFilters = {
+                    "tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'",
+                    "tm IN '[$today]T[09:00,11:00]'",
+                    "tm IN '[$today - 2d, $today]'"
+            };
+            for (String filter : multiSlotFilters) {
+                final long jitBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                try (RecordCursorFactory factory = select("SELECT k FROM x WHERE " + filter)) {
+                    Assert.assertTrue(filter, factory.usesCompiledFilter());
+                    // Only the primary filter and count-only filter compile (no lean pair).
+                    Assert.assertEquals(filter, 2, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+                    RecordCursorFactory jitFactory = factory;
+                    while (jitFactory.getCompiledFilter() == null) {
+                        jitFactory = jitFactory.getBaseFactory();
+                        Assert.assertNotNull(filter, jitFactory);
+                    }
+                    assertLeanSelected(jitFactory, oct27, false);
+                }
+                Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+                try (RecordCursorFactory countFactory = select("SELECT count() FROM x WHERE " + filter)) {
+                    Assert.assertTrue(filter, countFactory.usesCompiledFilter());
+                    Assert.assertEquals(filter + " count()", 2, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+                }
+                Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+            }
+
+            // Contrast with a DST-splitting single-slot expression, which compiles the lean pair.
+            final long jitBeforeLean = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+            try (RecordCursorFactory factory = select("SELECT k FROM x WHERE tm IN '$todayT01:30@Europe/London'")) {
+                Assert.assertTrue(factory.usesCompiledFilter());
+                Assert.assertEquals(4, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBeforeLean);
+            }
+            Assert.assertEquals(jitBeforeLean, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+            // Verify query results across JIT_MODE_ENABLED, FORCE_SCALAR, and DISABLED.
+            assertFilterFollowsClock(
+                    "tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'",
+                    true, oct27, keys(7, 8), oct28, keys()
+            );
+            assertCountFollowsClock(
+                    "SELECT count() FROM x WHERE tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'",
+                    true, oct27, 2, oct28, 0
+            );
+            assertFilterFollowsClock(
+                    "tm IN '[$today - 2d, $today]'",
+                    true, oct27, keys(3, 4, 5, 6, 7, 8), oct28, keys(1, 2)
+            );
+            assertFilterFollowsClock(
+                    "tm IN '[$today]T[09:00,11:00]'",
+                    true, oct27, keys(7, 8), oct28, keys()
+            );
+        });
+    }
+
+    @Test
+    public void testDateVariableWholeDayMidnightCrossingDstFollowsClock() throws Exception {
+        // America/St_Johns fell back across midnight on 2010-11-07 from 00:01 NDT (-02:30) to
+        // 23:01 NST (-03:30), splitting both 2010-11-06 and 2010-11-07 into two UTC intervals.
+        // Normal days yield one interval and run the 1-range lean filter; split days run the full
+        // 2-range filter without failing SELECT or EXPLAIN.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1, '2010-11-06T03:00:00.000Z', '2010-11-06T03:00:00.000000Z', '2010-11-06T03:00:00.000000000Z', '2010-11-06T03:00:00.000000Z'),
+                    (2, '2010-11-07T02:29:59.000Z', '2010-11-07T02:29:59.000000Z', '2010-11-07T02:29:59.000000000Z', '2010-11-07T02:29:59.000000Z'),
+                    (3, '2010-11-07T02:30:30.000Z', '2010-11-07T02:30:30.000000Z', '2010-11-07T02:30:30.000000000Z', '2010-11-07T02:30:30.000000Z'),
+                    (4, '2010-11-07T03:00:00.000Z', '2010-11-07T03:00:00.000000Z', '2010-11-07T03:00:00.000000000Z', '2010-11-07T03:00:00.000000Z'),
+                    (5, '2010-11-07T04:00:00.000Z', '2010-11-07T04:00:00.000000Z', '2010-11-07T04:00:00.000000000Z', '2010-11-07T04:00:00.000000Z'),
+                    (6, '2010-11-08T04:00:00.000Z', '2010-11-08T04:00:00.000000Z', '2010-11-08T04:00:00.000000000Z', '2010-11-08T04:00:00.000000Z')
+                    """);
+            final long nov6 = Micros.toMicros(2010, 11, 6, 12, 0);
+            final long nov7 = Micros.toMicros(2010, 11, 7, 12, 0);
+            final long nov8 = Micros.toMicros(2010, 11, 8, 12, 0);
+            final long nov7Plus16y = Micros.toMicros(2026, 11, 7, 12, 0);
+            final long nov8Plus16y = Micros.toMicros(2026, 11, 8, 12, 0);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                final String wholeDay = c + " IN '$today@America/St_Johns'";
+                assertFilterFollowsClock(wholeDay, true, nov8, keys(6), nov7, keys(3, 5));
+                assertFilterFollowsClock(wholeDay, true, nov6, keys(1, 2, 4), nov8, keys(6));
+                assertLeanSelectionFollowsClock(wholeDay, nov8, true, nov7, false);
+                assertLeanSelectionFollowsClock(wholeDay, nov8, true, nov6, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + wholeDay, true, nov8, 1, nov7, 2);
+
+                final String shiftedDay = c + " IN '$today - 16y@America/St_Johns'";
+                assertFilterFollowsClock(shiftedDay, true, nov8Plus16y, keys(6), nov7Plus16y, keys(3, 5));
+                assertLeanSelectionFollowsClock(shiftedDay, nov8Plus16y, true, nov7Plus16y, false);
+            }
+            // Mixed OR on designated timestamp stays in the JIT filter instead of intrinsic pushdown.
+            final String tsOr = "ts IN '$today - 16y@America/St_Johns' OR k = 0";
+            assertFilterFollowsClock(tsOr, true, nov8Plus16y, keys(6), nov7Plus16y, keys(3, 5));
+            assertLeanSelectionFollowsClock(tsOr, nov8Plus16y, true, nov7Plus16y, false);
+
+            // EXPLAIN opens the cursor and evaluates tick bounds, so it must also succeed on split days.
+            setCurrentMicros(nov7Plus16y);
+            assertQuery("SELECT k FROM x WHERE tm IN '$today - 16y@America/St_Johns'")
+                    .noLeakCheck()
+                    .withPlanContaining("Async JIT Filter")
+                    .withPlanContaining("filter: tm in [1289097000000000,1289097059999999,1289100600000000,1289186999999999]")
+                    .returns(keys(3, 5));
+            assertQuery("SELECT k FROM x WHERE ts IN '$today - 16y@America/St_Johns' OR k = 0")
+                    .noLeakCheck()
+                    .withPlanContaining("Async JIT Filter")
+                    .withPlanContaining("ts in [1289097000000000,1289097059999999,1289100600000000,1289186999999999]")
+                    .returns(keys(3, 5));
+        });
+    }
+
+    @Test
+    public void testDateVariableAndStaticTickAtMaxYearNanos() throws Exception {
+        // On 2262-03..04 TIMESTAMP_NS, Europe/London (BST +1h) and Africa/Ceuta (CEST +2h) must
+        // neither emit inverted/LMT-shifted intervals nor exceed the JIT max=1 interval bound.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_nd (id INT, ts TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO t_nd VALUES
+                    (1, '2262-04-05T21:59:59.999999999Z'),
+                    (2, '2262-04-05T22:00:00.000000000Z'),
+                    (3, '2262-04-05T23:00:00.000000000Z'),
+                    (4, '2262-04-06T00:00:30.000000000Z'),
+                    (5, '2262-04-06T21:59:59.999999999Z'),
+                    (6, '2262-04-06T22:59:59.999999999Z'),
+                    (7, '2262-04-06T23:00:00.000000000Z'),
+                    (8, '2262-04-07T00:00:30.000000000Z')
+                    """);
+
+            final String expectedLondon = """
+                    id\tts
+                    3\t2262-04-05T23:00:00.000000000Z
+                    4\t2262-04-06T00:00:30.000000000Z
+                    5\t2262-04-06T21:59:59.999999999Z
+                    6\t2262-04-06T22:59:59.999999999Z
+                    """;
+            final String expectedCeuta = """
+                    id\tts
+                    2\t2262-04-05T22:00:00.000000000Z
+                    3\t2262-04-05T23:00:00.000000000Z
+                    4\t2262-04-06T00:00:30.000000000Z
+                    5\t2262-04-06T21:59:59.999999999Z
+                    """;
+
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '2262-04-06@Europe/London'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE to_timezone(ts, 'Europe/London') IN '2262-04-06'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '2262-04-06@Africa/Ceuta'")
+                            .noLeakCheck()
+                            .returns(expectedCeuta);
+                    assertQuery("SELECT id, ts FROM t_nd WHERE to_timezone(ts, 'Africa/Ceuta') IN '2262-04-06'")
+                            .noLeakCheck()
+                            .returns(expectedCeuta);
+
+                    setCurrentMicros(Micros.toMicros(2262, 4, 6, 12, 0));
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '$today@Europe/London'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+
+                    setCurrentMicros(Micros.toMicros(2026, 4, 6, 12, 0));
+                    assertQuery("SELECT id, ts FROM t_nd WHERE ts IN '$today + 236y@Europe/London'")
+                            .noLeakCheck()
+                            .returns(expectedLondon);
+                }
+
+                // Designated TIMESTAMP_NS table holding only 2024 rows: NOT IN with a 2262-04-06 date
+                // must not invert a negative hi back to 1678 and un-exclude 2024-06-01.
+                execute("CREATE TABLE t_valid (id INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t_valid VALUES
+                        (1, '2024-05-31T12:00:00.000000000Z'),
+                        (2, '2024-06-01T12:00:00.000000000Z'),
+                        (3, '2024-06-02T12:00:00.000000000Z')
+                        """);
+                final String expectedNotIn = """
+                        id\tts
+                        1\t2024-05-31T12:00:00.000000000Z
+                        3\t2024-06-02T12:00:00.000000000Z
+                        """;
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertQuery("SELECT id, ts FROM t_valid WHERE ts NOT IN '[2024-06-01, 2262-04-06]@Europe/London'")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns(expectedNotIn);
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                setCurrentMicros(-1);
+            }
         });
     }
 
@@ -590,6 +1044,41 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableIntervalParsedOnEvaluationFollowsClock() throws Exception {
+        // The IR cannot hold an element with a day filter of its own or numeric brackets in the time,
+        // so the expression parses on each evaluation, has no interval bound, and runs on the Java
+        // filter. Each row lies at 12:00 on day k of January 2024; 2024-01-05 is a Friday and
+        // 2024-01-08 a Monday.
+        assertMemoryLeak(() -> {
+            createTemporalDaysTable();
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                assertFilterFollowsClock(c + " IN '[$today#Mon]'", false, jan2024(8), keys(8), jan2024(5), keys());
+                assertFilterFollowsClock(c + " IN ('[$today#Mon]')", false, jan2024(8), keys(8), jan2024(5), keys());
+                assertFilterFollowsClock(c + " NOT IN '[$today#Mon]'", false, jan2024(8), allDayKeysExcept(8), jan2024(5), allDayKeysExcept());
+                assertFilterFollowsClock(c + " IN '$todayT[11..12]'", false, jan2024(5), keys(5), jan2024(6), keys(6));
+                assertFilterFollowsClock(c + " IN '$todayT[13..14]'", false, jan2024(5), keys(), jan2024(6), keys());
+            }
+            assertFollowsClock("SELECT k FROM x WHERE ts IN '[$today#Mon]' OR k = 2", false, jan2024(8), keys(2, 8), jan2024(5), keys(2));
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalRangeBetweenStaticDatesRunsOnJit() throws Exception {
+        // A list with a range of date variables between two fixed dates evaluates from its IR and
+        // bounds its intervals: 2024-01-01, the range and 2024-01-14 take three range checks, within
+        // the IN list threshold (10 by default), so the JIT runs the filter. Each row lies at 12:00
+        // on day k of January 2024.
+        final String list = "'[2024-01-01, $yesterday..$today, 2024-01-14]'";
+        assertMemoryLeak(() -> {
+            createTemporalDaysTable();
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                assertFilterFollowsClock(c + " IN " + list, true, jan2024(12), keys(1, 11, 12, 14), jan2024(13), keys(1, 12, 13, 14));
+                assertFilterFollowsClock(c + " NOT IN " + list, true, jan2024(12), allDayKeysExcept(1, 11, 12, 14), jan2024(13), allDayKeysExcept(1, 12, 13, 14));
+            }
+        });
+    }
+
+    @Test
     public void testDateVariableIntervalRepeatedElementsRunOnJit() throws Exception {
         // The list stores a repeated date variable once, so eleven copies of $today take one range
         // check, and $yesterday, nine copies of $today and $yesterday again take two: within the IN
@@ -610,6 +1099,99 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 final String query = "SELECT count() FROM x WHERE " + c;
                 assertCountFollowsClock(query + " IN '[" + "$today,".repeat(10) + "$today]'", true, jun2025, 0, dec2024, 1);
                 assertCountFollowsClock(query + " IN '[$yesterday," + "$today,".repeat(9) + "$yesterday]'", true, jun2025, 0, dec2024, 2);
+            }
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalTimeSlotsInNamedZoneFollowClock() throws Exception {
+        // London goes back from 02:00 BST to 01:00 GMT at 01:00Z on 2024-10-27, so the local times
+        // from 01:00 up to 02:00 occur twice that day. A slot that starts or ends strictly inside
+        // them covers both occurrences but not the instants between, so a sub-gap slot turns into at
+        // most two intervals, and four repeated-hour slots (8 checks) stay within the IN list
+        // threshold (10 by default). A slot that misses them takes one check, and a slot that ends
+        // right where they end turns into one interval.
+        assertMemoryLeak(() -> {
+            createFallBackTable();
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+            final long oct27Now = Micros.toMicros(2024, 10, 27, 2, 30);
+            final long oct26Now = Micros.toMicros(2024, 10, 26, 2, 30);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                assertFilterFollowsClock(c + " IN '$todayT01:30@Europe/London'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '$todayT09:00@Europe/London'", true, oct27, keys(7), oct26, keys(2));
+                assertFilterFollowsClock(c + " NOT IN '$todayT01:30@Europe/London'", true, oct27, keys(1, 2, 3, 5, 7, 8), oct26, keys(2, 3, 4, 5, 6, 7, 8));
+                assertFilterFollowsClock(c + " IN '$today@Europe/London;90m'", true, oct27, keys(3, 5), oct26, keys());
+                assertFilterFollowsClock(c + " IN '$today@Europe/London;2h'", true, oct27, keys(3, 4, 5, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'", true, oct27, keys(7, 8), oct26, keys(2));
+                // Four repeated-hour slots (8 checks <= 10) keep the JIT filter enabled for both IN
+                // and NOT IN, including per-slot zones and multi-day date lists.
+                assertFilterFollowsClock(c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " NOT IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", true, oct27, keys(1, 2, 3, 5, 7, 8), oct26, keys(2, 3, 4, 5, 6, 7, 8));
+                assertFilterFollowsClock(c + " IN '[$today, $yesterday, $today - 2d, $today - 3d]T01:30@Europe/London'", true, oct27, keys(1, 4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " NOT IN '[$today]T[09:00,10:00,11:00,12:00]@America/Juneau'", true, oct27, keys(1, 2, 3, 4, 5, 6, 7, 8), oct26, keys(1, 2, 3, 4, 5, 6, 7, 8));
+                // $now evaluates to the local time 01:30 at 02:30Z, and the hour from then covers
+                // both occurrences of 01:30 to 02:00 BST on 2024-10-27, and 01:30 to 02:30 GMT.
+                assertFilterFollowsClock(c + " IN '$now - 1h@Europe/London;1h'", true, oct27Now, keys(4, 6), oct26Now, keys(1));
+                // Per-slot zones inside a time list keep the JIT filter and handle repeated hours.
+                assertFilterFollowsClock(c + " IN '[$today]T[01:30@Europe/London]'", true, oct27, keys(4, 6), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[09:00@Europe/London,07:00@America/New_York]'", true, oct27, keys(7, 8), oct26, keys(2));
+                assertFilterFollowsClock(c + " IN '[$today]T[01:30@Europe/London,07:00@America/New_York]'", true, oct27, keys(4, 6, 8), oct26, keys(1));
+                assertFilterFollowsClock(c + " IN '[$today]T[09:00@+00:00,07:00@-04:00]'", true, oct27, keys(7, 8), oct26, keys());
+            }
+            // A designated timestamp predicate under OR stays a residual filter and keeps the JIT.
+            assertFollowsClock(
+                    "SELECT k FROM x WHERE ts IN '[$today]T[09:00@Europe/London,07:00@America/New_York]' OR k = 1",
+                    true,
+                    oct27, keys(1, 7, 8),
+                    oct26, keys(1, 2)
+            );
+            // A negative duration exceeding getMinRepeatGap() still compiles three JIT checks so
+            // 1945-10-07T02:30 - 84d (three intervals across two London fall-backs) does not fail.
+            assertFilterFollowsClock(
+                    "tm IN '$todayT02:30@Europe/London;-84d'",
+                    true,
+                    Micros.toMicros(1945, 10, 7, 12, 0), keys(),
+                    oct27, keys(1, 2, 3, 4, 5, 6)
+            );
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalPerSlotZoneTimeListsSpringForwardAndDayFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x
+                    SELECT k, t::DATE, t, t::TIMESTAMP_NS, t
+                    FROM (
+                        SELECT 1 k, '2024-02-05T09:00:10.000000Z'::TIMESTAMP t UNION ALL
+                        SELECT 2, '2024-02-06T04:30:10.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 3, '2024-03-31T01:30:10.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 4, '2024-03-31T14:00:10.000000Z'::TIMESTAMP
+                    )
+                    """);
+            // 2024-03-31: Europe/London springs forward over 01:00..02:00 (01:30 does not exist),
+            // while America/New_York is EDT (-04:00), so 10:00 NY is 14:00Z (row 4 only).
+            final long mar31 = Micros.toMicros(2024, 3, 31, 12, 0);
+            // 2024-02-05 is Monday: 09:00 London is 09:00Z (row 1) and 23:30 NY is 2024-02-06T04:30Z
+            // (row 2), which is Tuesday in Asia/Tokyo; #Mon filters on local $today before per-slot TZ.
+            final long mon = Micros.toMicros(2024, 2, 5, 12, 0);
+            final long tue = Micros.toMicros(2024, 2, 6, 12, 0);
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                assertFilterFollowsClock(
+                        c + " IN '[$today]T[01:30@Europe/London,10:00@America/New_York]'",
+                        true,
+                        mar31, keys(4),
+                        mon, keys()
+                );
+                assertFilterFollowsClock(
+                        c + " IN '[$today]T[09:00@Europe/London,23:30@America/New_York]@Asia/Tokyo#Mon'",
+                        true,
+                        mon, keys(1, 2),
+                        tue, keys()
+                );
             }
         });
     }
@@ -640,6 +1222,7 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 final long mon = Micros.toMicros(2025, 1, 27, 1, 0);
                 for (String c : new String[]{"dt", "tm", "tn"}) {
                     assertFilterFollowsClock(c + " IN '$today#XNYS'", false, fri, keys(2), mon, keys(3));
+                    assertFilterFollowsClock(c + " IN '[$today]T[15:00@UTC]#XNYS'", false, fri, keys(2), mon, keys(3));
                     assertFilterFollowsClock(c + " IN ('$today#XNYS')", false, sat, keys(), mon, keys(3));
                     assertFilterFollowsClock(c + " NOT IN '$today#XNYS'", false, fri, keys(1, 3, 4), sat, keys(1, 2, 3, 4));
                     assertFilterFollowsClock(c + " IN '$today#XNYS' OR k = 1", false, sat, keys(1), fri, keys(1, 2));
@@ -1153,12 +1736,12 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN '" + overCap + "'", 28, overCapError);
                     assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts NOT IN '" + overCap + "'", 32, overCapError);
                     // The row filter parses a bind string when the cursor opens, and any parse error
-                    // fails the query at position 0.
+                    // fails the query at the bind variable.
                     bindVariableService.setStr("p", "2024-13-45");
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 0, "Invalid date: 2024-13-45");
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 28, "Invalid date: 2024-13-45");
                     bindVariableService.setStr("p", overCap);
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 0, overCapError);
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts NOT IN :p", 0, overCapError);
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 28, overCapError);
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts NOT IN :p", 32, overCapError);
                     // the JIT never compiles a timestamp IN over a bind variable
                     for (String sql : new String[]{"SELECT k FROM x WHERE ts IN :p", "SELECT k FROM x WHERE ts NOT IN :p"}) {
                         try (RecordCursorFactory factory = select(sql)) {
@@ -1167,7 +1750,7 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     }
                     // the check after each day of a date variable range reports its own message
                     bindVariableService.setStr("p", "[$today..$today+5000d]T[00,12]:00#mon;1h");
-                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 0, "Date range expansion produces too many intervals (max 1024)");
+                    assertExceptionNoLeakCheck("SELECT k FROM x WHERE ts IN :p", 28, "Date range expansion produces too many intervals (max 1024)");
                 }
             } finally {
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
@@ -2736,6 +3319,250 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableDurationOverflowAndNumericOffsetClampAcrossJitModes() throws Exception {
+        // Duration overflow must fail with an actionable range error (never a JIT bound mismatch)
+        // across all JIT modes, including cached plans re-evaluated at a later clock value, and
+        // boundary numeric timezone offsets on contiguous ranges must clamp and merge into 1 interval.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP, tn TIMESTAMP_NS, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ns VALUES ('2026-12-02T00:00:00.000000Z', '2026-12-02T00:00:00.000000000Z', 1)");
+            execute("CREATE TABLE t_us (ts TIMESTAMP, tm TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('2026-12-02T00:00:00.000000Z', '2026-12-02T00:00:00.000000Z', 1)");
+            execute("INSERT INTO t_us VALUES ('2026-12-02T00:00:01.000000Z', -9223372036854775807L::TIMESTAMP, 2)");
+            execute("INSERT INTO t_us VALUES ('2026-12-02T00:00:02.000000Z', 9223372036854775807L::TIMESTAMP, 3)");
+
+            final long dec2 = MicrosFormatUtils.parseTimestamp("2026-12-02T12:00:00.000000Z");
+            final long dec10 = MicrosFormatUtils.parseTimestamp("2026-12-10T12:00:00.000000Z");
+            final String expectedNsErr = "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
+            final int[] jitModes = {
+                    SqlJitMode.JIT_MODE_ENABLED,
+                    SqlJitMode.JIT_MODE_FORCE_SCALAR,
+                    SqlJitMode.JIT_MODE_DISABLED
+            };
+
+            try {
+                // 1. Fresh queries with overflowing durations fail at compile time in every JIT mode.
+                setCurrentMicros(dec2);
+                final String[] overflowSqls = {
+                        "SELECT k FROM t_ns WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                        "SELECT count() FROM t_ns WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                        "SELECT k FROM t_ns WHERE tn NOT IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                        "SELECT k FROM t_ns WHERE tn IN '$today - 349yT03:15@Australia/Sydney;-78d'",
+                        "SELECT k FROM t_ns WHERE tn IN '[$today - 127540d]T[03:15@Australia/Sydney,04:00@UTC];-7d'",
+                        "SELECT k FROM t_ns WHERE tn IN '$todayT00:30@America/New_York;3000M-3000M-3470M3470M'"
+                };
+                for (String sql : overflowSqls) {
+                    for (int mode : jitModes) {
+                        sqlExecutionContext.setJitMode(mode);
+                        assertExceptionNoLeakCheck(sql, sql.indexOf("'$"), expectedNsErr);
+                    }
+                }
+
+                // 2. A JIT plan compiled on Dec 10 (where -127540d is 1677-09-30, so -7d -> 1677-09-23
+                //    is valid) and then re-opened at Dec 2 (where -7d overflows Long.MIN_VALUE) must
+                //    fail with the actionable timestamp range error, never a JIT bound mismatch.
+                final String cachedSql = "SELECT k FROM t_ns WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'";
+                for (int mode : jitModes) {
+                    sqlExecutionContext.setJitMode(mode);
+                    setCurrentMicros(dec10);
+                    try (RecordCursorFactory factory = select(cachedSql)) {
+                        Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                        assertFactory(factory).withContext(sqlExecutionContext).returns("k\n");
+                        setCurrentMicros(dec2);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                // consume
+                            }
+                            Assert.fail("expected overflow at Dec 2 for jitMode=" + mode);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), expectedNsErr);
+                        }
+                    }
+                }
+
+                // 3. Contiguous numeric-offset ranges near TIMESTAMP min/max clamp and merge into 1
+                //    interval cleanly across all JIT modes.
+                setCurrentMicros(dec2);
+                final long dayMicros = Micros.DAY_MICROS;
+                final long maxDayStart = (Long.MAX_VALUE / dayMicros) * dayMicros;
+                final long dec2Day = Micros.floorDD(dec2);
+                final long daysToMinFull = (dec2Day / dayMicros) - (-maxDayStart / dayMicros);
+                final long daysToMaxFull = ((maxDayStart - dayMicros) / dayMicros) - (dec2Day / dayMicros);
+
+                final String minRangeSql = "SELECT k FROM t_us WHERE tm IN '$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d@+05:00'";
+                final String maxRangeSql = "SELECT k FROM t_us WHERE tm IN '$today + " + (daysToMaxFull - 1) + "d..$today + " + daysToMaxFull + "d@-05:00'";
+                for (int mode : jitModes) {
+                    sqlExecutionContext.setJitMode(mode);
+                    assertQuery(minRangeSql).noLeakCheck().returns("k\n2\n");
+                    assertQuery(maxRangeSql).noLeakCheck().returns("k\n3\n");
+                    try (RecordCursorFactory fMin = select(minRangeSql);
+                         RecordCursorFactory fMax = select(maxRangeSql)) {
+                        Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED, fMin.usesCompiledFilter());
+                        Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED, fMax.usesCompiledFilter());
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testNamedZoneTickBoundaryClampAcrossJitModes() throws Exception {
+        // Named-zone TICK UTC conversion must never emit Long.MIN_VALUE (Numbers.LONG_NULL) or wrap
+        // across signed 64-bit limits; JIT (vectorized and scalar) and Java filters must agree on
+        // dynamic, static, microsecond, DATE, bind-variable, and cached-plan evaluations.
+        assertMemoryLeak(() -> {
+            final long tokyoLmtSec = 9 * 3_600L + 18 * 60L + 59L; // +09:18:59 pre-1888 LMT
+            final long tokyoLmtNs = tokyoLmtSec * Nanos.SECOND_NANOS;
+            final long tokyoLmtUs = tokyoLmtSec * Micros.SECOND_MICROS;
+            final long nyEdtNs = -4L * Nanos.HOUR_NANOS; // America/New_York in April 2262 (EDT)
+            final long nyEstUs = -5L * Micros.HOUR_MICROS; // America/New_York in January 294247 (EST)
+
+            final long nowNsDirect = Long.MIN_VALUE + tokyoLmtNs;
+            final long nowNs2026 = nowNsDirect + 127_470L * Nanos.DAY_NANOS; // 2026-09-22T09:31:42.145224192Z
+            final long nowUsDirect = Long.MIN_VALUE + tokyoLmtUs;
+
+            // Synthetic rows positioned where unchecked 64-bit wraparound would wrongly land.
+            final long wrappedTo2262Ns = (Long.MIN_VALUE + 100L * Nanos.SECOND_NANOS) - tokyoLmtNs + 5L * Nanos.SECOND_NANOS;
+            final long wrappedTo1677Ns = (Long.MAX_VALUE - 100L * Nanos.SECOND_NANOS) - nyEdtNs + 5L * Nanos.SECOND_NANOS;
+            final long wrappedToMaxUs = (Long.MIN_VALUE + 100L * Micros.SECOND_MICROS) - tokyoLmtUs + 5L * Micros.SECOND_MICROS;
+            final long wrappedToMinUs = (Long.MAX_VALUE - 100L * Micros.SECOND_MICROS) - nyEstUs + 5L * Micros.SECOND_MICROS;
+
+            execute("CREATE TABLE t_ns (id INT, ts TIMESTAMP, ts2 TIMESTAMP_NS) TIMESTAMP(ts)");
+            execute("INSERT INTO t_ns VALUES " +
+                    "(1, '2026-01-01T00:00:01.000000Z', " + (Long.MIN_VALUE + 1L) + "L::TIMESTAMP_NS), " +
+                    "(2, '2026-01-01T00:00:02.000000Z', " + (Long.MIN_VALUE + 5L * Nanos.SECOND_NANOS) + "L::TIMESTAMP_NS), " +
+                    "(3, '2026-01-01T00:00:03.000000Z', " + (Long.MIN_VALUE + 10L * Nanos.SECOND_NANOS - 1L) + "L::TIMESTAMP_NS), " +
+                    "(4, '2026-01-01T00:00:04.000000Z', NULL::TIMESTAMP_NS), " +
+                    "(5, '2026-01-01T00:00:05.000000Z', " + (Long.MIN_VALUE + 10L * Nanos.SECOND_NANOS) + "L::TIMESTAMP_NS), " +
+                    "(6, '2026-01-01T00:00:06.000000Z', " + wrappedTo2262Ns + "L::TIMESTAMP_NS), " +
+                    "(7, '2026-01-01T00:00:07.000000Z', " + wrappedTo1677Ns + "L::TIMESTAMP_NS), " +
+                    "(8, '2026-01-01T00:00:08.000000Z', " + (Long.MAX_VALUE - Nanos.HOUR_NANOS) + "L::TIMESTAMP_NS), " +
+                    "(9, '2026-01-01T00:00:09.000000Z', " + Long.MAX_VALUE + "L::TIMESTAMP_NS)");
+
+            execute("CREATE TABLE t_us (id INT, ts TIMESTAMP, ts2 TIMESTAMP, d DATE) TIMESTAMP(ts)");
+            execute("INSERT INTO t_us VALUES " +
+                    "(1, '2026-01-01T00:00:01.000000Z', " + (Long.MIN_VALUE + 1L) + "L::TIMESTAMP, -9223372036854775L::DATE), " +
+                    "(2, '2026-01-01T00:00:02.000000Z', " + (Long.MIN_VALUE + 5L * Micros.SECOND_MICROS) + "L::TIMESTAMP, -9223372036849775L::DATE), " +
+                    "(3, '2026-01-01T00:00:03.000000Z', " + (Long.MIN_VALUE + 10L * Micros.SECOND_MICROS - 1L) + "L::TIMESTAMP, -9223372036844776L::DATE), " +
+                    "(4, '2026-01-01T00:00:04.000000Z', NULL::TIMESTAMP, NULL::DATE), " +
+                    "(5, '2026-01-01T00:00:05.000000Z', " + (Long.MIN_VALUE + 10L * Micros.SECOND_MICROS) + "L::TIMESTAMP, -9223372036844775L::DATE), " +
+                    "(6, '2026-01-01T00:00:06.000000Z', " + wrappedToMaxUs + "L::TIMESTAMP, 0L::DATE), " +
+                    "(7, '2026-01-01T00:00:07.000000Z', " + wrappedToMinUs + "L::TIMESTAMP, 0L::DATE), " +
+                    "(8, '2026-01-01T00:00:08.000000Z', " + (Long.MAX_VALUE - Micros.HOUR_MICROS) + "L::TIMESTAMP, 0L::DATE), " +
+                    "(9, '2026-01-01T00:00:09.000000Z', " + Long.MAX_VALUE + "L::TIMESTAMP, 0L::DATE)");
+
+            final int[] jitModes = {
+                    SqlJitMode.JIT_MODE_ENABLED,
+                    SqlJitMode.JIT_MODE_FORCE_SCALAR,
+                    SqlJitMode.JIT_MODE_DISABLED
+            };
+            final String expectedFirst3 = """
+                    id
+                    1
+                    2
+                    3
+                    """;
+            final String expectedNotInFirst3 = """
+                    id
+                    4
+                    5
+                    6
+                    7
+                    8
+                    9
+                    """;
+            final String expectedEmpty = "id\n";
+            final String expectedMax2 = """
+                    id
+                    8
+                    9
+                    """;
+
+            try (SqlExecutionContextImpl fixedCtx = new SqlExecutionContextImpl(engine, 1)) {
+                fixedCtx.with(securityContext, bindVariableService, null);
+
+                for (int mode : jitModes) {
+                    final boolean isJitExpected = mode != SqlJitMode.JIT_MODE_DISABLED;
+                    fixedCtx.setJitMode(mode);
+
+                    // 1. TIMESTAMP_NS dynamic direct at Long.MIN_VALUE + offset (IN, NOT IN, 1ns point).
+                    fixedCtx.setNowAndFixClock(nowNsDirect, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 NOT IN '$now@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;1n'", expectedEmpty, isJitExpected);
+
+                    // 2. TIMESTAMP_NS dynamic from realistic 2026 clock via -127470d.
+                    fixedCtx.setNowAndFixClock(nowNs2026, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now-127470d@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+
+                    // 3. TIMESTAMP_NS static 1677-09-21T09:31:42.145224192 (Long.MIN_VALUE + tokyoLmtNs).
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '1677-09-21T09:31:42.145224192@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 NOT IN '1677-09-21T09:31:42.145224192@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "1677-09-21T09:31:42.145224192@Asia/Tokyo;10s");
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN $1", expectedFirst3, false);
+
+                    // 4. TIMESTAMP_NS underflow (drops instead of wrapping to 2262) and straddle (clamps start).
+                    fixedCtx.setNowAndFixClock(Long.MIN_VALUE + 100L * Nanos.SECOND_NANOS, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedEmpty, isJitExpected);
+                    assertNamedZoneQuery(
+                            fixedCtx,
+                            "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10h'",
+                            """
+                                    id
+                                    1
+                                    2
+                                    3
+                                    5
+                                    """,
+                            isJitExpected
+                    );
+
+                    // 5. TIMESTAMP_NS negative-offset overflow (drops instead of wrapping to 1677) and straddle (clamps end).
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 100L * Nanos.SECOND_NANOS, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@America/New_York;10s'", expectedEmpty, isJitExpected);
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 6L * Nanos.HOUR_NANOS, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@America/New_York;5h'", expectedMax2, isJitExpected);
+
+                    // 6. TIMESTAMP (micros) and DATE at lower and upper named-zone boundaries.
+                    fixedCtx.setNowAndFixClock(nowUsDirect, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 NOT IN '$now@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE d IN '$now@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+
+                    fixedCtx.setNowAndFixClock(Long.MIN_VALUE + 100L * Micros.SECOND_MICROS, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedEmpty, isJitExpected);
+
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 100L * Micros.SECOND_MICROS, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@America/New_York;10s'", expectedEmpty, isJitExpected);
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 6L * Micros.HOUR_MICROS, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@America/New_York;5h'", expectedMax2, isJitExpected);
+
+                    // 7. Regression guard: IN (NULL) and IN (NULL::STRING) must keep matching NULL rows.
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN (NULL)", "id\n4\n", isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN (NULL::STRING)", "id\n4\n", false);
+
+                    // 8. Cached factory re-evaluated across normal, exact-sentinel, and underflow clocks.
+                    fixedCtx.setNowAndFixClock(MicrosFormatUtils.parseTimestamp("2026-12-03T12:00:00.000000Z") * 1_000L, ColumnType.TIMESTAMP_NANO);
+                    try (RecordCursorFactory factory = select("SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10s'", fixedCtx)) {
+                        Assert.assertEquals(isJitExpected, factory.usesCompiledFilter());
+                        assertFactory(factory).withContext(fixedCtx).returns(expectedEmpty);
+                        fixedCtx.setNowAndFixClock(nowNsDirect, ColumnType.TIMESTAMP_NANO);
+                        assertFactory(factory).withContext(fixedCtx).returns(expectedFirst3);
+                        fixedCtx.setNowAndFixClock(Long.MIN_VALUE + 100L * Nanos.SECOND_NANOS, ColumnType.TIMESTAMP_NANO);
+                        assertFactory(factory).withContext(fixedCtx).returns(expectedEmpty);
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+            }
+        });
+    }
+
+    @Test
     public void testUuidBindFollowedByOtherBinds() throws Exception {
         // Reproduces the case where a UUID bind variable precedes other bind
         // variables in the same JIT-compiled filter. The bind-var memory layout
@@ -2803,6 +3630,46 @@ public class CompiledFilterTest extends AbstractCairoTest {
 
     private void assertCountFollowsClock(String query, boolean isJitExpected, long micros1, long count1, long micros2, long count2) throws Exception {
         assertFollowsClock(query, isJitExpected, q -> q.expectSize().noRandomAccess(), micros1, "count\n" + count1 + "\n", micros2, "count\n" + count2 + "\n");
+    }
+
+    // Compiles the filter once at micros1 and opens it at micros1 and at micros2, as a plan from the
+    // query cache runs, and checks whether its JIT filter runs the lean function at each.
+    private void assertLeanSelectionFollowsClock(String filter, long micros1, boolean isLean1, long micros2, boolean isLean2) throws Exception {
+        setCurrentMicros(micros1);
+        try (RecordCursorFactory factory = select("SELECT k FROM x WHERE " + filter)) {
+            RecordCursorFactory jitFactory = factory;
+            while (jitFactory.getCompiledFilter() == null) {
+                jitFactory = jitFactory.getBaseFactory();
+                Assert.assertNotNull(filter, jitFactory);
+            }
+            assertLeanSelected(jitFactory, micros1, isLean1);
+            assertLeanSelected(jitFactory, micros2, isLean2);
+        }
+    }
+
+    private void assertLeanSelected(RecordCursorFactory jitFactory, long micros, boolean isLeanExpected) throws Exception {
+        setCurrentMicros(micros);
+        try (RecordCursor cursor = jitFactory.getCursor(sqlExecutionContext)) {
+            // the cursor fills the bind variable slots when it opens, and the rows show that it ran
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertEquals(
+                    "lean at " + Micros.toString(micros),
+                    isLeanExpected,
+                    jitFactory.getCompiledFilter().isLeanSelected(jitFactory.getBindVarMemory().getAddress(), jitFactory.getBindVarFunctions().size())
+            );
+        }
+    }
+
+    private void assertNamedZoneQuery(
+            SqlExecutionContext ctx,
+            String sql,
+            String expected,
+            boolean isJitExpected
+    ) throws Exception {
+        assertQuery(sql).withContext(ctx).noLeakCheck().returns(expected);
+        try (RecordCursorFactory factory = select(sql, ctx)) {
+            Assert.assertEquals(sql, isJitExpected, factory.usesCompiledFilter());
+        }
     }
 
     private void assertFilterFollowsClock(String filter, boolean isJitExpected, long micros1, String expected1, long micros2, String expected2) throws Exception {
@@ -2898,6 +3765,27 @@ public class CompiledFilterTest extends AbstractCairoTest {
             }
             Assert.assertEquals(query, isJitExpected, windowJoin.getAtom().getCompiledMasterFilter() != null);
         }
+    }
+
+    // Rows 1 and 2 are 01:30 and 09:00 BST on 2024-10-26, 3 and 4 are 01:15 and 01:30 BST on 2024-10-27,
+    // when London goes back from 02:00 BST to 01:00 GMT at 01:00Z, 5 and 6 are 01:00 and 01:30 GMT, and
+    // 7 and 8 are 09:00 and 11:00 GMT. dt, tm and tn hold the same instants as ts.
+    private void createFallBackTable() throws SqlException {
+        execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO x
+                SELECT k, t::DATE, t, t::TIMESTAMP_NS, t
+                FROM (
+                    SELECT 1 k, '2024-10-26T00:30:00.000000Z'::TIMESTAMP t UNION ALL
+                    SELECT 2, '2024-10-26T08:00:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 3, '2024-10-27T00:15:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 4, '2024-10-27T00:30:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 5, '2024-10-27T01:00:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 6, '2024-10-27T01:30:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 7, '2024-10-27T09:00:00.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 8, '2024-10-27T11:00:00.000000Z'::TIMESTAMP
+                )
+                """);
     }
 
     // A timestamp that is not designated, so the row filter runs every IN on it. Row 1 is a Friday,
