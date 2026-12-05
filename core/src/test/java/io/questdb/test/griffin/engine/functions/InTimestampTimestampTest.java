@@ -5688,6 +5688,78 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExprPeriodicRepeatCapsAndWrappingSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-08T12:00:00.000000Z"));
+            try {
+                execute("""
+                        CREATE TABLE t_repeat_caps (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY
+                        """);
+                execute("""
+                        INSERT INTO t_repeat_caps VALUES
+                            ('2018-01-10T10:30:00.000000Z', '2018-01-10T10:30:00.000000Z'),
+                            ('2024-01-08T10:30:00.000000Z', '2024-01-08T10:30:00.000000Z')
+                        """);
+
+                final String[][] rejectedCases = {
+                        {"2018-01-10T10:30;1s;1d;1025", "Interval expansion produces too many intervals (max 1024)"},
+                        {"2018-01-10T10:30;1s;1d;1000000", "Interval expansion produces too many intervals (max 1024)"},
+                        {"2018-01-10T10:30;1s;1d;4194304", "Interval expansion produces too many intervals (max 1024)"},
+                        {"2018-01-10T10:30;1s;1d;16777216", "Interval expansion produces too many intervals (max 1024)"},
+                        {"2018-01-10T10:30;1s;1d;20971520", "Interval expansion produces too many intervals (max 1024)"},
+                        {"2018-01-10T10:30;2s;1s;20971520", "Interval expansion exceeds maximum leaf count (max 4194304)"},
+                        {"[$today, 2018-01-10T10:30;1s;1d;4194304]", "Bracket expansion produces too many intervals (max 1024)"},
+                        {"[$today, 2018-01-10T10:30;1s;1d;20971519]", "Bracket expansion produces too many intervals (max 1024)"},
+                        {"[2025, 2018-01-10T10:30;1s;2s;4194302]", "Bracket expansion produces too many intervals (max 1024)"},
+                        {"[$today, 2024-01;1s;1d;16777215]T09:30", "Invalid date: 2024-01;1s;1d;16777215"}
+                };
+
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String[] c : rejectedCases) {
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            final String litSql = "SELECT count() FROM t_repeat_caps WHERE " + col + " IN '" + c[0] + "'";
+                            assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), c[1]);
+
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, c[0]);
+                            final String bindSql = "SELECT count() FROM t_repeat_caps WHERE " + col + " IN $1";
+                            assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), c[1]);
+                        }
+                    }
+
+                    // Valid exact-boundary bare repeat and genuinely covered repeat still match across both columns.
+                    bindVariableService.clear();
+                    for (String col : new String[]{"ts", "ts2"}) {
+                        assertQuery("SELECT count() FROM t_repeat_caps WHERE " + col + " IN '2018-01-10T10:30;1s;1d;1024'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n1\n");
+                        assertQuery("SELECT count() FROM t_repeat_caps WHERE " + col + " IN '[2018, 2018-01-10T10:30;1s;2s;100000]'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n1\n");
+                        assertQuery("SELECT count() FROM t_repeat_caps WHERE " + col + " IN '[$today, 2018, 2018-01-10T10:30;1s;2s;100000]'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n2\n");
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testTickExprCircuitBreakerInterruptionSql() throws Exception {
         assertMemoryLeak(() -> {
             final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();

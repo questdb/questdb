@@ -39,6 +39,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.DateVariableExpr;
+import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
@@ -18710,7 +18711,6 @@ public class TickExprTest {
                 "2024-01-01T00:00:00.[0..7];2s;1s;9",
                 "2024-01-01T00:00:00;2s;1s;65",
                 "2024-01-01T00:00:00;1s;0s;65",
-                "2024-01-01T00:00:00;1s;1m;65",
                 "2024-01-01T00:00:00.[0..0];2s;1s;50000000",
                 "2024-01-01T00:00:00.[0..0];1s;0s;50000000",
                 "2024-01-01T00:00:00.[0..0];2s;1s;2147483647",
@@ -18793,11 +18793,16 @@ public class TickExprTest {
         assertTickExprErrorAtMonday(clampedCfg, "2024-01-01T00:00:00.[0..0];2s;1s;17", "Interval expansion exceeds maximum leaf count (max 16)");
         assertTickExprErrorAtMonday(clampedCfg, "[2024-01-01T00:00:[00..10],2024-01-01T00:00:00;2s;1s;10]", "Interval expansion exceeds maximum leaf count (max 16)");
 
-        // 4. Disjoint repeating pre-check error precedence stays unchanged.
+        // 4. Disjoint repeating pre-check error precedence applies to both bracketed and bare forms.
         assertTickExprErrorAtMonday(
                 configuration,
                 "[2024-01-01,2024-01-02;1h;1d;1000000]",
                 "Bracket expansion produces too many intervals (max 1024)"
+        );
+        assertTickExprErrorAtMonday(
+                leafCfg,
+                "2024-01-01T00:00:00;1s;1m;65",
+                "Interval expansion produces too many intervals (max 16)"
         );
 
         // 5. Repeating suffixes crossing 1,024 work units poll the circuit breaker before expanding,
@@ -18854,6 +18859,459 @@ public class TickExprTest {
                 Assert.assertEquals(isCancel, e.isCancellation());
             }
             Assert.assertEquals(1, compileBreaker.checkCount);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testPeriodicRepeatCapWrappingAndBoundedExpansion() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long monday = mondayNow();
+
+        // 1. decodePeriodCount() / encodeInterval() preserve all 32 bits without 24-bit wraparound.
+        final LongList encoded = new LongList();
+        for (int count : new int[]{1, 16_777_215, 16_777_216, 16_777_217, 20_971_520, 2_134_900_736, Integer.MAX_VALUE}) {
+            encoded.clear();
+            IntervalUtils.encodeInterval(100L, 200L, 1, 'd', count, IntervalOperation.INTERSECT, encoded);
+            Assert.assertEquals(count, IntervalUtils.decodePeriodCount(encoded, 0));
+        }
+
+        // Wrapped 24-bit counts fail cleanly across bare, bracketed, and compiled static forms.
+        for (String[] c : new String[][]{
+                {"2018-01-10T10:30;1s;1d;16777216", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;16777217", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;20971520", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;2134900736", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;1s;1d;2147483647", "Interval expansion produces too many intervals (max 1024)"},
+                {"2018-01-10T10:30;2s;1s;16777216", "Interval expansion exceeds maximum leaf count (max 4194304)"},
+                {"2018-01-10T10:30;2s;1s;20971520", "Interval expansion exceeds maximum leaf count (max 4194304)"},
+                {"2018-01-10T10:30;1s;0s;20971520", "Interval expansion exceeds maximum leaf count (max 4194304)"},
+                {"[2018-01-10T10:30;1s;1d;16777216]", "Bracket expansion produces too many intervals (max 1024)"},
+                {"[2018-01-10T10:30;1s;1d;16778240]", "Bracket expansion produces too many intervals (max 1024)"},
+                {"[2018-01-10T10:30;1s;1d;20971520]", "Bracket expansion produces too many intervals (max 1024)"}
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            peakOut.add(7L, 8L);
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, c[0], 0, c[0].length(), 11, peakOut, new StringSink(), monday);
+                Assert.fail("Expected rejection for " + c[0]);
+            } catch (SqlException e) {
+                Assert.assertEquals(c[0], 11, e.getPosition());
+                TestUtils.assertEquals(c[0], c[1], e.getFlyweightMessage());
+            }
+            Assert.assertEquals(c[0] + " must unwind out", 2, peakOut.size());
+            Assert.assertEquals(7L, peakOut.getQuick(0));
+            Assert.assertEquals(8L, peakOut.getQuick(1));
+            Assert.assertTrue(c[0] + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // 2. Bare non-bracket periodic strings enforce max.intervals.after.merge with exact boundaries.
+        out.clear();
+        final String bareExact = "2018-01-10T10:30;1s;1d;1024";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareExact, 0, bareExact.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 1_024, out.size());
+        Assert.assertEquals(timestampDriver.parseFloorLiteral("2018-01-10T10:30:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(timestampDriver.addDays(out.getQuick(0), 1_023), out.getQuick(out.size() - 2));
+
+        for (String bareOver : new String[]{
+                "2018-01-10T10:30;1s;1d;1025",
+                "2018-01-10T10:30;1s;1d;1000000",
+                "2018-01-10T10:30;1s;1d;4194304",
+                "2018-01-10T10:30;1s;1d;4194305",
+                "2018-01-10;1s;1d;1025",
+                "2018-01-10T10:30;1s;-1d;1025",
+                "2018-01-10T10:30@UTC;1s;1d;1025",
+                "2018-01-10T10:30#mon;1s;1d;1000000"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            peakOut.add(3L, 4L);
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, bareOver, 0, bareOver.length(), 5, peakOut, new StringSink(), monday);
+                Assert.fail("Expected cap error for " + bareOver);
+            } catch (SqlException e) {
+                Assert.assertEquals(bareOver, 5, e.getPosition());
+                TestUtils.assertEquals(bareOver, "Interval expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(bareOver + " must unwind out", 2, peakOut.size());
+            Assert.assertTrue(bareOver + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Overlapping / zero-period bare repeats coalesce in-place and still succeed.
+        final CairoConfiguration smallRepeatCfg = leafLimitConfiguration(2, 4, 200);
+        for (String bareMerge : new String[]{
+                "2018-01-10T10:30;2s;1s;2000",
+                "2018-01-10T10:30;1s;1s;2000",
+                "2018-01-10T10:30;1s;0s;2000",
+                "2018-01-10T10:30;2s;-1s;2000",
+                "2018-01-10T10:30;2h;1h;2000",
+                "2018-01-10T10:30;2m;1m;2000",
+                "2018-01-10T10:30;2d;1d;2000"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, bareMerge, 0, bareMerge.length(), 0, peakOut, new StringSink(), monday);
+            Assert.assertEquals(bareMerge, 2, peakOut.size());
+            Assert.assertTrue(bareMerge + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+        for (String calMerge : new String[]{
+                "2018-01-01;32d;1M;20",
+                "2018-01-01;32d;-1M;20",
+                "2018-01-01;367d;1y;20",
+                "2018-01-01;367d;-1y;20"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, calMerge, 0, calMerge.length(), 0, peakOut, new StringSink(), monday);
+            Assert.assertEquals(calMerge, 2, peakOut.size());
+            Assert.assertTrue(calMerge + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Calendar near-adjacent bypass (29d;1M and 365d;1y) stops at the exact disjoint limit.
+        // 2024-01-01;29d;1M;5 merges Feb+Mar into 4 disjoint intervals (exact cap=4), while ;6 has 5 (>4).
+        out.clear();
+        final String exactCalBoundary = "2024-01-01;29d;1M;5";
+        IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, exactCalBoundary, 0, exactCalBoundary.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 4, out.size());
+        for (String calOver : new String[]{
+                "2024-01-01;29d;1M;6",
+                "2024-01-01;29d;1M;60",
+                "2024-01-01;29d;-1M;60",
+                "2024-01-01;365d;1y;60",
+                "2024-01-01;365d;-1y;60"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, calOver, 0, calOver.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected calendar repeat cap error for " + calOver);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(calOver, "Interval expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(calOver, 0, peakOut.size());
+            Assert.assertTrue(calOver + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Bare day filter, DST fall-back doubling, DST spring-forward drops, unchecked (checks=0), and lenient (8x).
+        out.clear();
+        final String bareMonExact = "2024-01-01T09:00#mon;1h;1d;7168";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareMonExact, 0, bareMonExact.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 1_024, out.size());
+        assertTickExprErrorAtMonday(configuration, "2024-01-01T09:00#mon;1h;1d;7169", "Interval expansion produces too many intervals (max 1024)");
+
+        out.clear();
+        final String bareSatDroppedOk = "2024-01-06T09:00#mon;1h;7d;2000";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareSatDroppedOk, 0, bareSatDroppedOk.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+        assertTickExprErrorAtMonday(configuration, "2024-01-06T09:00#mon;1h;7d;13000", "Interval expansion produces too many intervals (max 1024)");
+
+        out.clear();
+        final String bareDstFallbackOk = "2024-11-03T01:00:00@America/New_York;1s;2s;512";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareDstFallbackOk, 0, bareDstFallbackOk.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2 * 1_024, out.size());
+        assertTickExprErrorAtMonday(configuration, "2024-11-03T01:00:00@America/New_York;1s;2s;600", "Interval expansion produces too many intervals (max 1024)");
+
+        out.clear();
+        final String bareDstSpringDrop = "2030-03-10T02:00:00@America/New_York;1s;2s;100";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareDstSpringDrop, 0, bareDstSpringDrop.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(0, out.size());
+
+        out.clear();
+        final String bareUnchecked = "2018-01-10T10:30;1s;1d;1025";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareUnchecked, 0, bareUnchecked.length(), 0, out, new StringSink(), monday, 0);
+        Assert.assertEquals(2 * 1_025, out.size());
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareUnchecked, 0, bareUnchecked.length(), 0, out, new StringSink(), monday, IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT);
+        Assert.assertEquals(2 * 1_025, out.size());
+        final String bareLenientOver = "2018-01-10T10:30;1s;1d;8193";
+        final PeakLongList lenientPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, bareLenientOver, 0, bareLenientOver.length(), 0, lenientPeak, new StringSink(), monday, IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT);
+            Assert.fail("Expected lenient cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Interval expansion produces too many intervals (max 8192)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("lenient peak=" + lenientPeak.peak, lenientPeak.peak <= 32);
+
+        // 3. Covering elements: disjoint wide elements reject in O(1), genuine covering elements stream in bounded memory.
+        for (String disjointWide : new String[]{
+                "[2025, 2018-01-10T10:30;1s;2s;4194302]",
+                "[2015, 2018-01-10T10:30;1s;2s;4194302]",
+                "[2025, 2018-01-10T10:30;1s;-2s;4194302]",
+                "[2025, 2018-01-10T10:30;1s;2s;4194302]@America/New_York",
+                "[2025, 2018-01-[10]T10:30;1s;2s;4194302]",
+                "[2025, 2018-01-10T[10:30];1s;2s;4194302]",
+                "[2018-01-01;10d, 2018-01-10T10:30;1s;2s;4194302]",
+                "[2018-01-09, 2018-01-10T00:00:00;1s;2s;4194302]",
+                "[2018-01-09;0s, 2018-01-10T00:00:00;1s;2s;4194302]",
+                "[2025, 2018-01-10T10:30;1s;1M;1500]",
+                "[2025, 2018-01-10T10:30;1s;-1M;1500]",
+                "[2025, 2018-01-10T10:30;1s;1y;1500]",
+                "[2025, 2018-01-10T10:30;1s;-1y;1500]"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, disjointWide, 0, disjointWide.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected O(1) cap rejection for " + disjointWide);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(disjointWide, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(disjointWide, 0, peakOut.size());
+            Assert.assertTrue(disjointWide + " peak=" + peakOut.peak, peakOut.peak <= 32);
+        }
+
+        // Overflowing series-envelope bounds fall back safely and still fail in bounded chunked memory.
+        final String[] overflowCases = timestampType == TestTimestampType.MICRO
+                ? new String[]{
+                        "[2018, 2018-01-10T10:30;1s;100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;-100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;10000000y;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-2147483648s;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000d;60]",
+                        "[2018, 9999-01-01;1s;10000000d;60]",
+                        "[2018, 0001-01-01;1s;-10000000d;60]",
+                        "[2024-01-01;29d;1M;60]",
+                        "[2024-01-01;365d;1y;60]"
+                }
+                : new String[]{
+                        "[2018, 2018-01-10T10:30;1s;100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;-100000000M;60]",
+                        "[2018, 2018-01-10T10:30;1s;10000000y;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-2147483648s;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;1000000d;60]",
+                        "[2018, 2018-01-10T10:30;1s;-1000000d;60]",
+                        "[2018, 2260-01-01;1s;1000d;60]",
+                        "[2018, 1680-01-01;1s;-1000d;60]",
+                        "[2018, 2262-04-11T12:00:00;1s;2s;60]@UTC",
+                        "[2018, 1677-09-22T00:00:00;1s;-2s;60]@UTC",
+                        "[2017, 2262-04-11T23:47:16.854775807, 2018-01-10T10:30;1s;2s;60]",
+                        "[2024-01-01;29d;1M;60]",
+                        "[2024-01-01;365d;1y;60]"
+                };
+        for (String overflowEnv : overflowCases) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, overflowEnv, 0, overflowEnv.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected bounded rejection for " + overflowEnv);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(overflowEnv, "Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(overflowEnv, 0, peakOut.size());
+            Assert.assertTrue(overflowEnv + " peak=" + peakOut.peak, peakOut.peak <= 160);
+        }
+        if (timestampType == TestTimestampType.NANO) {
+            // Coalescing near Long.MAX_VALUE in appendRepeatInterval without overflow.
+            final String maxHiRepeat = "2262-04-11T23:47:16.854775806;1n;0s;6";
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, maxHiRepeat, 0, maxHiRepeat.length(), 0, out, new StringSink(), monday);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(Long.MAX_VALUE - 1, out.getQuick(1));
+        }
+        for (String hugeCalBypass : timestampType == TestTimestampType.MICRO
+                ? new String[]{"[2024-01-01;29d;1M;20000]", "[2024-01-01;365d;1y;20000]"}
+                : new String[]{"[2024-01-01;29d;1M;20000]"}) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, hugeCalBypass, 0, hugeCalBypass.length(), 0, peakOut, new StringSink(), monday);
+                Assert.fail("Expected bounded rejection for " + hugeCalBypass);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(hugeCalBypass, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(hugeCalBypass, 0, peakOut.size());
+            Assert.assertTrue(hugeCalBypass + " peak=" + peakOut.peak, peakOut.peak <= 8_192);
+        }
+
+        // Genuinely covered huge repeats succeed in bounded memory (both zoneless, zoned, time-list, and negative step).
+        for (String[] covered : new String[][]{
+                {"[2018, 2018-01-10T10:30;1s;2s;100000]", "2018"},
+                {"[2018, 2018-12-10T10:30;1s;-2s;100000]", "2018"},
+                {"[2018, 2018-01-10T10:30;1s;2s;100000]@America/New_York", "2018@America/New_York"},
+                {"[2018, 2018-01-10T[10:30];1s;2s;100000]", "2018"},
+                {"[2018-01-01;4y, 2018-01-01T09:00;1h;1d;1460]#mon", "2018-01-01#mon;4y"}
+        }) {
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, covered[1], 0, covered[1].length(), 0, expected, new StringSink(), monday);
+            final PeakLongList peakOut = new PeakLongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, covered[0], 0, covered[0].length(), 0, peakOut, new StringSink(), monday);
+            Assert.assertEquals(covered[0], expected, peakOut);
+            Assert.assertTrue(covered[0] + " peak=" + peakOut.peak, peakOut.peak <= 4_096);
+        }
+
+        // Covered repeats dropped by day filter still fail at 12 * max in bounded memory.
+        final PeakLongList droppedCoverPeak = new PeakLongList();
+        final String droppedCoverExpr = "[2018-01-01;4y, 2018-01-06T09:00;1h;7d;20000]#mon";
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, droppedCoverExpr, 0, droppedCoverExpr.length(), 0, droppedCoverPeak, new StringSink(), monday);
+            Assert.fail("Expected dropped-interval cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("droppedCoverPeak=" + droppedCoverPeak.peak, droppedCoverPeak.peak <= 4_096);
+
+        // Top-level field expansion (pendingSteps == null) exercises capped, coalescing, and sub-cap repeat paths.
+        final String fieldSubCap = "2024-[01]-01;1y;1d;3";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, fieldSubCap, 0, fieldSubCap.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        final String fieldCoalesced = "2024-[01]-01;1y;1d;60";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, fieldCoalesced, 0, fieldCoalesced.length(), 0, out, new StringSink(), monday);
+        Assert.assertEquals(2, out.size());
+        final String fieldCalBypass = "2024-[01]-01;29d;1M;60";
+        final PeakLongList fieldPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, fieldCalBypass, 0, fieldCalBypass.length(), 0, fieldPeak, new StringSink(), monday);
+            Assert.fail("Expected top-level field expansion capped repeat error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("fieldPeak=" + fieldPeak.peak, fieldPeak.peak <= 160);
+
+        // Deferred local step (imprecise day filter) exercises hasOwnScope in chunked expansion.
+        final String deferredLocalRepeat = "[2018-01-01, 2018-01;29d;1M;60]#mon";
+        final PeakLongList deferredPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, deferredLocalRepeat, 0, deferredLocalRepeat.length(), 0, deferredPeak, new StringSink(), monday);
+            Assert.fail("Expected deferred-local repeat cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("deferredPeak=" + deferredPeak.peak, deferredPeak.peak <= 160);
+
+        final CairoConfiguration calSmallCfg = new DefaultCairoConfiguration(".") {
+            private final DefaultFactoryProvider fp = new DefaultFactoryProvider() {
+                @Override
+                public TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                    return () -> TestTickCalendarService.INSTANCE;
+                }
+            };
+
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return fp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxExpandedLeaves() {
+                return 200;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        // Element-level tick calendar isolates the repeating element in its own merge scope.
+        final String elemCalDisjoint = "[2025-01-02, 2025-01-02T15:00;1s;2s;60#XNYS]";
+        final PeakLongList elemCalDisjointPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, elemCalDisjoint, 0, elemCalDisjoint.length(), 0, elemCalDisjointPeak, new StringSink(), monday);
+            Assert.fail("Expected element-calendar disjoint repeat cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("elemCalDisjointPeak=" + elemCalDisjointPeak.peak, elemCalDisjointPeak.peak <= 16);
+
+        final String elemCalChunked = "[2025-01-02, 2025-01-02;29d;1M;60#XNYS]";
+        final PeakLongList elemCalChunkedPeak = new PeakLongList();
+        try {
+            IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, elemCalChunked, 0, elemCalChunked.length(), 0, elemCalChunkedPeak, new StringSink(), monday);
+            Assert.fail("Expected element-calendar chunked repeat cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+        Assert.assertTrue("elemCalChunkedPeak=" + elemCalChunkedPeak.peak, elemCalChunkedPeak.peak <= 160);
+
+        // Element-level tick calendar with overlapping repeats coalesces within its own scope and filters cleanly.
+        final String elemCalOverlapping = "[2025-01-02;1d;1h;6#XNYS]";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, elemCalOverlapping, 0, elemCalOverlapping.length(), 0, out, new StringSink(), monday);
+        final LongList expectedElemCal = new LongList();
+        IntervalUtils.parseTickExpr(timestampDriver, calSmallCfg, "2025-01-02#XNYS", 0, "2025-01-02#XNYS".length(), 0, expectedElemCal, new StringSink(), monday);
+        Assert.assertEquals(expectedElemCal, out);
+
+        // 4. Compiled static periodic elements reject without oversized allocation and stream genuine covers.
+        for (String compiledOver : new String[]{
+                "[$today, 2018-01-10T10:30;1s;1d;4194304]",
+                "[$today, 2018-01-10T10:30;1s;1d;20971519]",
+                "[$today, 2025, 2018-01-10T10:30;1s;2s;4194302]",
+                "[$today, 2025, 2018-01-10T10:30;1s;2s;4194302]@America/New_York",
+                "[$today, 2024-01-06T09:00;1h;7d;13000]#mon"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, configuration, compiledOver, 0, compiledOver.length(), 0)) {
+                Assert.fail("Expected compile cap error for " + compiledOver);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(compiledOver, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertTrue(compiledOver + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledOver + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Calendar near-adjacent bypass in compiled static rejects in bounded chunked memory.
+        for (String compiledCalOver : new String[]{
+                "[$today, 2018-01-01;29d;1M;60]",
+                "[$today, 2024-01-01;365d;1y;60]"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, smallRepeatCfg, compiledCalOver, 0, compiledCalOver.length(), 0)) {
+                Assert.fail("Expected compiled calendar cap error for " + compiledCalOver);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(compiledCalOver, "Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+            Assert.assertTrue(compiledCalOver + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledCalOver + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Genuinely covered compiled static periodic elements compile to IR and evaluate cleanly in bounded memory.
+        for (String[] compiledCovered : new String[][]{
+                {"[$today, 2018, 2018-01-10T10:30;1s;2s;100000]", "[2024-01-08, 2018]"},
+                {"[$today, 2018, 2018-01-10T10:30;1s;2s;100000]@America/New_York", "[2024-01-08, 2018]@America/New_York"}
+        }) {
+            final LongList expected = new LongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, compiledCovered[1], 0, compiledCovered[1].length(), 0, expected, new StringSink(), monday);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, compiledCovered[0], 0, compiledCovered[0].length(), 0)) {
+                Assert.assertFalse(compiledCovered[0], compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(compiledCovered[0], expected, out);
+            }
+            Assert.assertTrue(compiledCovered[0] + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledCovered[0] + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Compiled static periodic element with list-level day filter enforces the dropped-interval cap in chunked expansion.
+        final String compiledDroppedRepeat = "[2024-01-01;2y, 2024-01-02T09:00;1s;7d;60, $today]#mon";
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, smallRepeatCfg, compiledDroppedRepeat, 0, compiledDroppedRepeat.length(), 0)) {
+            Assert.fail("Expected compiled static dropped-interval cap error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+
+        // 5. Imprecise static element with ';' under a list time override falls back to parse-on-eval
+        //    instead of expanding uncapped in compileImpreciseDateWithTime().
+        for (String[] impreciseRepeat : new String[][]{
+                {"[$today, 2024-01;1s;1d;16777215]T09:30", "Invalid date: 2024-01;1s;1d;16777215"},
+                {"[$today, 2024-01;1s;1d;2]T09:30", "Invalid date: 2024-01;1s;1d;2"},
+                {"[$today, 2024-[01];1s;1d;16777215]T09:30", "Count not a number"}
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, impreciseRepeat[0], 0, impreciseRepeat[0].length(), 7)) {
+                Assert.assertTrue(impreciseRepeat[0], compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(monday);
+                    Assert.fail("Expected validate() error for " + impreciseRepeat[0]);
+                } catch (SqlException e) {
+                    Assert.assertEquals(impreciseRepeat[0], 7, e.getPosition());
+                    TestUtils.assertEquals(impreciseRepeat[0], impreciseRepeat[1], e.getFlyweightMessage());
+                }
+            }
+            Assert.assertTrue(impreciseRepeat[0] + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
         }
 
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
