@@ -395,7 +395,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         this.maxResponseErrorMessageLength = Math.max(0, (int) ((maxResponseContentLength - 100) / 1.5));
         try {
             this.streamingDecoder = new QwpStreamingDecoder(
-                    configuration.getQwpMaxRowsPerTable()
+                    configuration.getQwpMaxRowsPerTable(),
+                    engine.getConfiguration().getMaxFileNameLength()
             );
             this.walAppender = new QwpWalAppender(
                     configuration.autoCreateNewColumns(),

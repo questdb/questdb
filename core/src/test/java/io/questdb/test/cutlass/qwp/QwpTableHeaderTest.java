@@ -124,6 +124,46 @@ public class QwpTableHeaderTest {
     }
 
     @Test
+    public void testNameLengthLimitMustBePositive() {
+        try {
+            new QwpTableHeader(10, 0);
+            Assert.fail("Expected IllegalArgumentException");
+        } catch (IllegalArgumentException e) {
+            Assert.assertEquals("maxNameLength must be positive", e.getMessage());
+        }
+    }
+
+    @Test
+    public void testNameLengthRespectsConfiguredLimit() throws QwpParseException {
+        // The server passes cairo.max.file.name.length; names longer than the
+        // default 127 bytes must parse when the limit is raised.
+        final int maxNameLength = 255;
+        final String acceptedName = "a".repeat(maxNameLength);
+        byte[] accepted = encodeTableHeader(acceptedName, 1, 1);
+        long acceptedAddress = copyToDirectMemory(accepted);
+        try {
+            QwpTableHeader header = new QwpTableHeader(10, maxNameLength);
+            header.parse(acceptedAddress, accepted.length);
+            Assert.assertEquals(acceptedName, header.getTableName());
+        } finally {
+            Unsafe.free(acceptedAddress, accepted.length, MemoryTag.NATIVE_DEFAULT);
+        }
+
+        byte[] rejected = encodeTableHeader("a".repeat(maxNameLength + 1), 1, 1);
+        long rejectedAddress = copyToDirectMemory(rejected);
+        try {
+            QwpTableHeader header = new QwpTableHeader(10, maxNameLength);
+            header.parse(rejectedAddress, rejected.length);
+            Assert.fail("Expected exception for table name over the configured limit");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.INVALID_TABLE_NAME, e.getErrorCode());
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("table name too long: 256 bytes (max 255)"));
+        } finally {
+            Unsafe.free(rejectedAddress, rejected.length, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
     public void testParseMultipleTableHeaders() throws QwpParseException {
         // Create buffer with two consecutive table headers
         byte[] header1 = encodeTableHeader("table1", 100, 5);
