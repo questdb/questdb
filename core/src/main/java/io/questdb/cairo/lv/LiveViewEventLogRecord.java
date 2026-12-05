@@ -29,6 +29,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.log.LogRecord;
 import io.questdb.network.Net;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.Utf8Sequence;
@@ -39,8 +40,6 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.File;
-import java.util.IdentityHashMap;
-import java.util.Map;
 
 /**
  * The record {@link LiveViewEvent} hands out while a {@link LiveViewEventListener} is installed.
@@ -149,7 +148,7 @@ final class LiveViewEventLogRecord implements LogRecord {
     public LogRecord $(@Nullable Throwable e) {
         delegate.$(e);
         if (e != null) {
-            putThrowable(e, "", new IdentityHashMap<>());
+            putThrowable(e, "", new ObjHashSet<>());
         }
         return this;
     }
@@ -379,9 +378,10 @@ final class LiveViewEventLogRecord implements LogRecord {
     }
 
     // The log writes the class and message, then the stack frames, then each suppressed throwable
-    // and the cause the same way; this keeps everything but the frames.
-    private void putThrowable(Throwable e, String caption, Map<Throwable, Boolean> seen) {
-        if (seen.put(e, Boolean.TRUE) != null) {
+    // and the cause the same way; this keeps everything but the frames. The set of throwables
+    // already written is the kind the log keeps, so both stop at the same circular reference.
+    private void putThrowable(Throwable e, String caption, ObjHashSet<Throwable> seen) {
+        if (!seen.add(e)) {
             text.putAscii(caption).putAscii("[CIRCULAR REFERENCE:").putAscii(e.getClass().getName()).putAscii(']');
             return;
         }
