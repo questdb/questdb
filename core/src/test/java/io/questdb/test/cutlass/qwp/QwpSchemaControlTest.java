@@ -74,8 +74,8 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
                     {"VIEW", "CREATE VIEW schema_race AS SELECT n, ts FROM base_t"},
                     {"MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW schema_race AS SELECT ts, count() AS cnt FROM base_t SAMPLE BY 1h"},
                     {"LIVE VIEW", "CREATE LIVE VIEW schema_race FLUSH EVERY 1s START FROM NOW AS "
-                            + "SELECT n, ts, count(*) OVER (PARTITION BY n ORDER BY ts "
-                            + "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base_t"}
+                                  + "SELECT n, ts, count(*) OVER (PARTITION BY n ORDER BY ts "
+                                  + "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base_t"}
             }
                     : new String[][]{
                     {"VIEW", "CREATE VIEW schema_race AS SELECT n, ts FROM base_t"}

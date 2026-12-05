@@ -3475,7 +3475,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
                         .at(1_000_000, ChronoUnit.MICROS);
                 sender.table("dummy");
                 assertThrowsContains(() -> sender.geoHashColumn("g", 0L, 25),
-                        "GeoHash precision mismatch");
+                        "GEOHASH precision mismatch");
                 sender.cancelRow();
             }
         });
