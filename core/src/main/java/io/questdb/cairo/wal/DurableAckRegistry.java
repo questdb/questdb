@@ -82,6 +82,17 @@ public interface DurableAckRegistry {
     boolean isEnabled();
 
     /**
+     * True when no write to the table can ever be acknowledged as {@link DurabilityTier#REPLICATED}: the table
+     * replicates to no destination. QWP refuses such a write from a connection granted that tier at once, rather
+     * than leave the client waiting for an acknowledgement that never comes.
+     *
+     * @param tableDirName the directory name of the table (matches {@code TableToken.getDirName()})
+     */
+    default boolean isReplicatedNowhere(CharSequence tableDirName) {
+        return false;
+    }
+
+    /**
      * Invoked after a table, view or materialized view has been dropped so the
      * registry can release any state keyed by that table's directory name.
      * Late uploads arriving after the drop may re-create a short-lived entry;

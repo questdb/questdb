@@ -1141,7 +1141,12 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                     .I$();
             Path path = setSeqPartPath(tableToken).put(Files.SEPARATOR).put(seqPart);
             // If error removing, will be retried on next run.
-            ff.removeQuiet(path.$());
+            if (ff.removeQuiet(path.$())) {
+                walDirectoryPolicy.onSequencerPartPurged(
+                        path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR),
+                        seqPart
+                );
+            }
         }
 
         @Override

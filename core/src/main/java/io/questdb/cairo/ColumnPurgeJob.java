@@ -710,7 +710,10 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
         if (inErrorCount >= MAX_ERRORS) {
             return false;
         }
-
+        // A directory replacement holds the lock while it swaps the table's files, see tryLockColumnPurgeJob().
+        if (!engine.tryLockColumnPurgeJob()) {
+            return false;
+        }
         try {
             boolean useful = processInQueue();
             boolean cleanupUseful = purge();
@@ -733,6 +736,8 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
                 }
             }
             return false;
+        } finally {
+            engine.unlockColumnPurgeJob();
         }
     }
 

@@ -7464,6 +7464,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // Only a positive transaction can skip anything, see TableSequencerAPI.resumeTable().
             engine.checkTableResumableFromTxn(tableToken, tableNamePosition);
         }
+        if (!executionContext.isValidationOnly()) {
+            engine.checkTableResumable(tableToken, tableNamePosition);
+        }
+
         alterTableResume(tableNamePosition, tableToken, fromTxn, executionContext);
     }
 

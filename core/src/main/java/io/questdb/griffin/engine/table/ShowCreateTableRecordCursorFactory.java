@@ -34,6 +34,7 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
@@ -197,12 +198,14 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
         private final ShowCreateTableRecord record = new ShowCreateTableRecord();
         protected SqlExecutionContext executionContext;
         protected CairoTable table;
+        private TableDefinitionExtension.Reader definitionReader;
         private boolean hasRun;
         private TableToken tableToken;
 
         @Override
         public void close() {
             sink.clear();
+            Misc.free(definitionReader);
         }
 
         @Override
@@ -298,6 +301,11 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
             putInVolume(config);
             // DEDUP UPSERT|SKIP KEYS(key1, key2)
             putDedup();
+            // clauses of the engine's extension, such as REPLICATE TO
+            if (definitionReader == null) {
+                definitionReader = executionContext.getCairoEngine().getTableDefinitionExtension().newReader();
+            }
+            definitionReader.putCreateClauses(tableToken, sink);
             sink.putAscii(';');
         }
 

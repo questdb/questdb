@@ -119,6 +119,18 @@ public class IDGeneratorFactory {
             } while (next != x);
             return next + 1;
         }
+
+        @Override
+        public void raiseTo(long id) {
+            long current = getCurrentId();
+            while (current < id) {
+                final long witness = Os.compareAndSwap(uniqueIdMem, current, id);
+                if (witness == current) {
+                    return;
+                }
+                current = witness;
+            }
+        }
     }
 
     static class SyncIDGenerator extends AbstractIDGenerator {
@@ -156,8 +168,7 @@ public class IDGeneratorFactory {
                         // peer, its wal lock is refused, and replication stalls. The non-batching generator
                         // re-reads the mapping on every call; taking the larger value gives the same guarantee.
                         long newEnd = Math.max(end, Unsafe.getLong(uniqueIdMem)) + step;
-                        Unsafe.putLong(uniqueIdMem, newEnd);
-                        configuration.getFilesFacade().msync(uniqueIdMem, uniqueIdMemSize, configuration.getCommitMode() == CommitMode.ASYNC);
+                        persist(newEnd);
                         base.set(newEnd - step);
                         end = newEnd;
                     }
@@ -170,6 +181,33 @@ public class IDGeneratorFactory {
             super.open(path);
             end = super.getCurrentId();
             base = new AtomicLong(end);
+        }
+
+        @Override
+        public void raiseTo(long id) {
+            // base only grows, so an id it has reached needs nothing
+            if (base.get() < id) {
+                raiseTo0(id);
+            }
+        }
+
+        private void persist(long newEnd) {
+            Unsafe.putLong(uniqueIdMem, newEnd);
+            configuration.getFilesFacade().msync(uniqueIdMem, uniqueIdMemSize, configuration.getCommitMode() == CommitMode.ASYNC);
+        }
+
+        private synchronized void raiseTo0(long id) {
+            if (id > end) {
+                // Past the reserved batch: reserve up to the id, or further when another writer of the file
+                // (see getNextId) has claimed more, so that neither the next batch nor a reopen reissues them.
+                final long newEnd = Math.max(id, Unsafe.getLong(uniqueIdMem));
+                persist(newEnd);
+                end = newEnd;
+                base.set(newEnd);
+            } else if (base.get() < id) {
+                // Inside the reserved batch, which the file already covers: skip the ids up to it.
+                base.set(id);
+            }
         }
     }
 }

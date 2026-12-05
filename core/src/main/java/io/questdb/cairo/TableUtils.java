@@ -944,7 +944,7 @@ public final class TableUtils {
             int tableId,
             int commitMode
     ) {
-        createTableOrViewOrMatView(ff, root, mkDirMode, telemetry, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode);
+        createTableOrViewOrMatView(ff, root, mkDirMode, telemetry, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode, TableDefinitionExtension.NONE, null);
     }
 
     public static void createTableNameFile(MemoryMAR mem, CharSequence charSequence) {
@@ -971,9 +971,13 @@ public final class TableUtils {
             int tableId,
             int commitMode
     ) {
-        createTableOrMatViewInVolume(ff, root, telemetry, mkDirMode, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode);
+        createTableOrMatViewInVolume(ff, root, telemetry, mkDirMode, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode, TableDefinitionExtension.NONE, null);
     }
 
+    /**
+     * Creates a table or materialized view in a volume, with the definition files of the engine's
+     * extension.
+     */
     public static void createTableOrMatViewInVolume(
             FilesFacade ff,
             CharSequence root,
@@ -982,40 +986,19 @@ public final class TableUtils {
             MemoryMARW memory,
             @Nullable BlockFileWriter blockFileWriter,
             Path path,
-            CharSequence tableDir,
+            TableToken tableToken,
             TableStructure structure,
             int tableVersion,
-            int tableId,
-            int commitMode
+            int commitMode,
+            TableDefinitionExtension definitionExtension
     ) {
-        LOG.info().$("create table in volume [path=").$(path).I$();
-        Path normalPath = Path.getThreadLocal2(root).concat(tableDir);
-        assert normalPath != path;
-        if (ff.isDirOrSoftLinkDir(normalPath.$())) {
-            throw CairoException.critical(ff.errno()).put("table directory already exists [path=").put(normalPath).put(']');
-        }
-        // path has been set by CREATE TABLE ... [IN VOLUME 'path'].
-        // it is a valid directory, or link to a directory, checked at bootstrap
-        if (ff.isDirOrSoftLinkDir(path.$())) {
-            throw CairoException.critical(ff.errno()).put("table directory already exists in volume [path=").put(path).put(']');
-        }
-        int rootLen = path.size();
-        try {
-            if (ff.mkdirs(path.slash(), mkDirMode) != 0) {
-                throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
-            }
-            if (ff.softLink(path.trimTo(rootLen).$(), normalPath.$()) != 0) {
-                if (!ff.rmdir(path.slash())) {
-                    LOG.error().$("cannot remove table directory in volume [errno=").$(ff.errno()).$(", path=").$(path.trimTo(rootLen).$()).I$();
-                }
-                throw CairoException.critical(ff.errno()).put("could not create soft link [src=").put(path.trimTo(rootLen).$()).put(", tableDir=").put(tableDir).put(']');
-            }
-            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, commitMode);
-        } finally {
-            path.trimTo(rootLen);
-        }
+        createTableOrMatViewInVolume(ff, root, telemetry, mkDirMode, memory, blockFileWriter, path, tableToken.getDirName(), structure, tableVersion, tableToken.getTableId(), commitMode, definitionExtension, tableToken);
     }
 
+    /**
+     * Creates a table, view or materialized view under the db root, with the definition files of the
+     * engine's extension.
+     */
     public static void createTableOrViewOrMatView(
             FilesFacade ff,
             CharSequence root,
@@ -1024,33 +1007,13 @@ public final class TableUtils {
             MemoryMARW memory,
             @Nullable BlockFileWriter blockFileWriter,
             Path path,
-            CharSequence tableDir,
+            TableToken tableToken,
             TableStructure structure,
             int tableVersion,
-            int tableId,
-            int commitMode
+            int commitMode,
+            TableDefinitionExtension definitionExtension
     ) {
-        LOG.debug().$("create table [name=").$safe(tableDir).I$();
-        path.of(root).concat(tableDir).$();
-        if (ff.isDirOrSoftLinkDir(path.$())) {
-            throw CairoException.critical(ff.errno()).put("table directory already exists [path=").put(path).put(']');
-        }
-        int rootLen = path.size();
-        boolean dirCreated = false;
-        try {
-            if (ff.mkdirs(path.slash(), mkDirMode) != 0) {
-                throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path.trimTo(rootLen).$()).put(']');
-            }
-            dirCreated = true;
-            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, commitMode);
-        } catch (Throwable e) {
-            if (dirCreated) {
-                ff.rmdir(path.trimTo(rootLen).slash());
-            }
-            throw e;
-        } finally {
-            path.trimTo(rootLen);
-        }
+        createTableOrViewOrMatView(ff, root, mkDirMode, telemetry, memory, blockFileWriter, path, tableToken.getDirName(), structure, tableVersion, tableToken.getTableId(), commitMode, definitionExtension, tableToken);
     }
 
     public static void createTableOrViewOrMatViewFiles(
@@ -1099,96 +1062,7 @@ public final class TableUtils {
             CharSequence txnFileName,
             int commitMode
     ) {
-        final long dirFd = !ff.isRestrictedFileSystem() ? TableUtils.openRONoCache(ff, path.trimTo(rootLen).$(), LOG) : 0;
-        try (MemoryMARW mem = memory) {
-            mem.smallFile(ff, path.trimTo(rootLen).concat(META_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
-            mem.jumpTo(0);
-            path.trimTo(rootLen);
-            writeMetadata(structure, tableVersion, tableId, mem);
-            mem.sync(false);
-
-            // create symbol maps
-            int symbolMapCount = 0;
-            // Plain VIEWs read from their base table, so they don't own their own
-            // symbol maps or _cv. Live views are physical WAL-backed tables that
-            // own their data and DO need both, even though isLiveView() is true.
-            if (!structure.isView()) {
-                for (int i = 0, n = structure.getColumnCount(); i < n; i++) {
-                    int columnType = structure.getColumnType(i);
-                    if (ColumnType.isSymbol(columnType)) {
-                        createSymbolMapFiles(
-                                ff,
-                                mem,
-                                path.trimTo(rootLen),
-                                structure.getColumnName(i),
-                                COLUMN_NAME_TXN_NONE,
-                                structure.getSymbolCapacity(i),
-                                structure.getSymbolCacheFlag(i),
-                                commitMode
-                        );
-                        symbolMapCount++;
-                    }
-
-                    if (telemetry != null) {
-                        if (ColumnType.isTimestampNano(columnType)) {
-                            TelemetryTask.store(telemetry, TelemetryOrigin.NO_MATTERS, TelemetryEvent.USE_TIMESTAMP_NANOS);
-                        } else if (ColumnType.isArray(columnType)) {
-                            TelemetryTask.store(telemetry, TelemetryOrigin.NO_MATTERS, TelemetryEvent.USE_ARRAY);
-                        }
-                    }
-                }
-
-
-                mem.smallFile(ff, path.trimTo(rootLen).concat(COLUMN_VERSION_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
-                createColumnVersionFile(mem);
-                mem.sync(false);
-                mem.close();
-
-                resetTodoLog(ff, path, rootLen, mem);
-                // allocate txn scoreboard
-                path.trimTo(rootLen).concat(TXN_SCOREBOARD_FILE_NAME).$();
-            }
-
-            mem.smallFile(ff, path.trimTo(rootLen).concat(TABLE_NAME_FILE).$(), MemoryTag.MMAP_DEFAULT);
-            createTableNameFile(mem, getTableNameFromDirName(tableDir));
-
-            if (structure.isView()) {
-                assert blockFileWriter != null;
-                try (BlockFileWriter writer = blockFileWriter) {
-                    writer.of(path.trimTo(rootLen).concat(ViewDefinition.VIEW_DEFINITION_FILE_NAME).$());
-                    ViewDefinition.append(structure.getViewDefinition(), writer);
-                }
-            }
-            if (structure.isMatView()) {
-                assert blockFileWriter != null;
-                try (BlockFileWriter writer = blockFileWriter) {
-                    writer.of(path.trimTo(rootLen).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$());
-                    MatViewDefinition.append(structure.getMatViewDefinition(), writer);
-                }
-            }
-            // _lv must land BEFORE _txn, like _view and _mv above. _txn is what exists() keys on,
-            // so writing _lv after it leaves a crash window whose directory looks like a plain WAL
-            // table: the loader types it TABLE (no _lv), and it squats the view's name. It also
-            // makes the "missing _lv means CREATE crashed" reap unreachable for its stated cause,
-            // while leaving it live for the opposite one - dropping a committed view whose _lv was
-            // lost, data included.
-            if (structure.isLiveView()) {
-                assert blockFileWriter != null;
-                try (BlockFileWriter writer = blockFileWriter) {
-                    writer.of(path.trimTo(rootLen).concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$());
-                    LiveViewDefinition.append(structure.getLiveViewDefinition(), writer);
-                }
-            }
-
-            // Create TXN file last, it is used to determine if table exists
-            mem.smallFile(ff, path.trimTo(rootLen).concat(txnFileName).$(), MemoryTag.MMAP_DEFAULT);
-            createTxn(mem, symbolMapCount, 0L, 0L, INITIAL_TXN, 0L, 0L, 0L, 0L);
-            mem.sync(false);
-        } finally {
-            if (dirFd > 0) {
-                ff.fsyncAndClose(dirFd);
-            }
-        }
+        createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, txnFileName, commitMode, TableDefinitionExtension.NONE, null);
     }
 
     public static void createTxn(
@@ -3668,6 +3542,203 @@ public final class TableUtils {
     private static void allocateDiskSpaceAlignedFromLength(FilesFacade ff, long fd, long size, long existingSize) {
         if (existingSize < size && !ff.allocate(fd, alignedSize(size))) {
             throw CairoException.critical(ff.errno()).put("No space left [size=").put(size).put(", fd=").put(fd).put(']');
+        }
+    }
+
+    private static void createTableOrMatViewInVolume(
+            FilesFacade ff,
+            CharSequence root,
+            @Nullable Telemetry<TelemetryTask> telemetry,
+            int mkDirMode,
+            MemoryMARW memory,
+            @Nullable BlockFileWriter blockFileWriter,
+            Path path,
+            CharSequence tableDir,
+            TableStructure structure,
+            int tableVersion,
+            int tableId,
+            int commitMode,
+            TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken
+    ) {
+        LOG.info().$("create table in volume [path=").$(path).I$();
+        Path normalPath = Path.getThreadLocal2(root).concat(tableDir);
+        assert normalPath != path;
+        if (ff.isDirOrSoftLinkDir(normalPath.$())) {
+            throw CairoException.critical(ff.errno()).put("table directory already exists [path=").put(normalPath).put(']');
+        }
+        // path has been set by CREATE TABLE ... [IN VOLUME 'path'].
+        // it is a valid directory, or link to a directory, checked at bootstrap
+        if (ff.isDirOrSoftLinkDir(path.$())) {
+            throw CairoException.critical(ff.errno()).put("table directory already exists in volume [path=").put(path).put(']');
+        }
+        int rootLen = path.size();
+        try {
+            if (ff.mkdirs(path.slash(), mkDirMode) != 0) {
+                throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
+            }
+            if (ff.softLink(path.trimTo(rootLen).$(), normalPath.$()) != 0) {
+                if (!ff.rmdir(path.slash())) {
+                    LOG.error().$("cannot remove table directory in volume [errno=").$(ff.errno()).$(", path=").$(path.trimTo(rootLen).$()).I$();
+                }
+                throw CairoException.critical(ff.errno()).put("could not create soft link [src=").put(path.trimTo(rootLen).$()).put(", tableDir=").put(tableDir).put(']');
+            }
+            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, TXN_FILE_NAME, commitMode, definitionExtension, tableToken);
+        } finally {
+            path.trimTo(rootLen);
+        }
+    }
+
+    private static void createTableOrViewOrMatView(
+            FilesFacade ff,
+            CharSequence root,
+            int mkDirMode,
+            @Nullable Telemetry<TelemetryTask> telemetry,
+            MemoryMARW memory,
+            @Nullable BlockFileWriter blockFileWriter,
+            Path path,
+            CharSequence tableDir,
+            TableStructure structure,
+            int tableVersion,
+            int tableId,
+            int commitMode,
+            TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken
+    ) {
+        LOG.debug().$("create table [name=").$safe(tableDir).I$();
+        path.of(root).concat(tableDir).$();
+        if (ff.isDirOrSoftLinkDir(path.$())) {
+            throw CairoException.critical(ff.errno()).put("table directory already exists [path=").put(path).put(']');
+        }
+        int rootLen = path.size();
+        boolean dirCreated = false;
+        try {
+            if (ff.mkdirs(path.slash(), mkDirMode) != 0) {
+                throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path.trimTo(rootLen).$()).put(']');
+            }
+            dirCreated = true;
+            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, TXN_FILE_NAME, commitMode, definitionExtension, tableToken);
+        } catch (Throwable e) {
+            if (dirCreated) {
+                ff.rmdir(path.trimTo(rootLen).slash());
+            }
+            throw e;
+        } finally {
+            path.trimTo(rootLen);
+        }
+    }
+
+    private static void createTableOrViewOrMatViewFiles(
+            FilesFacade ff,
+            MemoryMARW memory,
+            @Nullable BlockFileWriter blockFileWriter,
+            @Nullable Telemetry<TelemetryTask> telemetry,
+            Path path,
+            int rootLen,
+            CharSequence tableDir,
+            TableStructure structure,
+            int tableVersion,
+            int tableId,
+            CharSequence txnFileName,
+            int commitMode,
+            TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken
+    ) {
+        final long dirFd = !ff.isRestrictedFileSystem() ? TableUtils.openRONoCache(ff, path.trimTo(rootLen).$(), LOG) : 0;
+        try (MemoryMARW mem = memory) {
+            mem.smallFile(ff, path.trimTo(rootLen).concat(META_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+            mem.jumpTo(0);
+            path.trimTo(rootLen);
+            writeMetadata(structure, tableVersion, tableId, mem);
+            mem.sync(false);
+
+            // create symbol maps
+            int symbolMapCount = 0;
+            // Plain VIEWs read from their base table, so they don't own their own
+            // symbol maps or _cv. Live views are physical WAL-backed tables that
+            // own their data and DO need both, even though isLiveView() is true.
+            if (!structure.isView()) {
+                for (int i = 0, n = structure.getColumnCount(); i < n; i++) {
+                    int columnType = structure.getColumnType(i);
+                    if (ColumnType.isSymbol(columnType)) {
+                        createSymbolMapFiles(
+                                ff,
+                                mem,
+                                path.trimTo(rootLen),
+                                structure.getColumnName(i),
+                                COLUMN_NAME_TXN_NONE,
+                                structure.getSymbolCapacity(i),
+                                structure.getSymbolCacheFlag(i),
+                                commitMode
+                        );
+                        symbolMapCount++;
+                    }
+
+                    if (telemetry != null) {
+                        if (ColumnType.isTimestampNano(columnType)) {
+                            TelemetryTask.store(telemetry, TelemetryOrigin.NO_MATTERS, TelemetryEvent.USE_TIMESTAMP_NANOS);
+                        } else if (ColumnType.isArray(columnType)) {
+                            TelemetryTask.store(telemetry, TelemetryOrigin.NO_MATTERS, TelemetryEvent.USE_ARRAY);
+                        }
+                    }
+                }
+
+
+                mem.smallFile(ff, path.trimTo(rootLen).concat(COLUMN_VERSION_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+                createColumnVersionFile(mem);
+                mem.sync(false);
+                mem.close();
+
+                resetTodoLog(ff, path, rootLen, mem);
+                // allocate txn scoreboard
+                path.trimTo(rootLen).concat(TXN_SCOREBOARD_FILE_NAME).$();
+            }
+
+            mem.smallFile(ff, path.trimTo(rootLen).concat(TABLE_NAME_FILE).$(), MemoryTag.MMAP_DEFAULT);
+            createTableNameFile(mem, getTableNameFromDirName(tableDir));
+
+            if (structure.isView()) {
+                assert blockFileWriter != null;
+                try (BlockFileWriter writer = blockFileWriter) {
+                    writer.of(path.trimTo(rootLen).concat(ViewDefinition.VIEW_DEFINITION_FILE_NAME).$());
+                    ViewDefinition.append(structure.getViewDefinition(), writer);
+                }
+            }
+            if (structure.isMatView()) {
+                assert blockFileWriter != null;
+                try (BlockFileWriter writer = blockFileWriter) {
+                    writer.of(path.trimTo(rootLen).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$());
+                    MatViewDefinition.append(structure.getMatViewDefinition(), writer);
+                }
+            }
+            // _lv must land BEFORE _txn, like _view and _mv above. _txn is what exists() keys on,
+            // so writing _lv after it leaves a crash window whose directory looks like a plain WAL
+            // table: the loader types it TABLE (no _lv), and it squats the view's name. It also
+            // makes the "missing _lv means CREATE crashed" reap unreachable for its stated cause,
+            // while leaving it live for the opposite one - dropping a committed view whose _lv was
+            // lost, data included.
+            if (structure.isLiveView()) {
+                assert blockFileWriter != null;
+                try (BlockFileWriter writer = blockFileWriter) {
+                    writer.of(path.trimTo(rootLen).concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$());
+                    LiveViewDefinition.append(structure.getLiveViewDefinition(), writer);
+                }
+            }
+
+            // The extension's definition files belong to the table's definition like _view and _mv
+            // above, so they land before _txn too: a crash after _txn must not leave a table without them.
+            if (tableToken != null) {
+                definitionExtension.writeDefinitionFiles(ff, path, rootLen, tableToken, structure, commitMode);
+            }
+
+            // Create TXN file last, it is used to determine if table exists
+            mem.smallFile(ff, path.trimTo(rootLen).concat(txnFileName).$(), MemoryTag.MMAP_DEFAULT);
+            createTxn(mem, symbolMapCount, 0L, 0L, INITIAL_TXN, 0L, 0L, 0L, 0L);
+            mem.sync(false);
+        } finally {
+            if (dirFd > 0) {
+                ff.fsyncAndClose(dirFd);
+            }
         }
     }
 

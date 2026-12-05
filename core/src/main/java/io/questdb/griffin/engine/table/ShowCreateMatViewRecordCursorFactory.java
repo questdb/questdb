@@ -32,6 +32,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.mv.MatViewDefinition;
@@ -111,6 +112,7 @@ public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFa
         private final ShowCreateMatViewRecord record = new ShowCreateMatViewRecord();
         protected SqlExecutionContext executionContext;
         protected CairoTable table;
+        private TableDefinitionExtension.Reader definitionReader;
         private boolean hasRun;
         private BlockFileReader reader;
         private TableToken tableToken;
@@ -125,6 +127,7 @@ public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFa
             viewDefinition.clear();
             Misc.free(path);
             Misc.free(reader);
+            Misc.free(definitionReader);
         }
 
         @Override
@@ -276,6 +279,11 @@ public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFa
             ttlToSink(sink);
             expireToSink(sink);
             inVolumeToSink(configuration, table, sink);
+            // clauses of the engine's extension, such as REPLICATE TO
+            if (definitionReader == null) {
+                definitionReader = executionContext.getCairoEngine().getTableDefinitionExtension().newReader();
+            }
+            definitionReader.putCreateClauses(tableToken, sink);
             sink.putAscii(';');
         }
 

@@ -34,6 +34,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TimestampDriver;
@@ -55,6 +56,7 @@ import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
@@ -73,6 +75,9 @@ public class TablesFunctionFactory implements FunctionFactory {
     private static final RecordMetadata METADATA;
     private static final int O3_MAX_LAG_COLUMN = 11;
     private static final int PARTITION_BY_COLUMN = 3;
+    // Remote tables (48-49) - appended after replicate_to
+    private static final int REMOTE_SOURCE_COLUMN = 48;
+    private static final int REMOTE_TABLE_COLUMN = 49;
     // Replica metrics (39-44) - replica_* prefix
     private static final int REPLICA_BATCH_COUNT_COLUMN = 39;
     private static final int REPLICA_BATCH_SIZE_MAX_COLUMN = 43;
@@ -80,6 +85,8 @@ public class TablesFunctionFactory implements FunctionFactory {
     private static final int REPLICA_BATCH_SIZE_P90_COLUMN = 41;
     private static final int REPLICA_BATCH_SIZE_P99_COLUMN = 42;
     private static final int REPLICA_MORE_PENDING_COLUMN = 44;
+    // Replication destinations (47) - appended, keep at the end
+    private static final int REPLICATE_TO_COLUMN = 47;
     private static final int TABLE_LAST_WRITE_TIMESTAMP_COLUMN = 17;
     private static final int TABLE_MAX_TIMESTAMP_COLUMN = 16;
     private static final int TABLE_MEMORY_PRESSURE_COLUMN = 19;
@@ -228,6 +235,7 @@ public class TablesFunctionFactory implements FunctionFactory {
             @Override
             public void close() {
                 record.executionContext = null;
+                Misc.free(record.definitionReader);
             }
 
             @Override
@@ -272,10 +280,18 @@ public class TablesFunctionFactory implements FunctionFactory {
             private static class TableListRecord implements Record {
                 private final StringSink expiryCleanupEverySink = new StringSink();
                 private final StringSink expiryPredicateSink = new StringSink();
+                private final StringSink remoteSourceSink = new StringSink();
+                private final StringSink remoteTableSink = new StringSink();
+                private final StringSink replicateToSink = new StringSink();
+                private TableDefinitionExtension.Reader definitionReader;
                 private SqlExecutionContext executionContext;
                 private boolean hasDelta;
                 private boolean hasExpiryCleanupEvery;
                 private boolean hasExpiryPredicate;
+                private boolean hasRemote;
+                private boolean hasRemoteResolved;
+                private boolean hasReplicateTo;
+                private boolean hasReplicateToResolved;
                 private boolean hasTableStats;
                 private StringSink lazyStringSink = null;
                 private long rowCount;
@@ -406,6 +422,9 @@ public class TablesFunctionFactory implements FunctionFactory {
                         case TTL_UNIT_COLUMN -> getTtlUnit(table.getTtlHoursOrMonths());
                         case EXPIRE_CLAUSE_COLUMN -> hasExpiryPredicate ? expiryPredicateSink : null;
                         case EXPIRE_CLEANUP_EVERY_COLUMN -> hasExpiryCleanupEvery ? expiryCleanupEverySink : null;
+                        case REPLICATE_TO_COLUMN -> getReplicateTo();
+                        case REMOTE_SOURCE_COLUMN -> hasRemote() ? remoteSourceSink : null;
+                        case REMOTE_TABLE_COLUMN -> hasRemote() ? remoteTableSink : null;
                         case DESIGNATED_TIMESTAMP_COLUMN -> table.getTimestampName();
                         case DIRECTORY_NAME_COLUMN -> {
                             if (table.isSoftLink()) {
@@ -451,6 +470,36 @@ public class TablesFunctionFactory implements FunctionFactory {
                     };
                 }
 
+                private TableDefinitionExtension.Reader getDefinitionReader() {
+                    if (definitionReader == null) {
+                        definitionReader = executionContext.getCairoEngine().getTableDefinitionExtension().newReader();
+                    }
+                    return definitionReader;
+                }
+
+                // Resolved on first read, once per record: it reads the table's definition files.
+                private CharSequence getReplicateTo() {
+                    if (!hasReplicateToResolved) {
+                        replicateToSink.clear();
+                        hasReplicateTo = getDefinitionReader().putReplicateTo(table.getTableToken(), replicateToSink);
+                        hasReplicateToResolved = true;
+                    }
+                    return hasReplicateTo ? replicateToSink : null;
+                }
+
+                // Resolved on first read of either column, once per record, as getReplicateTo() is.
+                private boolean hasRemote() {
+                    if (!hasRemoteResolved) {
+                        remoteSourceSink.clear();
+                        remoteTableSink.clear();
+                        final TableDefinitionExtension.Reader reader = getDefinitionReader();
+                        hasRemote = reader.putRemoteSource(table.getTableToken(), remoteSourceSink)
+                                && reader.putRemoteTable(table.getTableToken(), remoteTableSink);
+                        hasRemoteResolved = true;
+                    }
+                    return hasRemote;
+                }
+
                 private void loadTableStats() {
                     if (hasTableStats) {
                         return;
@@ -489,6 +538,8 @@ public class TablesFunctionFactory implements FunctionFactory {
                     this.timestampDriver = ColumnType.getTimestampDriver(table.getTimestampType());
                     this.hasDelta = writeStats != null && writeStats.hasDelta();
                     this.hasTableStats = false;
+                    this.hasReplicateToResolved = false;
+                    this.hasRemoteResolved = false;
 
                     expiryPredicateSink.clear();
                     hasExpiryPredicate = table.getExpiryPredicate() != null;
@@ -565,6 +616,12 @@ public class TablesFunctionFactory implements FunctionFactory {
         // Row-expiry policy (45-46)
         metadata.add(new TableColumnMetadata("expire_clause", ColumnType.STRING));             // 45
         metadata.add(new TableColumnMetadata("expire_cleanup_every", ColumnType.STRING));         // 46
+        // Replication destinations (47)
+        metadata.add(new TableColumnMetadata("replicate_to", ColumnType.STRING));                 // 47
+        // Remote tables (48-49)
+        metadata.add(new TableColumnMetadata("remote_source", ColumnType.STRING));                // 48
+        metadata.add(new TableColumnMetadata("remote_table", ColumnType.STRING));                 // 49
+
         METADATA = metadata;
     }
 }

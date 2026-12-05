@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DurableEpochManifest;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterMetadata;
@@ -52,6 +53,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -151,6 +153,7 @@ public class WalUtils {
     public static long cloneTableDirForRebase(
             CairoConfiguration configuration,
             WalDirectoryPolicy walDirectoryPolicy,
+            TableDefinitionExtension definitionExtension,
             Path srcDir,
             Path dstDir,
             TableToken newToken,
@@ -235,6 +238,7 @@ public class WalUtils {
             }
         }
         dstDir.trimTo(dstLen);
+        copyDefinitionFilesToSequencer(ff, definitionExtension, srcDir, srcLen, dstDir, dstLen);
 
         // The clone is a new table, with _txn and _meta just reset, so it needs its own epoch anchor;
         // isRebaseClonedRootFile leaves the source's save point out of the copy. Publish generation zero here, in
@@ -624,6 +628,37 @@ public class WalUtils {
                     metaMem.putInt(indices.getQuick(j));
                 }
             }
+        }
+    }
+
+    // The rebased table is a new table: the sequencer copy of the extension's definition records the
+    // definition a table is created with, and this one is created with the definition the source has now,
+    // which the clone copied into its table dir. createSequencerFiles cannot write it, it has no definition
+    // to write it from. Copies from the source table dir, which holds the same files as the clone's.
+    private static void copyDefinitionFilesToSequencer(
+            FilesFacade ff,
+            TableDefinitionExtension definitionExtension,
+            Path srcDir,
+            int srcLen,
+            Path dstDir,
+            int dstLen
+    ) {
+        final ReadOnlyObjList<String> fileNames = definitionExtension.getDefinitionFileNames();
+        try {
+            for (int i = 0, n = fileNames.size(); i < n; i++) {
+                final String fileName = fileNames.getQuick(i);
+                srcDir.trimTo(srcLen).concat(fileName);
+                if (ff.exists(srcDir.$())) {
+                    dstDir.trimTo(dstLen).concat(SEQ_DIR).concat(fileName);
+                    if (ff.copy(srcDir.$(), dstDir.$()) < 0) {
+                        throw CairoException.critical(ff.errno()).put("could not copy table definition file for rebase [from=")
+                                .put(srcDir).put(", to=").put(dstDir).put(']');
+                    }
+                }
+            }
+        } finally {
+            srcDir.trimTo(srcLen);
+            dstDir.trimTo(dstLen);
         }
     }
 

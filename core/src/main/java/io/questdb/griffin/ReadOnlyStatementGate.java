@@ -25,6 +25,8 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.OperationCodes;
 import io.questdb.griffin.engine.ops.GenericDropOperation;
 import io.questdb.griffin.engine.ops.Operation;
 
@@ -64,6 +66,11 @@ import io.questdb.griffin.engine.ops.Operation;
  * cleanup fails the admin drops the leftover temp table. That drop is a purely local operation the
  * replica security context already permits, so the eager gate must let it pass and rely on the
  * downstream {@code authorizeTableDrop} check, which still refuses every genuine client DROP.
+ * <p>
+ * A second DROP shape is exempt when the engine says so: a {@code DROP TABLE} of a table whose drop removes only
+ * this node's copy ({@link CairoEngine#isLocalTableDrop}). The open-source engine has no such table; the
+ * enterprise edition lets a replica drop its copy of a table that no longer replicates. Again the downstream
+ * {@code authorizeTableDrop} check and the engine's drop path decide.
  */
 public final class ReadOnlyStatementGate {
 
@@ -115,6 +122,14 @@ public final class ReadOnlyStatementGate {
         return sqlType != CompiledQuery.DROP || !isExportTempTableDrop(operation, configuration);
     }
 
+    /**
+     * {@link #isRefusedOnReadOnly(int, Operation, CairoConfiguration)}, but a {@code DROP TABLE} the engine
+     * reports as local ({@link CairoEngine#isLocalTableDrop}) is not refused either.
+     */
+    public static boolean isRefusedOnReadOnly(int sqlType, Operation operation, CairoEngine engine) {
+        return isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration()) && !isLocalTableDrop(sqlType, operation, engine);
+    }
+
     private static long bit(int sqlType) {
         return 1L << sqlType;
     }
@@ -122,5 +137,14 @@ public final class ReadOnlyStatementGate {
     private static boolean isExportTempTableDrop(Operation operation, CairoConfiguration configuration) {
         return operation instanceof GenericDropOperation drop
                 && drop.isExportTempTableDrop(configuration.getParquetExportTableNamePrefix());
+    }
+
+    private static boolean isLocalTableDrop(int sqlType, Operation operation, CairoEngine engine) {
+        if (sqlType != CompiledQuery.DROP
+                || !(operation instanceof GenericDropOperation drop)
+                || drop.getOperationCode() != OperationCodes.DROP_TABLE) {
+            return false;
+        }
+        return engine.isLocalTableDrop(drop.getEntityName());
     }
 }
