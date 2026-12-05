@@ -192,8 +192,13 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
     }
 
     // Runs turns before the turn whose fifth filter run cancels the refresh, as DROP LIVE VIEW does. The turn
-    // writes no position: the sweep stands where the turns before it left it, by its last fed timestamp, its
-    // rows there and the base rows through them, and the drop ends the view.
+    // re-opens the base at the tie group's timestamp. When the sweep knows the base rows there through the last
+    // row it fed, it skips them by their count, without the filter, and the cancellation lands while it feeds;
+    // otherwise it runs the filter over them again, and the cancellation lands there, before the turn counts a row
+    // it skipped or re-filtered. A re-filter cut short counts none of its rows, as
+    // testFilteredSeedFaultInRefilterTurnResumes pins: there the turns re-filter the 30 rows once, though a fault
+    // cuts the first re-filter short. The turn writes no position: the sweep stands where the turns before it left
+    // it, by its last fed timestamp, its rows there and the base rows through them, and the drop ends the view.
     private void assertCancelledSeedTurnLeavesItsPosition(int turns, long dataOffset, long lastFedTsBaseRows) throws Exception {
         try {
             assertMemoryLeak(() -> {
@@ -209,6 +214,10 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
                     Assert.assertEquals(dataOffset, instance.getSeedDataOffset());
                     Assert.assertEquals(turns * 10, instance.getSeedLastFedTsRows());
                     Assert.assertEquals(lastFedTsBaseRows, instance.getSeedLastFedTsBaseRows());
+                    final LiveViewRefreshStats stats = job.getStatsForTest();
+                    final long resumesBefore = stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT);
+                    final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
+                    final long refilteredBefore = stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS);
                     final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
                     final int cancelAt = evaluationsBefore + 5;
                     filter.onEvaluation = count -> {
@@ -217,9 +226,18 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
                         }
                     };
                     runTurn(job);
-                    // The turn would run the filter 30 times uncancelled: over the 30 rows it skips or it feeds.
+                    // Uncancelled, the turn runs the filter over the 30 rows it reads to feed its ten, and first,
+                    // when it re-filters, over the 30 the turn before it read: the cancellation ends it within its
+                    // first 30 runs.
                     final int evaluations = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("the turn ended on the cancellation", evaluations >= cancelAt && evaluations < evaluationsBefore + 30);
+                    Assert.assertEquals("turns that re-opened the base", 1, stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT) - resumesBefore);
+                    Assert.assertEquals(
+                            "rows the turn skipped",
+                            lastFedTsBaseRows != Numbers.LONG_NULL ? lastFedTsBaseRows : 0,
+                            stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore
+                    );
+                    Assert.assertEquals("rows the turn re-filtered", 0, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) - refilteredBefore);
                     Assert.assertEquals(turns * 10, instance.getLvRowsTotal());
                     Assert.assertEquals(dataOffset, instance.getSeedDataOffset());
                     Assert.assertEquals(lastFedTs, instance.getSeedLastFedTs());
