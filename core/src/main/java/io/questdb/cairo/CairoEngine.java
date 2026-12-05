@@ -3934,27 +3934,20 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public boolean releaseIdleWalWriters() {
-        boolean removed = false;
+        boolean isRemoved = false;
         Throwable failure = null;
         try {
-            removed = walWriterPool.releaseIdleUnpoolable();
+            isRemoved = walWriterPool.releaseIdleUnpoolable();
         } catch (Throwable th) {
             failure = th;
         }
         try {
-            removed |= viewWalWriterPool.releaseIdleUnpoolable();
+            isRemoved |= viewWalWriterPool.releaseIdleUnpoolable();
         } catch (Throwable th) {
-            if (failure == null) {
-                failure = th;
-            } else if (th instanceof Error && !(failure instanceof Error)) {
-                th.addSuppressed(failure);
-                failure = th;
-            } else if (failure != th) {
-                failure.addSuppressed(th);
-            }
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
         }
         CairoException.rethrowCleanupFailure(failure);
-        return removed;
+        return isRemoved;
     }
 
     public boolean releaseInactive() {

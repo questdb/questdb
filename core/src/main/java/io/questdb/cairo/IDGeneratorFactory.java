@@ -158,17 +158,17 @@ public class IDGeneratorFactory {
             }
             long fileId = Unsafe.getLongVolatile(mem);
             long target = Math.max(Math.max(end, fileId), minId);
-            boolean wroteFile = false;
+            boolean hasWrittenFile = false;
             while (fileId < target) {
                 final long prev = Os.compareAndSwap(mem, fileId, target);
                 if (prev == fileId) {
-                    wroteFile = true;
+                    hasWrittenFile = true;
                     break;
                 }
                 fileId = prev;
                 target = Math.max(target, fileId);
             }
-            if (wroteFile) {
+            if (hasWrittenFile) {
                 configuration.getFilesFacade().msync(mem, uniqueIdMemSize, configuration.getCommitMode() == CommitMode.ASYNC);
             }
             if (target > end) {

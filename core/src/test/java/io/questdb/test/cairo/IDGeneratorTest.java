@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class IDGeneratorTest extends AbstractCairoTest {
 
@@ -293,7 +294,7 @@ public class IDGeneratorTest extends AbstractCairoTest {
                 final LongList idsA = new LongList(count);
                 final LongList idsB = new LongList(count);
                 final CyclicBarrier barrier = new CyclicBarrier(3);
-                final AtomicInteger errors = new AtomicInteger();
+                final AtomicReference<Throwable> error = new AtomicReference<>();
 
                 final Thread t1 = new Thread(() -> {
                     try {
@@ -302,7 +303,7 @@ public class IDGeneratorTest extends AbstractCairoTest {
                             idsA.add(generator.getNextId());
                         }
                     } catch (Throwable th) {
-                        errors.incrementAndGet();
+                        error.compareAndSet(null, th);
                     }
                 });
                 final Thread t2 = new Thread(() -> {
@@ -314,7 +315,7 @@ public class IDGeneratorTest extends AbstractCairoTest {
                             generator.getCurrentId();
                         }
                     } catch (Throwable th) {
-                        errors.incrementAndGet();
+                        error.compareAndSet(null, th);
                     }
                 });
                 t1.start();
@@ -325,7 +326,9 @@ public class IDGeneratorTest extends AbstractCairoTest {
                 }
                 t1.join();
                 t2.join();
-                Assert.assertEquals(0, errors.get());
+                if (error.get() != null) {
+                    throw new AssertionError(error.get());
+                }
 
                 final Set<Long> unique = new HashSet<>(count * 2);
                 for (int i = 0; i < idsA.size(); i++) {

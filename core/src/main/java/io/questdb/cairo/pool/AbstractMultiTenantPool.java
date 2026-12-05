@@ -35,6 +35,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
@@ -296,7 +297,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
      */
     public boolean releaseIdleUnpoolable() {
         final long thread = Thread.currentThread().threadId();
-        boolean removed = false;
+        boolean isRemoved = false;
         Throwable closeFailure = null;
         for (Entry<T> e : entries.values()) {
             do {
@@ -306,21 +307,14 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                         if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
                             final T current = e.getTenant(i);
                             if (current != null && !shouldReturnToPool(current)) {
-                                removed = true;
+                                isRemoved = true;
                                 try {
                                     closeTenant(thread, e, i, PoolListener.EV_EXPIRE, PoolConstants.CR_IDLE);
                                 } catch (Throwable th) {
                                     final TableToken token = current.getTableToken();
                                     LOG.critical().$("error on closing idle unpoolable pool item [table=").$(token)
                                             .$(", error=").$(th).I$();
-                                    if (closeFailure == null) {
-                                        closeFailure = th;
-                                    } else if (th instanceof Error && !(closeFailure instanceof Error)) {
-                                        th.addSuppressed(closeFailure);
-                                        closeFailure = th;
-                                    } else if (closeFailure != th) {
-                                        closeFailure.addSuppressed(th);
-                                    }
+                                    closeFailure = Misc.foldCleanupFailurePreferringError(closeFailure, th);
                                 }
                             }
                             Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
@@ -331,7 +325,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             } while (e != null);
         }
         CairoException.rethrowCleanupFailure(closeFailure);
-        return removed;
+        return isRemoved;
     }
 
     public void unlock(TableToken tableToken) {
