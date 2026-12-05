@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.MicrosTimestampDriver;
@@ -1380,6 +1381,121 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                     + "values those rows fed may have changed [view=lv, lostRowTs=2026-01-01T09:00:00.000000Z, "
                     + "baseMinTs=2026-01-02T09:00:00.000000Z, replaceLowTs=2026-01-02T09:00:00.000000Z]");
             assertLostRowsRebuilds(1);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testABusyViewReaderPoolUnderAnUnlocalizedRepairCommitsItOverTheDayTheBaseLost() throws Exception {
+        // The view's reader pool fills while the repair's scan reads day three, so the repair's
+        // check for rows the base lost - its next read of the view's table - finds the pool full.
+        // That check only feeds o3_lost_rows_rebuild_count, so the repair commits without its
+        // answer and logs why the count missed it. A repair that failed on the refusal instead
+        // would leave the view to the recovery, and one that had retired the timeline first would
+        // leave that recovery a rebuild from the applied base the guard refuses over the day the
+        // base lost: the view would stop on a fault that cleared at the refusal.
+        final BasePartitionReadWitness witness = new BasePartitionReadWitness();
+        assertMemoryLeak(witness, () -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-01", UNLOCALIZED_ROWS);
+            final LiveViewInstance instance = instance("lv");
+            final long processedBefore = instance.getLastProcessedSeqTxn();
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            // The base has applied the correction, and no pooled reader holds day three open, so the
+            // repair's own scan is the first to read it.
+            engine.releaseAllReaders();
+            try (ReaderPoolExhaustion busyPool = new ReaderPoolExhaustion(instance.getLiveViewToken())) {
+                engine.setPoolListener(busyPool);
+                try {
+                    witness.arm(engine.verifyTableName("tx"), "2026-01-03", busyPool);
+                    try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                        driveRefreshToQuiescence(job);
+                    }
+                } finally {
+                    engine.setPoolListener(null);
+                }
+                Assert.assertTrue("the repair's scan must have read day three", witness.hasFired());
+                Assert.assertEquals("the full pool must have refused once", 1, busyPool.getRefusals());
+            }
+            Assert.assertFalse("a busy reader pool must not stop the view", instance.isCheckpointRecoveryBlocked());
+            capture.drain();
+            capture.assertLogged("live view O3 head-miss replay completed [view=lv");
+            capture.assertLogged("localized=false");
+            capture.assertLogged("live view out-of-order repair could not check whether the base lost rows the view keeps "
+                    + "[view=lv, error=table busy [reason=" + AbstractMultiTenantPool.POOL_SIZE + "]]");
+            capture.assertNotLogged("live view out-of-order repair recomputed the view over a base that lost rows");
+            Assert.assertEquals("the repair must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAViewReadFaultInAnUnlocalizedRepairsLostRowCheckCommitsItOverALostMiddleDay() throws Exception {
+        // The repair's check for rows the base lost walks the view's partitions for a row in a range
+        // no base partition covers, and the open of the middle day's first column file fails with an
+        // error a retry gets past. The check only feeds o3_lost_rows_rebuild_count, so the repair
+        // commits without its answer, as testAnUnlocalizedRepairOverALostMiddleDayReportsTheDay's
+        // does with it, and logs why the count missed it.
+        final LostRowCheckOpenFault fault = new LostRowCheckOpenFault();
+        assertMemoryLeak(fault, () -> {
+            final long processedBefore = failLostRowCheckOverALostMiddleDay(fault, false);
+            final LiveViewInstance instance = instance("lv");
+            capture.assertLogged("live view out-of-order repair could not check whether the base lost rows the view keeps "
+                    + "[view=lv, error=could not open read-only [file=");
+            capture.assertNotLogged("live view out-of-order repair recomputed the view over a base that lost rows");
+            Assert.assertEquals("the repair must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnErrorInAnUnlocalizedRepairsLostRowCheckRestoresInPlaceOverALostMiddleDay() throws Exception {
+        // The same open throws an error the check does not take for a read fault, so the repair fails
+        // there. The check runs ahead of the timeline retire, so the mid-drain recovery restores the
+        // runtime in place from the timeline the repair had not moved anything under, and the retry
+        // repairs the correction and reports the day the base lost. A check that ran after the retire
+        // would leave that recovery a rebuild from the applied base, which the guard refuses over
+        // the day the base lost, on that turn and on every restart after it.
+        final LostRowCheckOpenFault fault = new LostRowCheckOpenFault();
+        assertMemoryLeak(fault, () -> {
+            final long processedBefore = failLostRowCheckOverALostMiddleDay(fault, true);
+            final LiveViewInstance instance = instance("lv");
+            capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=" + MID_DRAIN_CAUSE);
+            capture.assertNotLogged("live view rebuild from the applied base refused");
+            capture.assertNotLogged("could not check whether the base lost rows the view keeps");
+            Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+            Assert.assertEquals("the error is the one fault", 1, instance.getRefreshFaultCount());
+            Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            capture.assertLogged("live view out-of-order repair recomputed the view over a base that lost rows the view keeps, "
+                    + "values those rows fed may have changed [view=lv, lostRowTs=2026-01-02T09:00:00.000000Z, "
+                    + "baseMinTs=2026-01-01T09:00:00.000000Z, replaceLowTs=2026-01-01T09:00:00.000000Z]");
+            assertLostRowsRebuilds(1);
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
             assertNoRefreshFaults("lv");
         });
     }
@@ -5728,6 +5844,35 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     /**
+     * Seeds the unlocalized view, drops the base's middle day, and commits a row late against the
+     * last day's newest one, whose repair rebuilds the view from its boundary, with {@code fault}
+     * failing the open of a column file of the view's table that the repair's check for rows the
+     * base lost makes: with an error a retry gets past, or, when {@code isError}, with an error that
+     * is not a read fault. Returns the view's last processed seqTxn ahead of the late row.
+     */
+    private long failLostRowCheckOverALostMiddleDay(LostRowCheckOpenFault fault, boolean isError) throws Exception {
+        seedUnlocalizedView();
+        dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+        final LiveViewInstance instance = instance("lv");
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        // No pooled reader of the view's table holds a partition open, so the check opens the
+        // column files of the partitions it walks.
+        engine.releaseAllReaders();
+        fault.arm(instance.getLiveViewToken(), isError);
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            driveRefreshToQuiescence(job);
+        }
+        Assert.assertTrue("the lost-row check must have met the open fault", fault.hasFired());
+        Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+        capture.drain();
+        capture.assertLogged("live view O3 head-miss replay completed [view=lv");
+        capture.assertLogged("localized=false");
+        return processedBefore;
+    }
+
+    /**
      * Commits {@code correction}, whose repair replays through the primary runtime, and has
      * {@code fault} fail that replay's read of day three: past the wipe that leaves the runtime
      * dirty, and past every row the replay reads below day three, ahead of the replacement commit.
@@ -6611,6 +6756,41 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     /**
+     * Runs the armed action once, ahead of the first read-only open of a column file in one base
+     * partition, and lets the open go ahead. Fails nothing. Armed the way
+     * {@link BasePartitionReadFault} is, so the action runs inside the repair replay's scan.
+     */
+    private static final class BasePartitionReadWitness extends TestFilesFacadeImpl {
+        private final AtomicBoolean hasFired = new AtomicBoolean();
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private volatile Runnable onRead;
+        private volatile String partitionPathPart;
+
+        @Override
+        public long openRO(LPSZ name) {
+            if (isArmed.get()
+                    && Utf8s.containsAscii(name, partitionPathPart)
+                    && Utf8s.endsWithAscii(name, ".d")
+                    && isArmed.compareAndSet(true, false)) {
+                onRead.run();
+                hasFired.set(true);
+            }
+            return super.openRO(name);
+        }
+
+        void arm(TableToken baseToken, String partitionName, Runnable onRead) {
+            this.partitionPathPart = Files.SEPARATOR + baseToken.getDirName() + Files.SEPARATOR + partitionName;
+            this.onRead = onRead;
+            hasFired.set(false);
+            isArmed.set(true);
+        }
+
+        boolean hasFired() {
+            return hasFired.get();
+        }
+    }
+
+    /**
      * A {@link TimelineOpenFault} that can also fail every read-only open of one table's
      * sequencer metadata change index, {@code _txnlog.meta.i}. Nothing else opens that file
      * read-only once the base has applied its backlog: the change log is what records which
@@ -6656,6 +6836,61 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
         int getDedupHistoryFailures() {
             return dedupHistoryFailures.get();
+        }
+    }
+
+    /**
+     * Once armed, fails the first read-only open of a column file of the view's table that an
+     * out-of-order repair's check for rows the base lost makes ({@code findDurableRowTheBaseLost}):
+     * the open reports {@link #TRANSIENT_ERRNO}, or, when armed with {@code isError}, throws a
+     * {@link CairoError}, which no handler of a read fault takes. The cases arm it once every
+     * pooled reader is gone, so the check opens the column files of the view partitions it walks.
+     */
+    private static final class LostRowCheckOpenFault extends TestFilesFacadeImpl {
+        private final AtomicBoolean hasFired = new AtomicBoolean();
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private final AtomicBoolean isErrnoPending = new AtomicBoolean();
+        private volatile boolean isError;
+        private volatile String viewPathPart;
+
+        @Override
+        public int errno() {
+            return isErrnoPending.compareAndSet(true, false) ? TRANSIENT_ERRNO : super.errno();
+        }
+
+        @Override
+        public long openRO(LPSZ name) {
+            if (isArmed.get()
+                    && Utf8s.containsAscii(name, viewPathPart)
+                    && Utf8s.endsWithAscii(name, ".d")
+                    && isCheckingForLostRows()
+                    && isArmed.compareAndSet(true, false)) {
+                hasFired.set(true);
+                if (isError) {
+                    throw new CairoError("simulated open error in the lost-row check");
+                }
+                isErrnoPending.set(true);
+                return -1;
+            }
+            return super.openRO(name);
+        }
+
+        void arm(TableToken viewToken, boolean isError) {
+            this.viewPathPart = Files.SEPARATOR + viewToken.getDirName() + Files.SEPARATOR;
+            this.isError = isError;
+            hasFired.set(false);
+            isArmed.set(true);
+        }
+
+        boolean hasFired() {
+            return hasFired.get();
+        }
+
+        private static boolean isCheckingForLostRows() {
+            return StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                    frame -> LiveViewRefreshJob.class.getName().equals(frame.getClassName())
+                            && "findDurableRowTheBaseLost".equals(frame.getMethodName())
+            ));
         }
     }
 

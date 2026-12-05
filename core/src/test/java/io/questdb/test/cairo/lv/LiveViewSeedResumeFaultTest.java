@@ -25,15 +25,19 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -55,6 +59,8 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
             2026-04-01T00:00:04.000000Z\t4\t4
             2026-04-01T00:00:05.000000Z\t5\t5
             """;
+    private static final String TIE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
+            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
     private static final String VIEW_ROWS_BEFORE_RESTART = """
             ts\tx\trn
             2026-04-01T00:00:01.000000Z\t1\t1
@@ -103,6 +109,36 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testFilteredSeedCancelAfterTieSkipEndsTheTurn() throws Exception {
+        // The third turn skips the 60 rows the turns before it read at the tie group's timestamp by their count,
+        // and DROP LIVE VIEW cancels it while it feeds.
+        assertCancelledSeedTurnLeavesItsPosition(2, 60, 60);
+    }
+
+    @Test
+    public void testFilteredSeedCancelInRefilterEndsTheTurn() throws Exception {
+        // The first turn read two rows ahead of the first row it fed, so the second runs the filter again over
+        // the rows it fed, and DROP LIVE VIEW cancels it there.
+        assertCancelledSeedTurnLeavesItsPosition(1, 30, Numbers.LONG_NULL);
+    }
+
+    @Test
+    public void testFilteredSeedFaultAfterTieSkipResumes() throws Exception {
+        // The third turn skips the rows the turns before it fed at the tie group's timestamp by their count, then
+        // its filter fails on its fifth row, after the turn fed a row. The recovery re-arms the resume on the
+        // snapshot the sweep keeps, which counts the root's rows there again, so no turn runs the filter again
+        // over them after the second.
+        assertFilteredSeedFaultResumes(2);
+    }
+
+    @Test
+    public void testFilteredSeedFaultInRefilterTurnResumes() throws Exception {
+        // The second turn runs the filter again over the rows the first fed, and the filter fails on the fifth of
+        // them, before the turn feeds a row. The next turn re-filters them from the same position.
+        assertFilteredSeedFaultResumes(1);
+    }
+
+    @Test
     public void testLastingApplyStateReadFailureRunsTheBudgetOut() throws Exception {
         assertLastingViewTableReadFailureRunsTheBudgetOut(true);
     }
@@ -147,6 +183,107 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
             assertQuery("SELECT ts, x, rn FROM lv").noLeakCheck().timestamp("ts").expectSize().returns(EXPECTED_ROWS);
             execute("DROP LIVE VIEW lv");
         });
+    }
+
+    private static void runTurn(LiveViewRefreshJob job) {
+        advanceClockToNextRefreshPass();
+        job.run();
+        drainWalQueue();
+    }
+
+    // Runs turns before the turn whose fifth filter run cancels the refresh, as DROP LIVE VIEW does. The turn
+    // writes no position: the sweep stands where the turns before it left it, by its last fed timestamp, its
+    // rows there and the base rows through them, and the drop ends the view.
+    private void assertCancelledSeedTurnLeavesItsPosition(int turns, long dataOffset, long lastFedTsBaseRows) throws Exception {
+        try {
+            assertMemoryLeak(() -> {
+                final LiveViewSeedSweepModel.FilterCallback filter = createTieView();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    for (int turn = 0; turn < turns; turn++) {
+                        runTurn(job);
+                    }
+                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                    Assert.assertNotNull(instance);
+                    final long lastFedTs = instance.getSeedLastFedTs();
+                    Assert.assertEquals(ts("2026-01-01T12:00:00.000000Z"), lastFedTs);
+                    Assert.assertEquals(dataOffset, instance.getSeedDataOffset());
+                    Assert.assertEquals(turns * 10, instance.getSeedLastFedTsRows());
+                    Assert.assertEquals(lastFedTsBaseRows, instance.getSeedLastFedTsBaseRows());
+                    final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
+                    final int cancelAt = evaluationsBefore + 5;
+                    filter.onEvaluation = count -> {
+                        if (count == cancelAt) {
+                            instance.cancelRefresh();
+                        }
+                    };
+                    runTurn(job);
+                    // The turn would run the filter 30 times uncancelled: over the 30 rows it skips or it feeds.
+                    final int evaluations = TestLatchedCounterFunctionFactory.getCount();
+                    Assert.assertTrue("the turn ended on the cancellation", evaluations >= cancelAt && evaluations < evaluationsBefore + 30);
+                    Assert.assertEquals(turns * 10, instance.getLvRowsTotal());
+                    Assert.assertEquals(dataOffset, instance.getSeedDataOffset());
+                    Assert.assertEquals(lastFedTs, instance.getSeedLastFedTs());
+                    Assert.assertEquals(turns * 10, instance.getSeedLastFedTsRows());
+                    Assert.assertEquals(lastFedTsBaseRows, instance.getSeedLastFedTsBaseRows());
+                    Assert.assertEquals(0, instance.getFlushRetryCount());
+                    execute("DROP LIVE VIEW lv");
+                    driveRefreshToQuiescence(job);
+                    Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                }
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+            setCurrentMicros(-1);
+        }
+    }
+
+    // Runs turns before the turn whose fifth filter run fails. The fault is charged once, the seed completes with
+    // every row once, the view takes a row the base commits after the seed, and the turns re-filter the 30 rows the
+    // first turn fed at the tie group's timestamp once.
+    private void assertFilteredSeedFaultResumes(int turns) throws Exception {
+        try {
+            assertMemoryLeak(() -> {
+                final LiveViewSeedSweepModel.FilterCallback filter = createTieView();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    for (int turn = 0; turn < turns; turn++) {
+                        runTurn(job);
+                    }
+                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                    Assert.assertNotNull(instance);
+                    final int faultAt = TestLatchedCounterFunctionFactory.getCount() + 5;
+                    filter.onEvaluation = count -> {
+                        if (count == faultAt) {
+                            throw CairoException.nonCritical().put("filter fault");
+                        }
+                    };
+                    runTurn(job);
+                    Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= faultAt);
+                    Assert.assertEquals(1, instance.getRefreshFaultCount());
+                    Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+                    driveSeedToCompletion(job, "lv");
+                    driveRefreshToQuiescence(job);
+                    Assert.assertEquals(1, instance.getRefreshFaultCount());
+                    Assert.assertFalse(instance.isInvalid());
+                    Assert.assertEquals(100, instance.getLvRowsTotal());
+                    Assert.assertEquals(30, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
+                    execute("INSERT INTO base VALUES ('2026-01-02T00:00:00.000000Z', 'a', 3_000)");
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+                    Assert.assertEquals(101, instance.getLvRowsTotal());
+                }
+                TestUtils.assertSqlCursors(
+                        engine,
+                        sqlExecutionContext,
+                        "(" + TIE_SELECT + " WHERE x % 3 = 0) ORDER BY 1, 3",
+                        "(lv) ORDER BY 1, 3",
+                        LOG,
+                        true
+                );
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+            setCurrentMicros(-1);
+        }
     }
 
     // A read of the view's table that fails on every turn: each turn the back-off lets run is charged, and
@@ -217,6 +354,20 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
             assertQuery(WINDOW_SQL).noLeakCheck().timestamp("ts").noRandomAccess().expectSize().returns(EXPECTED_ROWS);
             execute("DROP LIVE VIEW lv");
         });
+    }
+
+    // 300 rows at one timestamp under a test_latched_counter() filter that passes x % 3 = 0, ten rows a turn on a
+    // pinned clock. Returns the filter.
+    private LiveViewSeedSweepModel.FilterCallback createTieView() throws Exception {
+        setCurrentMicros(0);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        final LiveViewSeedSweepModel.FilterCallback filter = installSeedFilter("lv", x -> x % 3 == 0);
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO base SELECT '2026-01-01T12:00:00.000000Z'::TIMESTAMP, "
+                + "CASE x % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END, x FROM long_sequence(300)");
+        drainWalQueue();
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + " WHERE test_latched_counter()");
+        return filter;
     }
 
     // For a cold tracker: makes the tracker of the view's table cold, as an overflow of the WAL notification

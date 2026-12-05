@@ -50,6 +50,7 @@ import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.vm.api.MemoryCR;
@@ -58,6 +59,7 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -93,6 +95,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongPredicate;
 
 /**
  * Shared driver helpers for the live view tests. Every test in this package advances a live view by
@@ -1534,6 +1537,64 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     protected static void advanceClockToNextRefreshPass() {
         final long retryUs = nextRefreshRetryMicros();
         setCurrentMicros(retryUs != Numbers.LONG_NULL ? retryUs : currentMicros + CLOCK_ADVANCE_MICROS);
+    }
+
+    /**
+     * Runs the named seeding view's turns, one refresh pass each, until its seed completes, adding the rows
+     * each turn fed to {@code fedRowsPerTurn}, which it returns.
+     */
+    protected static LongList driveSeedTurns(LiveViewRefreshJob job, String viewName, LongList fedRowsPerTurn) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(viewName);
+        Assert.assertNotNull(instance);
+        for (int turn = 0; turn < 10_000 && instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING; turn++) {
+            runSeedTurn(job, viewName, fedRowsPerTurn);
+        }
+        Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
+        return fedRowsPerTurn;
+    }
+
+    /**
+     * Has {@code test_latched_counter()} pass the rows of the named view's base whose x column {@code isPassing}
+     * accepts. Call it before the view's CREATE, whose filter takes the callback it finds.
+     */
+    protected static LiveViewSeedSweepModel.FilterCallback installSeedFilter(String viewName, LongPredicate isPassing) {
+        final LiveViewSeedSweepModel.FilterCallback callback = new LiveViewSeedSweepModel.FilterCallback(engine, viewName, isPassing);
+        TestLatchedCounterFunctionFactory.reset(callback);
+        return callback;
+    }
+
+    /**
+     * Runs one turn of the named seeding view on the next refresh pass, and adds the rows it fed to
+     * {@code fedRowsPerTurn}.
+     */
+    protected static void runSeedTurn(LiveViewRefreshJob job, String viewName, LongList fedRowsPerTurn) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(viewName);
+        Assert.assertNotNull(instance);
+        Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+        final long rowsBefore = instance.getLvRowsTotal();
+        advanceClockToNextRefreshPass();
+        job.run();
+        drainWalQueue();
+        fedRowsPerTurn.add(instance.getLvRowsTotal() - rowsBefore);
+    }
+
+    /**
+     * The seed's model over the base rows {@code scanSql} reads, as {@code (ts, x)}, in the order the sweep's
+     * cursor reads them: those whose x {@code isYielded} accepts, of which the view's filter passes those whose x
+     * {@code isPassing} accepts.
+     */
+    protected static LiveViewSeedSweepModel seedSweepModel(
+            String scanSql,
+            LongPredicate isYielded,
+            LongPredicate isPassing,
+            long turnRows
+    ) throws SqlException {
+        try (
+                RecordCursorFactory factory = select(scanSql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            return LiveViewSeedSweepModel.of(cursor, isYielded, isPassing, turnRows);
+        }
     }
 
     /**
