@@ -479,8 +479,10 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     return negated;
                 }
                 // A value that does not parse fails the query, the way a literal does. The parser can
-                // point into the value, which is not part of the SQL text.
-                throw (e.isWalRecoverable()
+                // point into the value, which is not part of the SQL text. In strict WAL partition
+                // apply, EqTimestampStrFunction throws partitionManipulationRecoverable() so
+                // filterPartitions() aborts with 0 partitions changed without suspending the table.
+                throw ((checks & IntervalUtils.TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0
                         ? CairoException.partitionManipulationRecoverable()
                         : CairoException.nonCritical())
                         .position(rightPosition).put(e.getFlyweightMessage());

@@ -1786,6 +1786,61 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                             }
                         }
                     }
+
+                    // 8. Row-varying EqTimestampStrFunction throws WAL-tolerable partition errors under
+                    // strict WAL apply for every TICK parse/evaluation error, and non-tolerable errors
+                    // under non-WAL strict execution.
+                    final String[] currentExpr = new String[1];
+                    final Function tsArg = new TimestampFunction(ColumnType.TIMESTAMP_MICRO) {
+                        @Override
+                        public long getTimestamp(Record rec) {
+                            return monday;
+                        }
+                    };
+                    final Function nonConstStrArg = new StrFunction() {
+                        @Override
+                        public CharSequence getStrA(Record rec) {
+                            return currentExpr[0];
+                        }
+
+                        @Override
+                        public CharSequence getStrB(Record rec) {
+                            return currentExpr[0];
+                        }
+                    };
+                    final ObjList<Function> fnArgs = new ObjList<>();
+                    fnArgs.add(tsArg);
+                    fnArgs.add(nonConstStrArg);
+                    final IntList fnArgPositions = new IntList();
+                    fnArgPositions.add(0);
+                    fnArgPositions.add(23);
+                    final InTimestampTimestampFunctionFactory factory = new InTimestampTimestampFunctionFactory();
+                    final String[][] eqCases = {
+                            {"2024/01/04", "Invalid date: 2024/01/04"},
+                            {"", "Invalid date: "},
+                            {"2024-01-02@Invalid/Zone", "invalid timezone: Invalid/Zone"},
+                            {"[$today..$today + 30d]T09:00", LIMIT_ERROR},
+                            {"$today + 100000y", "Invalid date: "},
+                            {"$today + 570m..$now", RANGE_ORDER_ERROR}
+                    };
+                    try (Function eqFn = factory.newInstance(0, fnArgs, fnArgPositions, smallCapCfg, walStrict)) {
+                        for (boolean isWalStrict : new boolean[]{true, false}) {
+                            final SqlExecutionContextImpl ctx = isWalStrict ? walStrict : nonWalStrict;
+                            for (String[] c : eqCases) {
+                                ctx.setNowAndFixClock(RANGE_ORDER_ERROR.equals(c[1]) ? at0300 : monday, ColumnType.TIMESTAMP_MICRO);
+                                currentExpr[0] = c[0];
+                                eqFn.init(null, ctx);
+                                try {
+                                    eqFn.getBool(null);
+                                    Assert.fail("expected failure for " + c[0]);
+                                } catch (CairoException e) {
+                                    Assert.assertEquals("isWALTolerable mismatch for " + c[0], isWalStrict, e.isWALTolerable());
+                                    Assert.assertEquals(23, e.getPosition());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), c[1]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });

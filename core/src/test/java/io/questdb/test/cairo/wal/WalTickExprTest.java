@@ -26,24 +26,30 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Utf8String;
@@ -52,6 +58,8 @@ import io.questdb.test.cairo.TestTickCalendarService;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.io.File;
 
 /**
  * WAL apply runs an UPDATE, or an ALTER with a WHERE clause, after the client was told it
@@ -271,16 +279,15 @@ public class WalTickExprTest extends AbstractCairoTest {
                 Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(revToken));
                 assertPartitionState(revToken, 3, 0, 3);
 
-                // 4. Row-varying malformed EqTimestampStrFunction fails closed at WAL apply
-                // (suspends table, 0 partitions dropped).
+                // 4. Row-varying malformed EqTimestampStrFunction fails closed as WAL-recoverable
+                // at WAL apply (0 partitions dropped, table stays unsuspended, writes keep applying).
                 execute("CREATE TABLE w_b1_rowbad (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("INSERT INTO w_b1_rowbad VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2), ('2024-01-03T12:00:00.000000Z', 3)");
                 drainWalQueue();
                 final TableToken rowBadToken = engine.verifyTableName("w_b1_rowbad");
                 execute("ALTER TABLE w_b1_rowbad DROP PARTITION WHERE ts NOT IN to_str(ts, 'yyyy/MM/dd')");
                 drainWalQueue();
-                Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(rowBadToken));
-                assertPartitionState(rowBadToken, 3, 0, 3);
+                assertWalHealthyAndWritesApply(rowBadToken, "w_b1_rowbad", 3, 0, 3, "2024-01-04T12:00:00.000000Z");
 
                 // 5. Commit-clock TIMESTAMP_NS overflow under NOT IN drops 0 partitions and does not suspend.
                 final long dec10 = MicrosFormatUtils.parseTimestamp("2026-12-10T12:00:00.000000Z");
@@ -316,6 +323,152 @@ public class WalTickExprTest extends AbstractCairoTest {
                 assertPartitionState(legacyToken, 3, 0, 3);
             } finally {
                 bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testAlterPartitionWhereNonConstantTickErrorsFailClosedWithoutSuspending() throws Exception {
+        // Non-constant, non-runtime-constant STRING/VARCHAR TICK expressions (EqTimestampStrFunction)
+        // in WAL ALTER TABLE ... PARTITION WHERE compile without evaluating the RHS while reader == null,
+        // so clients receive OK. At WAL apply, every TICK parse/evaluation error must fail closed via
+        // partitionManipulationRecoverable() with 0 partitions changed and without suspending the table,
+        // while non-WAL ALTERs stay synchronous and WAL UPDATEs stay lenient.
+        assertMemoryLeak(() -> {
+            final long noon = MicrosFormatUtils.parseTimestamp("2024-01-04T12:00:00.000000Z");
+            setCurrentMicros(noon);
+            try {
+                int tableIdx = 0;
+                final String[] actions = {"DROP PARTITION", "DETACH PARTITION", "CONVERT PARTITION TO PARQUET"};
+                final String[] predicates = {
+                        "ts IN to_str(systimestamp(), 'yyyy/MM/dd')",
+                        "ts NOT IN to_str(systimestamp(), 'yyyy/MM/dd')",
+                        "NOT (ts IN to_str(systimestamp(), 'yyyy/MM/dd'))",
+                        "ts IN to_str(systimestamp(), 'yyyy/MM/dd')::VARCHAR",
+                        "ts IN to_str(sysdate(), 'yyyy/MM/dd')",
+                        "ts IN concat(ts::STRING, 'x')",
+                        "ts NOT IN concat(ts::VARCHAR, 'x')",
+                        "ts IN to_str(ts, 'yyyy/MM/dd')",
+                        "ts IN concat(to_str(systimestamp(), 'yyyy-MM-dd'), '@Invalid/Zone')",
+                        "ts IN CASE WHEN ts > 0 THEN '' ELSE '' END",
+                        "ts IN CASE WHEN ts > 0 THEN '[$today..$today + 2000d]T09:00' ELSE '' END",
+                        "ts IN CASE WHEN ts > 0 THEN '$today + 100000y' ELSE '' END",
+                        "ts IN CASE WHEN ts = '2024-01-01T00:00:00.000000Z' THEN '2024-01-01' ELSE 'bad' END",
+                        "ts IN '2024-01-01' OR ts IN to_str(systimestamp(), 'yyyy/MM/dd')",
+                        "ts = '2024-01-01T00:00:00.000000Z' AND ts IN to_str(systimestamp(), 'yyyy/MM/dd')"
+                };
+
+                // 1. DROP, DETACH, and CONVERT TO PARQUET on TIMESTAMP and TIMESTAMP_NS tables.
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    for (String action : actions) {
+                        final String name = "w_b3_" + (++tableIdx);
+                        execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        execute("INSERT INTO " + name + " VALUES "
+                                + "('2024-01-01T12:00:00.000000Z', 1), "
+                                + "('2024-01-02T12:00:00.000000Z', 2)");
+                        drainWalQueue();
+                        final TableToken token = engine.verifyTableName(name);
+
+                        for (String pred : predicates) {
+                            execute("ALTER TABLE " + name + " " + action + " WHERE " + pred);
+                        }
+                        drainWalQueue();
+                        assertWalHealthyAndWritesApply(token, name, 2, 0, 2, "2024-01-03T12:00:00.000000Z");
+                    }
+                }
+
+                // 2. CONVERT PARTITION TO NATIVE on parquet partitions preserves both partitions without suspending.
+                execute("CREATE TABLE w_b3_native (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_b3_native VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+                drainWalQueue();
+                execute("ALTER TABLE w_b3_native CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
+                drainWalQueue();
+                final TableToken nativeToken = engine.verifyTableName("w_b3_native");
+                assertPartitionState(nativeToken, 2, 2, 2);
+                execute("ALTER TABLE w_b3_native CONVERT PARTITION TO NATIVE WHERE ts IN to_str(systimestamp(), 'yyyy/MM/dd')");
+                execute("ALTER TABLE w_b3_native CONVERT PARTITION TO NATIVE WHERE ts NOT IN concat(ts::STRING, 'x')");
+                drainWalQueue();
+                assertWalHealthyAndWritesApply(nativeToken, "w_b3_native", 2, 2, 2, "2024-01-03T12:00:00.000000Z");
+
+                // 3. Empty WAL table stays unsuspended and accepts follow-up inserts.
+                execute("CREATE TABLE w_b3_empty (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                drainWalQueue();
+                final TableToken emptyToken = engine.verifyTableName("w_b3_empty");
+                execute("ALTER TABLE w_b3_empty DROP PARTITION WHERE ts IN to_str(systimestamp(), 'yyyy/MM/dd')");
+                execute("ALTER TABLE w_b3_empty DROP PARTITION WHERE ts NOT IN to_str(systimestamp(), 'yyyy/MM/dd')");
+                drainWalQueue();
+                assertWalHealthyAndWritesApply(emptyToken, "w_b3_empty", 0, 0, 0, "2024-01-03T12:00:00.000000Z");
+
+                // 4. Non-WAL table stays synchronous and preserves all partitions on both IN and NOT IN.
+                execute("CREATE TABLE nw_b3 (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO nw_b3 VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+                final String nwIn = "ALTER TABLE nw_b3 DROP PARTITION WHERE ts IN to_str(systimestamp(), 'yyyy/MM/dd')";
+                assertExceptionNoLeakCheck(nwIn, nwIn.indexOf("to_str"), "Invalid date: 2024/01/04");
+                final String nwNotIn = "ALTER TABLE nw_b3 DROP PARTITION WHERE ts NOT IN to_str(ts, 'yyyy/MM/dd')";
+                assertExceptionNoLeakCheck(nwNotIn, nwNotIn.indexOf("to_str"), "Invalid date: 2024/01/01");
+                assertPartitionState(engine.verifyTableName("nw_b3"), 2, 0, 2);
+
+                // 5. WAL UPDATE stays lenient on the same non-constant TICK predicate (acts as NULL).
+                final TableToken updInToken = createTable(true);
+                update("UPDATE " + updInToken.getTableName() + " SET v = 2 WHERE ts IN to_str(systimestamp(), 'yyyy/MM/dd')");
+                assertApplied(updInToken, "11111");
+                final TableToken updNotInToken = createTable(true);
+                update("UPDATE " + updNotInToken.getTableName() + " SET v = 2 WHERE ts NOT IN to_str(systimestamp(), 'yyyy/MM/dd')");
+                assertApplied(updNotInToken, "22222");
+
+                // 6. Restart survival: a reopened engine running CheckWalTransactionsJob sees the table
+                // healthy with the ALTER skipped and subsequent inserts applied.
+                final File dbDir = temp.newFolder("w_b3_restart_db");
+                final DefaultCairoConfiguration restartConf = new DefaultCairoConfiguration(dbDir.getAbsolutePath()) {
+                    @Override
+                    public MicrosecondClock getMicrosecondClock() {
+                        return () -> noon;
+                    }
+                };
+                try (
+                        CairoEngine eng1 = new CairoEngine(restartConf);
+                        SqlExecutionContextImpl ctx1 = new SqlExecutionContextImpl(eng1, 1);
+                        ApplyWal2TableJob apply1 = new ApplyWal2TableJob(eng1, 1)
+                ) {
+                    ctx1.with(AllowAllSecurityContext.INSTANCE);
+                    eng1.execute("CREATE TABLE w_b3_restart (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx1);
+                    eng1.execute("INSERT INTO w_b3_restart VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)", ctx1);
+                    apply1.drain(0);
+                    eng1.execute("ALTER TABLE w_b3_restart DROP PARTITION WHERE ts IN to_str(systimestamp(), 'yyyy/MM/dd')", ctx1);
+                    eng1.execute("ALTER TABLE w_b3_restart DROP PARTITION WHERE ts NOT IN concat(ts::STRING, 'x')", ctx1);
+                    eng1.execute("INSERT INTO w_b3_restart VALUES ('2024-01-03T12:00:00.000000Z', 3)", ctx1);
+                    apply1.drain(0);
+                    final TableToken tok1 = eng1.verifyTableName("w_b3_restart");
+                    Assert.assertFalse(eng1.getTableSequencerAPI().isSuspended(tok1));
+                    Assert.assertEquals(4L, eng1.getTableSequencerAPI().getTxnTracker(tok1).getWriterTxn());
+                }
+                try (
+                        CairoEngine eng2 = new CairoEngine(restartConf);
+                        SqlExecutionContextImpl ctx2 = new SqlExecutionContextImpl(eng2, 1);
+                        CheckWalTransactionsJob check2 = new CheckWalTransactionsJob(eng2);
+                        ApplyWal2TableJob apply2 = new ApplyWal2TableJob(eng2, 1)
+                ) {
+                    ctx2.with(AllowAllSecurityContext.INSTANCE);
+                    check2.run();
+                    apply2.drain(0);
+                    final TableToken tok2 = eng2.verifyTableName("w_b3_restart");
+                    Assert.assertFalse(eng2.getTableSequencerAPI().isSuspended(tok2));
+                    Assert.assertEquals(4L, eng2.getTableSequencerAPI().getTxnTracker(tok2).getWriterTxn());
+                    assertQuery("SELECT ts, v FROM w_b3_restart ORDER BY ts")
+                            .withEngine(eng2)
+                            .withContext(ctx2)
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2024-01-01T12:00:00.000000Z\t1
+                                    2024-01-02T12:00:00.000000Z\t2
+                                    2024-01-03T12:00:00.000000Z\t3
+                                    """);
+                }
+            } finally {
                 setCurrentMicros(-1);
             }
         });

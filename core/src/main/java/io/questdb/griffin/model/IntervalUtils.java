@@ -86,10 +86,11 @@ public final class IntervalUtils {
      */
     public static final int TICK_CHECK_RANGE_ORDER = 1;
     /**
-     * Marks clock- and limit-dependent TICK evaluation failures (reversed date-variable ranges,
-     * interval/leaf caps, and timestamp range overflows) as WAL-recoverable so WAL apply of
-     * {@code ALTER TABLE ... PARTITION WHERE} fails closed without dropping partitions or
-     * suspending the table when evaluation crosses a boundary at commit time.
+     * Marks strict WAL partition-filter TICK failures as WAL-recoverable (reversed date-variable
+     * ranges, interval/leaf caps, timestamp range overflows, and unvalidated non-constant
+     * {@code EqTimestampStrFunction} parse errors) so WAL apply of
+     * {@code ALTER TABLE ... PARTITION WHERE} fails closed without changing partitions or
+     * suspending the table.
      */
     public static final int TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER = 1 << 4;
     public static final int TICK_CHECK_ALL = TICK_CHECK_RANGE_ORDER | TICK_CHECK_INTERVAL_LIMIT;
