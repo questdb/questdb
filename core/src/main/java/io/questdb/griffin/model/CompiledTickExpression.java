@@ -573,7 +573,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return emptyCount;
     }
 
-    private static boolean isFixedDurationUnit(char unit) {
+    static boolean isFixedDurationUnit(char unit) {
         return switch (unit) {
             case 'n', 'u', 'T', 's', 'm', 'h', 'd', 'w' -> true;
             default -> false;
@@ -1360,6 +1360,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private long applyVariableDuration(long timestamp) {
         long result = timestamp;
         for (int i = 0; i < durationPartCount; i++) {
+            if ((i & 0x3FF) == 0 && i > 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             final long encoded = ir.getQuick(durationOff + i);
             final char unit = (char) ((encoded >>> 32) & 0xFFFF);
             final int value = (int) encoded;

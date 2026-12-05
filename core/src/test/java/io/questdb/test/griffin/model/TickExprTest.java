@@ -59,6 +59,7 @@ import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
 import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.cairo.TestTickCalendarService;
 import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
@@ -19050,6 +19051,525 @@ public class TickExprTest {
         Assert.assertNotNull(timestampDriver);
     }
 
+    @Test
+    public void testParsedSuffixErrorPrecedenceAndBreakerInterruption() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Bracket syntax errors precede suffix parsing (lazy leaf-1 parse).
+        assertTickParseError("2025-01-[abc];1x", now, "Expected number in bracket expansion");
+        assertTickParseError("2025-01-[5..1];1x", now, "Range must be ascending: 5..1");
+
+        // Invalid semicolon counts include the expanded first-leaf date in the message.
+        assertTickParseError("2025-01-[01..02];1h;1d", now, "Invalid interval format: 2025-01-01;1h;1d");
+        assertTickParseError("2025-01-[01..02];1h;1d;2;3", now, "Invalid interval format (too many semicolons): 2025-01-01;1h;1d;2;3");
+
+        // Repeating suffix error precedence: period -> count -> count > 0 -> date -> duration -> periodType.
+        assertTickParseError("2025-99-[01..02];1h;xd;2", now, "Period not a number");
+        assertTickParseError("2025-99-[01..02];1h;1d;x", now, "Count not a number");
+        assertTickParseError("2025-99-[01..02];1h;1d;0", now, "Count must be positive");
+        assertTickParseError("2025-99-[01..02];1x;1d;2", now, "Invalid date: 2025-99-01");
+        assertTickParseError("2025-01-[01..02];1x;1d;2", now, "Invalid duration unit: x");
+        assertTickParseError("2025-01-[01..02];1h;1x;2", now, "Unknown period: x at 1");
+
+        // Duration syntax errors and overflow-before-later-syntax-error precedence on leaf 1.
+        assertTickParseError("2025-01-[01..02];h", now, "Expected number before unit 'h'");
+        assertTickParseError("2025-01-[01..02];999999999999999h", now, "Duration not a number: 999999999999999");
+        assertTickParseError("2025-01-[01..02];1x", now, "Invalid duration unit: x");
+        assertTickParseError("2025-01-[01..02];123", now, "Missing unit at end of duration");
+        assertTickParseError("2025-01-[01..02];999999999y1x", now, "outside valid");
+        assertTickParseError("2025-01-[01..02]T09:00:00Z;1x", now, "Invalid duration unit: x");
+
+        // Leaf 1 valid, leaf 2 invalid date.
+        assertTickParseError("2025-02-[28..29];1h", now, "Invalid date: 2025-02-29");
+
+        // Circuit breaker interrupts long durations even below 1,024 leaves across all parser and compiler loops.
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        final String longParts1s = "1s".repeat(2_048);
+        final String longZeros1s = "0".repeat(20_000) + "1s";
+        final String longParts1M = "1M".repeat(2_048);
+        for (boolean isCancel : new boolean[]{true, false}) {
+            // 1. Bracket expansion leaf-1 semicolon scan (char mask) & duration part mask
+            assertTickBreakerTrips("2025-01-[01..05];" + longZeros1s, now, 1, isCancel, out, sink);
+            assertTickBreakerTrips("2025-01-[01..05];" + longParts1s, now, 1, isCancel, out, sink);
+            // 2. Bracket expansion leaf-2 variable duration apply (part mask)
+            assertTickBreakerTrips("2025-01-[01..02];" + longParts1M, now, 3, isCancel, out, sink);
+            // 3. Non-bracketed parseIntervalSuffix / addDuration
+            assertTickBreakerTrips("2025-01-01;" + longZeros1s, now, 1, isCancel, out, sink);
+            assertTickBreakerTrips("2025-01-01;" + longParts1s, now, 1, isCancel, out, sink);
+            // 4. Empty range validateDurationSuffix / validateDuration
+            assertTickBreakerTrips("[$now-1h..$now];" + longZeros1s, now, 1, isCancel, out, sink);
+            assertTickBreakerTrips("[$now-1h..$now];" + longParts1s, now, 1, isCancel, out, sink);
+            // 5. compileTickExpr compileDurationParts
+            final TrippingCircuitBreaker compileCharBreaker = new TrippingCircuitBreaker(1, isCancel);
+            try {
+                IntervalUtils.compileTickExpr(driver, configuration, "$today;" + longZeros1s, 0, 7 + longZeros1s.length(), 0, compileCharBreaker);
+                Assert.fail("Expected compileDurationParts char-mask interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            final TrippingCircuitBreaker compilePartBreaker = new TrippingCircuitBreaker(1, isCancel);
+            try {
+                IntervalUtils.compileTickExpr(driver, configuration, "$today;" + longParts1s, 0, 7 + longParts1s.length(), 0, compilePartBreaker);
+                Assert.fail("Expected compileDurationParts part-mask interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            // 6. compileProbeOnlyTickExpr propagates compileDurationParts interruption
+            final TrippingCircuitBreaker probeBreaker = new TrippingCircuitBreaker(1, isCancel);
+            final String probeExpr = "$todayT[09..10]:00;" + longParts1s;
+            try {
+                IntervalUtils.compileTickExpr(driver, configuration, probeExpr, 0, probeExpr.length(), 0, probeBreaker);
+                Assert.fail("Expected compileProbeOnlyTickExpr interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            // 7. Split-tail scan in ParsedIntervalSuffix.appendSplitTailTo interrupts cleanly
+            assertTickBreakerTrips("2025-01-[01..02]T[09:00;1h];" + "0".repeat(20_000) + "1d;1", now, 1, isCancel, out, sink);
+        }
+
+        // Non-tripping passes > 16,384 chars / > 1,024 parts verify every circuit-breaker poll returns normally.
+        final String nonBracketZeros = "2025-01-24T15:00;" + longZeros1s;
+        assertSameIntervals(nonBracketZeros, "2025-01-24T15:00;1s", now);
+        final String nonBracketParts = "2025-01-24T15:00;" + longParts1s;
+        assertSameIntervals(nonBracketParts, "2025-01-24T15:00;2048s", now);
+        final String pointRangeZeros = "[$now-1h..$now];" + longZeros1s;
+        assertSameIntervals(pointRangeZeros, "[$now-1h..$now]", now);
+        final String pointRangeParts = "[$now-1h..$now];" + longParts1s;
+        assertSameIntervals(pointRangeParts, "[$now-1h..$now]", now);
+        final String pointRangeRepZeros = "[$now-1h..$now];1s;" + "0".repeat(20_000) + "1d;1";
+        assertSameIntervals(pointRangeRepZeros, "[$now-1h..$now]", now);
+        final String splitTailZeros = "2025-01-[01..02]T[09:00;1h];" + "0".repeat(20_000) + "1d;1";
+        assertSameIntervals(splitTailZeros, "2025-01-[01..02]T[09:00;1h];1d;1", now);
+        try (CompiledTickExpression compiledZeros = IntervalUtils.compileTickExpr(
+                driver, configuration, "$today;" + longZeros1s, 0, 7 + longZeros1s.length(), 0
+        )) {
+            out.clear();
+            compiledZeros.evaluate(out, now);
+            final LongList expected = new LongList();
+            parseTickExprAt("$today;1s", now, expected, sink);
+            Assert.assertEquals(expected, out);
+        }
+        // Explicit null circuitBreaker falls back to NOOP_CIRCUIT_BREAKER in both parseTickExpr and compileTickExpr.
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "2025-01-[01..02];1h", 0, 19, 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL, null);
+        Assert.assertEquals(4, out.size());
+        try (CompiledTickExpression compiledNullCb = IntervalUtils.compileTickExpr(
+                driver, configuration, "$today;1h", 0, 9, 0, null
+        )) {
+            out.clear();
+            compiledNullCb.evaluate(out, now);
+            Assert.assertEquals(2, out.size());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testParsedSuffixFoldingSemanticsAndEdgeCases() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Empty duration produces [dayStart, dayStart - 1] matching single-leaf parsing on every leaf.
+        final LongList out = new LongList();
+        final LongList ref = new LongList();
+        final StringSink sink = new StringSink();
+        parseTickExprAt("2025-01-[01..03];", now, out, sink);
+        Assert.assertEquals(6, out.size());
+        for (int i = 0; i < 3; i++) {
+            final long dayStart = driver.parseFloorLiteral("2025-01-0" + (i + 1) + "T00:00:00.000000Z");
+            Assert.assertEquals(dayStart, out.getQuick(i * 2));
+            Assert.assertEquals(dayStart - 1L, out.getQuick(i * 2 + 1));
+        }
+
+        // 2. Negative and mixed-sign fixed durations match single-leaf parsing exactly.
+        assertSameIntervals("2025-01-[01..03]T12:00;+1h-3h+30m", "2025-01-[01..03]T12:00;-90m", now);
+        assertSameIntervals("2025-01-[01..03]T12:00;-2h", "2025-01-[01..03]T12:00;-120m", now);
+
+        // 3. Per-part nanosecond truncation in MICRO vs exact nanosecond sum in NANO.
+        parseTickExprAt("2025-01-[01..03]T00:00;500n500n", now, out, sink);
+        parseTickExprAt("2025-01-01T00:00;500n500n", now, ref, sink);
+        Assert.assertEquals(ref.getQuick(0), out.getQuick(0));
+        Assert.assertEquals(ref.getQuick(1), out.getQuick(1));
+        // Second leaf agrees with single-leaf parse.
+        parseTickExprAt("2025-01-02T00:00;500n500n", now, ref, sink);
+        Assert.assertEquals(ref.getQuick(0), out.getQuick(2));
+        Assert.assertEquals(ref.getQuick(1), out.getQuick(3));
+        parseTickExprAt("2025-01-[01..03]T00:00;1500n1500n", now, out, sink);
+        parseTickExprAt("2025-01-02T00:00;1500n1500n", now, ref, sink);
+        Assert.assertEquals(ref.getQuick(0), out.getQuick(2));
+        Assert.assertEquals(ref.getQuick(1), out.getQuick(3));
+
+        // 4. Calendar units (M, y) preserve day-of-month clamping non-associativity.
+        parseTickExprAt("2024-01-[30..31];1M1M", now, out, sink);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-30T00:00:00.000000Z"), out.getQuick(0));
+        // 2024 is leap year: Jan 31 + 1M = Feb 29, + 1M = Mar 29 (exclusive end -> Mar 28 23:59:59.999999/999)
+        Assert.assertEquals(driver.parseFloorLiteral("2024-03-29T00:00:00.000000Z") - 1L, out.getQuick(1));
+
+        // 5. Mixed fixed runs + calendar units + trailing fixed run (and calendar-first).
+        final String mixed = "2024-01-[30..31];" + "1s".repeat(500) + "1M" + "1s".repeat(500) + "1y" + "1s".repeat(500);
+        assertSameIntervals(mixed, "2024-01-[30..31];500s1M500s1y500s", now);
+        assertSameIntervals("2024-01-[30..31];1M" + "1s".repeat(500), "2024-01-[30..31];1M500s", now);
+
+        // 6. Overflow-from-0 fixed-unit fallback in NANO: +100000d + 100000d overflows Long.MAX_VALUE from 0,
+        //    but from 1700-01-01 (~-8.5e18 ns) both intermediate and final results stay in range.
+        if (isNano) {
+            parseTickExprAt("1700-01-[01..02];+100000d+100000d", now, out, sink);
+            parseTickExprAt("1700-01-01;+100000d+100000d", now, ref, sink);
+            final long expectedLo = ref.getQuick(0);
+            parseTickExprAt("1700-01-02;+100000d+100000d", now, ref, sink);
+            final long expectedHi = ref.getQuick(1);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(expectedLo, out.getQuick(0));
+            Assert.assertEquals(expectedHi, out.getQuick(1));
+        }
+
+        // 7. Leaf-2+ overflow detection on folded fixed-delta, fixed-run-before/after-calendar, and raw calendar step.
+        if (isNano) {
+            // Fixed-delta upper overflow on leaf 2 (2262-04-11 + 1d > Long.MAX_VALUE)
+            assertTickParseError("2262-04-[10..11];1d", now, "outside valid");
+            // Fixed-delta lower underflow on leaf 2 (1677-09-22 - 1d < Long.MIN_VALUE + 1)
+            assertTickParseError("1677-09-[23,22];-1d", now, "outside valid");
+            // Mixed calendar + fixed-run overflow on leaf 2 (runMax check inside variableParts)
+            assertTickParseError("2262-03-[10..11];1M1d", now, "outside valid");
+            // Mixed calendar + negative fixed-run underflow on leaf 2 (runMin check inside variableParts)
+            assertTickParseError("1677-10-[23,22];-1M-1d", now, "outside valid");
+            // Raw calendar step overflow on leaf 2
+            assertTickParseError("2262-03-[11..12];1M", now, "outside valid");
+        } else {
+            // Fixed-delta upper overflow on leaf 2 (1970-01-01 + 106,751,991d fits; Jan 02 overflows)
+            assertTickParseError("1970-01-[01..02];106751991d", now, "outside valid");
+            // Fixed-delta lower underflow on leaf 2 (1970-01-02 - 106,751,992d fits; Jan 01 underflows)
+            assertTickParseError("1970-01-[02,01];-106751992d", now, "outside valid");
+            // Mixed calendar + fixed-run upper overflow on leaf 2
+            assertTickParseError("1970-01-[01..02];1M106751960d", now, "outside valid");
+            // Mixed calendar + fixed-run lower underflow on leaf 2
+            assertTickParseError("1970-02-[02,01];-1M-106751992d", now, "outside valid");
+            // Raw calendar step overflow on leaf 2
+            assertTickParseError("1970-01-[01..02];106751965d1M", now, "outside valid");
+        }
+
+        // 8. ISO 'Z' dates taking parseAnyFormat() fallback in parseRangeWithSuffix() (both leaf 1 and leaf 2+).
+        assertSameIntervals("2025-01-[01..03]T09:00:00Z;" + "1s".repeat(200), "2025-01-[01..03]T09:00:00Z;200s", now);
+        assertSameIntervals("2025-01-[01..03]T09:00:00Z;1M1h", "2025-01-[01..03]T09:00:00Z;1M60m", now);
+        // DURATION_VALIDATE_ONLY on ISO 'Z' date with tick calendar own-extent mode (via public compileTickExpr).
+        final CairoConfiguration calCfg = calendarConfiguration();
+        final String isoZCalOk = "[$today,2025-01-[02..03]T15:00:00Z]#XNYS;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calCfg, isoZCalOk, 0, isoZCalOk.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertTrue(out.size() >= 2);
+        }
+        // Trigger HDR_PARSE_FIRST_BIT (isDateListDurationAfterCalendar = true) on ISO 'Z' dates so
+        // parseRangeWithSuffix() runs DURATION_VALIDATE_ONLY on leaf 1 and DURATION_SKIP on leaves 2..N.
+        final CairoConfiguration smallCalCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calCfg.getFactoryProvider();
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+        final String isoZParseFirst = "[$today,2025-01-[02..03]T[15:00:00Z,16:00:00Z,17:00:00Z]]#XNYS;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCalCfg, isoZParseFirst, 0, isoZParseFirst.length(), 0)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected HDR_PARSE_FIRST_BIT interval limit error");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Bracket expansion produces too many intervals (max 4)");
+            }
+        }
+        // DURATION_VALIDATE_ONLY with invalid duration on ISO 'Z' date fails cleanly (compileDurationParts returns -1).
+        final String isoZCalBad = "[$today,2025-01-[02..03]T15:00:00Z]#XNYS;1x";
+        try {
+            IntervalUtils.compileTickExpr(driver, calCfg, isoZCalBad, 0, isoZCalBad.length(), 0);
+            Assert.fail("Expected invalid duration unit on ISO Z DURATION_VALIDATE_ONLY");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Invalid duration unit: x");
+        }
+
+        // 9. Repeating suffixes across all 6 period types with multiple leaves and leading-zero padding.
+        for (char periodType : new char[]{'y', 'M', 'd', 'h', 'm', 's'}) {
+            final String shortRep = "2025-01-[01..03]T09:00;10m;1" + periodType + ";2";
+            final String paddedRep = "2025-01-[01..03]T09:00;" + "1m".repeat(10) + ";" + "0".repeat(200) + "1" + periodType + ";" + "0".repeat(200) + "2";
+            assertSameIntervals(paddedRep, shortRep, now);
+        }
+
+        // 10. Per-element semicolons, non-zero slice offsets with @tz + ;duration, and split trailing tails.
+        assertSameIntervals("[2025-01-[01..03]T09:00;" + "1m".repeat(60) + ", 2025-01-05]", "[2025-01-[01..03]T09:00;1h, 2025-01-05]", now);
+        assertTickParseError("[2025-01-[01..03];1h];2h", now, "Invalid interval format: 2025-01-01;1h;2h");
+        assertTickParseError("[2024-01T[09:00];1h, $today]T10:00", now, "Expected number before unit 'T'");
+        assertSameIntervals("2025-01-01T[09:00;1h,14:00]", "[2025-01-01T09:00;1h,2025-01-01T14:00]", now);
+        assertTickParseError("2025-01-01T[09:00;1h,14:00];2h", now, "Invalid interval format: 2025-01-01T09:00;1h;2h");
+        assertTickParseError("2025-01-01T[09:00;1h]:[00..01];2h", now, "Invalid interval format: 2025-01-01T09:00;1h:00;2h");
+        // Non-zero slice offset (e.g. SQL literal slice starting after opening quote) with @TZ and ;duration.
+        for (String inner : new String[]{
+                "2024-01-[12..13]T23:00@UTC;1h",
+                "2024-01-[12..13]T23:00@Europe/London;" + "1m".repeat(60),
+                "2024-01-12T23:00@UTC;1h",
+                "2024-01-12T23:00@Europe/London#Fri;1h"
+        }) {
+            final String padded = "prefix'" + inner + "'suffix";
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, padded, 7, 7 + inner.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            final LongList expectedSlice = new LongList();
+            parseTickExprAt(inner, now, expectedSlice, sink);
+            Assert.assertEquals("Non-zero lo slice mismatch for: " + inner, expectedSlice, out);
+        }
+        // Split trailing ';period;count' and ';count' tails appended onto per-slot/per-element semicolons
+        // scan the long trailing tail once across all leaves and preserve exact error messages on bad tails.
+        final String splitPeriodCount = ";" + "0".repeat(4_000) + "1d;" + "0".repeat(4_000) + "2";
+        final String splitCount = ";" + "0".repeat(4_000) + "2";
+        assertTrailingReadsBounded(configuration, "2025-01-[01..28]T[09:00;1h,10:00;1h]", ";1d;2", splitPeriodCount, now, 6);
+        assertTrailingReadsBounded(configuration, "2025-01-[01..28]T[09:00;1h;1d,10:00;1h;1d]", ";2", splitCount, now, 6);
+        assertTrailingReadsBounded(configuration, "[2025-01-01;1h,2025-01-02;1h,2025-01-03;1h,2025-01-04;1h,2025-01-05;1h]", ";1d;2", splitPeriodCount, now, 6);
+        assertTrailingReadsBounded(configuration, "[2025-01-01;1h;1d,2025-01-02;1h;1d,2025-01-03;1h;1d]", ";2", splitCount, now, 6);
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];1x;2", now, "Unknown period: x");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];1d;0", now, "Count must be positive");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];1d;2;3", now, "Invalid interval format (too many semicolons):");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h];bad;2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..03]T[09:00;1h;1d];bad", now, "Count not a number");
+        // compileStaticElement with per-element semicolon + list duration fails cleanly.
+        try {
+            final String badCompiled = "[$today, 2025-01-[01..02];1h];2h";
+            IntervalUtils.compileTickExpr(driver, configuration, badCompiled, 0, badCompiled.length(), 0);
+            Assert.fail("Expected compile error for double semicolon on static element");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Invalid interval format:");
+        }
+        // compileStaticElement with per-element semicolon and no list duration works cleanly.
+        assertCompiledTickExpr("[$today, 2025-01-[01..03]T09:00;" + "1m".repeat(60) + "]");
+
+        // 11. Oversized variableParts (> 4096 longs) trims on release and leaves subsequent parses clean.
+        final String oversizedCalendar = "2025-01-[01..02];" + "1M".repeat(4_200);
+        if (!isNano) {
+            // 4,200 months = 350 years (in range for MICRO; exceeds NANO 2262 bound)
+            assertSameIntervals(oversizedCalendar, "2025-01-[01..02];4200M", now);
+        } else {
+            // Alternating +1M-1M stays in NANO range while emitting > 4,096 variableParts entries.
+            assertSameIntervals("2025-01-[01..02];" + "1M-1M".repeat(2_200) + "1M", "2025-01-[01..02];1M", now);
+        }
+        assertSameIntervals("2025-01-[01..03]T09:00;1h", "2025-01-[01..03]T09:00;60m", now);
+
+        // 12. Underscore separators, mid-token signs, empty split-tail period, zero split-tail count,
+        // bracketed/unmatched ']' in depth-0 semicolon scans, imprecise date tails, and calendar paths.
+        assertSameIntervals("2025-01-[01..03];1_000s", "2025-01-[01..03];1000s", now);
+        assertTickParseError("2025-01-[01..02];1-2h", now, "Invalid duration unit: -");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h];;2", now, "Period not a number");
+        assertTickParseError("2025-01-[01..02]T[09:00;1h;1d];0", now, "Count must be positive");
+        assertTickParseError("[2025-01-24;1h[00;1d]];2", now, "Period not a number");
+        assertTickParseError("[2025-01-24]T09:00]", now, "Invalid date:");
+        assertTickParseError("[2025-01-24;1h]T09:00];2h", now, "Invalid interval format:");
+        assertSameIntervals("2025-01-01T[09:00,10:00]:[00..01];1h", "[2025-01-01T09:00:00;1h,2025-01-01T09:00:01;1h,2025-01-01T10:00:00;1h,2025-01-01T10:00:01;1h]", now);
+        assertSameIntervals("2025-01-01T[09:00@UTC,10:00]:[00..01];1h", "[2025-01-01T09:00:00;1h,2025-01-01T09:00:01;1h,2025-01-01T10:00:00;1h,2025-01-01T10:00:01;1h]", now);
+        assertSameIntervals("2024-[01..02]", "[2024-01,2024-02]", now);
+        assertTickParseError("2024-[01..02]T", now, "Invalid date:");
+        assertTickParseError("2024-[01..02]Tx", now, "Invalid date:");
+        assertTickParseError("2024-[01..02]x", now, "Invalid date:");
+        assertSameIntervals("2024-[01..02]T09:00", "[2024-01,2024-02]T09:00", now);
+        assertSameIntervals("2024-[01..02];6h", "[2024-01,2024-02];6h", now);
+        assertSameIntervals("2025-01-24T15:00:00Z;1h", "2025-01-24T15:00;1h", now);
+        assertSameIntervals("2025-01-24T15:00@UTC", "2025-01-24T15:00", now);
+        assertSameIntervals("[$now]T15:00:00Z;1h", "[$now];1h", now);
+
+        // Tick calendar & compileTickExpr paths with single/zero surviving intervals, empty ranges,
+        // bare date vars, bare imprecise dates, and static elements with/without brackets.
+        final long tradingNow = driver.parseFloorLiteral("2025-01-24T15:00:00.000000Z");
+        final long saturday = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        for (String calExpr : new String[]{
+                "[2025-01-24]#XNYS;1h",
+                "[2025-01-24]#XNYS",
+                "$today#XNYS;1h",
+                "$today#XNYS",
+                "$todayT15:00:00Z#XNYS;1h",
+                "2025-01T15:00#XNYS;1h",
+                "2025-01T15:00#XNYS",
+                "2025-01-24T15:00#XNYS;1h",
+                "2025-01-24T15:00@UTC#XNYS;1h",
+                "2025-01-24T15:00#XNYS",
+                "2025-01-[24..25]T15:00#XNYS",
+                "2025-01-[24..25]T15:00#XNYS;1h",
+                "[2025-01-24#XNYS];1h",
+                "[$now..$now+1h#XNYS];1h",
+                "[$now..$now+1h#XNYS]",
+                "[$today..$today+1d];1h",
+                "[$today..$today+1d#XNYS];1h"
+        }) {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, calExpr, 0, calExpr.length(), 0, out, sink, tradingNow, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertTrue("Expected non-empty intervals for: " + calExpr, out.size() >= 2);
+        }
+        // Weekend / dropped-all calendar paths validate durations via validateDuration / validateDurationSuffix.
+        for (String emptyCalExpr : new String[]{
+                "2025-01-25T15:00#XNYS;1h",
+                "2025-01-[25..26]T15:00#XNYS;1h",
+                "[$today..$today+0bd];1h",
+                "[$today..$today+0bd#XNYS];1h",
+                "[$today..$today+0bd];1h;1d;2",
+                "[$today..$today+0bd]#XNYS;" + "0".repeat(20_000) + "1s",
+                "[$today..$today+0bd]#XNYS;" + "1s".repeat(2_048)
+        }) {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, emptyCalExpr, 0, emptyCalExpr.length(), 0, out, sink, saturday, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals("Expected empty intervals for: " + emptyCalExpr, 0, out.size());
+        }
+        // compileTickExpr static elements: imprecise without brackets, precise with time, and calendar own-extent.
+        for (String compExpr : new String[]{
+                "[$today, 2025-01]T09:00;1h",
+                "[$today, 2025-01-24]T09:00;1h",
+                "[$today, 2025-01-24]#XNYS;1h"
+        }) {
+            final LongList parsed = new LongList();
+            final LongList eval = new LongList();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, compExpr, 0, compExpr.length(), 0, parsed, sink, tradingNow, IntervalUtils.TICK_CHECK_ALL);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calCfg, compExpr, 0, compExpr.length(), 0)) {
+                compiled.evaluate(eval, tradingNow);
+            }
+            Assert.assertEquals("Compiled vs parsed mismatch for: " + compExpr, parsed, eval);
+        }
+        // compileTickExpr static element with per-slot semicolon inside brackets (depth-1 ';').
+        final String compiledSlotSemi = "[$today, 2025-01-24T[15:00;1h]]#XNYS";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calCfg, compiledSlotSemi, 0, compiledSlotSemi.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, tradingNow);
+            Assert.assertEquals(2, out.size());
+        }
+        // DURATION_VALIDATE_ONLY error paths in parseRangeWithSuffix (with and without element brackets).
+        for (String badCalCompiled : new String[]{
+                "[$today, 2025-01-[02..03]T15:00]#XNYS;1x",
+                "[$today, 2025-01-24]#XNYS;1x"
+        }) {
+            try {
+                IntervalUtils.compileTickExpr(driver, calCfg, badCalCompiled, 0, badCalCompiled.length(), 0);
+                Assert.fail("Expected invalid duration unit for: " + badCalCompiled);
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Invalid duration unit: x");
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testTrailingSuffixParsedOnceAcrossExpansionSites() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String suf2000s = ";" + "1s".repeat(2_000);
+        final String sufZeros2000s = ";" + "0".repeat(4_000) + "2000s";
+        final String sufRepeat = ";2000s;" + "0".repeat(4_000) + "1d;1";
+        final String suf2000m = ";" + "1m".repeat(2_000);
+        final String sufZeros2d = ";" + "0".repeat(4_000) + "2d";
+
+        // 1. Numeric bracket expansion (40,320 leaves): multi-part, 1-part leading zeros, repeat, and zoned.
+        final String bracketPrefix = "2025-01-[01..28]T[00..23]:[00..59]";
+        assertTrailingReadsBounded(configuration, bracketPrefix, ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix, ";2000s", sufZeros2000s, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix, ";2000s", sufRepeat, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix + "@America/New_York", ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(configuration, bracketPrefix + "@America/New_York", ";2000s", sufZeros2000s, now, 6);
+
+        // 2. Time-list bracket (1,440 slots) and time-list with nested suffix brackets (120 leaves).
+        final StringBuilder tlBuilder = new StringBuilder("2025-01-01T[");
+        for (int h = 0; h < 24; h++) {
+            for (int m = 0; m < 60; m++) {
+                if (h > 0 || m > 0) {
+                    tlBuilder.append(',');
+                }
+                if (h < 10) {
+                    tlBuilder.append('0');
+                }
+                tlBuilder.append(h).append(':');
+                if (m < 10) {
+                    tlBuilder.append('0');
+                }
+                tlBuilder.append(m);
+            }
+        }
+        tlBuilder.append(']');
+        final String tlPrefix = tlBuilder.toString();
+        assertTrailingReadsBounded(configuration, tlPrefix, ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(configuration, tlPrefix, ";2000s", sufZeros2000s, now, 6);
+        assertTrailingReadsBounded(configuration, "2025-01-01T[09:00,14:00]:[00..59]", ";2000s", suf2000s, now, 6);
+
+        // 3. Date-variable range (2,000 days) and bracketed date-variable range (720 leaves).
+        assertTrailingReadsBounded(configuration, "[$today-1999d..$today]T00:00", ";2000m", suf2000m, now, 6);
+        assertTrailingReadsBounded(configuration, "[$today-1999d..$today]T00:00", ";2d", sufZeros2d, now, 6);
+        assertTrailingReadsBounded(configuration, "[$today-29d..$today]T[00..23]:00", ";2000s", suf2000s, now, 6);
+
+        // 4. Imprecise month expansion with time override (3,653 days) and bare duration (91 days).
+        assertTrailingReadsBounded(configuration, "[2020..2029]-[01..12]T00:00", ";2000m", suf2000m, now, 6);
+        assertTrailingReadsBounded(configuration, "[2020..2029]-[01..12]T00:00", ";2d", sufZeros2d, now, 6);
+        assertTrailingReadsBounded(configuration, "2024-[01..03]", ";2000s", suf2000s, now, 6);
+
+        // 5. Multi-element date list (28 elements).
+        final StringBuilder dlBuilder = new StringBuilder("[");
+        for (int d = 1; d <= 28; d++) {
+            if (d > 1) {
+                dlBuilder.append(',');
+            }
+            dlBuilder.append("2025-01-");
+            if (d < 10) {
+                dlBuilder.append('0');
+            }
+            dlBuilder.append(d);
+        }
+        dlBuilder.append("]T00:00");
+        assertTrailingReadsBounded(configuration, dlBuilder.toString(), ";2000m", suf2000m, now, 6);
+
+        // 6. compileTickExpr static bracket element, imprecise static date, and #XNYS own-extent DURATION_SKIP.
+        assertCompiledTrailingReadsBounded(configuration, "[$today,2025-01-[01..28]T[00..23]:[00..59]]", ";2000s", suf2000s, now, 8);
+        assertCompiledTrailingReadsBounded(configuration, "[$today,2025-01-[01..28]T[00..23]:[00..59]]", ";2000s", sufZeros2000s, now, 8);
+        assertCompiledTrailingReadsBounded(configuration, "[$today,2020-[01..12]]T00:00", ";2000m", suf2000m, now, 8);
+        final CairoConfiguration calCfg = calendarConfiguration();
+        assertCompiledTrailingReadsBounded(calCfg, "[$today,2025-01-[01..28]T[00..23]:[00..59]]#XNYS", ";2000s", suf2000s, now, 8);
+        assertCompiledTrailingReadsBounded(calCfg, "[$today,2025-01-[01..28]T[00..23]:[00..59]]#XNYS", ";2000s", sufZeros2000s, now, 8);
+
+        // 7. Post-calendar applyDurationToIntervals (multiple surviving trading sessions in Jan 2025).
+        assertTrailingReadsBounded(calCfg, "2025-01-[01..28]#XNYS", ";2000s", suf2000s, now, 6);
+        assertTrailingReadsBounded(calCfg, "2025-01-[01..28]#XNYS", ";2000s", sufZeros2000s, now, 6);
+
+        // 8. Empty day-level range fallback validateTimeSuffix with long duration.
+        final String emptyRangePrefix = "[$today+5d..$today]T[00..23]:00";
+        final String emptyExpr = emptyRangePrefix + suf2000s;
+        final CountingCharSequence countedEmpty = new CountingCharSequence(emptyExpr, emptyRangePrefix.length());
+        final LongList emptyOut = new LongList();
+        final StringSink sink = new StringSink();
+        IntervalUtils.parseTickExpr(
+                driver, configuration, countedEmpty, 0, countedEmpty.length(), 0,
+                emptyOut, sink, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT
+        );
+        Assert.assertEquals(0, emptyOut.size());
+        Assert.assertTrue(
+                "expected O(suffixLen) trailing reads for validateTimeSuffix, got " + countedEmpty.trailingReads,
+                countedEmpty.trailingReads <= 6L * suf2000s.length()
+        );
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
     // Appends the date variable in a random spelling, which the IR encodes as the variable: the name
     // in a random case, spaces around the operator and before the unit, a leading zero, an
     // underscore in an offset of 10 or more, bd in any case, and - for an offset of 0 half the time
@@ -20785,9 +21305,143 @@ public class TickExprTest {
         }
     }
 
+    private void assertCompiledTrailingReadsBounded(
+            CairoConfiguration cfg,
+            String prefix,
+            String shortSuffix,
+            String longSuffix,
+            long now,
+            int maxMultiplier
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final String shortExpr = prefix + shortSuffix;
+        final String longExpr = prefix + longSuffix;
+        final LongList expected = new LongList();
+        final LongList actual = new LongList();
+        try (CompiledTickExpression shortCompiled = IntervalUtils.compileTickExpr(driver, cfg, shortExpr, 0, shortExpr.length(), 0)) {
+            shortCompiled.evaluate(expected, now);
+        }
+        final CountingCharSequence counted = new CountingCharSequence(longExpr, prefix.length());
+        try (CompiledTickExpression longCompiled = IntervalUtils.compileTickExpr(driver, cfg, counted, 0, counted.length(), 0)) {
+            longCompiled.evaluate(actual, now);
+        }
+        Assert.assertEquals(shortExpr + " vs " + longExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(shortExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+        final long maxAllowed = (long) maxMultiplier * longSuffix.length();
+        Assert.assertTrue(
+                "compiled trailing reads exceeded O(suffixLen) for " + prefix + ": reads=" + counted.trailingReads + ", limit=" + maxAllowed,
+                counted.trailingReads <= maxAllowed
+        );
+    }
+
+    private void assertSameIntervals(String actualExpr, String expectedExpr, long now) throws SqlException {
+        final LongList actual = new LongList();
+        final LongList expected = new LongList();
+        final StringSink sink = new StringSink();
+        parseTickExprAt(actualExpr, now, actual, sink);
+        parseTickExprAt(expectedExpr, now, expected, sink);
+        Assert.assertEquals(actualExpr + " vs " + expectedExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(actualExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+    }
+
+    private void assertTickBreakerTrips(
+            String expr,
+            long now,
+            int tripAtCheck,
+            boolean isCancel,
+            LongList out,
+            StringSink sink
+    ) throws SqlException {
+        final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(tripAtCheck, isCancel);
+        out.clear();
+        sink.clear();
+        try {
+            IntervalUtils.parseTickExpr(
+                    timestampType.getDriver(), configuration, expr, 0, expr.length(), 0,
+                    out, sink, now, IntervalUtils.TICK_CHECK_ALL, breaker
+            );
+            Assert.fail("Expected circuit-breaker interruption for len=" + expr.length());
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isInterruption());
+            Assert.assertEquals(isCancel, e.isCancellation());
+        }
+        Assert.assertEquals(tripAtCheck, breaker.checkCount);
+    }
+
+    private void assertTickParseError(String expr, long now, String expectedFragment) {
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        try {
+            IntervalUtils.parseTickExpr(
+                    timestampType.getDriver(), configuration, expr, 0, expr.length(), 0,
+                    out, sink, now, IntervalUtils.TICK_CHECK_ALL
+            );
+            Assert.fail("Expected SqlException containing '" + expectedFragment + "' for: " + expr);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), expectedFragment);
+        }
+    }
+
+    private void assertTrailingReadsBounded(
+            CairoConfiguration cfg,
+            String prefix,
+            String shortSuffix,
+            String longSuffix,
+            long now,
+            int maxMultiplier
+    ) throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final String shortExpr = prefix + shortSuffix;
+        final String longExpr = prefix + longSuffix;
+        final LongList expected = new LongList();
+        final LongList actual = new LongList();
+        final StringSink sink = new StringSink();
+        IntervalUtils.parseTickExpr(driver, cfg, shortExpr, 0, shortExpr.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        sink.clear();
+        final CountingCharSequence counted = new CountingCharSequence(longExpr, prefix.length());
+        IntervalUtils.parseTickExpr(driver, cfg, counted, 0, counted.length(), 0, actual, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(shortExpr + " vs " + longExpr, expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(shortExpr + " idx=" + i, expected.getQuick(i), actual.getQuick(i));
+        }
+        final long maxAllowed = (long) maxMultiplier * longSuffix.length();
+        Assert.assertTrue(
+                "trailing reads exceeded O(suffixLen) for " + prefix + ": reads=" + counted.trailingReads + ", limit=" + maxAllowed,
+                counted.trailingReads <= maxAllowed
+        );
+    }
+
+    private CairoConfiguration calendarConfiguration() {
+        final FactoryProvider calFp = new DefaultFactoryProvider() {
+            @Override
+            public TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        return new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFp;
+            }
+        };
+    }
+
     // 2024-01-08T01:00, a Monday
     private long mondayNow() {
         return timestampType.getDriver().fromMicros(MONDAY_NOW_MICROS);
+    }
+
+    private void parseTickExprAt(String expr, long now, LongList out, StringSink sink) throws SqlException {
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(
+                timestampType.getDriver(), configuration, expr, 0, expr.length(), 0,
+                out, sink, now, IntervalUtils.TICK_CHECK_ALL
+        );
     }
 
     private void parseTickExprAtMonday(CairoConfiguration cfg, LongList intervals, String interval) throws SqlException {
@@ -21351,6 +22005,40 @@ public class TickExprTest {
         public void checkCapacity(int capacity) {
             peak = Math.max(peak, capacity);
             super.checkCapacity(capacity);
+        }
+    }
+
+    private static final class CountingCharSequence implements CharSequence {
+        private final String delegate;
+        private final int suffixStart;
+        long trailingReads;
+
+        CountingCharSequence(String delegate, int suffixStart) {
+            this.delegate = delegate;
+            this.suffixStart = suffixStart;
+        }
+
+        @Override
+        public char charAt(int index) {
+            if (index >= suffixStart) {
+                trailingReads++;
+            }
+            return delegate.charAt(index);
+        }
+
+        @Override
+        public int length() {
+            return delegate.length();
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return delegate.subSequence(start, end);
+        }
+
+        @Override
+        public String toString() {
+            return delegate;
         }
     }
 

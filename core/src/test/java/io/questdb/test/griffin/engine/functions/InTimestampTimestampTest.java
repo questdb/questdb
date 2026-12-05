@@ -5799,6 +5799,172 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExprLongDurationSuffixSqlAndCircuitBreaker() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-15T12:00:00.000000Z"));
+            execute("""
+                    CREATE TABLE t_suf AS (
+                        SELECT
+                            timestamp_sequence('2025-01-15T00:00:00.000000Z', 3_600_000_000L) ts,
+                            timestamp_sequence('2025-01-15T00:00:00.000000Z', 3_600_000_000L) ts2
+                        FROM long_sequence(24)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+
+            final String prefix = "2025-01-[01..28]T[00..23]:[00..59]";
+            final String multiPartExpr = prefix + ";" + "1s".repeat(2_000);
+            final String singlePartZerosExpr = prefix + ";" + "0".repeat(4_000) + "2000s";
+            final String repeatPaddedExpr = prefix + ";2000s;" + "0".repeat(4_000) + "1d;1";
+
+            try {
+                // 1. Literal (designated interval scan + non-designated JIT/scalar row filters)
+                for (String expr : new String[]{multiPartExpr, singlePartZerosExpr, repeatPaddedExpr}) {
+                    assertQuery("SELECT count() FROM t_suf WHERE ts IN '" + expr + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("Interval forward scan")
+                            .returns("count\n24\n");
+                    final int savedJit = sqlExecutionContext.getJitMode();
+                    try {
+                        for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                            sqlExecutionContext.setJitMode(jitMode);
+                            assertQuery("SELECT count() FROM t_suf WHERE ts2 IN '" + expr + "'")
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("count\n24\n");
+                        }
+                    } finally {
+                        sqlExecutionContext.setJitMode(savedJit);
+                    }
+                }
+
+                // 2. Bind variables (STRING and VARCHAR)
+                for (boolean isVarchar : new boolean[]{false, true}) {
+                    for (String expr : new String[]{multiPartExpr, singlePartZerosExpr}) {
+                        setTickExprBindVariable(expr, isVarchar);
+                        assertQuery("SELECT count() FROM t_suf WHERE ts IN $1")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n24\n");
+                        assertQuery("SELECT count() FROM t_suf WHERE ts2 IN $1")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n24\n");
+                    }
+                }
+
+                // 3. Per-row STRING expressions using rpad (1,023 leaves x ~100 KB suffix per row)
+                assertQuery("""
+                        SELECT count() FROM long_sequence(5)
+                        WHERE '2025-01-15T00:10:00Z'::timestamp IN rpad(
+                            concat('2025-01-[01..31]T00:[00..32];', left(x::string, 0)),
+                            99_999,
+                            '1s'
+                        )
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n5\n");
+
+                assertQuery("""
+                        SELECT count() FROM long_sequence(5)
+                        WHERE '2025-01-15T00:10:00Z'::timestamp IN concat(
+                            rpad(concat('2025-01-[01..31]T00:[00..32];', left(x::string, 0)), 99_990, '0'),
+                            '2000s'
+                        )
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n5\n");
+
+                // 4. Circuit breaker interrupts long durations below 1,024 leaves (including compiled calendar M runs).
+                final AtomicLong clockMillis = new AtomicLong(0);
+                final DefaultSqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                    @Override
+                    public int getCircuitBreakerThrottle() {
+                        return 2_000_000;
+                    }
+
+                    @Override
+                    public MillisecondClock getClock() {
+                        return clockMillis::get;
+                    }
+
+                    @Override
+                    public long getQueryTimeout() {
+                        return 60_000;
+                    }
+                };
+                final String belowLeafMaskExpr = "2025-01-[01..10]T00:00;" + "1s".repeat(2_048);
+                final String compiledCalendarExpr = "$today;" + "1M".repeat(2_048);
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 0)) {
+                    for (boolean isCancel : new boolean[]{true, false}) {
+                        try (NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig)) {
+                            ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                            final Runnable armBreaker = () -> {
+                                breaker.clear();
+                                breaker.clearCancelSentinel();
+                                clockMillis.set(0);
+                                breaker.resetTimer();
+                                if (isCancel) {
+                                    breaker.cancel();
+                                } else {
+                                    clockMillis.set(120_000);
+                                }
+                            };
+                            assertQueryInterrupted("SELECT count() FROM t_suf WHERE ts IN '" + belowLeafMaskExpr + "'", ctx, armBreaker, isCancel);
+                            // CompiledTickExpression.applyVariableDuration on calendar units completes cleanly when
+                            // untripped and interrupts cleanly when tripped.
+                            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO),
+                                    configuration, compiledCalendarExpr, 0, compiledCalendarExpr.length(), 0)) {
+                                final LongList evalOut = new LongList();
+                                if (isCancel) {
+                                    breaker.clear();
+                                    breaker.clearCancelSentinel();
+                                    clockMillis.set(0);
+                                    breaker.resetTimer();
+                                    ctx.initNow();
+                                    compiled.init(null, ctx);
+                                    compiled.evaluate(evalOut);
+                                    Assert.assertEquals(2, evalOut.size());
+                                    final long todayStart = MicrosFormatUtils.parseTimestamp("2025-01-15T00:00:00.000000Z");
+                                    Assert.assertEquals(todayStart, evalOut.getQuick(0));
+                                    Assert.assertEquals(
+                                            ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).addMonths(todayStart, 2_048) - 1L,
+                                            evalOut.getQuick(1)
+                                    );
+                                    evalOut.clear();
+                                }
+                                armBreaker.run();
+                                compiled.init(null, ctx);
+                                try {
+                                    compiled.evaluate(evalOut);
+                                    Assert.fail("Expected interruption from CompiledTickExpression.applyVariableDuration");
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isInterruption());
+                                    Assert.assertEquals(isCancel, e.isCancellation());
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testTickExprOrWithEmptyFirstBranch() throws Exception {
         // A union starts from its first branch. When that branch selects nothing, the union is
         // the rest of the branches. 2024-01-02 is a Tuesday, not a Monday.
