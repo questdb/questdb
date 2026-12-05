@@ -10714,6 +10714,84 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTransitiveFilterKeepsPushingWhenMeaningIsTheSame() throws Exception {
+        // The optimiser still copies "key = constant" across the join when the copy means the same
+        // on the other key: a string literal on keys of mixed types, any constant on keys of one type.
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            bindVariableService.clear();
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = '5' ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.vk = r.s WHERE l.vk = 's2' ORDER BY lid", "3\t3\n", "filter: s='s2'", 1);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.s = r.sym WHERE l.s ~ '5$' ORDER BY lid", "1\t1\n2\t2\n", "filter: sym ~ 5$", 1);
+            // keys of one type: the filter runs on both sides
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.id = r.id WHERE l.id = 2 ORDER BY lid", "2\t2\n", "filter: id=2", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.t WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "filter: 1000000=t\n", 2);
+            assertTransitiveFilter(select + "tf_n l JOIN tf_n r ON l.s = r.s WHERE l.s = 5 ORDER BY lid", "1\t1\n2\t2\n", "filter: s=5", 2);
+            // an INT key joins only with INT, so a number reaches a computed key of unknown type
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT id + 0 id2, id FROM tf_r) r ON l.id = r.id2 WHERE l.id = 2 ORDER BY lid", "2\t2\n", "id2=2", 1);
+            assertTransitiveFilter(select + "(SELECT id + 0 id2, id FROM tf_l) l JOIN tf_r r ON l.id2 = r.id WHERE l.id2 = 2 ORDER BY lid", "2\t2\n", "filter: id=2", 1);
+            // a string literal reaches a computed key, whose type the optimiser does not know
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN tf_r r ON l.sym2 = r.vk WHERE l.sym2 = '5' ORDER BY lid", "1\t1\n", "filter: vk='5'", 1);
+            assertTransitiveFilter("SELECT l.x lid, r.x rid FROM long_sequence(5) l JOIN long_sequence(5) r ON l.x = r.x WHERE l.x = 2 ORDER BY lid", "2\t2\n", "filter: x=2", 2);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym::VARCHAR vk2, id FROM tf_r) r ON l.sym = r.vk2 WHERE l.sym = '5' ORDER BY lid", "1\t1\n", "vk2='5'", 1);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "sym=$0::string", 2);
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterSkipsKeysOfDifferentTypes() throws Exception {
+        // The join compares SYMBOL, STRING and VARCHAR keys, and TIMESTAMP keys of either precision,
+        // by value. "column = 5" follows the column's type instead: a STRING or VARCHAR column casts
+        // to a number, so '05' matches and 's2' fails the query, while a SYMBOL column compares the
+        // text '5'. A TIMESTAMP column reads a number in its own unit. Copying such a filter to a key
+        // of another type failed the query or dropped rows, so the optimiser leaves it where it is.
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            bindVariableService.clear();
+            // SYMBOL to VARCHAR and STRING: the copy cast 's2' to INT and failed the query
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.s WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "s=5", 0);
+            assertTransitiveFilter(select + "tf_l l LEFT JOIN tf_r r ON l.sym = r.vk WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter("SELECT count(*) FROM tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = -42", "0\n", "vk=-42", 0);
+            // the predicate reaches the join through an enclosing query
+            assertTransitiveFilter("SELECT lid, rid FROM (SELECT l.sym, l.id lid, r.id rid FROM tf_l l JOIN tf_r r ON l.sym = r.vk) WHERE sym = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            // STRING and VARCHAR to SYMBOL: the copy dropped the '05' row
+            assertTransitiveFilter(select + "tf_n l JOIN tf_r r ON l.s = r.sym WHERE l.s = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            assertTransitiveFilter(select + "tf_n l JOIN tf_r r ON l.vk = r.sym WHERE l.vk = 5 ORDER BY lid", "1\t1\n2\t2\n", "sym='5'", 0);
+            // TIMESTAMP and TIMESTAMP_NS: the copy read the number in the other unit
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n", "1000000=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.tn = r.t WHERE l.tn = 1_000_000_000 ORDER BY lid", "4\t4\n", "1000000000=t\n", 0);
+            // a date that TIMESTAMP holds and TIMESTAMP_NS does not: the copy failed the query
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '2300-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '1600-01-01T00:00:00.000000Z' ORDER BY lid", "", "=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.t = r.tn WHERE l.t = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=tn", 0);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.tn = r.t WHERE l.tn = '2024-01-02T00:00:00.123456Z' ORDER BY lid", "2\t2\n", "=t\n", 0);
+            // a join inside the sub-query: its key column has the name of a column of another type
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT b.k, b.id FROM tf_ki a JOIN tf_kv b ON a.id = b.id) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "k=5", 0, true);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT b.k, b.id FROM tf_ks a JOIN tf_kv b ON a.id = b.id) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "k=5", 0, true);
+            // a UNION whose second branch widens the key
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym k, id FROM tf_r UNION ALL SELECT vk k, id FROM tf_r) r ON l.sym = r.k WHERE l.sym = 5 ORDER BY lid", "1\t1\n1\t1\n", "k=5", 0, true);
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT t k, id FROM tf_r UNION ALL SELECT tn k, id FROM tf_r) r ON l.t = r.k WHERE l.t = 1_000_000 ORDER BY lid", "4\t4\n4\t4\n", "1000000=k", 0, true);
+            // a computed key has no type the optimiser knows, on either side
+            assertTransitiveFilter(select + "tf_l l JOIN (SELECT sym::VARCHAR vk2, id FROM tf_r) r ON l.sym = r.vk2 WHERE l.sym = 5 ORDER BY lid", "1\t1\n", "vk2=5", 0);
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN tf_r r ON l.sym2 = r.vk WHERE l.sym2 = 5 ORDER BY lid", "1\t1\n", "vk=5", 0);
+            assertTransitiveFilter(select + "(SELECT s::SYMBOL sym2, id FROM tf_l) l JOIN (SELECT sym::VARCHAR vk2, id FROM tf_r) r ON l.sym2 = r.vk2 WHERE l.sym2 = 5 ORDER BY lid", "1\t1\n", "vk2=5", 0);
+
+            // a bind variable of type INT behaves as the literal does
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertTransitiveFilter(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid", "1\t1\n", "vk=$0::int", 0);
+        });
+    }
+
+    @Test
     public void testTypeMismatch() throws Exception {
         testTypeMismatch0(false);
     }
@@ -10922,6 +11000,24 @@ public class JoinTest extends AbstractCairoTest {
         assertHashJoinSql(query, expected, null, false, true);
     }
 
+    private void assertTransitiveFilter(String query, String expectedRows, String planFragment, int expectedCount) throws Exception {
+        assertTransitiveFilter(query, expectedRows, planFragment, expectedCount, false);
+    }
+
+    private void assertTransitiveFilter(String query, String expectedRows, String planFragment, int expectedCount, boolean expectSize) throws Exception {
+        final String plan = queryResult("EXPLAIN " + query);
+        int count = 0;
+        for (int i = plan.indexOf(planFragment); i > -1; i = plan.indexOf(planFragment, i + 1)) {
+            count++;
+        }
+        Assert.assertEquals("occurrences of [" + planFragment + "] in the plan of [" + query + "]:\n" + plan, expectedCount, count);
+        if (query.startsWith("SELECT count(*)")) {
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns("count\n" + expectedRows);
+        } else {
+            assertQuery(query).noLeakCheck().expectSize(expectSize).returns("lid\trid\n" + expectedRows);
+        }
+    }
+
     private void assertRepeatedJoinQuery(String query, String left, boolean expectSize) throws Exception {
         assertQuery(query.replace("#JOIN_TYPE#", left))
                 .noLeakCheck()
@@ -11008,6 +11104,31 @@ public class JoinTest extends AbstractCairoTest {
                     ('2024-01-02T09:00:00.000000Z', 'A', 104.0),
                     ('2024-01-02T09:00:01.000000Z', 'A', 105.0)""");
         execute("INSERT INTO weights VALUES ('A', 10.0), ('B', 20.0)");
+    }
+
+    private void createTransitiveFilterTables() throws SqlException {
+        final String columns = " (sym SYMBOL, s STRING, vk VARCHAR, t TIMESTAMP, tn TIMESTAMP_NS, id INT)";
+        final String numericRows = """
+                ('5', '5', '5', '2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000001Z', 1),
+                ('05', '05', '05', '2024-01-02T00:00:00.123456Z', '2024-01-02T00:00:00.123456Z', 2)""";
+        // tf_n holds only text that casts to INT, so "s = 5" runs on it without an error
+        execute("CREATE TABLE tf_n" + columns);
+        execute("INSERT INTO tf_n VALUES" + numericRows);
+        // three tables with a column k of different types, for a join inside a sub-query
+        execute("CREATE TABLE tf_ki (k INT, id INT)");
+        execute("INSERT INTO tf_ki VALUES (5, 1), (6, 2), (7, 3)");
+        execute("CREATE TABLE tf_ks (k SYMBOL, id INT)");
+        execute("INSERT INTO tf_ks VALUES ('a', 1), ('b', 2), ('c', 3)");
+        execute("CREATE TABLE tf_kv (k VARCHAR, id INT)");
+        execute("INSERT INTO tf_kv VALUES ('5', 1), ('05', 2), ('s2', 3)");
+        for (String table : new String[]{"tf_l", "tf_r"}) {
+            execute("CREATE TABLE " + table + columns);
+            execute("INSERT INTO " + table + " VALUES" + numericRows + """
+                    ,
+                    ('s2', 's2', 's2', '2024-01-03', '2024-01-03', 3),
+                    ('', '', '', '1970-01-01T00:00:01.000000Z', '1970-01-01T00:00:01.000000Z', 4),
+                    (NULL, NULL, NULL, NULL, NULL, 5)""");
+        }
     }
 
     private String queryResult(String query) throws SqlException {
