@@ -49,6 +49,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -65,6 +66,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -197,25 +199,20 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     refusedCount += refused.size();
 
                     awaitRefreshed(engine, viewName, 1, true);
-                    final Set<String> seen = new HashSet<>();
-                    try (
-                            RecordCursorFactory factory = engine.select("select sym, ts from " + viewName + " where sym != 'a'", serverMain.getSqlExecutionContext());
-                            RecordCursor cursor = factory.getCursor(serverMain.getSqlExecutionContext())
-                    ) {
-                        final Record record = cursor.getRecord();
-                        while (cursor.hasNext()) {
-                            final String sym = record.getSymA(0).toString();
-                            final Long acceptedTs = accepted.get(sym);
-                            Assert.assertNotNull("a refused backfill is in the view: " + sym, acceptedTs);
-                            Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
-                            Assert.assertTrue("backfill " + sym + " twice", seen.add(sym));
-                        }
+                    final StringSink expected = new StringSink();
+                    expected.put("sym\tts\n");
+                    for (Map.Entry<String, Long> e : new TreeMap<>(accepted).entrySet()) {
+                        expected.put(e.getKey()).put('\t').put(Micros.toUSecString(e.getValue())).put('\n');
                     }
-                    for (Map.Entry<String, Long> e : accepted.entrySet()) {
-                        Assert.assertTrue(
-                                "accepted backfill lost: " + e.getKey() + " at " + Micros.toUSecString(e.getValue()) + " [round=" + round + ", full=" + isFull + ']',
-                                seen.contains(e.getKey())
-                        );
+                    try {
+                        // no memory usage check: it reads process-wide counters per memory tag, which the started
+                        // server's threads change on their own
+                        new QueryAssertion(engine, serverMain.getSqlExecutionContext(), null, "select sym, ts from " + viewName + " where sym != 'a' order by sym")
+                                .noLeakCheck()
+                                .noMemoryUsageCheck()
+                                .returns(expected);
+                    } catch (AssertionError e) {
+                        throw new AssertionError("backfills in the view [round=" + round + ", full=" + isFull + ']', e);
                     }
                 }
                 // the rows below the base's first row are accepted at any time, and the rows above the refresh's

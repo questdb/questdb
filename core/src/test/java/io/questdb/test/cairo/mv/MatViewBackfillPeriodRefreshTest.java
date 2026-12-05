@@ -36,8 +36,6 @@ import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.InsertOperation;
-import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
@@ -986,7 +984,14 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
             // after the run, the cap and the own floor take g
             insertBackfill("g", "2024-09-09T04:20:00");
             drainWalQueue();
-            Assert.assertEquals(5, countViewRows());
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-08T12:00:00.000000Z
+                    a\t2.0\t2024-09-09T03:00:00.000000Z
+                    g\t99.0\t2024-09-09T04:20:00.000000Z
+                    b\t99.0\t2024-09-09T05:00:00.000000Z
+                    a\t3.0\t2024-09-10T07:00:00.000000Z
+                    """);
         });
     }
 
@@ -1108,25 +1113,26 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
 
             setClock("2024-09-13T10:00:00");
             drainMatViewTimerQueue(timerJob);
-            final LongList backfillMaxTsAtDequeue = new LongList();
+            final String[] backfillMaxTsAtDequeue = {"2024-09-10T00:00:00.000000Z", "2024-09-11T00:00:00.000000Z", "2024-09-12T00:00:00.000000Z"};
+            final AtomicInteger dequeues = new AtomicInteger();
             final LongList publishedFloors = new LongList();
             final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
             try (MatViewRefreshJob job = createMatViewRefreshJob()) {
-                job.setOnRefreshTaskDequeuedForTesting(guarded(seamFailure, () -> backfillMaxTsAtDequeue.add(backfillMaxTs())));
+                job.setOnRefreshTaskDequeuedForTesting(guarded(seamFailure, () -> {
+                    final int dequeue = dequeues.getAndIncrement();
+                    Assert.assertTrue("a refresh past the three periods [dequeue=" + dequeue + ']', dequeue < backfillMaxTsAtDequeue.length);
+                    assertBackfillMaxTs(backfillMaxTsAtDequeue[dequeue]);
+                }));
                 job.setOnRunningRefreshFloorPublishedForTesting(() -> publishedFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
                 drainMatViewQueue(job);
             }
             rethrow(seamFailure);
+            Assert.assertEquals(backfillMaxTsAtDequeue.length, dequeues.get());
             final LongList expectedPeriodStarts = new LongList();
             expectedPeriodStarts.add(ts("2024-09-10T00:00:00"));
             expectedPeriodStarts.add(ts("2024-09-11T00:00:00"));
             expectedPeriodStarts.add(ts("2024-09-12T00:00:00"));
             TestUtils.assertEquals(expectedPeriodStarts, publishedFloors);
-            final LongList expectedBackfillMaxTs = new LongList();
-            expectedBackfillMaxTs.add(parseFloorPartialTimestamp("2024-09-10T00:00:00.000000Z"));
-            expectedBackfillMaxTs.add(parseFloorPartialTimestamp("2024-09-11T00:00:00.000000Z"));
-            expectedBackfillMaxTs.add(parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z"));
-            TestUtils.assertEquals(expectedBackfillMaxTs, backfillMaxTsAtDequeue);
             Assert.assertEquals(ts("2024-09-13T00:00:00"), state.getLastPeriodHi());
             assertBackfillMaxTs("2024-09-12T09:00:00.000000Z");
             drainWalQueue();
@@ -1366,27 +1372,6 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
         final CompiledQuery cq = compiler.compile("INSERT INTO price_1h VALUES (:sym, 99.0, :ts)", sqlExecutionContext);
         Assert.assertEquals(CompiledQuery.INSERT, cq.getType());
         return cq.popInsertOperation();
-    }
-
-    // backfill_max_ts of price_1h, in microseconds
-    private long backfillMaxTs() throws Exception {
-        try (
-                RecordCursorFactory factory = select("SELECT backfill_max_ts FROM materialized_views() WHERE view_name = 'price_1h'");
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-        ) {
-            Assert.assertTrue(cursor.hasNext());
-            return cursor.getRecord().getTimestamp(0);
-        }
-    }
-
-    private long countViewRows() throws Exception {
-        try (
-                RecordCursorFactory factory = select("SELECT count() FROM price_1h");
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-        ) {
-            Assert.assertTrue(cursor.hasNext());
-            return cursor.getRecord().getLong(0);
-        }
     }
 
     private void createBase(String rows) throws Exception {

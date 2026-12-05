@@ -170,7 +170,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 final long viewTxns = walTxnCount(views[i]);
                 execute("REFRESH MATERIALIZED VIEW " + views[i] + " RANGE FROM '2024-03-18T00:00:00.000000Z' TO '2024-04-13T00:00:00.000000Z'");
                 drainWalAndMatViewQueues();
-                Assert.assertEquals(views[i], viewTxns + 1, walTxnCount(views[i]));
+                assertWalTxnCount(views[i], viewTxns + 1);
                 assertSqlEquals(views[i] + " ORDER BY ts, sym", "(" + sqls[i] + ") ORDER BY ts, sym");
             }
             assertQuery("SELECT ts, price FROM berlin WHERE ts BETWEEN '2024-03-28' AND '2024-04-02' ORDER BY ts")
@@ -238,7 +238,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             for (String periodHi : new String[]{"2024-01-03T00:00:00", "2024-01-04T00:00:00"}) {
                 final long viewTxns = walTxnCount("price_1h");
                 runPeriodRefresh(periodHi);
-                Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+                assertWalTxnCount("price_1h", viewTxns + 1);
                 assertRefreshPosition(1, periodHi);
                 assertCache(2, ts("2024-01-01T00:00:00"), ts("2024-01-02T00:00:00") - 1);
             }
@@ -318,9 +318,8 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             drainWalQueue();
             execute("CREATE MATERIALIZED VIEW gappy_v AS (SELECT ts, sym, last(price) AS price FROM gappy SAMPLE BY 1h) PARTITION BY DAY");
             drainWalAndMatViewQueues();
-            final long gappyBuildTxns = walTxnCount("gappy_v");
 
-            Assert.assertEquals(denseBuildTxns, gappyBuildTxns);
+            assertWalTxnCount("gappy_v", denseBuildTxns);
             assertSqlEquals(
                     "gappy_v ORDER BY ts, sym",
                     "(SELECT ts, sym, last(price) AS price FROM gappy SAMPLE BY 1h) ORDER BY ts, sym"
@@ -368,7 +367,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             final long viewTxns = walTxnCount("price_1h");
             execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-10T00:00:00.000000Z'");
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 2);
             assertViewRows("""
                     ts\tsym\tprice
                     2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -739,7 +738,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             execute("INSERT INTO dense VALUES " + o3Rows);
             execute("INSERT INTO mixed VALUES " + o3Rows);
             drainWalAndMatViewQueues();
-            Assert.assertEquals("incremental refresh", walTxnCount("dense_v") - denseTxns + 2, walTxnCount("mixed_v") - mixedTxns);
+            assertWalTxnCount("incremental refresh", "mixed_v", mixedTxns + walTxnCount("dense_v") - denseTxns + 2);
 
             denseTxns = walTxnCount("dense_v");
             mixedTxns = walTxnCount("mixed_v");
@@ -747,7 +746,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 execute("REFRESH MATERIALIZED VIEW " + base + "_v RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-10T00:00:00.000000Z'");
             }
             drainWalAndMatViewQueues();
-            Assert.assertEquals("user RANGE", walTxnCount("dense_v") - denseTxns + 2, walTxnCount("mixed_v") - mixedTxns);
+            assertWalTxnCount("user RANGE", "mixed_v", mixedTxns + walTxnCount("dense_v") - denseTxns + 2);
 
             assertQuery("mixed_v ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
                     ts\tsym\tprice
@@ -918,7 +917,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             final long viewTxns = walTxnCount("price_1h");
             execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-06T00:00:00.000000Z'");
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 2);
             assertViewRows("""
                     ts\tsym\tprice
                     2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -1014,7 +1013,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             createPeriodTimerViewWithUpdatedDay();
             final long viewTxns = walTxnCount("price_1h");
             runPeriodRefresh("2024-01-03T00:00:00");
-            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 1);
             assertRefreshPosition(1, "2024-01-03T00:00:00");
             assertCache(2, ts("2024-01-01T00:00:00"), ts("2024-01-02T00:00:00") - 1);
             assertViewRows(PERIOD_VIEW_ROWS);
@@ -1068,7 +1067,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             createPeriodTimerView();
             final long viewTxns = walTxnCount("price_1h");
             runPeriodRefresh("2024-01-03T00:00:00");
-            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 1);
             assertRefreshPosition(1, "2024-01-03T00:00:00");
             assertCache(-1);
             assertViewRows(PERIOD_VIEW_ROWS);
@@ -1318,7 +1317,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             }
             Assert.assertTrue(isBackfilled.get());
             // the backfill and a commit for each of the base's three days
-            Assert.assertEquals(viewTxns + 4, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 4);
             drainWalAndMatViewQueues();
             assertViewRows("""
                     ts\tsym\tprice
@@ -1472,8 +1471,8 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             final long appliedViewRefreshTxns = walTxnCount("price_1h") - viewTxns;
 
-            final long appliedSeqTxn = walTxnCount("price_1h");
-            Assert.assertEquals(appliedSeqTxn, appliedViewSeqTxn());
+            final long appliedSeqTxn = appliedViewSeqTxn();
+            assertWalTxnCount("price_1h", appliedSeqTxn);
             execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
             execute("INSERT INTO base VALUES ('e', 51.0, '2024-01-05T00:30:00.000000Z')");
             drainWalAndMatViewQueues();
@@ -1482,7 +1481,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             viewTxns = walTxnCount("price_1h");
             execute(o3Rows.replace(":20:", ":40:").replace("0.0,", "1.0,"));
             drainWalAndMatViewQueues();
-            Assert.assertEquals(appliedViewRefreshTxns, walTxnCount("price_1h") - viewTxns);
+            assertWalTxnCount("price_1h", viewTxns + appliedViewRefreshTxns);
             assertViewWalAppliedUpTo(appliedSeqTxn);
 
             execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
@@ -1516,7 +1515,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             final long viewTxns = walTxnCount("price_1h");
             execute(RANGE_ACROSS_GAPS);
             drainMatViewQueue(engine);
-            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 2);
             drainWalQueue();
             assertQuery("SELECT ts = " + rowTs + "::" + tsType() + " AS at_end, sym, price FROM price_1h WHERE sym = 'y'")
                     .noLeakCheck()
@@ -1550,7 +1549,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             execute(RANGE_ACROSS_GAPS);
             drainMatViewQueue(engine);
             // 2024-01-02 keeps its commit, 2024-01-04 joins the days around it
-            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 2);
             drainWalQueue();
             final String expectedRows = """
                     ts\tsym\tprice
@@ -1564,7 +1563,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             viewTxns = walTxnCount("price_1h");
             execute(RANGE_ACROSS_GAPS);
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 2);
             assertViewRows(expectedRows);
             assertViewValid();
         });
@@ -1584,7 +1583,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             execute(RANGE_ACROSS_GAPS);
             drainMatViewQueue(engine);
             // a commit for each of the base's three days
-            Assert.assertEquals(viewTxns + 3, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 3);
         });
     }
 
@@ -1612,19 +1611,19 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             long viewTxns = walTxnCount("price_1h");
             execute(RANGE_ACROSS_GAPS);
             drainMatViewQueue(engine);
-            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 1);
 
             viewTxns = walTxnCount("price_1h");
             execute(RANGE_ACROSS_GAPS);
             drainMatViewQueue(engine);
-            Assert.assertEquals(viewTxns + 3, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 3);
 
             drainWalQueue();
-            Assert.assertEquals(walTxnCount("price_1h"), appliedViewSeqTxn());
+            assertWalTxnCount("price_1h", appliedViewSeqTxn());
             viewTxns = walTxnCount("price_1h");
             execute(RANGE_ACROSS_GAPS);
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 1);
             assertViewRows("""
                     ts\tsym\tprice
                     2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -1665,7 +1664,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             } finally {
                 isEventReadFailing.set(false);
             }
-            Assert.assertEquals(viewTxns + 3, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 3);
             drainWalQueue();
             assertViewRows("""
                     ts\tsym\tprice
@@ -1864,11 +1863,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         execute("INSERT INTO " + dense + " VALUES " + denseO3Rows);
         execute("INSERT INTO " + gappy + " VALUES " + gappyO3Rows);
         drainWalAndMatViewQueues();
-        Assert.assertEquals(
-                "incremental refresh across " + gapCount + " gaps",
-                walTxnCount(dense + "_v") - denseTxns,
-                walTxnCount(gappy + "_v") - gappyTxns
-        );
+        assertWalTxnCount("incremental refresh across " + gapCount + " gaps", gappy + "_v", gappyTxns + walTxnCount(dense + "_v") - denseTxns);
 
         denseTxns = walTxnCount(dense + "_v");
         gappyTxns = walTxnCount(gappy + "_v");
@@ -1876,11 +1871,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             execute("REFRESH MATERIALIZED VIEW " + base + "_v RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-0" + (dayCount + 1) + "T00:00:00.000000Z'");
         }
         drainWalAndMatViewQueues();
-        Assert.assertEquals(
-                "user RANGE across " + gapCount + " gaps",
-                walTxnCount(dense + "_v") - denseTxns,
-                walTxnCount(gappy + "_v") - gappyTxns
-        );
+        assertWalTxnCount("user RANGE across " + gapCount + " gaps", gappy + "_v", gappyTxns + walTxnCount(dense + "_v") - denseTxns);
 
         // Another out-of-order commit across every day of each base, whose WAL events the refreshes
         // cannot read.
@@ -1892,11 +1883,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         removeWalEventFiles(engine.verifyTableName(dense));
         removeWalEventFiles(engine.verifyTableName(gappy));
         drainWalAndMatViewQueues();
-        Assert.assertEquals(
-                "min..max recompute across " + gapCount + " gaps",
-                walTxnCount(dense + "_v") - denseTxns,
-                walTxnCount(gappy + "_v") - gappyTxns
-        );
+        assertWalTxnCount("min..max recompute across " + gapCount + " gaps", gappy + "_v", gappyTxns + walTxnCount(dense + "_v") - denseTxns);
 
         for (String base : new String[]{dense, gappy}) {
             assertSqlEquals(
@@ -2171,6 +2158,23 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         Assert.assertTrue(walTxnCount("price_1h") > seqTxn);
     }
 
+    // Asserts the number of the view's WAL transactions, as wal_transactions() lists them.
+    private void assertWalTxnCount(String viewName, long expected) throws Exception {
+        assertWalTxnCount(viewName, viewName, expected);
+    }
+
+    private void assertWalTxnCount(String message, String viewName, long expected) throws Exception {
+        try {
+            assertQuery("SELECT count() FROM wal_transactions('" + viewName + "')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + expected + '\n');
+        } catch (AssertionError e) {
+            throw new AssertionError(message, e);
+        }
+    }
+
     private static void appendRow(StringBuilder rows, int price, String ts) {
         if (!rows.isEmpty()) {
             rows.append(", ");
@@ -2214,8 +2218,8 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         drainWalQueue();
         execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
         drainWalAndMatViewQueues();
-        final long viewSeqTxn = walTxnCount("price_1h");
-        Assert.assertEquals(viewSeqTxn, appliedViewSeqTxn());
+        final long viewSeqTxn = appliedViewSeqTxn();
+        assertWalTxnCount("price_1h", viewSeqTxn);
         return viewSeqTxn;
     }
 

@@ -337,7 +337,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
             final MatViewState state = getViewState("price_1h");
             engine.getMatViewStateStore().reenqueueRefreshTask(rangeTask);
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns);
             Assert.assertEquals(0, state.getRefreshIntervals().size());
             Assert.assertFalse(state.isInvalid());
 
@@ -372,7 +372,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
             final MatViewState state = getViewState("price_1h");
             engine.getMatViewStateStore().reenqueueRefreshTask(rangeTask);
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns);
             Assert.assertEquals(0, state.getRefreshIntervals().size());
             Assert.assertFalse(state.isInvalid());
             assertViewRows("""
@@ -619,7 +619,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
                 state.tryCloseIfDropped();
             }
             Assert.assertEquals(0, state.getRefreshIntervals().size());
-            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns);
             execute("DROP MATERIALIZED VIEW price_1h");
             drainWalAndMatViewQueues();
         });
@@ -1177,7 +1177,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
             engine.getMatViewStateStore().enqueueIncrementalRefresh(engine.verifyTableName("price_1h"));
             drainWalAndMatViewQueues();
             Assert.assertEquals(parseFloorPartialTimestamp("2024-01-03T00:00:00.000000Z"), state.getLastPeriodHi());
-            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 1);
             assertViewRows("""
                     ts\tsym\tprice
                     2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -1202,7 +1202,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
             execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-02T00:00:00.000000Z' TO '2024-01-02T23:00:00.000000Z'");
             execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns);
             assertViewRows(UPDATE_VIEW_ROWS);
             assertViewValidAndCaughtUp("price_1h");
         });
@@ -1264,7 +1264,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
             engine.getMatViewStateStore().reenqueueRefreshTask(rangeTask);
             drainWalAndMatViewQueues();
             // one state event that adds the range, one that clears it
-            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            assertWalTxnCount("price_1h", viewTxns + 2);
             Assert.assertEquals(refreshTxn, state.getLastRefreshBaseTxn());
             assertCacheEmpty("price_1h");
             assertViewRows("""
@@ -2130,6 +2130,15 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("view_status\tinvalidation_reason\tcaught_up\nvalid\t\ttrue\n");
+    }
+
+    // Asserts the number of the view's WAL transactions, as wal_transactions() lists them.
+    private void assertWalTxnCount(String viewName, long expected) throws Exception {
+        assertQuery("SELECT count() FROM wal_transactions('" + viewName + "')")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n" + expected + '\n');
     }
 
     private void createBase() throws Exception {

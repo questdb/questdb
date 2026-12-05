@@ -864,8 +864,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     ) throws Exception {
         final MatViewState state = viewState(engine);
         final long baseMax = readTimestamp(engine, context, "SELECT max(ts) FROM base_price");
-        final long backfillMaxTs = readTimestamp(engine, context, PERIOD_BACKFILL_MAX_TS_SQL);
-        assertTimestamp("backfill_max_ts", expectedBackfillMaxTs(r, state, baseMax), backfillMaxTs);
+        final long backfillMaxTs = expectedBackfillMaxTs(r, state, baseMax);
+        assertQuery(PERIOD_BACKFILL_MAX_TS_SQL)
+                .withEngine(engine)
+                .withContext(context)
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("backfill_max_ts\n" + ts(backfillMaxTs) + '\n');
         // the floor without the period cap
         final PeriodRound uncappedRound = new PeriodRound();
         uncappedRound.clock = r.clock;
