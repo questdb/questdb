@@ -28,6 +28,7 @@ import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogLevel;
+import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
@@ -35,6 +36,7 @@ import org.junit.function.ThrowingRunnable;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * {@link LiveViewEventRecorder}: what each assertion passes and what it reports, and the checks
@@ -134,6 +136,60 @@ public class LiveViewEventRecorderTest {
                     () -> LiveViewFuzzTest.assertNoLiveViewCriticalLineSince(events, runMark),
                     "an event was logged at level CRITICAL: CRITICAL REFRESH_BUDGET_EXHAUSTED in the run [view=lv]"
             );
+        }
+    }
+
+    @Test
+    public void testHoldsADeliveryUntilAThreadAwaitsIt() throws Exception {
+        try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+            events.start();
+            events.holdDeliveries(LiveViewEvent.TIMELINE_RESTORED, TimeUnit.MINUTES.toMillis(1));
+            final Thread thread = new Thread(() -> LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored [view=").$("lv").I$());
+            thread.start();
+            // Whether the other thread logs before or after this one waits, its line reaches the
+            // recorder only once this one waits for it.
+            events.awaitLogged(LiveViewEvent.TIMELINE_RESTORED, "[view=lv]", TimeUnit.MINUTES.toMillis(1));
+            thread.join();
+            Assert.assertEquals(1, events.getHoldCount());
+            Assert.assertEquals(1, events.getHoldsReleasedByAwait());
+
+            // Other events go through unheld; held on this thread, one would wait out the minute.
+            LiveViewEvent.REFRESH_FAILED.error(LOG).$("refresh failed [view=").$("lv").I$();
+            events.assertLogged(LiveViewEvent.REFRESH_FAILED, "[view=lv]");
+            Assert.assertEquals(1, events.getHoldCount());
+
+            // A hold no thread waits for ends at its timeout, and the recorder records the line.
+            events.holdDeliveries(LiveViewEvent.TIMELINE_RESTORED, 0);
+            Assert.assertEquals(0, events.getHoldCount());
+            LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored [view=").$("lv2").I$();
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORED, "[view=lv2]");
+            Assert.assertEquals(1, events.getHoldCount());
+            Assert.assertEquals(0, events.getHoldsReleasedByAwait());
+
+            // An interrupt ends a hold: the recorder records the line, and the logging thread
+            // keeps the interrupt.
+            events.holdDeliveries(LiveViewEvent.TIMELINE_RESTORED, TimeUnit.MINUTES.toMillis(1));
+            final AtomicBoolean isInterruptKept = new AtomicBoolean();
+            final Thread interrupted = new Thread(() -> {
+                LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored [view=").$("lv3").I$();
+                isInterruptKept.set(Thread.currentThread().isInterrupted());
+            });
+            interrupted.start();
+            // The hold counts itself under the monitor it then waits on, so the count reads 1
+            // only once the thread waits there.
+            TestUtils.assertEventually(() -> Assert.assertEquals(1, events.getHoldCount()));
+            interrupted.interrupt();
+            interrupted.join();
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORED, "[view=lv3]");
+            Assert.assertEquals(0, events.getHoldsReleasedByAwait());
+            Assert.assertTrue("the logging thread must keep the interrupt", isInterruptKept.get());
+
+            // start() turns the hold off.
+            events.holdDeliveries(LiveViewEvent.TIMELINE_RESTORED, TimeUnit.MINUTES.toMillis(1));
+            events.start();
+            LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored [view=").$("lv4").I$();
+            Assert.assertEquals("[restored [view=lv4]]", events.messages(LiveViewEvent.TIMELINE_RESTORED).toString());
+            Assert.assertEquals(0, events.getHoldCount());
         }
     }
 

@@ -489,6 +489,10 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 inMemoryBeforeRestart = readRows(conn, viewRowsSql(IN_MEMORY_VIEW));
             }
 
+            // The recorder holds each restore's TIMELINE_RESTORED line until the test waits for
+            // it: the order a refresh worker descheduled between the restore route and the line
+            // leaves. See assertTimelineRestoreReplayedOneRow.
+            events.holdDeliveries(LiveViewEvent.TIMELINE_RESTORED, TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
             try (TestServerMain serverMain = startServer(); Connection conn = connect()) {
                 assertRestartRestoredFromTimeline(serverMain, conn, PLAIN_VIEW);
                 assertRestartRestoredFromTimeline(serverMain, conn, IN_MEMORY_VIEW);
@@ -496,6 +500,11 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 // row no seal recorded.
                 assertTimelineRestoreReplayedOneRow(PLAIN_VIEW);
                 assertTimelineRestoreReplayedOneRow(IN_MEMORY_VIEW);
+                // Each view restores on a refresh worker of its own, as the idle scan shards views
+                // by table id, so neither held line kept the other view from restoring: the test's
+                // waits released both.
+                Assert.assertEquals("TIMELINE_RESTORED lines held", 2, events.getHoldCount());
+                Assert.assertEquals("held TIMELINE_RESTORED lines the test's waits released", 2, events.getHoldsReleasedByAwait());
                 TestUtils.assertEquals(
                         PLAIN_VIEW + " must come back with the rows it had",
                         plainBeforeRestart,
@@ -588,9 +597,14 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 assertOnlyAddColumnDriftFaults(serverMain, SENDER_VIEW);
             }
 
+            // The recorder holds the restore's TIMELINE_RESTORED line until the test waits for it.
+            // See assertTimelineRestoreReplayedOneRow.
+            events.holdDeliveries(LiveViewEvent.TIMELINE_RESTORED, TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
             try (TestServerMain serverMain = startServer(); Connection conn = connect()) {
                 assertRestartRestoredFromTimeline(serverMain, conn, SENDER_VIEW);
                 assertTimelineRestoreReplayedOneRow(SENDER_VIEW);
+                Assert.assertEquals("TIMELINE_RESTORED lines held", 1, events.getHoldCount());
+                Assert.assertEquals("held TIMELINE_RESTORED lines the test's waits released", 1, events.getHoldsReleasedByAwait());
                 assertViewMatchesRecompute(conn, SENDER_VIEW, SENDER_BASE);
                 // Fresh connections after the restart, one more round each. The first commit
                 // carries on at the timestamp the last round stopped half-way through, on top of

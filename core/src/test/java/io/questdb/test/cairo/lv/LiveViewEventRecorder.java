@@ -59,6 +59,14 @@ public final class LiveViewEventRecorder implements QuietCloseable {
     private static final LiveViewEventListener DISPATCHER = LiveViewEventRecorder::dispatch;
     private static final CopyOnWriteArrayList<LiveViewEventRecorder> RECORDING = new CopyOnWriteArrayList<>();
     private final ObjList<Event> events = new ObjList<>();
+    // The hold holdDeliveries() puts on the deliveries of one event, null for none. The monitor
+    // of events guards it and the four fields that follow.
+    private LiveViewEvent heldEvent;
+    // The threads waiting in awaitLogged() for heldEvent. A held delivery ends once there is one.
+    private int heldEventAwaiterCount;
+    private int holdCount;
+    private long holdTimeoutMs;
+    private int holdsReleasedByAwait;
     private boolean isRecording;
 
     /**
@@ -261,7 +269,8 @@ public final class LiveViewEventRecorder implements QuietCloseable {
 
     /**
      * Waits until an event of {@code event} whose text holds {@code fragment} is recorded, for
-     * a line a thread other than the test's logs.
+     * a line a thread other than the test's logs. Its wait ends the holds
+     * {@link #holdDeliveries} puts on the deliveries of {@code event}.
      */
     public void awaitLogged(LiveViewEvent event, CharSequence fragment, long timeoutMs) throws InterruptedException {
         final String needle = fragment.toString();
@@ -272,7 +281,18 @@ public final class LiveViewEventRecorder implements QuietCloseable {
                 if (remainingMs <= 0) {
                     Assert.fail("timed out waiting for " + event + " containing '" + needle + "', recorded events:\n" + dump());
                 }
-                events.wait(remainingMs);
+                final boolean isAwaitingHeldEvent = event == heldEvent;
+                if (isAwaitingHeldEvent) {
+                    heldEventAwaiterCount++;
+                    events.notifyAll();
+                }
+                try {
+                    events.wait(remainingMs);
+                } finally {
+                    if (isAwaitingHeldEvent) {
+                        heldEventAwaiterCount--;
+                    }
+                }
             }
         }
     }
@@ -304,6 +324,43 @@ public final class LiveViewEventRecorder implements QuietCloseable {
     public int count(CharSequence fragment) {
         final String needle = fragment.toString();
         return count(e -> e.message.contains(needle));
+    }
+
+    /**
+     * The deliveries the recorder held since {@link #holdDeliveries} named their event.
+     */
+    public int getHoldCount() {
+        synchronized (events) {
+            return holdCount;
+        }
+    }
+
+    /**
+     * The held deliveries a thread waiting in {@link #awaitLogged} released, rather than the
+     * hold's timeout.
+     */
+    public int getHoldsReleasedByAwait() {
+        synchronized (events) {
+            return holdsReleasedByAwait;
+        }
+    }
+
+    /**
+     * Holds each later delivery of {@code event} on the thread that logs it, before the recorder
+     * records it, until a thread waits for {@code event} in {@link #awaitLogged} or
+     * {@code timeoutMs} passes. A test turns it on to force the order in which a line another
+     * thread logs reaches the recorder only once the test waits for it, the order a logging
+     * thread descheduled just ahead of its log call leaves: an assertion that reads the recorder
+     * without waiting for the line misses it. The call starts {@link #getHoldCount()} and
+     * {@link #getHoldsReleasedByAwait()} from zero; {@link #start()} turns the hold off.
+     */
+    public void holdDeliveries(LiveViewEvent event, long timeoutMs) {
+        synchronized (events) {
+            heldEvent = event;
+            holdTimeoutMs = timeoutMs;
+            holdCount = 0;
+            holdsReleasedByAwait = 0;
+        }
     }
 
     /**
@@ -348,10 +405,15 @@ public final class LiveViewEventRecorder implements QuietCloseable {
     }
 
     /**
-     * Drops what the recorder holds and records from now on.
+     * Drops the recorded events, turns off {@link #holdDeliveries}, and records from now on.
      */
     public void start() {
         clear();
+        synchronized (events) {
+            heldEvent = null;
+            holdCount = 0;
+            holdsReleasedByAwait = 0;
+        }
         synchronized (RECORDING) {
             if (!isRecording) {
                 isRecording = true;
@@ -436,8 +498,32 @@ public final class LiveViewEventRecorder implements QuietCloseable {
         return null;
     }
 
+    // Waits on the monitor of events, which the wait leaves free for awaitLogged(), until a thread
+    // waits there for the held event or the hold times out. An interrupt ends the hold and stays
+    // set for the logging thread.
+    private void hold() {
+        holdCount++;
+        final long deadlineNanos = System.nanoTime() + holdTimeoutMs * 1_000_000L;
+        while (heldEventAwaiterCount == 0) {
+            final long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) {
+                return;
+            }
+            try {
+                events.wait(remainingMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        holdsReleasedByAwait++;
+    }
+
     private void record(Event event) {
         synchronized (events) {
+            if (event.event == heldEvent) {
+                hold();
+            }
             events.add(event);
             events.notifyAll();
         }
