@@ -56,6 +56,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.temporal.ChronoUnit;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Anchored live views across a real {@code ServerMain} restart: its own refresh pool, its own WAL
@@ -493,8 +494,8 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 assertRestartRestoredFromTimeline(serverMain, conn, IN_MEMORY_VIEW);
                 // Both restores stood on the newest root and replayed the tie above it: the one
                 // row no seal recorded.
-                events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=" + PLAIN_VIEW + ", .*replayedRows=1]");
-                events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=" + IN_MEMORY_VIEW + ", .*replayedRows=1]");
+                assertTimelineRestoreReplayedOneRow(PLAIN_VIEW);
+                assertTimelineRestoreReplayedOneRow(IN_MEMORY_VIEW);
                 TestUtils.assertEquals(
                         PLAIN_VIEW + " must come back with the rows it had",
                         plainBeforeRestart,
@@ -589,7 +590,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
 
             try (TestServerMain serverMain = startServer(); Connection conn = connect()) {
                 assertRestartRestoredFromTimeline(serverMain, conn, SENDER_VIEW);
-                events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=" + SENDER_VIEW + ", .*replayedRows=1]");
+                assertTimelineRestoreReplayedOneRow(SENDER_VIEW);
                 assertViewMatchesRecompute(conn, SENDER_VIEW, SENDER_BASE);
                 // Fresh connections after the restart, one more round each. The first commit
                 // carries on at the timestamp the last round stopped half-way through, on top of
@@ -701,6 +702,16 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
         );
         AbstractLiveViewTest.assertRestoredFromTimeline(view, engine.getLiveViewRegistry().getViewInstance(view));
         assertActive(conn, view);
+    }
+
+    /**
+     * Asserts the view's restart restore replayed one row above the root it stood on. The refresh
+     * worker records the restore route before it logs the restore, so the line can still be on its
+     * way when {@link #assertRestartRestoredFromTimeline} returns: this waits for it first.
+     */
+    private static void assertTimelineRestoreReplayedOneRow(String view) throws InterruptedException {
+        events.awaitLogged(LiveViewEvent.TIMELINE_RESTORED, "[view=" + view + ",", TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+        events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=" + view + ", .*replayedRows=1]");
     }
 
     /**
