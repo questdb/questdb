@@ -11123,6 +11123,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 );
                                 o3ScanRows += frontierStateFoldRows;
                             }
+                            long lostRowTs = Numbers.LONG_NULL;
                             if (fullRebuild) {
                                 // The scan has emitted every row the replacement would commit,
                                 // so the shortfall is decided here, while the rows still sit
@@ -11130,14 +11131,22 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 // finally below, which closes the writer and rolls them back.
                                 prepareWholeViewReplacement(instance);
                             } else if (!localized) {
+                                // A rebuild from the view's boundary that a DATA trigger asked
+                                // for recomputes every value from the rows the base still holds.
+                                // Asked here, while the view's table still holds the rows the
+                                // replacement moves, and reported once the replacement commits.
+                                // Asked ahead of the retire: the check reads the view's table,
+                                // and a throw it lets through must find the timeline the
+                                // uncommitted replacement has moved nothing under.
+                                lostRowTs = findDurableRowTheBaseLost(instance, reader, effectiveSeqTxn);
                                 // The unlocalized rebuild's retire, at the same point and in the
-                                // same order as the whole-view rebuild's above. Its replay is
-                                // over, so no breaker trip, fault or crash inside it can leave the
-                                // view without the timeline its uncommitted replacement has moved
-                                // nothing under; and it still precedes the commit, so a crash
-                                // between the two leaves no root describing output the
-                                // replacement has moved. The rebuild never yields - it holds no
-                                // session - so this is the turn that commits.
+                                // same order as the whole-view rebuild's above. Its replay and
+                                // the check are over, so no breaker trip, fault or crash inside
+                                // them can leave the view without the timeline its uncommitted
+                                // replacement has moved nothing under; and it still precedes the
+                                // commit, so a crash between the two leaves no root describing
+                                // output the replacement has moved. The rebuild never yields - it
+                                // holds no session - so this is the turn that commits.
                                 retireCheckpointTimeline(instance);
                             }
 
@@ -11306,13 +11315,6 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     // prefix survives, which takes the marker with it.
                                     prefixMarkerLive = truncateOrRetireTimelineOnO3(instance, emitLowTs, false, truncatedHead);
                                 }
-                                // A rebuild from the view's boundary that a DATA trigger asked for
-                                // recomputes every value from the rows the base still holds. Asked
-                                // here, while the view's table still holds the rows the replacement
-                                // moves, and reported once the replacement commits.
-                                final long lostRowTs = !localized && !fullRebuild
-                                        ? findDurableRowTheBaseLost(instance, reader, effectiveSeqTxn)
-                                        : Numbers.LONG_NULL;
                                 if (isSparse) {
                                     stats.inc(SPARSE_PUBLICATION_COUNT);
                                     final long supersededRows = route.isColdOpenSegment()
@@ -17063,7 +17065,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * Answers {@link Numbers#LONG_NULL} wherever the guard stands down for want of evidence: over
      * a materialized view, whose refreshes remove rows legitimately, and over a backlog holding a
      * REPLACE_RANGE whose delete band reaches the view's newest row, which may have removed the
-     * rows the view holds there legitimately.
+     * rows the view holds there legitimately. Answers it too when the view's table cannot be read,
+     * and logs why: the repair commits without the answer, which only feeds its report.
      */
     private long findDurableRowTheBaseLost(LiveViewInstance instance, TableReader reader, long effectiveSeqTxn) {
         if (instance.getDefinition().getBaseTableToken().isMatView()) {
@@ -17085,14 +17088,19 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (backlog == LiveViewRebuildRestatementGuard.BACKLOG_MAY_REMOVE) {
                 return Numbers.LONG_NULL;
             }
-            // The rebuild emitted rows, which it read off this snapshot. The comparison is strict,
-            // as the history floor's is: a base row AT the view's earliest timestamp may be the one
-            // that produced it.
-            assert reader.size() > 0 : "a rebuild that emitted rows read them off the base";
+            // The rebuild's probe found a row on this snapshot. The comparison is strict, as the
+            // history floor's is: a base row AT the view's earliest timestamp may be the one that
+            // produced it.
+            assert reader.size() > 0 : "a rebuild that found a row read it off the base";
             if (durableMinTimestamp < reader.getMinTimestamp()) {
                 return durableMinTimestamp;
             }
             return findDurableRowOutsideBasePartitions(lvReader, reader, durableMinTimestamp, durableMaxTimestamp);
+        } catch (CairoException e) {
+            LOG.advisory().$("live view out-of-order repair could not check whether the base lost rows the view keeps [view=")
+                    .$(instance.getDefinition().getViewName())
+                    .$(", error=").$safe(e.getFlyweightMessage()).I$();
+            return Numbers.LONG_NULL;
         }
     }
 

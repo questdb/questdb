@@ -27,6 +27,7 @@ package io.questdb.test.cairo.lv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
@@ -51,6 +52,8 @@ import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewSeedResumePlan;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.pool.AbstractMultiTenantPool;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -75,6 +78,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -430,6 +434,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // run's sequence, for the same reason.
     private static final long SHUTDOWN_MID_DRAIN_SALT0 = 0x94D049BB133111EBL;
     private static final long SHUTDOWN_MID_DRAIN_SALT1 = 0x2545F4914F6CDD1DL;
+    // The seed pair of testFuzzRemovalFreezeAndContinueLaggingUnderAFullViewReaderPool.
+    private static final long LAGGING_VIEW_READER_POOL_SEED0 = -2773116752729423908L;
+    private static final long LAGGING_VIEW_READER_POOL_SEED1 = 2423001256494287648L;
+    // Salt the draw of a full reader pool of the view's table under a lagging removal run's repair
+    // apart from the run's sequence, so the run draws what it drew before the fault existed: see
+    // driveTheLaggingRepair.
+    private static final long LAGGING_VIEW_READER_POOL_SALT0 = 0x7FB5D329728EA185L;
+    private static final long LAGGING_VIEW_READER_POOL_SALT1 = 0x81DADEF4BC2DD44DL;
+    // What a repair rebuilding the view from its boundary logs when its check for rows the base
+    // lost cannot read the view's table.
+    private static final String LOST_ROW_CHECK_UNREADABLE = "live view out-of-order repair could not check whether the base lost rows the view keeps [view=lv";
     // Salt the draws of a two-commit departure episode apart from the run's sequence, so the run
     // draws what it drew before the episode existed.
     private static final long TWO_COMMIT_DEPARTURE_SALT0 = 0xA4093822299F31D0L;
@@ -711,6 +726,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private int clearedHeadHeadMissEpisodes;
     private int clearedHeadLandings;
     private int clearedHeadHeadMissLandings;
+    // Lagging removal runs of a batch whose repair met a full reader pool of the view's table, and,
+    // of those, the ones whose check for rows the base lost met it: see driveTheLaggingRepair.
+    private int laggingViewReaderPoolRefusals;
+    private int laggingLostRowCheckRefusals;
     // Departure episodes of a batch whose departed rows no root sealed, so the resume repairing
     // their departure anchored on the head's own root and emitted nothing: see departNewestRows.
     private int unsealedDepartures;
@@ -1654,18 +1673,20 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // trigger then runs against a base that already holds the later commits, and the
         // view must keep every row it emitted below the trigger's day byte-for-byte,
         // while the rows from that day up follow the base that remains. Half of the
-        // variants run per invocation, picked by a drawn parity.
-        final Rnd rnd = TestUtils.generateRandom(LOG);
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
-        final int laggingParity = rnd.nextInt(2);
-        assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                if ((i & 1) == laggingParity) {
-                    runRemovalFreezeContinueFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
-                            false, rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), true);
-                }
-            }
-        });
+        // variants run per invocation, picked by a drawn parity. One run in two fills the
+        // reader pool of the view's table under its repair: see driveTheLaggingRepair.
+        runLaggingRemovalBatch(TestUtils.generateRandom(LOG));
+    }
+
+    @Test
+    public void testFuzzRemovalFreezeAndContinueLaggingUnderAFullViewReaderPool() throws Exception {
+        // A pinned seed pair whose testFuzzRemovalFreezeAndContinueLagging batch fills the reader
+        // pool of the view's table under two repairs that rebuild the view from its boundary over
+        // the days the run dropped, and each one's check for rows the base lost meets the full
+        // pool. A generator change that stops producing it fails here.
+        runLaggingRemovalBatch(TestUtils.generateRandom(LOG, LAGGING_VIEW_READER_POOL_SEED0, LAGGING_VIEW_READER_POOL_SEED1));
+        Assert.assertEquals(2, laggingViewReaderPoolRefusals);
+        Assert.assertEquals(2, laggingLostRowCheckRefusals);
     }
 
     @Test
@@ -2480,6 +2501,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static void endSparseCheckpointCadence(long rowsCadence) {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, rowsCadence);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ADAPTIVE_CADENCE_ENABLED, (String) null);
+    }
+
+    // The sequence a lagging removal run draws a full reader pool of the view's table under its
+    // repair from, drawn from the run's without advancing it.
+    private static Rnd laggingViewReaderPoolRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ LAGGING_VIEW_READER_POOL_SALT0, rnd.getSeed1() ^ LAGGING_VIEW_READER_POOL_SALT1);
     }
 
     // The owed-seal episode's own random sequence, drawn from the run's without advancing it.
@@ -6147,6 +6174,69 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             Assert.assertTrue(cursor.hasNext());
             return cursor.getRecord().getLong(0);
         }
+    }
+
+    // The batch of testFuzzRemovalFreezeAndContinueLagging: half of the fixed-width variants, picked
+    // by a drawn parity, each a lagging run of runRemovalFreezeContinueFuzz.
+    private void runLaggingRemovalBatch(Rnd rnd) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int laggingParity = rnd.nextInt(2);
+        assertMemoryLeak(checkpointFaults, () -> {
+            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
+                if ((i & 1) == laggingParity) {
+                    runRemovalFreezeContinueFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+                            false, rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), true);
+                }
+            }
+        });
+        LOG.info().$("LV removal fuzz lagging: full view reader pools [refusals=").$(laggingViewReaderPoolRefusals)
+                .$(", lostRowCheckRefusals=").$(laggingLostRowCheckRefusals).I$();
+    }
+
+    /**
+     * Drives the repair of a lagging removal run (see runRemovalFreezeContinueFuzz) to quiescence.
+     * One run in two fills the reader pool of the view's table at the first open of a column file
+     * of the base's newest day, which the repair's scan makes, or its probe when the base holds no
+     * other day. Where the repair rebuilds the view from its boundary, its next read of the view's
+     * table is its check for rows the base lost, ahead of its commit and over the days the run
+     * dropped. The pool gives its readers back at its first refusal, as busy readers come back on
+     * their own: the repair must not stop the view, or fault, on a refusal that cleared at once.
+     */
+    private void driveTheLaggingRepair(Rnd rnd, LiveViewRefreshJob job) throws Exception {
+        if (laggingViewReaderPoolRnd(rnd).nextBoolean()) {
+            driveRefreshToQuiescence(job);
+            return;
+        }
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        final long baseMaxTs = queryTimestamp("SELECT max(ts) FROM base");
+        final String newestDay = Micros.toString(baseMaxTs - baseMaxTs % Micros.DAY_MICROS).substring(0, 10);
+        final LogCapture capture = walApplySuspensionRule.getCapture();
+        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        final int uncheckedBefore = capture.countOccurrences(LOST_ROW_CHECK_UNREADABLE);
+        // No pooled reader holds the base's newest day open, so the repair's own read opens it.
+        engine.releaseAllReaders();
+        final int refusals;
+        try (ViewReaderPoolFill fill = new ViewReaderPoolFill(instance.getLiveViewToken())) {
+            engine.setPoolListener(fill);
+            try {
+                checkpointFaults.runAtTheNextBaseColumnRead(engine.verifyTableName("base").getDirName(), newestDay, fill);
+                driveRefreshToQuiescence(job);
+            } finally {
+                checkpointFaults.disarmTheBaseColumnRead();
+                engine.setPoolListener(null);
+            }
+            refusals = fill.getRefusals();
+        }
+        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        final int unchecked = capture.countOccurrences(LOST_ROW_CHECK_UNREADABLE) - uncheckedBefore;
+        Assert.assertTrue("the full pool refuses one read at most", refusals <= 1);
+        Assert.assertTrue("only a refusal leaves the check unread", unchecked <= refusals);
+        LOG.info().$("LV removal fuzz lagging: filled the view's reader pool [newestDay=").$(newestDay)
+                .$(", refusals=").$(refusals)
+                .$(", lostRowCheckRefusals=").$(unchecked).I$();
+        laggingViewReaderPoolRefusals += refusals;
+        laggingLostRowCheckRefusals += unchecked;
     }
 
     // Removal traffic for the dedup arm that keeps the recompute oracle sound.
@@ -10448,11 +10538,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     execute(removalSql);
                 }
                 drainWalQueue();
-                driveRefreshToQuiescence(job);
+                driveTheLaggingRepair(rnd, job);
 
                 final LiveViewInstance repaired = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertNotNull(repaired);
                 Assert.assertFalse("LV must stay valid after the lagging repair", repaired.isInvalid());
+                Assert.assertFalse("the lagging repair must not stop the view", repaired.isCheckpointRecoveryBlocked());
                 sink.clear();
                 printSql("(SELECT * FROM lv WHERE ts < " + dayX + ") ORDER BY 1, 2", sink);
                 TestUtils.assertEquals("the lagging repair must keep the rows the removal froze", frozenBelowX, sink);
@@ -11717,6 +11808,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         private final AtomicInteger failedViewTableReads = new AtomicInteger();
         // The directory of the view whose table's next _txn open fails, or null.
         private final AtomicReference<String> failedViewTableDir = new AtomicReference<>();
+        // What runs ahead of the next open of a column file under baseReadPathPart, or null.
+        private final AtomicReference<Runnable> onTheBaseColumnRead = new AtomicReference<>();
+        private volatile String baseReadPathPart;
         // The directory of the base whose WAL reads armClosingAtBaseWalRead counts.
         private volatile String closingBaseDir;
         private volatile boolean hasCrashed;
@@ -11745,6 +11839,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
         @Override
         public long openRO(LPSZ name) {
+            final Runnable onRead = onTheBaseColumnRead.get();
+            if (onRead != null
+                    && Utf8s.containsAscii(name, baseReadPathPart)
+                    && Utf8s.endsWithAscii(name, ".d")
+                    && onTheBaseColumnRead.compareAndSet(onRead, null)) {
+                onRead.run();
+            }
             final String viewDir = failedViewTableDir.get();
             if (viewDir != null
                     && Utf8s.containsAscii(name, Files.SEPARATOR + viewDir + Files.SEPARATOR)
@@ -11880,6 +11981,19 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             failedViewTableDir.set(null);
         }
 
+        // Disarms the action runAtTheNextBaseColumnRead armed, if it has not run.
+        void disarmTheBaseColumnRead() {
+            onTheBaseColumnRead.set(null);
+        }
+
+        // Runs action once, ahead of the next open of a column file in the partition named
+        // partitionName of the base in baseDir, and lets the open go ahead. Only a reader opens a
+        // partition's column files read-only.
+        void runAtTheNextBaseColumnRead(String baseDir, String partitionName, Runnable action) {
+            baseReadPathPart = Files.SEPARATOR + baseDir + Files.SEPARATOR + partitionName;
+            onTheBaseColumnRead.set(action);
+        }
+
         // Fails the next read of the view's table: evicts its pooled readers, which would serve the
         // read without opening a file, and fails the next open of the table's _txn. The caller holds
         // no reader of the view's table.
@@ -11935,6 +12049,59 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         int unlockTheTimeline() {
             isTimelineLocked = false;
             return refusedTimelineUnlinks.getAndSet(0);
+        }
+    }
+
+    /**
+     * Fills one table's reader pool when run, taking every reader the pool still has to give, so
+     * the next acquisition of that table's reader finds the pool full. Installed as the engine's
+     * pool listener, it gives them all back the moment the pool refuses that acquisition, before
+     * the refused caller can ask again - the way busy readers come back on their own.
+     * {@link #close()} gives back whatever it still holds.
+     */
+    private static final class ViewReaderPoolFill implements PoolListener, Runnable, QuietCloseable {
+        private final ObjList<TableReader> heldReaders = new ObjList<>();
+        private final TableToken token;
+        private boolean isArmed;
+        private int refusals;
+
+        ViewReaderPoolFill(TableToken token) {
+            this.token = token;
+        }
+
+        @Override
+        public void close() {
+            isArmed = false;
+            Misc.freeObjListAndClear(heldReaders);
+        }
+
+        @Override
+        public void onEvent(byte factoryType, long thread, TableToken tableToken, short event, short segment, short position) {
+            if (isArmed
+                    && factoryType == PoolListener.SRC_READER
+                    && event == PoolListener.EV_FULL
+                    && token.equals(tableToken)) {
+                refusals++;
+                close();
+            }
+        }
+
+        @Override
+        public void run() {
+            Assert.assertEquals("the pool must be filled once", 0, heldReaders.size());
+            try {
+                while (true) {
+                    heldReaders.add(engine.getReader(token));
+                }
+            } catch (EntryUnavailableException full) {
+                TestUtils.assertContains(full.getFlyweightMessage(), AbstractMultiTenantPool.POOL_SIZE);
+            }
+            Assert.assertTrue("the pool must have had readers to give", heldReaders.size() > 0);
+            isArmed = true;
+        }
+
+        int getRefusals() {
+            return refusals;
         }
     }
 }
