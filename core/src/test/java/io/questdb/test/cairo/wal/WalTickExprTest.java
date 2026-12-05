@@ -377,18 +377,21 @@ public class WalTickExprTest extends AbstractCairoTest {
                 drainWalQueue();
                 assertWalHealthyAndWritesApply(actionsToken, "w_b2_actions", 3, 1, 3, "2024-01-04T12:00:00.000000Z");
 
-                // 2. Remaining parse-on-eval shapes + parseFirst() crossing the default 1,024 cap:
-                // static+time-list, ISO Z, per-slot @tz range, repeating suffix, and parseFirst().
+                // 2. Remaining parse-on-eval shapes + parseFirst() + compiled per-slot @tz range
+                // crossing the default 1,024 cap: static+time-list, ISO Z, per-slot @tz range
+                // (compiled IR and parse-on-eval suffix-bracket), repeating suffix, and parseFirst().
                 final Object[][] capCases = {
-                        {"w_b2_static_tl", "[2024-01-02T09:00, $now..$today + 511d]T[09:00,10:00]", mar01At12, mar01At08},
-                        {"w_b2_iso_z", "[$now..$today + 1024d]T09:00:00Z;1h", mar01At12, mar01At08},
-                        {"w_b2_slot_tz", "[$now..$today + 512d]T[09:00@+00:00,11:00@+01:00]", mar01At12, mar01At08},
-                        {"w_b2_repeat", "[$now..$today + 1d]T09:00;1m;1d;1024", mar01At12, mar01At08},
+                        {"w_b2_static_tl", "[2024-01-02T09:00, $now..$today + 511d]T[09:00,10:00]", mar01At12, mar01At08, Boolean.TRUE},
+                        {"w_b2_iso_z", "[$now..$today + 1024d]T09:00:00Z;1h", mar01At12, mar01At08, Boolean.TRUE},
+                        {"w_b2_slot_tz", "[$now..$today + 512d]T[09:00@+00:00,11:00@+01:00]", mar01At12, mar01At08, Boolean.FALSE},
+                        {"w_b2_slot_tz_parse", "[$now..$today + 512d]T[09:00@+00:00,11:00@+01:00]:[00]", mar01At12, mar01At08, Boolean.TRUE},
+                        {"w_b2_repeat", "[$now..$today + 1d]T09:00;1m;1d;1024", mar01At12, mar01At08, Boolean.TRUE},
                         {
                                 "w_b2_parse_first",
                                 "[$today - 2d..$today, 2025-01-22T[00..23]:[00..59]:00, 2025-01-23T[00..23]:[00..59]:00, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1m",
                                 jan24At12,
-                                jan27At12
+                                jan27At12,
+                                Boolean.TRUE
                         }
                 };
                 for (Object[] c : capCases) {
@@ -396,7 +399,15 @@ public class WalTickExprTest extends AbstractCairoTest {
                     final String literal = (String) c[1];
                     final long t1 = (Long) c[2];
                     final long t2 = (Long) c[3];
-                    assertParsedOnEvaluation(MicrosTimestampDriver.INSTANCE, literal);
+                    final boolean expectedParsedOnEval = (Boolean) c[4];
+                    if (expectedParsedOnEval) {
+                        assertParsedOnEvaluation(MicrosTimestampDriver.INSTANCE, literal);
+                    } else {
+                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                                MicrosTimestampDriver.INSTANCE, configuration, literal, 0, literal.length(), 0)) {
+                            Assert.assertFalse("expected compiled IR for " + literal, compiled.isParsedOnEvaluation());
+                        }
+                    }
                     setCurrentMicros(t1);
                     execute("CREATE TABLE " + name + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
                     execute("INSERT INTO " + name + " VALUES "

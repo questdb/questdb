@@ -2252,8 +2252,8 @@ public class TickCalendarTest {
 
     @Test
     public void testCompiledStaticDateOverflowRangeOrderErrorIsBindVariableError() throws SqlException {
-        // Every form of a reversed date-variable range -- IR, parse-first (static overflow),
-        // bound-only (per-slot time zone), probe-only (repeating duration), parse-on-evaluation
+        // Every form of a reversed date-variable range -- IR (including per-slot time zones),
+        // parse-first (static overflow), probe-only (repeating duration), parse-on-evaluation
         // (per-element time zone, first or later element), and direct parseTickExpr() -- reports
         // the range order error at the expression position (100). At 14:00Z on Monday 2025-01-27
         // the $today..$now-13h range ends at 01:00Z and validates; at 12:00Z it ends on Sunday.
@@ -2262,7 +2262,7 @@ public class TickCalendarTest {
                 {"[$today..$now-13h, $today, 2025-01-24]#XNYS;1h", "false", "true"},
                 {"[$today..$now-13h, $today, 2025-01-27T[00..23]:[00..59]:00]#XNYS;1m", "true", "true"},
                 {"$today..$now-13h#XNYS;1m", "false", "true"},
-                {"[$today..$now-13h, $today]T[15:00@UTC]#XNYS;1m", "true", "true"},
+                {"[$today..$now-13h, $today]T[15:00@UTC]#XNYS;1m", "false", "true"},
                 {"[$today..$now-13h@UTC, $today]", "true", "true"},
                 {"[$today, $today..$now-13h@UTC]", "true", "true"},
                 {"[$today, $today+1d..$today]", "false", "false"},
@@ -3056,10 +3056,54 @@ public class TickCalendarTest {
     public void testCompiledTickExprWithExchangeFilterHasNoIntervalBound() throws SqlException {
         // The sessions of a day and its holidays set the interval count, so the JIT filter cannot
         // compile a fixed number of range checks for the expression and leaves it to the Java filter.
-        for (String expression : new String[]{"$today#XNYS", "[$today, $tomorrow]#XNYS", "$today#XNYS;1h"}) {
+        for (String expression : new String[]{
+                "$today#XNYS",
+                "[$today, $tomorrow]#XNYS",
+                "$today#XNYS;1h",
+                "[$today]T[09:30@America/New_York,14:30@Europe/London]#XNYS",
+                "[$today]T[09:30@America/New_York,14:30@Europe/London]#XNYS;1h"
+        }) {
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                     ColumnType.getTimestampDriver(ColumnType.TIMESTAMP), configuration, expression, 0, expression.length(), 0)) {
+                Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
                 Assert.assertEquals(expression, -1, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledPerSlotZoneTimeListWithCalendar() throws SqlException {
+        final long friNoonMicros = Micros.toMicros(2025, 1, 24, 12, 0);
+        final CairoConfiguration overflowCap = calendarConfiguration(64, 600);
+        final String[] exprs = {
+                "[$today]T[09:30@America/New_York,14:30@Europe/London]#XNYS",
+                "[$today]T[09:30@America/New_York,14:30@Europe/London]#XNYS;1h",
+                "[$today-400d..$today]T[09:30@America/New_York,14:30@Europe/London]#XNYS",
+                "[$today-400d..$today]T[09:30@America/New_York,14:30@Europe/London]#XNYS;1h",
+                "$today-400d..$todayT[09:30@America/New_York,14:30@Europe/London]#XNYS;1h"
+        };
+        final StringSink sink = new StringSink();
+        final LongList parsed = new LongList();
+        final LongList evaluated = new LongList();
+        for (TimestampDriver driver : new TimestampDriver[]{
+                ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO)
+        }) {
+            final long now = ColumnType.isTimestampNano(driver.getTimestampType())
+                    ? driver.fromMicros(friNoonMicros)
+                    : friNoonMicros;
+            for (String expr : exprs) {
+                final CairoConfiguration cfg = expr.contains("400d") ? overflowCap : configuration;
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), 0)) {
+                    Assert.assertFalse(expr + " should compile to IR", compiled.isParsedOnEvaluation());
+                    Assert.assertEquals(-1, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                    parsed.clear();
+                    sink.clear();
+                    IntervalUtils.parseTickExpr(driver, cfg, expr, 0, expr.length(), 0, parsed, sink, now);
+                    evaluated.clear();
+                    compiled.evaluate(evaluated, now);
+                    Assert.assertEquals(expr, parsed, evaluated);
+                }
             }
         }
     }

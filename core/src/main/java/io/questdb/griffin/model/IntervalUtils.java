@@ -117,11 +117,11 @@ public final class IntervalUtils {
     static final int PRE_INTERSECT_OVERFLOW = -1;
     static final int PRE_INTERSECT_SKIPPED = 0;
 
-    private static final int COMPILE_BOUND_ONLY = 2;
     private static final int COMPILE_DURATION_OVERSIZED = -2;
     private static final int COMPILE_DURATION_UNKNOWN_UNIT = -1;
     private static final int COMPILE_FALLBACK_PARSE = -1;
     private static final int COMPILE_IR = 1;
+    private static final int COMPILE_IR_PER_SLOT_ZONE = 2;
     private static final int COMPILE_NONE = 0;
     private static final int COMPILE_OWN_EXTENT_OVERFLOW = -2;
     // Multiplier on the interval cap for disjoint intervals dropped by local steps (day filters,
@@ -2715,7 +2715,7 @@ public final class IntervalUtils {
                 applyFixedOffsetToUtc(steps.numericTzOffset, out, lo, false, dropTarget);
             } else {
                 assert steps.tzRules != null;
-                localIntervalsToUtc(steps.tzRules, out, lo, null, dropTarget);
+                localIntervalsToUtc(steps.tzRules, out, lo, steps.nextDstCache, dropTarget);
             }
             steps.isTzUsed = true;
         }
@@ -2981,42 +2981,6 @@ public final class IntervalUtils {
             return isChecked && staticIntervals.size() / 2 > maxIntervalsAfterMerge;
         }
         return false;
-    }
-
-    /**
-     * Clips the intervals from {@code startIndex} on to a list of windows, sorted and apart, and
-     * drops the ones that fall outside all of them, the way {@link #clipIntervals} clips to one
-     * window. An interval that spans the space between two windows splits.
-     */
-    private static void clipIntervalsToWindows(LongList out, int startIndex, LongList windows, @Nullable MergeRange dropTarget) {
-        if (windows.size() == 2) {
-            clipIntervals(out, startIndex, windows.getQuick(0), windows.getQuick(1), dropTarget);
-            return;
-        }
-
-        // write the clipped intervals after the others, then move them into place
-        final int size = out.size();
-        for (int i = startIndex; i < size; i += 2) {
-            final long lo = out.getQuick(i);
-            final long hi = out.getQuick(i + 1);
-            boolean kept = false;
-            for (int w = 0, n = windows.size(); w < n; w += 2) {
-                final long windowLo = windows.getQuick(w);
-                final long windowHi = windows.getQuick(w + 1);
-                if (hi >= windowLo && lo <= windowHi) {
-                    out.add(Math.max(lo, windowLo), Math.min(hi, windowHi));
-                    kept = true;
-                }
-            }
-            if (!kept && dropTarget != null) {
-                dropTarget.addDropped(lo, hi);
-            }
-        }
-        final int clippedSize = out.size() - size;
-        for (int k = 0; k < clippedSize; k++) {
-            out.setQuick(startIndex + k, out.getQuick(size + k));
-        }
-        out.setPos(startIndex + clippedSize);
     }
 
     /**
@@ -3440,7 +3404,7 @@ public final class IntervalUtils {
             int elemListLo,
             int elemListHi,
             boolean isBareVar,
-            boolean isBoundOnlyTimeList,
+            boolean isPerSlotZoneTimeList,
             int timeLo,
             int timeHi,
             int irTimeOverridesLo,
@@ -3465,7 +3429,13 @@ public final class IntervalUtils {
             if (!compileBareVarElement(timestampDriver, effectiveSeq, elemListLo, elemListHi, position, irList)) {
                 return -1;
             }
-            if (!isBoundOnlyTimeList && timeOverrideCount > configuration.getSqlIntervalMaxIntervalsAfterMerge()) {
+            if (timeOverrideCount > configuration.getSqlIntervalMaxIntervalsAfterMerge()) {
+                if (isPerSlotZoneTimeList) {
+                    // Per-slot timezones can collapse overlapping slots across different offsets
+                    // or DST rules; fall back to parseTickExpr() so the cap runs on merged UTC
+                    // intervals and oversized IR is never cached.
+                    return -1;
+                }
                 // A point-in-time element ignores the time overrides when its IR runs, and a day-level
                 // range or day-filtered variable can emit zero intervals at compile time (e.g. a weekend
                 // 0bd range, a reversed mixed range, or an excluded weekday), while parseTickExpr() and
@@ -3484,13 +3454,9 @@ public final class IntervalUtils {
                     return -1;
                 }
                 final long firstZoneMatch = irList.getQuick(irTimeOverridesLo + 2);
-                if (firstZoneMatch != Long.MIN_VALUE && firstZoneMatch != Long.MAX_VALUE) {
-                    return -1;
-                }
+                assert firstZoneMatch == CompiledTickExpression.ZONE_INHERIT_GLOBAL;
                 for (int j = 1; j < timeOverrideCount; j++) {
-                    if (irList.getQuick(irTimeOverridesLo + j * 3 + 2) != firstZoneMatch) {
-                        return -1;
-                    }
+                    assert irList.getQuick(irTimeOverridesLo + j * 3 + 2) == CompiledTickExpression.ZONE_INHERIT_GLOBAL;
                 }
                 final boolean applyDuration = !isPointInTime && durationWordCount != 0 && exchangeSchedule == null;
                 long fixedDurationMin = Long.MIN_VALUE + 1L;
@@ -3773,17 +3739,15 @@ public final class IntervalUtils {
         long tLo = decodeIntervalLo(tmp, 0);
         long tHi = decodeIntervalHi(tmp, 0);
 
-        // Per-element timezone
-        long zoneMatch = Long.MIN_VALUE;
+        // Per-element timezone: keep tLo/tHi in pure local time so duration, day filtering, and
+        // overflow checks run in local coordinates before timezone conversion.
+        long zoneMatch = CompiledTickExpression.ZONE_INHERIT_GLOBAL;
         if (elemTzMarker >= 0) {
             int etzLo = elemTzMarker + 1;
             try {
                 long l = Dates.parseOffset(effectiveSeq, etzLo, etzHi);
                 if (l != Long.MIN_VALUE) {
-                    long elemTzOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
-                    tLo -= elemTzOffset;
-                    tHi -= elemTzOffset;
-                    zoneMatch = Long.MAX_VALUE;
+                    zoneMatch = CompiledTickExpression.encodeNumericSlotZone(Numbers.decodeLowInt(l));
                 } else {
                     DateLocale dateLocale = configuration.getDefaultDateLocale();
                     zoneMatch = dateLocale.matchZone(effectiveSeq, etzLo, etzHi);
@@ -4208,7 +4172,7 @@ public final class IntervalUtils {
                     effectiveCircuitBreaker
             );
         }
-        final boolean isBoundOnlyTimeList = mode == COMPILE_BOUND_ONLY;
+        final boolean isPerSlotZoneTimeList = mode == COMPILE_IR_PER_SLOT_ZONE;
 
         // Build IR using LongList — no manual capacity management, no shift hack.
         // Layout: [header, numericTz, elemCount, timeOverrideCount, durationWordCount,
@@ -4228,7 +4192,6 @@ public final class IntervalUtils {
                 && exchangeSchedule != null
                 && durationSemicolon >= 0
                 && compileFindCharOrNeg1(effectiveSeq, effectiveSeqLo, effectiveSeqLim, ';') == durationSemicolon;
-        assert !(isBoundOnlyTimeList && isOwnExtentCalendarList);
 
         // Second sink for parsing (sink may be effectiveSeq)
         StringSink parseSink = (effectiveSeq == sink) ? tlCompileSink2.get() : sink;
@@ -4239,10 +4202,10 @@ public final class IntervalUtils {
         final int irElementsLo;
         int elemCount;
         boolean isParseFirst = false;
-        // A time list whose slots name their own timezone builds the IR only to bound its intervals
-        // for the JIT filter; evaluate() parses the expression like a bind variable. Any compile
-        // error falls back to parse-on-evaluation without IR so validate() and lenient engine jobs
-        // see the parser's exact error and leniency.
+        // A time list whose slots name their own timezone compiles to full executable IR, while
+        // falling back to parse-on-evaluation on any compile error (malformed slot, trailing comma,
+        // or over-cap overlapping slot list) so validate() and lenient engine jobs observe the
+        // parser's exact error, trailing-comma acceptance, and leniency.
         try {
             // 3c: Duration parts
             if (durationSemicolon >= 0) {
@@ -4340,7 +4303,7 @@ public final class IntervalUtils {
             } else {
                 elemCount = compileElements(
                         timestampDriver, configuration, effectiveSeq,
-                        elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
+                        elemListLo, elemListHi, isBareVar, isPerSlotZoneTimeList,
                         timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationWordCount,
                         tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
@@ -4348,7 +4311,7 @@ public final class IntervalUtils {
                 );
             }
         } catch (SqlException e) {
-            if (isBoundOnlyTimeList) {
+            if (isPerSlotZoneTimeList) {
                 return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
             }
             throw e;
@@ -4370,15 +4333,6 @@ public final class IntervalUtils {
         irList.setQuick(CompiledTickExpression.IR_TIME_OVERRIDE_COUNT_INDEX, timeOverrideCount);
         irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationWordCount);
 
-        // Phase 6: Mark time lists with per-slot timezones so evaluate() parses them as bind
-        // variables (running per-slot DST conversion and day filtering) while the IR supplies the
-        // interval bound for the JIT filter, see CompiledTickExpression.HDR_BOUND_ONLY_BIT.
-        if (isBoundOnlyTimeList) {
-            irList.setQuick(
-                    CompiledTickExpression.IR_HEADER_INDEX,
-                    irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX) | CompiledTickExpression.HDR_BOUND_ONLY_BIT
-            );
-        }
         return new CompiledTickExpression(
                 timestampDriver,
                 configuration,
@@ -7576,6 +7530,7 @@ public final class IntervalUtils {
                         slotSteps.hasParsedTz = true;
                         slotSteps.numericTzOffset = slot.numericTzOffset;
                         slotSteps.tzRules = slot.tzRules;
+                        slotSteps.nextDstCache = slot.nextDstCache;
                     } else if (tzLo < 0 && enclosingSteps.hasParsedTz) {
                         slotSteps.hasParsedTz = true;
                         slotSteps.numericTzOffset = enclosingSteps.numericTzOffset;
@@ -7699,6 +7654,9 @@ public final class IntervalUtils {
                         slot.hasParsedTz = true;
                         slot.numericTzOffset = slotSteps.numericTzOffset;
                         slot.tzRules = slotSteps.tzRules;
+                        if (slot.tzRules != null && !slot.tzRules.hasFixedOffset()) {
+                            slot.ensureNextDstCache();
+                        }
                     }
                     if (tzLo < 0 && globalTzLo >= 0) {
                         assert enclosingSteps != null && slotSteps.isTzUsed;
@@ -8285,19 +8243,18 @@ public final class IntervalUtils {
      * Returns how {@link CompiledTickExpression} compiles the expression:
      * <ul>
      *     <li>{@link #COMPILE_IR}: the IR represents the expression exactly.</li>
-     *     <li>{@link #COMPILE_BOUND_ONLY}: a plain time list whose slots carry their own timezone
-     *     ({@code T[09:00@Europe/London,10:00@America/New_York]}) over single date variables without
-     *     a tick calendar. {@link CompiledTickExpression#evaluate} parses the expression like a bind
-     *     variable, and the IR only bounds its intervals for the JIT filter, see
-     *     {@link CompiledTickExpression#HDR_BOUND_ONLY_BIT}.</li>
+     *     <li>{@link #COMPILE_IR_PER_SLOT_ZONE}: a plain time list whose slots carry their own
+     *     timezone ({@code T[09:00@Europe/London,10:00@America/New_York]}) over dynamic date
+     *     variables or ranges (with or without a tick calendar). {@link CompiledTickExpression}
+     *     evaluates the IR directly while falling back to parse-on-evaluation if a slot is
+     *     malformed, carries a trailing comma, or exceeds the interval cap before merging.</li>
      *     <li>{@link #COMPILE_NONE}: parse on evaluation without IR. The IR cannot represent numeric
      *     brackets in the time ({@code T[09..17]:30}), brackets after a time list
      *     ({@code T[09:00,10:00]:[15,45]}), a repeating interval suffix ({@code ;1h;1d;3}, which
      *     holds more than one ';'), an element with its own timezone or day filter
      *     ({@code [$today#Mon]}), a static element under a time list or with a time part of its own
      *     under a time override, or a month or year element with a duration outside
-     *     {@link #compileImpreciseDateWithTime}. Per-slot timezones with a tick calendar or a date
-     *     range also return {@link #COMPILE_NONE}, because neither yields a JIT interval bound.</li>
+     *     {@link #compileImpreciseDateWithTime}.</li>
      * </ul>
      */
     private static int compileMode(
@@ -8334,10 +8291,6 @@ public final class IntervalUtils {
                         return COMPILE_NONE;
                     }
                     if (c == '@') {
-                        if (hasTickCalendar) {
-                            // a tick calendar gets no JIT bound, so bound-only IR adds nothing
-                            return COMPILE_NONE;
-                        }
                         hasPerSlotZone = true;
                     }
                 }
@@ -8356,10 +8309,7 @@ public final class IntervalUtils {
             }
         }
         if (isBareVar) {
-            if (hasPerSlotZone && findRangeOperator(seq, elemListLo, elemListHi) >= 0) {
-                return COMPILE_NONE;
-            }
-            return hasPerSlotZone ? COMPILE_BOUND_ONLY : COMPILE_IR;
+            return hasPerSlotZone ? COMPILE_IR_PER_SLOT_ZONE : COMPILE_IR;
         }
 
         int depth = 0;
@@ -8384,26 +8334,21 @@ public final class IntervalUtils {
                     while (ee > es && Chars.isAsciiWhitespace(seq.charAt(ee - 1))) {
                         ee--;
                     }
-                    if (es < ee) {
-                        if (seq.charAt(es) != '$') {
-                            // a static element
-                            if (hasTimeList) {
+                    if (es < ee && seq.charAt(es) != '$') {
+                        // a static element
+                        if (hasTimeList) {
+                            return COMPILE_NONE;
+                        }
+                        if (timeLo < timeHi && hasTimePart(seq, es, ee)) {
+                            return COMPILE_NONE;
+                        }
+                        if (timeLo < timeHi && !hasDatePrecision(seq, es, ee)) {
+                            final int elemSemi = compileFindCharOrNeg1(seq, es, ee, ';');
+                            if (elemSemi >= 0 && compileFindCharOrNeg1(seq, elemSemi + 1, ee, ';') >= 0) {
                                 return COMPILE_NONE;
                             }
-                            if (timeLo < timeHi && hasTimePart(seq, es, ee)) {
-                                return COMPILE_NONE;
-                            }
-                            if (timeLo < timeHi && !hasDatePrecision(seq, es, ee)) {
-                                final int elemSemi = compileFindCharOrNeg1(seq, es, ee, ';');
-                                if (elemSemi >= 0 && compileFindCharOrNeg1(seq, elemSemi + 1, ee, ';') >= 0) {
-                                    return COMPILE_NONE;
-                                }
-                            }
-                            if (durationSemicolon >= 0 && !hasDatePrecision(seq, es, ee) && (timeLo >= timeHi || hasTickCalendar)) {
-                                return COMPILE_NONE;
-                            }
-                        } else if (hasPerSlotZone && findRangeOperator(seq, es, ee) >= 0) {
-                            // a range with time overrides gets no JIT bound
+                        }
+                        if (durationSemicolon >= 0 && !hasDatePrecision(seq, es, ee) && (timeLo >= timeHi || hasTickCalendar)) {
                             return COMPILE_NONE;
                         }
                     }
@@ -8411,7 +8356,7 @@ public final class IntervalUtils {
                 }
             }
         }
-        return hasPerSlotZone ? COMPILE_BOUND_ONLY : COMPILE_IR;
+        return hasPerSlotZone ? COMPILE_IR_PER_SLOT_ZONE : COMPILE_IR;
     }
 
     private static boolean isDateList(CharSequence seq, int lo, int lim) {
@@ -10470,6 +10415,42 @@ public final class IntervalUtils {
         intervals.setPos(writeIndex);
     }
 
+    /**
+     * Clips the intervals from {@code startIndex} on to a list of windows, sorted and apart, and
+     * drops the ones that fall outside all of them, the way {@link #clipIntervals} clips to one
+     * window. An interval that spans the space between two windows splits.
+     */
+    static void clipIntervalsToWindows(LongList out, int startIndex, LongList windows, @Nullable MergeRange dropTarget) {
+        if (windows.size() == 2) {
+            clipIntervals(out, startIndex, windows.getQuick(0), windows.getQuick(1), dropTarget);
+            return;
+        }
+
+        // write the clipped intervals after the others, then move them into place
+        final int size = out.size();
+        for (int i = startIndex; i < size; i += 2) {
+            final long lo = out.getQuick(i);
+            final long hi = out.getQuick(i + 1);
+            boolean isKept = false;
+            for (int w = 0, n = windows.size(); w < n; w += 2) {
+                final long windowLo = windows.getQuick(w);
+                final long windowHi = windows.getQuick(w + 1);
+                if (hi >= windowLo && lo <= windowHi) {
+                    out.add(Math.max(lo, windowLo), Math.min(hi, windowHi));
+                    isKept = true;
+                }
+            }
+            if (!isKept && dropTarget != null) {
+                dropTarget.addDropped(lo, hi);
+            }
+        }
+        final int clippedSize = out.size() - size;
+        for (int k = 0; k < clippedSize; k++) {
+            out.setQuick(startIndex + k, out.getQuick(size + k));
+        }
+        out.setPos(startIndex + clippedSize);
+    }
+
     // the order of LongGroupSort over (lo, hi) groups, which a union sorts intervals by
     static boolean isGroupBefore(long lo1, long hi1, long lo2, long hi2) {
         return lo1 < lo2 || (lo1 == lo2 && hi1 < hi2);
@@ -11894,6 +11875,7 @@ public final class IntervalUtils {
         // the start of the intervals that the steps an incremental merge runs before it unions them
         // have not run on yet
         int lo;
+        @Nullable long[] nextDstCache;
         long numericTzOffset = Long.MIN_VALUE;
         PendingSteps parent;
         int tzHi;
@@ -11924,6 +11906,7 @@ public final class IntervalUtils {
             isMultiDayIgnored = false;
             isTzUsed = false;
             lo = 0;
+            nextDstCache = null;
             numericTzOffset = Long.MIN_VALUE;
             parent = null;
             tzHi = -1;
@@ -11954,6 +11937,7 @@ public final class IntervalUtils {
         boolean hasParsedTz;
         boolean hasSplitChecked;
         boolean isRawSplitFallback;
+        @Nullable long[] nextDstCache;
         long numericTzOffset = Long.MIN_VALUE;
         int semiPos = -1;
         int slotSemiCount;
@@ -11970,6 +11954,11 @@ public final class IntervalUtils {
             hasParsedTz = false;
             hasSplitChecked = false;
             isRawSplitFallback = false;
+            if (nextDstCache != null) {
+                nextDstCache[0] = Long.MAX_VALUE;
+                nextDstCache[1] = Long.MIN_VALUE;
+                nextDstCache[2] = 0L;
+            }
             numericTzOffset = Long.MIN_VALUE;
             semiPos = -1;
             slotSemiCount = 0;
@@ -11981,6 +11970,12 @@ public final class IntervalUtils {
             tzHi = -1;
             tzLo = -1;
             tzRules = null;
+        }
+
+        void ensureNextDstCache() {
+            if (nextDstCache == null) {
+                nextDstCache = new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L};
+            }
         }
 
         ParsedIntervalSuffix ensureSlotSuffix() {

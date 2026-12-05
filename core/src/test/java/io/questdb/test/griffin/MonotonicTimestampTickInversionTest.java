@@ -517,7 +517,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
             // Probe-only metadata agrees with IR-less expressions for JIT bounds and element counts
             assertCompiledTickMetadata(configuration, "$today", false, 1, 1, 1, 1);
             assertCompiledTickMetadata(configuration, "$today#XNYS", false, 1, -1, -1, 4);
-            assertCompiledTickMetadata(configuration, "$todayT[09:00@UTC, 14:00@America/New_York]", true, 1, 2, 2, 2);
+            assertCompiledTickMetadata(configuration, "$todayT[09:00@UTC, 14:00@America/New_York]", false, 1, 2, 2, 2);
             assertCompiledTickMetadata(configuration, "$today#Sat;1h;1d;2", true, 0, -1, -1, 4);
             assertCompiledTickMetadata(configuration, "[$today#workday]", true, 0, -1, -1, 4);
             final CairoConfiguration lowCapConfig = new DefaultTestCairoConfiguration(root) {

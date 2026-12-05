@@ -85,9 +85,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>
  * An expression that the IR cannot represent exactly has no IR: {@link #evaluate} parses it with
  * {@link IntervalUtils#parseTickExpr} instead, the way a bind variable is parsed, so that a
- * literal and a bind variable with the same expression always produce the same intervals. A time
- * list whose slots carry their own timezone, see {@link #HDR_BOUND_ONLY_BIT}, parses the same way,
- * and keeps its IR only to bound its intervals, see {@link #getMaxIntervalCount}.
+ * literal and a bind variable with the same expression always produce the same intervals.
  * <p>
  * A query that a user runs fails on a range that starts after it ends, on more intervals than
  * the limit, and on an expression without IR that does not parse, except on a range of the EXPIRE
@@ -116,14 +114,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // computeProbeBounds() with the dynamic elements, duration, repeat, timezone, and day/calendar
     // metadata; JIT interval bounds treat it like ir == null.
     static final long HDR_PROBE_ONLY_BIT = 1L << 27;
-    // evaluate() parses the expression as its bind variable, and the IR only bounds its intervals, see
-    // getMaxIntervalCount(). The compiler sets it for a time list whose slots carry their own timezone,
-    // whose DST conversion and day filtering run per slot in the parser.
-    static final long HDR_BOUND_ONLY_BIT = 1L << 26;
     // evaluate() parses the expression as its bind variable, with the dates of the list keeping their
     // own extent, and evaluates the IR, whose static dates are windows as long as the duration, only
     // where the evaluation is lenient and the parse fails
     static final long HDR_PARSE_FIRST_BIT = 1L << 25;
+
+    // ---- Time-override zoneMatch encodings (ir[toOff + j * 3 + 2]) ----
+    // Slot inherits the global timezone (numericTzOffset / tzRules).
+    static final long ZONE_INHERIT_GLOBAL = Long.MIN_VALUE;
+    // Bits 63-62 = 11 tag a fixed numeric per-slot offset in signed minutes in the low 32 bits;
+    // disjoint from ZONE_INHERIT_GLOBAL (bits 63-62 = 10) and DateLocale.matchZone() (> 0).
+    static final long ZONE_NUMERIC_OFFSET_MASK = 0xC000_0000_0000_0000L;
 
     // ---- IR prefix slots ----
     static final int IR_DURATION_COUNT_INDEX = 4;
@@ -160,7 +161,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean canApplyCalendarDurationEarly;
     // the interval limits, and the parser for an expression without IR
     private final CairoConfiguration configuration;
-    private final DateLocale dateLocale;
     private final int dayFilterMask;
     private final int durationOff;
     private final int durationStepCount;
@@ -179,13 +179,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean hasDurationWithExchange;
     private final boolean hasElementSteps;
     private final boolean hasFixedDurationDelta;
+    private final boolean hasPerSlotZones;
     private final boolean hasPreIntersectedStatic;
     private final boolean hasPreMergedStaticRun;
     private final boolean hasVariableLengthDuration;
     // null for an expression without IR, which evaluate() parses
     private final LongList ir;
-    // see HDR_BOUND_ONLY_BIT
-    private final boolean isBoundOnly;
     // see HDR_PARSE_FIRST_BIT
     private final boolean isParseFirst;
     // see HDR_PROBE_ONLY_BIT
@@ -210,6 +209,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // Total repeating stride encoded as (unit << 32) | (totalOffset & 0xFFFFFFFFL) for probe-only
     // repeating expressions (e.g. ';1h;1d;3' encodes +2d), or 0 when absent.
     private final long probeRepeatEncoded;
+    // Per-slot timezone state pre-resolved when hasPerSlotZones holds; null otherwise so non-zoned
+    // time lists pay zero extra memory or runtime overhead.
+    private final ObjList<long[]> slotNextDstCaches;
+    private final long[] slotNumericOffsets;
+    private final ObjList<TimeZoneRules> slotTzRules;
     // Non-null when an IR contains day-level ranges (or non-contiguous static runs) alongside at
     // least one contiguous run of > 1 non-empty TAG_STATIC entries. Holds each run's pre-merged
     // (or calendar pre-intersected) intervals in ascending irOff order without mutating ir.
@@ -218,6 +222,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final TimestampDriver timestampDriver;
     private final int toOff;
     private final TimeZoneRules tzRules;
+    // Private per-instance UTC clip windows reused across clipped days when hasPerSlotZones holds.
+    private final LongList utcClipWindows;
     // Assertion-gated observability: cumulative intervals sorted, merged, moved, or compared by the
     // pre-calendar union in applyTickCalendarFilter() across evaluations of this expression.
     private long calendarUnionIntervalCount;
@@ -288,16 +294,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.expression = expression.toString();
         this.position = position;
         this.tzRules = tzRules;
-        this.dateLocale = dateLocale;
         this.exchangeSchedule = exchangeSchedule;
 
         // Pre-decode header, counts and section offsets
         long header = ir.getQuick(IR_HEADER_INDEX);
         this.isParseFirst = (header & HDR_PARSE_FIRST_BIT) != 0;
-        this.isBoundOnly = (header & HDR_BOUND_ONLY_BIT) != 0;
         this.isProbeOnly = (header & HDR_PROBE_ONLY_BIT) != 0;
         this.probeRepeatEncoded = probeRepeatEncoded;
-        this.parseSink = isParseFirst || isBoundOnly || isProbeOnly ? new StringSink() : null;
+        this.parseSink = isParseFirst || isProbeOnly ? new StringSink() : null;
         this.elemCount = (int) ir.getQuick(IR_ELEM_COUNT_INDEX);
         this.timeOverrideCount = (int) ir.getQuick(IR_TIME_OVERRIDE_COUNT_INDEX);
         this.durationWordCount = (int) ir.getQuick(IR_DURATION_COUNT_INDEX);
@@ -307,13 +311,71 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // tick calendar, so the day filter of evaluate() never meets both.
         assert dayFilterMask == 0 || exchangeSchedule == null;
         this.numericTzOffset = ir.getQuick(IR_TZ_OFFSET_INDEX);
-        this.hasElementSteps = dayFilterMask != 0 || numericTzOffset != Long.MIN_VALUE || tzRules != null;
         this.nextDstCache = !isProbeOnly && tzRules != null && !tzRules.hasFixedOffset()
                 ? new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L}
                 : null;
         this.durationOff = IR_PREFIX_SIZE;
         this.toOff = durationOff + durationWordCount;
         this.elemOff = toOff + timeOverrideCount * 3;
+        boolean hasPerSlotZones = false;
+        if (!isProbeOnly && timeOverrideCount > 0) {
+            for (int j = 0; j < timeOverrideCount; j++) {
+                if (ir.getQuick(toOff + j * 3 + 2) != ZONE_INHERIT_GLOBAL) {
+                    hasPerSlotZones = true;
+                    break;
+                }
+            }
+        }
+        this.hasPerSlotZones = hasPerSlotZones;
+        this.hasElementSteps = dayFilterMask != 0 || numericTzOffset != Long.MIN_VALUE || tzRules != null || hasPerSlotZones;
+        if (hasPerSlotZones) {
+            final long[] offsets = new long[timeOverrideCount];
+            final ObjList<TimeZoneRules> rulesList = new ObjList<>(timeOverrideCount);
+            final ObjList<long[]> dstCaches = new ObjList<>(timeOverrideCount);
+            for (int j = 0; j < timeOverrideCount; j++) {
+                final long zoneMatch = ir.getQuick(toOff + j * 3 + 2);
+                if (zoneMatch == ZONE_INHERIT_GLOBAL) {
+                    offsets[j] = numericTzOffset;
+                    rulesList.add(tzRules);
+                    dstCaches.add(nextDstCache);
+                } else if (isNumericSlotZone(zoneMatch)) {
+                    offsets[j] = timestampDriver.fromMinutes(decodeNumericSlotZoneMinutes(zoneMatch));
+                    rulesList.add(null);
+                    dstCaches.add(null);
+                } else {
+                    assert zoneMatch > 0L : "unexpected zoneMatch: " + zoneMatch;
+                    final TimeZoneRules slotRules = dateLocale.getZoneRules(
+                            Numbers.decodeLowInt(zoneMatch),
+                            timestampDriver.getTZRuleResolution()
+                    );
+                    offsets[j] = Long.MIN_VALUE;
+                    rulesList.add(slotRules);
+                    if (slotRules.hasFixedOffset()) {
+                        dstCaches.add(null);
+                    } else if (slotRules == tzRules) {
+                        dstCaches.add(nextDstCache);
+                    } else {
+                        long[] sharedCache = null;
+                        for (int k = 0; k < j; k++) {
+                            if (rulesList.getQuick(k) == slotRules) {
+                                sharedCache = dstCaches.getQuick(k);
+                                break;
+                            }
+                        }
+                        dstCaches.add(sharedCache != null ? sharedCache : new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L});
+                    }
+                }
+            }
+            this.slotNumericOffsets = offsets;
+            this.slotTzRules = rulesList;
+            this.slotNextDstCaches = dstCaches;
+            this.utcClipWindows = new LongList(6);
+        } else {
+            this.slotNumericOffsets = null;
+            this.slotTzRules = null;
+            this.slotNextDstCaches = null;
+            this.utcClipWindows = null;
+        }
         if (durationWordCount == 0) {
             this.hasFixedDurationDelta = false;
             this.fixedDurationDelta = 0L;
@@ -370,7 +432,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 && hasFixedDurationDelta
                 && fixedDurationDelta >= 0L
                 && fixedDurationMinTimestamp == Long.MIN_VALUE + 1L;
-        if (!isBoundOnly && durationWordCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
+        if (durationWordCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
             long minOffset = Long.MAX_VALUE;
             long maxOffset = Long.MIN_VALUE;
             for (int j = 0; j < timeOverrideCount; j++) {
@@ -399,7 +461,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         int firstRunStart = -1;
         int firstRunCount = 0;
         boolean isFirstRunSortedDisjoint = true;
-        if (!isBoundOnly && !isParseFirst && !isProbeOnly) {
+        if (!isParseFirst && !isProbeOnly) {
             int p = elemOff;
             int runStart = -1;
             int runCount = 0;
@@ -522,13 +584,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.parseSink = new StringSink();
         this.ir = null;
         this.isParseFirst = false;
-        this.isBoundOnly = false;
         this.isProbeOnly = false;
         this.probeRepeatEncoded = 0L;
         this.maxTimeOffset = 0L;
         this.minTimeOffset = 0L;
         this.tzRules = null;
-        this.dateLocale = null;
         this.exchangeSchedule = null;
         this.canApplyCalendarDurationEarly = false;
         this.fixedDurationDelta = 0L;
@@ -537,6 +597,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.hasDurationWithExchange = false;
         this.hasElementSteps = false;
         this.hasFixedDurationDelta = false;
+        this.hasPerSlotZones = false;
         this.hasPreIntersectedStatic = false;
         this.hasPreMergedStaticRun = false;
         this.hasVariableLengthDuration = false;
@@ -547,6 +608,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.dayFilterMask = 0;
         this.numericTzOffset = Long.MIN_VALUE;
         this.nextDstCache = null;
+        this.slotNextDstCaches = null;
+        this.slotNumericOffsets = null;
+        this.slotTzRules = null;
+        this.utcClipWindows = null;
         this.durationStepCount = 0;
         this.durationWordCount = 0;
         this.timeOverrideCount = 0;
@@ -613,8 +678,21 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return timestamp;
     }
 
+    static int decodeNumericSlotZoneMinutes(long zoneMatch) {
+        assert isNumericSlotZone(zoneMatch);
+        return (int) zoneMatch;
+    }
+
     static long encodeDuration(char unit, int value) {
         return ((long) (unit & 0xFFFF) << 32) | (value & 0xFFFFFFFFL);
+    }
+
+    static long encodeNumericSlotZone(int offsetMinutes) {
+        return ZONE_NUMERIC_OFFSET_MASK | (offsetMinutes & 0xFFFF_FFFFL);
+    }
+
+    static boolean isNumericSlotZone(long zoneMatch) {
+        return (zoneMatch & ZONE_NUMERIC_OFFSET_MASK) == ZONE_NUMERIC_OFFSET_MASK;
     }
 
     // The timezone step of evaluate(): converts each interval from startIndex on from local time to
@@ -762,13 +840,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * An expression whose IR holds windows for static dates whose own extents alone exceed the limit,
      * see {@link #HDR_PARSE_FIRST_BIT}, parses as its bind variable, with the limit also where the
      * evaluation is lenient, and there the IR evaluates it as it always has where the parse fails.
-     * An expression whose IR only bounds its intervals, see {@link #HDR_BOUND_ONLY_BIT}, parses as an
-     * expression without IR does.
      */
     public void evaluate(LongList outIntervals) {
         assert recordEvaluateCallForTesting();
         evaluatedWorkUnits = 0;
-        if (ir == null || isBoundOnly || isProbeOnly) {
+        if (ir == null || isProbeOnly) {
             parse(outIntervals);
             return;
         }
@@ -1073,10 +1149,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * one interval on a weekday and none at a weekend.
      * <p>
      * An expression without IR, or one that {@link #evaluate} parses first, see
-     * {@link #HDR_PARSE_FIRST_BIT}, gets no bound. An expression whose IR only bounds its intervals,
-     * see {@link #HDR_BOUND_ONLY_BIT}, gets the bound of its IR: the parse yields the intervals that
-     * the IR yields without the interval limit, and fails where the limit stops it. Otherwise the
-     * bound is the sum of the element bounds, where the STATIC entries count together.
+     * {@link #HDR_PARSE_FIRST_BIT}, gets no bound. Otherwise the bound is the sum of the element
+     * bounds, where the STATIC entries count together.
      * The final merge joins the intervals that overlap or touch, so it yields no more intervals than
      * the STATIC bound below plus the intervals that the date variable elements emit.
      * <ul>
@@ -1230,13 +1304,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
-     * Returns whether {@link #evaluate} parses the expression, as it does for one without IR, or
-     * parses it first, see {@link #HDR_PARSE_FIRST_BIT}, or parses it while the IR only bounds its
-     * intervals, see {@link #HDR_BOUND_ONLY_BIT}, rather than evaluating the IR. The parse produces
-     * the intervals that an IR would, so only tests tell the forms apart this way.
+     * Returns whether {@link #evaluate} parses the expression, as it does for one without IR,
+     * probe-only IR, or {@link #HDR_PARSE_FIRST_BIT}, rather than evaluating the IR directly. The
+     * parse produces the intervals that an IR would, so only tests tell the forms apart this way.
      */
     public boolean isParsedOnEvaluation() {
-        return ir == null || isParseFirst || isBoundOnly || isProbeOnly;
+        return ir == null || isParseFirst || isProbeOnly;
     }
 
     @Override
@@ -1725,6 +1798,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
                     return false;
                 }
+            } else if (hasPerSlotZones) {
+                // Per-slot offsets stay within +/-23:59 and IANA zones within [-12h, +14h], as do
+                // global timezones inherited by zoneless slots or $now, so +/-24h bounds every slot.
+                final long margin = timestampDriver.fromHours(24);
+                dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
+                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
+                if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                    return false;
+                }
             } else {
                 if (numericTzOffset != Long.MIN_VALUE) {
                     dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -numericTzOffset);
@@ -1733,7 +1815,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         return false;
                     }
                 }
-                if (tzRules != null || isBoundOnly) {
+                if (tzRules != null) {
                     final long margin = timestampDriver.fromHours(24);
                     dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
                     dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
@@ -1761,10 +1843,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // a named timezone whose clocks went back turns a local interval into up to three where an
         // end falls inside the local times that the clocks repeat
         final boolean hasRepeatedTimes = includeDstRepeats && tzRules != null && tzRules.hasRepeatedTimesOfDay();
-        // a bound-only IR always comes from a time list with per-slot timezones, so it can carry
-        // per-slot rules even when tzRules is null
-        assert !isBoundOnly || timeOverrideCount > 0;
-        final boolean hasDayZoneBounds = hasRepeatedTimes || (includeDstRepeats && isBoundOnly);
+        // a time list with per-slot timezones can carry per-slot rules even when tzRules is null
+        assert !hasPerSlotZones || timeOverrideCount > 0;
+        final boolean hasDayZoneBounds = hasRepeatedTimes || (includeDstRepeats && hasPerSlotZones);
         final boolean isContiguousRange = timeOverrideCount == 0
                 && durationWordCount == 0
                 && dayFilterMask == 0
@@ -1839,8 +1920,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // The intervals that the timezone step makes at most of those of a day-aligned element, see
     // getMaxIntervalCount(). The element starts at a local midnight, as emitDayInterval() receives
     // it, so each interval starts and ends at the same times of day on every date. Each time slot
-    // uses its own timezone if present (Long.MAX_VALUE marks a fixed numeric offset, which never
-    // repeats) and otherwise inherits the global tzRules.
+    // uses its own timezone if present (a fixed numeric offset never repeats) and otherwise
+    // inherits the global tzRules.
     private long countDayElementIntervals(int cap, SqlExecutionCircuitBreaker cb) {
         if (timeOverrideCount == 0) {
             if (durationWordCount == 0) {
@@ -1858,7 +1939,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long count = 0;
         for (int j = 0; j < timeOverrideCount; j++) {
             final int slot = toOff + j * 3;
-            final TimeZoneRules slotRules = resolveSlotRules(ir.getQuick(slot + 2));
+            final TimeZoneRules slotRules = hasPerSlotZones ? slotTzRules.getQuick(j) : tzRules;
             if (slotRules == null || !slotRules.hasRepeatedTimesOfDay()) {
                 count++;
             } else {
@@ -1943,13 +2024,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private boolean emitDayInterval(long dayStart, LongList out) {
+        assert !hasPerSlotZones;
         if (timeOverrideCount > 0) {
             for (int j = 0; j < timeOverrideCount; j++) {
                 long offset = ir.getQuick(toOff + j * 3);
                 long width = ir.getQuick(toOff + j * 3 + 1);
-                // IntervalUtils.compileTickExpr() marks time lists with per-slot timezones
-                // HDR_BOUND_ONLY_BIT so evaluate() parses them instead of running the IR.
-                assert ir.getQuick(toOff + j * 3 + 2) == Long.MIN_VALUE : "time slot with its own timezone";
+                assert ir.getQuick(toOff + j * 3 + 2) == ZONE_INHERIT_GLOBAL : "time slot with its own timezone";
                 long anchor = dayStart + offset;
                 long lo = anchor;
                 long hi;
@@ -1980,7 +2060,73 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
+    /**
+     * Emits all time-list slots for {@code dayStart} and runs per-slot clipping, local day
+     * filtering, and per-slot (or inherited global) timezone conversion in the same order as
+     * {@link IntervalUtils#parseTickExpr}. A slot with its own timezone clips in UTC against
+     * {@code utcClipWindows} after timezone conversion; a zoneless slot clips in local time before
+     * day filtering and timezone conversion.
+     */
+    private boolean emitDayIntervalWithPerSlotZones(
+            long dayStart,
+            boolean isClipped,
+            long clipLo,
+            long clipHi,
+            LongList out,
+            @Nullable IntervalUtils.MergeRange dropTarget
+    ) {
+        assert hasPerSlotZones && timeOverrideCount > 0;
+        final boolean isDayFiltered = dayFilterMask != 0;
+        for (int j = 0; j < timeOverrideCount; j++) {
+            final int slot = toOff + j * 3;
+            final long offset = ir.getQuick(slot);
+            final long anchor = dayStart + offset;
+            final long lo;
+            final long hi;
+            if (durationWordCount > 0 && !hasDurationWithExchange) {
+                final long endExclusive = applyDuration(anchor);
+                if (endExclusive == Numbers.LONG_NULL) {
+                    return false;
+                }
+                lo = IntervalUtils.resolveDurationLo(anchor, endExclusive);
+                hi = IntervalUtils.resolveDurationHi(anchor, endExclusive);
+            } else {
+                lo = anchor;
+                hi = anchor + ir.getQuick(slot + 1);
+            }
+            final int slotOutStart = out.size();
+            out.add(lo, hi);
+            final boolean isOwnZone = ir.getQuick(slot + 2) != ZONE_INHERIT_GLOBAL;
+            if (isClipped && !isOwnZone) {
+                IntervalUtils.clipIntervals(out, slotOutStart, clipLo, clipHi, dropTarget);
+                if (out.size() == slotOutStart) {
+                    continue;
+                }
+            }
+            if (isDayFiltered) {
+                applyDayFilter(out, slotOutStart, dropTarget);
+                if (out.size() == slotOutStart) {
+                    continue;
+                }
+            }
+            final long slotNumericOffset = slotNumericOffsets[j];
+            if (slotNumericOffset != Long.MIN_VALUE) {
+                IntervalUtils.applyFixedOffsetToUtc(slotNumericOffset, out, slotOutStart, false, dropTarget);
+            } else {
+                final TimeZoneRules slotRules = slotTzRules.getQuick(j);
+                if (slotRules != null) {
+                    IntervalUtils.localIntervalsToUtc(slotRules, out, slotOutStart, slotNextDstCaches.getQuick(j), dropTarget);
+                }
+            }
+            if (isClipped && isOwnZone && out.size() > slotOutStart) {
+                IntervalUtils.clipIntervalsToWindows(out, slotOutStart, utcClipWindows, dropTarget);
+            }
+        }
+        return true;
+    }
+
     private int emitPreMergedStaticAndVars(LongList outIntervals, int outStart, int maxExpandedLeaves) {
+        assert !hasPerSlotZones;
         final int staticEnd = preMergedStaticOff + preMergedStaticCount * 3;
         if (preMergedStatic != null) {
             if (preMergedStatic.size() > 0) {
@@ -2125,6 +2271,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final boolean isClipped = !isStartDay || !isEndDay;
         final long clipLo = isStartDay ? Long.MIN_VALUE : start;
         final long clipHi = isEndDay ? Long.MAX_VALUE : end;
+        if (hasPerSlotZones && isClipped) {
+            utcClipWindows.clear();
+            utcClipWindows.add(clipLo, clipHi);
+            applyTimezone(numericTzOffset, tzRules, utcClipWindows, 0, nextDstCache, null);
+        }
         final int mergeThreshold = IntervalUtils.incrementalMergeThreshold(configuration);
         final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         final int maxExpandedLeaves = IntervalUtils.maxExpandedLeaves(configuration, maxIntervals);
@@ -2287,14 +2438,21 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 continue;
             }
             final int dayStart = out.size();
-            if (!emitDayInterval(currentDay, out)) {
-                failTimestampOverflow(out, outStart);
-                return Numbers.LONG_NULL;
+            if (hasPerSlotZones) {
+                if (!emitDayIntervalWithPerSlotZones(currentDay, isClipped, clipLo, clipHi, out, dropTarget)) {
+                    failTimestampOverflow(out, outStart);
+                    return Numbers.LONG_NULL;
+                }
+            } else {
+                if (!emitDayInterval(currentDay, out)) {
+                    failTimestampOverflow(out, outStart);
+                    return Numbers.LONG_NULL;
+                }
+                if (isClipped) {
+                    IntervalUtils.clipIntervals(out, dayStart, clipLo, clipHi, dropTarget);
+                }
+                applyElementSteps(out, dayStart, dropTarget);
             }
-            if (isClipped) {
-                IntervalUtils.clipIntervals(out, dayStart, clipLo, clipHi, dropTarget);
-            }
-            applyElementSteps(out, dayStart, dropTarget);
             if (dropTarget != null && dropTarget.hasUncheckedDrops) {
                 final long exceededLimit = dropTarget.checkDroppedLimit(configuration, checks, maxIntervals, false);
                 if (exceededLimit >= 0) {
@@ -2367,7 +2525,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (!chargeWorkUnits((long) Math.max(1, timeOverrideCount) * perIntervalWork, maxExpandedLeaves, out, outStart)) {
                 return false;
             }
-            if (!emitDayInterval(timestamp, out)) {
+            if (hasPerSlotZones) {
+                if (!emitDayIntervalWithPerSlotZones(timestamp, false, 0L, 0L, out, null)) {
+                    return failTimestampOverflow(out, outStart);
+                }
+            } else if (!emitDayInterval(timestamp, out)) {
                 return failTimestampOverflow(out, outStart);
             }
         } else if (durationWordCount > 0 && !hasDurationWithExchange) {
@@ -2480,12 +2642,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // overflow prevent a fixed reference layout.
     private int countReferenceIntervals() {
         long[] slotFixedOffsets = null;
+        TimeZoneRules sharedDstRules = null;
         boolean allSlotsNamedZone = tzRules != null;
-        if (isBoundOnly) {
+        if (hasPerSlotZones) {
             boolean allFixed = true;
-            TimeZoneRules sharedDstRules = null;
             for (int j = 0; j < timeOverrideCount; j++) {
-                final TimeZoneRules slotRules = resolveSlotRules(ir.getQuick(toOff + j * 3 + 2));
+                final TimeZoneRules slotRules = slotTzRules.getQuick(j);
                 if (slotRules != null && !slotRules.hasFixedOffset()) {
                     allFixed = false;
                     if (sharedDstRules == null) {
@@ -2499,22 +2661,18 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (allFixed) {
                 slotFixedOffsets = new long[timeOverrideCount];
                 for (int j = 0; j < timeOverrideCount; j++) {
-                    final long zoneMatch = ir.getQuick(toOff + j * 3 + 2);
-                    if (zoneMatch == Long.MAX_VALUE) {
-                        // compileOneTimeOverride() already subtracted the numeric per-slot offset.
-                        slotFixedOffsets[j] = 0L;
-                    } else if (zoneMatch == Long.MIN_VALUE) {
-                        slotFixedOffsets[j] = numericTzOffset != Long.MIN_VALUE
-                                ? numericTzOffset
-                                : (tzRules != null ? tzRules.getOffset(0) : 0L);
+                    final long slotNumOffset = slotNumericOffsets[j];
+                    if (slotNumOffset != Long.MIN_VALUE) {
+                        slotFixedOffsets[j] = slotNumOffset;
                     } else {
-                        slotFixedOffsets[j] = resolveSlotRules(zoneMatch).getOffset(0);
+                        final TimeZoneRules slotRules = slotTzRules.getQuick(j);
+                        slotFixedOffsets[j] = slotRules != null ? slotRules.getOffset(0) : 0L;
                     }
                 }
             } else {
                 // Verify every slot uses that same DST zone rather than mixing with a fixed offset.
                 for (int j = 0; j < timeOverrideCount; j++) {
-                    if (resolveSlotRules(ir.getQuick(toOff + j * 3 + 2)) != sharedDstRules) {
+                    if (slotTzRules.getQuick(j) != sharedDstRules) {
                         return -1;
                     }
                 }
@@ -2539,8 +2697,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                                 final boolean isNamedSlot;
                                 if (slotFixedOffsets != null) {
                                     anchor = Math.subtractExact(anchor, slotFixedOffsets[j]);
-                                    final long zoneMatch = ir.getQuick(slot + 2);
-                                    isNamedSlot = zoneMatch != Long.MAX_VALUE && (zoneMatch != Long.MIN_VALUE || tzRules != null);
+                                    isNamedSlot = slotTzRules.getQuick(j) != null;
                                 } else {
                                     isNamedSlot = allSlotsNamedZone;
                                 }
@@ -2550,7 +2707,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                             emitReferenceInterval(ts, day - 1, allSlotsNamedZone, tmp);
                         }
                     } else {
-                        emitReferenceInterval(ts, 0L, allSlotsNamedZone, tmp);
+                        if (slotFixedOffsets != null) {
+                            if (tzRules != null && !tzRules.hasFixedOffset()) {
+                                return -1;
+                            }
+                            final long globalOffset = numericTzOffset != Long.MIN_VALUE
+                                    ? numericTzOffset
+                                    : (tzRules != null ? tzRules.getOffset(0) : 0L);
+                            emitReferenceInterval(Math.subtractExact(ts, globalOffset), 0L, tzRules != null, tmp);
+                        } else if (hasPerSlotZones && tzRules != sharedDstRules) {
+                            // Point-in-time elements use the global timezone, not the slots' shared DST zone.
+                            return -1;
+                        } else {
+                            emitReferenceInterval(ts, 0L, allSlotsNamedZone, tmp);
+                        }
                     }
                     pos++;
                 } else {
@@ -2600,7 +2770,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     return -1;
                 }
                 hasAppliedDuration = true;
-                applyElementSteps(outIntervals, elementStart);
+                if (!hasPerSlotZones || !DateVariableExpr.isDayLevel(word)) {
+                    applyElementSteps(outIntervals, elementStart);
+                }
                 pos++;
             } else if (tag == TAG_STATIC) {
                 outIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
@@ -2636,6 +2808,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private int evaluateWithStaticSegments(LongList outIntervals, int outStart, int maxExpandedLeaves) {
+        assert !hasPerSlotZones;
         assert staticSegments != null;
         int mergedEnd = outStart;
         int pos = elemOff;
@@ -3029,20 +3202,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private boolean recordFinalUnionIntervalCount(int count) {
         finalUnionIntervalCount += count;
         return true;
-    }
-
-    @Nullable
-    private TimeZoneRules resolveSlotRules(long zoneMatch) {
-        if (zoneMatch == Long.MIN_VALUE) {
-            return tzRules;
-        }
-        if (zoneMatch == Long.MAX_VALUE) {
-            return null;
-        }
-        return dateLocale.getZoneRules(
-                Numbers.decodeLowInt(zoneMatch),
-                timestampDriver.getTZRuleResolution()
-        );
     }
 
     private CairoException tickEvaluationException(int pos) {

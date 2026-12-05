@@ -4884,8 +4884,8 @@ public class TickExprTest {
             // Each expression yields an interval at some point, so the walk did evaluate it.
             Assert.assertTrue(expression, maxIntervalCountForAnyNow(expression) > 0);
         }
-        // A time list whose slots carry their own timezone parses on every evaluation while keeping
-        // a bound-only IR for the JIT filter: London never repeats 09:00 and New York never repeats
+        // A time list whose slots carry their own timezone compiles to full IR and proves a
+        // per-slot bound for the JIT filter: London never repeats 09:00 and New York never repeats
         // 10:00, so the bound is 2.
         assertMaxIntervalCount("[$today]T[09:00@Europe/London,10:00@America/New_York]", Integer.MAX_VALUE, 2);
         // The bound counts a run of static intervals as one, and some "now" away from the runs
@@ -5512,13 +5512,13 @@ public class TickExprTest {
     @Test
     public void testCompiledTickExprMaxIntervalCountOfPerSlotZoneTimeLists() throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
-        // Time lists with per-slot timezones parse on evaluation (bound-only IR) while proving a
+        // Time lists with per-slot timezones compile to full executable IR while proving a
         // per-slot bound for the JIT filter: each slot checks its own timezone (1 for a numeric
         // offset or non-repeating zone), or inherits the global timezone if omitted.
         final String trigger = "[$today]T[09:00@Europe/London,10:00@America/New_York]";
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                 timestampDriver, configuration, trigger, 0, trigger.length(), 0)) {
-            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
             Assert.assertEquals(2, compiled.getMaxIntervalCount(10));
         }
 
@@ -5646,6 +5646,310 @@ public class TickExprTest {
                 "[$today]T[09:00@Europe/London,23:30@America/New_York]@Asia/Tokyo#Mon",
                 "2024-02-05T12:00:00.000000Z"
         );
+    }
+
+    @Test
+    public void testCompiledPerSlotZoneTimeListIrExecution() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long midYear = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+        final long march1 = driver.parseFloorLiteral("2025-03-01T12:00:00.000000Z");
+        final long ukFallback = driver.parseFloorLiteral("2024-10-27T01:30:00.000000Z");
+        final long ukSpring = driver.parseFloorLiteral("2024-03-31T01:30:00.000000Z");
+        final long sundayNoon = driver.parseFloorLiteral("2026-06-14T12:00:00.000000Z");
+        final long mondayNoon = driver.parseFloorLiteral("2026-06-15T12:00:00.000000Z");
+
+        // 1. Plain per-slot-zone single vars, multi-day ranges (fixed, IANA, mixed, inherited,
+        //    duplicate same-zone DST cache sharing, slot matching global tzRules, named fixed
+        //    zones, bare ranges, point-in-time elements) compile to executable IR and match
+        //    parseTickExpr() bit-for-bit.
+        final String[] irExpressions = {
+                "[$today]T[09:00@+01:00]",
+                "$todayT[09:00@+01:00,14:30@-05:00]",
+                "[$today-400d..$today]T[09:00@Europe/London, 14:30@America/New_York]",
+                "[$today-400d..$today]T[09:00@+01:00,14:30@-05:00]",
+                "$today-400d..$todayT[09:00@Europe/London,14:30@America/New_York]",
+                "[$today-300d..$today]T[09:00@Europe/London,10:00@Europe/London,14:30@America/New_York]",
+                "[$today-300d..$today]T[09:00@Europe/London,10:00@Europe/London,14:30@America/New_York]@Europe/London",
+                "[$today-400d..$today]T[09:00@Europe/London,14:30]@America/New_York",
+                "[$today-400d..$today]T[09:00@+01:00,14:30]@+02:00",
+                "[$today-300d..$today]T[09:00@UTC,14:30@Asia/Dubai,16:00]",
+                "[$today-400d..$today]T[20:00@UTC,01:00@+09:00]",
+                "[$now, $today]T[09:00@Europe/London,14:30@America/New_York]@America/New_York",
+                "[$now - 1h..$now]T[09:00@Europe/London,14:30@America/New_York]",
+                "[$now - 1h..$now]T[09:00@Europe/London,14:30@America/New_York]@America/New_York",
+                "[$today-30d..$today]T[01:30@Europe/London];30m",
+                "[$today-10d..$today+10bd]T[09:00@Europe/London,14:30@America/New_York]"
+        };
+        for (String expr : irExpressions) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr + " should compile to executable IR", compiled.isParsedOnEvaluation());
+                assertCompiledMatchesParsed(compiled, expr, midYear);
+                assertCompiledMatchesParsed(compiled, expr, ukFallback);
+                assertCompiledMatchesParsed(compiled, expr, ukSpring);
+            }
+        }
+
+        // Deterministic linear merge work on a 400-day per-slot-zone range.
+        final String range400 = "[$today-400d..$today]T[09:00@Europe/London, 14:30@America/New_York]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, range400, 0, range400.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            final long mergesBefore = compiled.getRangeMergeIntervalCountForTesting();
+            out.clear();
+            compiled.evaluate(out, midYear);
+            Assert.assertEquals(802, out.size() / 2);
+            final long merges = compiled.getRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("expected linear range merge work, got " + merges, merges > 0 && merges <= 2_000);
+        }
+
+        // 2. Calendar durations with midnight-crossing numeric per-slot offset:
+        //    2025-03-01T01:00 local + 1M = 2025-04-01T01:00 local -> -5h = 2025-03-31T20:00Z
+        //    (pre-subtracting +05:00 before +1M would shift to Feb 28 + 1M = Mar 28, off by 3 days).
+        final String calDurExpr = "[$today]T[01:00@+05:00];1M";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, calDurExpr, 0, calDurExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, march1);
+            final String expectedMar31 = isNano
+                    ? "[{lo=2025-02-28T20:00:00.000000000Z, hi=2025-03-31T19:59:59.999999999Z}]"
+                    : "[{lo=2025-02-28T20:00:00.000000Z, hi=2025-03-31T19:59:59.999999Z}]";
+            TestUtils.assertEquals(expectedMar31, intervalToString(driver, out));
+            assertCompiledMatchesParsed(compiled, calDurExpr, march1);
+        }
+
+        // 3. Local day filter before per-slot timezone conversion, including negative duration
+        //    crossing midnight (Monday 00:30 - 2h = Sunday 22:30 dropped by #Mon; 14:00 - 2h kept).
+        final String sunOffset = "[$today]T[00:30@+05:00]#sun";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, sunOffset, 0, sunOffset.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, sundayNoon);
+            Assert.assertEquals(2, out.size());
+            assertCompiledMatchesParsed(compiled, sunOffset, sundayNoon);
+            assertCompiledMatchesParsed(compiled, sunOffset, mondayNoon);
+        }
+        final String negDurDayFilter = "[$today]T[00:30@+05:00,14:00@-05:00]#mon;-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, negDurDayFilter, 0, negDurDayFilter.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, mondayNoon);
+            Assert.assertEquals(2, out.size()); // only 14:00;-2h (12:00..14:00 Mon local) survives #mon
+            assertCompiledMatchesParsed(compiled, negDurDayFilter, mondayNoon);
+        }
+
+        // 4. Empty ;0s duration parity: numeric @+00:00 keeps empty interval, named @UTC drops it.
+        final String zeroNumeric = "[$today]T[09:00@+00:00];0s";
+        final String zeroNamed = "[$today]T[09:00@UTC];0s";
+        final String zeroMixed = "[$today]T[09:00@+00:00,10:00@UTC,11:00@Europe/London];0s";
+        for (String expr : new String[]{zeroNumeric, zeroNamed, zeroMixed}) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                assertCompiledMatchesParsed(compiled, expr, midYear);
+            }
+        }
+
+        // 5. Clipped mixed ranges ($now..$today+2d and $today-2d..$now) with own-zone slots (UTC
+        //    clip against global timezone windows, including DST fall-back multi-window and
+        //    spring-forward empty window) and zoneless slots (local clip before day filter and TZ).
+        final String[] clippedExprs = {
+                "[$now..$today+2d]T[09:00@Europe/London,14:30]@America/New_York",
+                "[$today-2d..$now]T[09:00@+01:00,14:30]@+02:00",
+                "[$now..$today+2d]T[00:30,09:00@Europe/London,14:30@America/New_York]@Europe/London#workday",
+                "[$now..$today+2d]T[09:00@Europe/London,14:30]",
+                "[$today-2d..$now]T[01:30@Europe/London,14:30]@Europe/London",
+                "[$today-2d..$now]T[01:30@Europe/London]@America/New_York"
+        };
+        final long[] clipNows = {
+                driver.parseFloorLiteral("2024-10-27T01:30:00.000000Z"), // London fall-back repeated hour
+                driver.parseFloorLiteral("2024-03-31T01:30:00.000000Z"), // London spring-forward gap
+                driver.parseFloorLiteral("2024-06-15T10:00:00.000000Z"), // Saturday mid-morning
+                driver.parseFloorLiteral("2024-06-17T23:00:00.000000Z")  // Monday late evening (clips early local slots)
+        };
+        for (String expr : clippedExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                for (long n : clipNows) {
+                    assertCompiledMatchesParsed(compiled, expr, n);
+                }
+            }
+        }
+
+        // 6. getLeanIntervalCount / countReferenceIntervals with point-in-time + day-level mix
+        //    and same-DST-zone slots.
+        for (String leanExpr : new String[]{
+                "[$today + 8h, $today]T[09:00@+01:00]@+02:00",
+                "[$today + 8h, $today]T[09:00@+01:00]@UTC",
+                "[$today + 8h, $today]T[09:00@+01:00]@Europe/London",
+                "[$today]T[09:00@Europe/London,10:00@Europe/London]",
+                "[$today]T[09:00@+01:00,08:00@+00:00]"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, leanExpr, 0, leanExpr.length(), 0)) {
+                Assert.assertFalse(leanExpr, compiled.isParsedOnEvaluation());
+                final int max = compiled.getMaxIntervalCount(16);
+                Assert.assertTrue(leanExpr + " max=" + max, max >= 1);
+                final int lean = compiled.getLeanIntervalCount(max);
+                Assert.assertTrue(leanExpr + " lean=" + lean + " max=" + max, lean >= 1 && lean <= max);
+                assertCompiledMatchesParsed(compiled, leanExpr, midYear);
+            }
+        }
+        // $today+8h@+02:00 (06:00Z) and $today T09:00@+01:00 (08:00Z) are 2 disjoint intervals,
+        // so lean count must stay 2 rather than collapsing to 1.
+        final String pointAndSlotExpr = "[$today + 8h, $today]T[09:00@+01:00]@+02:00";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, pointAndSlotExpr, 0, pointAndSlotExpr.length(), 0)) {
+            Assert.assertEquals(2, compiled.getLeanIntervalCount(compiled.getMaxIntervalCount(16)));
+        }
+        // $today+8h (08:00Z, no global tz) overlaps $today T09:00@+01:00 (08:00Z) -> collapses to 1.
+        final String pointOverlapNoGlobalTz = "[$today + 8h, $today]T[09:00@+01:00]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, pointOverlapNoGlobalTz, 0, pointOverlapNoGlobalTz.length(), 0)) {
+            Assert.assertEquals(1, compiled.getLeanIntervalCount(compiled.getMaxIntervalCount(16)));
+            assertCompiledMatchesParsed(compiled, pointOverlapNoGlobalTz, midYear);
+        }
+        // Point-in-time uses the global timezone, not the slots' shared DST zone: with a DST-repeating
+        // slot (max=4, dynamicUpper=3), a differing global zone (NY or UTC) keeps lean=3 (never falsely
+        // collapsing $today+9h into 09:00@Europe/London), whereas matching @Europe/London collapses lean=2.
+        final String pointDiffDst = "[$today + 9h, $today]T[09:00@Europe/London,01:30@Europe/London]@America/New_York";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, pointDiffDst, 0, pointDiffDst.length(), 0)) {
+            Assert.assertEquals(4, compiled.getMaxIntervalCount(16));
+            Assert.assertEquals(3, compiled.getLeanIntervalCount(4));
+            assertCompiledMatchesParsed(compiled, pointDiffDst, midYear);
+        }
+        final String pointUtcSlotsDst = "[$today + 9h, $today]T[09:00@Europe/London,01:30@Europe/London]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, pointUtcSlotsDst, 0, pointUtcSlotsDst.length(), 0)) {
+            Assert.assertEquals(4, compiled.getMaxIntervalCount(16));
+            Assert.assertEquals(3, compiled.getLeanIntervalCount(4));
+            assertCompiledMatchesParsed(compiled, pointUtcSlotsDst, midYear);
+        }
+        final String pointSameDst = "[$today + 9h, $today]T[09:00@Europe/London,01:30@Europe/London]@Europe/London";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, pointSameDst, 0, pointSameDst.length(), 0)) {
+            Assert.assertEquals(4, compiled.getMaxIntervalCount(16));
+            Assert.assertEquals(2, compiled.getLeanIntervalCount(4));
+            assertCompiledMatchesParsed(compiled, pointSameDst, midYear);
+        }
+        // Fixed-offset named + zoneless and coinciding fixed-offset named + numeric slots.
+        final String namedFixedAndZoneless = "[$today]T[09:00@UTC,14:00]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, namedFixedAndZoneless, 0, namedFixedAndZoneless.length(), 0)) {
+            Assert.assertEquals(2, compiled.getLeanIntervalCount(compiled.getMaxIntervalCount(16)));
+            assertCompiledMatchesParsed(compiled, namedFixedAndZoneless, midYear);
+        }
+        final String namedFixedCoincide = "[$today]T[09:00@Asia/Dubai,05:00@+00:00]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, namedFixedCoincide, 0, namedFixedCoincide.length(), 0)) {
+            Assert.assertEquals(1, compiled.getLeanIntervalCount(compiled.getMaxIntervalCount(16)));
+            assertCompiledMatchesParsed(compiled, namedFixedCoincide, midYear);
+        }
+        // Control: non-per-slot-zone global DST time list still computes exact max and lean counts.
+        final String globalDstList = "[$today]T[09:00,01:30]@Europe/London";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, globalDstList, 0, globalDstList.length(), 0)) {
+            Assert.assertEquals(3, compiled.getMaxIntervalCount(16));
+            Assert.assertEquals(2, compiled.getLeanIntervalCount(3));
+        }
+
+        // 7. computeProbeBounds with opposite-sign global and per-slot numeric offsets:
+        //    09:00@-18:00 = dayStart + 27h; global @+18:00 must not shift probeHi below dayStart + 27h.
+        final Interval bounds = new Interval();
+        final String oppSign = "[$today]T[09:00@-18:00]@+18:00";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, oppSign, 0, oppSign.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            Assert.assertTrue(compiled.computeProbeBounds(midYear, bounds));
+            out.clear();
+            compiled.evaluate(out, midYear);
+            Assert.assertEquals(2, out.size());
+            Assert.assertTrue(bounds.getLo() <= out.getQuick(0));
+            Assert.assertTrue(bounds.getHi() >= out.getQuick(1));
+        }
+        // Probe bounds overflow near Long.MAX_VALUE fails closed (returns false).
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, oppSign, 0, oppSign.length(), 0)) {
+            Assert.assertFalse(compiled.computeProbeBounds(Long.MAX_VALUE - driver.fromHours(12), bounds));
+        }
+
+        // 8. Dropped-interval budget enforced via dropTarget even when only per-slot zones exist
+        //    (no global timezone or day filter).
+        final CairoConfiguration smallCap = intervalLimitConfiguration(4, 8);
+        final String droppedNamedZero = "[$today-200d..$today]T[09:00@UTC];0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCap, droppedNamedZero, 0, droppedNamedZero.length(), 5)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(midYear);
+                Assert.fail("Expected dropped-interval limit error");
+            } catch (SqlException e) {
+                Assert.assertEquals(5, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 8)");
+            }
+        }
+
+        // 9. Bare var/range with > maxIntervalsAfterMerge overlapping per-slot-zone slots falls
+        //    back to parse-on-evaluation and merges cleanly instead of pinning huge IR or failing.
+        final StringBuilder manySlots = new StringBuilder("$todayT[");
+        for (int i = 0; i < 12; i++) {
+            if (i > 0) {
+                manySlots.append(',');
+            }
+            manySlots.append(i % 2 == 0 ? "09:00@+01:00" : "08:00@+00:00");
+        }
+        manySlots.append(']');
+        final String bareMany = manySlots.toString();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCap, bareMany, 0, bareMany.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            assertCompiledMatchesParsed(compiled, bareMany, midYear);
+            out.clear();
+            compiled.evaluate(out, midYear);
+            Assert.assertEquals(2, out.size());
+        }
+        // Control: non-per-slot-zone bare var with > maxIntervalsAfterMerge identical slots stays on IR.
+        final String bareManyGlobal = "$todayT[09:00,09:00,09:00,09:00,09:00,09:00,09:00,09:00,09:00,09:00]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCap, bareManyGlobal, 0, bareManyGlobal.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            assertCompiledMatchesParsed(compiled, bareManyGlobal, midYear);
+            out.clear();
+            compiled.evaluate(out, midYear);
+            Assert.assertEquals(2, out.size());
+        }
+
+        // 10. Duration overflow inside emitDayIntervalWithPerSlotZones (single var and range, strict
+        //     and lenient).
+        final String overflowDur = isNano ? "[$today]T[09:00@+01:00];500y" : "[$today]T[09:00@+01:00];300000y";
+        final String overflowRangeDur = isNano ? "[$today..$today+1d]T[09:00@+01:00];500y" : "[$today..$today+1d]T[09:00@+01:00];300000y";
+        final String overflowPlainRangeDur = isNano ? "[$today..$today+1d]T[09:00];500y" : "[$today..$today+1d]T[09:00];300000y";
+        final SqlExecutionContext lenientCtx = tickContext(midYear, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true);
+        for (String expr : new String[]{overflowDur, overflowRangeDur, overflowPlainRangeDur}) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 9)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(midYear);
+                    Assert.fail("Expected timestamp overflow for " + expr);
+                } catch (SqlException e) {
+                    Assert.assertEquals(9, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Date expression timestamp is outside valid");
+                }
+                compiled.init(null, lenientCtx);
+                out.clear();
+                compiled.evaluate(out);
+                Assert.assertEquals(expr, 0, out.size());
+            }
+        }
+
+        // 11. Pooled TimeListSlot.nextDstCache reuse and reset across different zones on the
+        //     parseTickExpr() (bind-variable) path.
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String parseLondon = "[$today-400d..$today]T[09:00@Europe/London,14:30@America/New_York]";
+        final String parseTokyo = "[$today-400d..$today]T[09:00@America/Chicago,14:30@Australia/Sydney]";
+        for (String expr : new String[]{parseLondon, parseTokyo, parseLondon}) {
+            final LongList unmerged = new LongList();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, unmerged, sink, midYear);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, midYear);
+            Assert.assertEquals(expr, unmerged, out);
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test
@@ -9508,7 +9812,7 @@ public class TickExprTest {
             assertCompiledIrValidateAndEvaluateFail(timestampDriver, expr, sunday, overflowError);
         }
 
-        // 2. Valid empty day-level ranges (with and without duration, repeating duration, bound-only
+        // 2. Valid empty day-level ranges (with and without duration, repeating duration,
         //    per-slot zone, non-empty weekend-spanning ranges, and active static+empty lists) must
         //    keep succeeding cleanly across parser and compiled IR.
         assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]", saturday);
@@ -9517,7 +9821,7 @@ public class TickExprTest {
         assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd];1h", saturday, true);
         assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd];1h;1d;3", saturday);
         assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T[09:00@UTC,10:00];1h", saturday);
-        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[09:00@UTC,10:00];1h", saturday, false);
+        assertCompiledEvaluatesTo("[]", "[$today..$today + 0bd]T[09:00@UTC,10:00];1h", saturday, true);
         assertParsedAtEveryCheckLevel(
                 forTimestampType("[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T13:00:00.000000Z}]"),
                 "[$now..$now + 1h];1h",
@@ -10544,11 +10848,12 @@ public class TickExprTest {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
         final String[] irTimeParts = {
-                "T09:00", "T09", "T09:00:30", "T09:00:00.123456", "T[09:00]", "T[09:00,14:30]", "T[ 09:00 , 14:30 ]"
+                "T09:00", "T09", "T09:00:30", "T09:00:00.123456", "T[09:00]", "T[09:00,14:30]", "T[ 09:00 , 14:30 ]",
+                "T[10:30@+02:00]", "T[09:00@Europe/London,10:00]"
         };
         // time parts that the compiled form parses on every evaluation
         final String[] parsedTimeParts = {
-                "T[09..10]:30", "T[01,02]:30", "T[10:30@+02:00]", "T[09:00@Europe/London,10:00]", "T[09:00,10:00]:[15,45]",
+                "T[09..10]:30", "T[01,02]:30", "T[09:00,10:00]:[15,45]",
                 "T[00..23]:[00..59]", "T09:00:00Z", "T09:00:00+01:00", "T[09:00:00Z]", "T[09:00:00Z,10:00]"
         };
         // time parts that the parser takes after a day, and the IR rejects, with its error
@@ -18223,7 +18528,7 @@ public class TickExprTest {
 
         // 1. Wrapping single-part durations near minFullDayStart / maxFullDayStart (including the
         //    Australia/Sydney 2262 DST fall-back wrap on TIMESTAMP_NS and the -281d wrap on TIMESTAMP),
-        //    whole-day durations, day ranges, bound-only per-slot timezone lists, and $now durations.
+        //    whole-day durations, day ranges, per-slot timezone lists, and $now durations.
         //    On TIMESTAMP_NS all valid years are 4-digit (1677..2262), so both parser and compiled IR
         //    report the exact timestamp-range overflow error; on TIMESTAMP (micros), 6-digit boundary
         //    years (-290308 / 294247) run directly in compiled IR while 4-digit year expressions test
@@ -18507,7 +18812,7 @@ public class TickExprTest {
         final long now = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
 
         // All 8 fixed-length units (n/u/T/s/m/h/d/w), multi-part, mixed-sign, zero, long ranges,
-        // and bound-only time lists precompute a single constant delta.
+        // and per-slot-zone time lists precompute a single constant delta.
         final String[] fixedExprs = {
                 "$today;1n",
                 "$today;1u",
@@ -20247,7 +20552,7 @@ public class TickExprTest {
         );
 
         // 3. compileTickExpr shares the leaf budget cumulatively across static elements and
-        // matches parseTickExpr, including bound-only time-list expressions.
+        // matches parseTickExpr, including per-slot-zone time-list expressions.
         // 1 ($today) + 31 + 32 = 64 leaves total in parseTickExpr, 63 static leaves in compileTickExpr.
         final String compile64 = "[$today,2024-01-01T[09:00]:[00..30],2024-01-02T[09:00]:[00..31]]";
         final LongList parsed64 = new LongList();
@@ -24664,21 +24969,36 @@ public class TickExprTest {
                 parseMergeCount >= minMergeCount && parseMergeCount <= maxMergeCount
         );
 
-        // 2. CompiledTickExpression parse-on-evaluation path (SQL literals)
+        // 2. CompiledTickExpression path (SQL literals): static-mixed and suffix-bracket forms
+        //    stay parse-on-evaluation; plain dynamic per-slot-zone ranges compile to IR.
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expression, 0, expression.length(), 0)) {
-            Assert.assertTrue(expression, compiled.isParsedOnEvaluation());
-            final long evalCountBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
-            out.clear();
-            compiled.evaluate(out, now);
-            final long evalMergeCount = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - evalCountBefore;
-            Assert.assertEquals(expression, expected.size(), out.size());
-            for (int i = 0, n = expected.size(); i < n; i++) {
-                Assert.assertEquals(expression + " eval[" + i + "]", expected.getQuick(i), out.getQuick(i));
+            if (compiled.isParsedOnEvaluation()) {
+                final long evalCountBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+                out.clear();
+                compiled.evaluate(out, now);
+                final long evalMergeCount = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - evalCountBefore;
+                Assert.assertEquals(expression, expected.size(), out.size());
+                for (int i = 0, n = expected.size(); i < n; i++) {
+                    Assert.assertEquals(expression + " eval[" + i + "]", expected.getQuick(i), out.getQuick(i));
+                }
+                Assert.assertTrue(
+                        expression + " eval mergeCount=" + evalMergeCount + " not in [" + minMergeCount + ", " + maxMergeCount + "]",
+                        evalMergeCount >= minMergeCount && evalMergeCount <= maxMergeCount
+                );
+            } else {
+                final long evalCountBefore = compiled.getRangeMergeIntervalCountForTesting();
+                out.clear();
+                compiled.evaluate(out, now);
+                final long evalMergeCount = compiled.getRangeMergeIntervalCountForTesting() - evalCountBefore;
+                Assert.assertEquals(expression, expected.size(), out.size());
+                for (int i = 0, n = expected.size(); i < n; i++) {
+                    Assert.assertEquals(expression + " ir[" + i + "]", expected.getQuick(i), out.getQuick(i));
+                }
+                Assert.assertTrue(
+                        expression + " ir mergeCount=" + evalMergeCount + " exceeds bound " + (maxMergeCount + expected.size()),
+                        evalMergeCount >= 0 && evalMergeCount <= maxMergeCount + expected.size()
+                );
             }
-            Assert.assertTrue(
-                    expression + " eval mergeCount=" + evalMergeCount + " not in [" + minMergeCount + ", " + maxMergeCount + "]",
-                    evalMergeCount >= minMergeCount && evalMergeCount <= maxMergeCount
-            );
         }
     }
 

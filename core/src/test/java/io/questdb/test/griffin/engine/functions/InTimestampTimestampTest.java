@@ -8943,6 +8943,119 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testCompiledPerSlotZoneTimeListSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-06-15T12:00:00.000000Z"));
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    execute("DROP TABLE IF EXISTS t_slot_tz");
+                    execute("CREATE TABLE t_slot_tz (ts " + tsType + ", ts2 " + tsType + ", k INT) TIMESTAMP(ts) PARTITION BY DAY");
+                    execute("""
+                            INSERT INTO t_slot_tz VALUES
+                                ('2025-12-15T09:00:30.000000Z', '2025-12-15T09:00:30.000000Z', 1),
+                                ('2025-12-15T19:30:30.000000Z', '2025-12-15T19:30:30.000000Z', 2),
+                                ('2026-06-15T08:00:30.000000Z', '2026-06-15T08:00:30.000000Z', 3),
+                                ('2026-06-15T18:30:30.000000Z', '2026-06-15T18:30:30.000000Z', 4),
+                                ('2026-06-15T19:30:30.000000Z', '2026-06-15T19:30:30.000000Z', 5),
+                                ('2026-06-16T03:00:30.000000Z', '2026-06-16T03:00:30.000000Z', 6)
+                            """);
+
+                    // 400-day IANA range matches winter (09:00Z, 19:30Z) and summer (08:00Z, 18:30Z): k=1,2,3,4
+                    final String iana400 = "[$today-400d..$today]T[09:00@Europe/London, 14:30@America/New_York]";
+                    // 400-day fixed numeric range matches 08:00Z and 19:30Z: k=2,3,5
+                    final String fixed400 = "[$today-400d..$today]T[09:00@+01:00,14:30@-05:00]";
+                    // Single-day fixed numeric matches 2026-06-15T08:00Z: k=3
+                    final String fixed1d = "[$today]T[09:00@+01:00]";
+                    // Single-day opposite-sign global + per-slot offset: 2026-06-15T09:00@-18:00 = 2026-06-16T03:00Z: k=6
+                    final String oppSign = "[$today]T[09:00@-18:00]@+18:00";
+
+                    final String[][] cases = {
+                            {iana400, "count\n4\n"},
+                            {fixed400, "count\n3\n"},
+                            {fixed1d, "count\n1\n"},
+                            {oppSign, "count\n1\n"}
+                    };
+                    final int savedJit = sqlExecutionContext.getJitMode();
+                    try {
+                        for (String[] c : cases) {
+                            final String expr = c[0];
+                            final String expected = c[1];
+                            assertQuery("SELECT count() FROM t_slot_tz WHERE ts IN '" + expr + "'")
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .withPlanContaining("Interval forward scan")
+                                    .returns(expected);
+
+                            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                                sqlExecutionContext.setJitMode(jitMode);
+                                final var check = assertQuery("SELECT count() FROM t_slot_tz WHERE ts2 IN '" + expr + "'")
+                                        .noLeakCheck()
+                                        .noRandomAccess()
+                                        .expectSize();
+                                if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !expr.contains("400d")) {
+                                    check.withPlanContaining("Async JIT Filter");
+                                }
+                                check.returns(expected);
+                            }
+
+                            // Bind variable parity (STRING and VARCHAR)
+                            for (boolean isVarchar : new boolean[]{false, true}) {
+                                setTickExprBindVariable(expr, isVarchar);
+                                assertQuery("SELECT count() FROM t_slot_tz WHERE ts IN $1")
+                                        .noLeakCheck()
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .returns(expected);
+                                assertQuery("SELECT count() FROM t_slot_tz WHERE ts2 IN $1")
+                                        .noLeakCheck()
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .returns(expected);
+                            }
+                        }
+
+                        // Monotonic timestamp inversion with opposite-sign global/per-slot offsets:
+                        // dateadd('h', 0, ts) IN oppSign must match k=6 without dropping rows on probe bounds.
+                        assertQuery("SELECT count() FROM t_slot_tz WHERE dateadd('h', 0, ts) IN '" + oppSign + "'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n1\n");
+                        assertQuery("SELECT count() FROM t_slot_tz WHERE dateadd('h', 0, ts) IN '" + iana400 + "'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n4\n");
+
+                        // Cached factory re-evaluated across clock change (winter -> summer DST).
+                        sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                        try (RecordCursorFactory factory = select("SELECT count() FROM t_slot_tz WHERE ts IN '[$today]T[09:00@Europe/London,14:30@America/New_York]'")) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(2L, cursor.getRecord().getLong(0));
+                            }
+                            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-12-15T12:00:00.000000Z"));
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(2L, cursor.getRecord().getLong(0));
+                            }
+                            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-06-15T12:00:00.000000Z"));
+                        }
+                    } finally {
+                        sqlExecutionContext.setJitMode(savedJit);
+                        bindVariableService.clear();
+                    }
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
     private void assertQueryInterrupted(
             String sql,
             SqlExecutionContextImpl ctx,
