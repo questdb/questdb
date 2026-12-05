@@ -314,14 +314,15 @@ public class MatViewColumnListTest extends AbstractCairoTest {
                     "EXPIRE ROWS KEEP / window retention cannot be used on a view with a column named '__qdb_re_keep'",
                     0
             );
-            // the view's designated timestamp is the list's TIMESTAMP(ts2), including for RANGE frames
+            // the view's designated timestamp is the list's TIMESTAMP(ts2), including for RANGE frames; the price rises
+            // with ts2, so each row holds the max of its trailing hour and all 4 rows stay
             assertCreateAndAlterAgree(
                     "(ts TIMESTAMP, ts2 TIMESTAMP, price DOUBLE)",
                     "SELECT ts, ts AS ts2, price FROM base",
                     " TIMESTAMP(ts2)",
                     "WHEN price < max(price) OVER (ORDER BY ts2 RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW)",
                     null,
-                    -1
+                    4
             );
             assertCreateAndAlterAgree(
                     "(ts TIMESTAMP, ts2 TIMESTAMP, sym SYMBOL, price DOUBLE)",
@@ -1400,8 +1401,8 @@ public class MatViewColumnListTest extends AbstractCairoTest {
     }
 
     // Creates the list view with the policy, and the same list view without it followed by ALTER ... SET EXPIRE: both
-    // reach the same verdict and, for a refusal, the same message. An accepted policy leaves a readable view with
-    // expectedCount rows (-1: any count, the same on both); expectedError null means accepted.
+    // reach the same verdict and, for a refusal, the same message. An accepted policy leaves both views with the same
+    // rows, expectedCount of them (-1: any count); expectedError null means accepted.
     private void assertCreateAndAlterAgree(
             String list,
             String query,
@@ -1431,13 +1432,24 @@ public class MatViewColumnListTest extends AbstractCairoTest {
         Assert.assertEquals("ALTER: " + clause, expectedError, alterError);
         Assert.assertEquals("CREATE: " + clause, expectedError, createError);
         if (expectedError == null) {
-            final String alterCount = count("va");
-            final String createCount = count("vc");
-            Assert.assertEquals(clause, alterCount, createCount);
+            assertSqlCursors("SELECT count() n FROM va", "SELECT count() n FROM vc");
             if (expectedCount > -1) {
-                Assert.assertEquals(clause, "n\n" + expectedCount + "\n", createCount);
+                assertQuery("SELECT count() n FROM vc")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("n\n" + expectedCount + "\n");
             }
-            printSql("SELECT * FROM vc");
+            // va took the policy through ALTER, so vc must read the same rows. The policy decides the plan of the
+            // view's read, a filter, LATEST BY or a window, and with it the designated timestamp, random access
+            // and size, so the builder takes them from the factory.
+            printSql("SELECT * FROM va", sink);
+            assertQuery("SELECT * FROM vc")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns(sink.toString());
             execute("DROP MATERIALIZED VIEW vc");
         } else {
             Assert.assertNull(engine.getTableTokenIfExists("vc"));
@@ -1532,12 +1544,6 @@ public class MatViewColumnListTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("view_status\tinvalidation_reason\nvalid\t\n");
-    }
-
-    private static String count(String view) throws SqlException {
-        sink.clear();
-        printSql("SELECT count() n FROM " + view, sink);
-        return sink.toString();
     }
 
     private static void createBase() throws SqlException {
