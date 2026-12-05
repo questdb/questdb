@@ -233,37 +233,26 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testFilteredSeedRestartInsideTieGroupStartingMidPrunedParquetRowGroup() throws Exception {
+        // 50 rows at 06:00 share the pruned first row group with tie rows 1 to 50, so the tie group starts inside
+        // it. The first turn reads tie rows 51 to 150, all of row group 1, and 251 to 267 of row group 3: it feeds
+        // their 34 and 6 rows WHERE x > 0 passes and seals the root there. Its first fed row is the first row the
+        // scan yields, so the sweep counts the rows it reads from there and runs the filter again over none. The
+        // resume counts the root's rows as the pruned scan yields them: none below the timestamp, where the base holds
+        // 50, and 117 at it, where 267 sit through the root's last one, 217 of them from the first one the scan
+        // yields, and 67 once the two pruned row groups they reach are taken out whole.
+        assertFilteredSeedRestartInsideTieGroupWithPrunedParquetRowGroups(50, 117, 0, 177);
+    }
+
+    @Test
     public void testFilteredSeedRestartInsideTieGroupWithPrunedParquetRowGroups() throws Exception {
-        // The layout above, and a restart at the tenth turn. The first turn fed x = 3 to 30 after reading x = 1
-        // and 2 and sealed the root there; the second ran the filter again over those 30 rows to count them. The
-        // resume counts the root's rows on the new snapshot the way the pruned scan yields them, so the first turn
-        // after the restart skips those 30 rows by count, and no turn runs the filter again.
-        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
-        assertMemoryLeak(() -> {
-            createTieBaseWithPrunedRowGroups();
-            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + " WHERE x > 0");
-            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                final LongList fedRowsPerTurn = new LongList();
-                for (int turn = 0; turn < 10; turn++) {
-                    runSeedTurn(job, "lv", fedRowsPerTurn);
-                }
-                final LiveViewRefreshStats stats = job.getStatsForTest();
-                Assert.assertEquals(30, engine.getLiveViewRegistry().getViewInstance("lv").getSeedCheckpointDataOffset());
-                Assert.assertEquals(30, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
-                engine.getLiveViewRegistry().clear();
-                engine.buildViewGraphs();
-                final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
-                runSeedTurn(job, "lv", fedRowsPerTurn);
-                Assert.assertEquals(30, stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore);
-                driveSeedTurns(job, "lv", fedRowsPerTurn);
-                Assert.assertEquals(30, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
-                Assert.assertEquals(0, stats.get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
-                driveRefreshToQuiescence(job);
-                assertNoRefreshFaults("lv");
-            }
-            assertTieViewEquals(TIE_SELECT + " WHERE x > 0");
-        });
+        // The tie group starts the partition and its pruned first row group. The first turn reads rows 101 to 200 and
+        // 301 to 321, the ones the pruned scan yields there: it feeds the 33 rows of row group 1 that WHERE x > 0
+        // passes and the first 7 of row group 3, and seals the root there. Its first fed row follows a rejected one,
+        // so the second turn runs the filter again over those 121 rows to count them. The resume counts the root's
+        // rows as the pruned scan yields them: 121, where the rows at the timestamp through the root's last one
+        // number 321 from the first one and 221 from the first one the scan yields.
+        assertFilteredSeedRestartInsideTieGroupWithPrunedParquetRowGroups(0, 121, 121, 176);
     }
 
     @Test
@@ -336,7 +325,7 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
-            createTieBaseWithPrunedRowGroups();
+            createTieBaseWithPrunedRowGroups(0, false);
             assertTieSeedMatchesModel(" WHERE x > 0", LiveViewParquetBaseTest::isInUnprunedRowGroup, x -> x > 0, " WHERE x > 0");
         });
     }
@@ -366,7 +355,7 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     }
 
     // Whether x, which is plus or minus its row's number, comes from a row group the pushdown of WHERE x > 0 keeps
-    // over the layout createTieBaseWithPrunedRowGroups writes: the even ones of 100 rows each.
+    // over the layout createTieBaseWithPrunedRowGroups(0, false) writes: the even ones of 100 rows each.
     private static boolean isInUnprunedRowGroup(long x) {
         return (Math.abs(x) - 1) / 100 % 2 == 0;
     }
@@ -387,11 +376,18 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
     }
 
-    // 1_000 rows at one timestamp in a parquet partition of ten row groups: the odd ones hold only negative x,
-    // the even ones a positive x on every third row.
-    private static void createTieBaseWithPrunedRowGroups() throws Exception {
+    // 1_000 rows at TIE_TS behind leadingRowCount rows at 06:00 in a parquet partition of row groups of 100 rows, and
+    // ten rows on 2026-01-02 in a native one. Every other row group holds only negative x, which the pushdown of
+    // WHERE x > 0 prunes, the first one too when isFirstRowGroupPruned, and the others a positive x on every third
+    // row at TIE_TS.
+    private static void createTieBaseWithPrunedRowGroups(int leadingRowCount, boolean isFirstRowGroupPruned) throws Exception {
         createTieBase();
-        insertTieRows(TIE_TS, 1, 1_000, "CASE WHEN ({n} - 1) / 100 % 2 = 0 AND {n} % 3 = 0 THEN {n} ELSE -{n} END");
+        if (leadingRowCount > 0) {
+            // Numbered past the other rows, so x stays unique in the table.
+            insertTieRows("2026-01-01T06:00:00.000000Z", 1_011, leadingRowCount, "-{n}");
+        }
+        insertTieRows(TIE_TS, 1, 1_000, "CASE WHEN ({n} + " + leadingRowCount + " - 1) / 100 % 2 = "
+                + (isFirstRowGroupPruned ? 1 : 0) + " AND {n} % 3 = 0 THEN {n} ELSE -{n} END");
         insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
         drainWalQueue();
         execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
@@ -436,6 +432,49 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             }
         }
         return skipped;
+    }
+
+    // Seeds a view WHERE x > 0 over createTieBaseWithPrunedRowGroups(leadingRowCount, true), forty rows a turn, and
+    // restarts it after the third turn. Only the first turn's root seals at TIE_TS, so the restart resumes from its
+    // 40 rows there. rootOffset is the base rows the pruned scan yields through the root's last row, all at TIE_TS:
+    // the root's offset, and the rows the first turn after the restart skips by count. refilteredRows is the rows the
+    // second turn runs the filter again over, which no turn after the restart adds to, and viewRows the rows the seed
+    // feeds.
+    private void assertFilteredSeedRestartInsideTieGroupWithPrunedParquetRowGroups(
+            int leadingRowCount,
+            long rootOffset,
+            long refilteredRows,
+            long viewRows
+    ) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 40);
+        assertMemoryLeak(() -> {
+            createTieBaseWithPrunedRowGroups(leadingRowCount, true);
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + " WHERE x > 0");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LongList fedRowsPerTurn = new LongList();
+                for (int turn = 0; turn < 3; turn++) {
+                    runSeedTurn(job, "lv", fedRowsPerTurn);
+                }
+                final LiveViewRefreshStats stats = job.getStatsForTest();
+                Assert.assertEquals(rootOffset, engine.getLiveViewRegistry().getViewInstance("lv").getSeedCheckpointDataOffset());
+                Assert.assertEquals(refilteredRows, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
+                engine.getLiveViewRegistry().clear();
+                engine.buildViewGraphs();
+                final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
+                runSeedTurn(job, "lv", fedRowsPerTurn);
+                Assert.assertEquals(rootOffset, stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore);
+                // The resume found the root's offset: the rows below TIE_TS it counts, none, and those at it.
+                Assert.assertEquals(0, stats.get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT));
+                driveSeedTurns(job, "lv", fedRowsPerTurn);
+                Assert.assertEquals(refilteredRows, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
+                Assert.assertEquals(0, stats.get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                Assert.assertEquals(viewRows, engine.getLiveViewRegistry().getViewInstance("lv").getLvRowsTotal());
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+            }
+            assertTieViewEquals(TIE_SELECT + " WHERE x > 0");
+        });
     }
 
     // 1_000 rows at one timestamp on 2026-01-01 and ten on 2026-01-02, with a filter WHERE x % 3 = 0 would push down

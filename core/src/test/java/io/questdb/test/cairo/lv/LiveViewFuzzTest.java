@@ -471,6 +471,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SPARSE_DEPARTURE_KEEP = 1;
     private static final int SPARSE_DEPARTURE_SHAPES = 3;
     private static final int SPARSE_DEPARTURE_TRUNCATE = 0;
+    // Salt the draw of a runSeedResumeFuzz run's parquet row group size apart from the run's sequence, so the run
+    // draws what it drew before the draw existed.
+    private static final long SEED_RESUME_ROW_GROUP_SALT0 = 0x2127599BF4325C37L;
+    private static final long SEED_RESUME_ROW_GROUP_SALT1 = 0x880355F21E6D1965L;
     // The shapes runSeedResumeFuzz records, which testFuzzSeedResumeShapes pins. A DECLINED shape is a removal or a
     // restart the generator drew and did not run.
     private static final int SEED_RESUME_SHAPE_DECLINED_REMOVAL = 0;
@@ -489,7 +493,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a resume that found rows below its root gone from the base",
             "a sweep turn that skipped more than the one row it fed last where it re-opened the base",
             "a filtered sweep turn that ran the filter again over the rows it skipped, to count them",
-            "a filtered sweep turn that skipped rows the filter rejected by their count, without the filter"
+            "a filtered sweep turn that skipped rows the filter rejected by their count, without the filter",
+            "a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
@@ -497,6 +502,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SEED_RESUME_SHAPE_RESTART_AFTER_CONVERSION = 5;
     private static final int SEED_RESUME_SHAPE_RESTART_AFTER_REMOVAL = 6;
     private static final int SEED_RESUME_SHAPE_RESTART_FILTERED = 7;
+    private static final int SEED_RESUME_SHAPE_RESTART_FILTERED_PAST_PRUNED_ROW_GROUP = 12;
     // Seed pairs for testFuzzSeedResumeShapes, with the shapes each runs.
     private static final long[][] SEED_RESUME_SHAPE_SEEDS = {
             // a filtered seeding view restarted after a removal and after a parquet conversion, on a base that lost
@@ -505,7 +511,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // a seeding view restarted after a back-dated row, whose resume rebuilt the view from the base
             {-356908657081000576L, -2387037750133764849L},
             // a restart declined after a removal and a commit that ties the newest row before CREATE
-            {2911813235356583669L, 8821627418422129891L}
+            {2911813235356583669L, 8821627418422129891L},
+            // a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned
+            {-9215457530176785074L, -2411719764940844883L}
     };
     private static final int SEED_RESUME_SHAPE_SHIFTED = 8;
     private static final int SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS = 9;
@@ -1569,11 +1577,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     public void testFuzzSeedResume() throws Exception {
         // A seeding view restarted mid-sweep, again and again, over a base that changes between the restarts: rows
         // committed above every row, and either rows back-dated below the rows the sweep read, or removals of days
-        // the view's checkpoint root covers together with parquet conversions of days, under an optional filter.
-        // Each restart resumes on a fresh pin of the base, and must find its place there by content, re-read the
-        // rows it holds past its root, and rebuild the view when a back-dated row reached the rows it read. The
-        // view equals its SELECT over a shadow of every insert. The questdb.fuzz.lv.seed.resume.runs property sets
-        // the number of runs, 4 by default.
+        // the view's checkpoint root covers together with parquet conversions of days into row groups of a few rows,
+        // under an optional filter whose pushdown prunes some of them. Each restart resumes on a fresh pin of the
+        // base, and must find its place there by content, re-read the rows it holds past its root, and rebuild the
+        // view when a back-dated row reached the rows it read. The view equals its SELECT over a shadow of every
+        // insert. The questdb.fuzz.lv.seed.resume.runs property sets the number of runs, 4 by default.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
@@ -1586,11 +1594,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     @Test
     public void testFuzzSeedResumeShapes() throws Exception {
         // Pinned seeds whose runs, between them, restart a seeding view after a removal, a back-dated row and a
-        // parquet conversion, restart a filtered one, resume on a base that lost rows below the root, rebuild
-        // the view from the base, and re-open the base in a turn at a timestamp where the sweep fed or the filter
-        // rejected more rows than the one it fed last, under a filter both running it again over those rows and
-        // skipping them by count. And the removal and restart the generator declines. A generator change that stops
-        // producing a shape fails here.
+        // parquet conversion, restart a filtered one, whose resume also counts its root's rows past a row group the
+        // pushdown pruned, resume on a base that lost rows below the root, rebuild the view from the base, and
+        // re-open the base in a turn at a timestamp where the sweep fed or the filter rejected more rows than the
+        // one it fed last, under a filter both running it again over those rows and skipping them by count. And the
+        // removal and restart the generator declines. A generator change that stops producing a shape fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
             for (int s = 0; s < SEED_RESUME_SHAPE_SEEDS.length; s++) {
@@ -2559,6 +2567,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return new Rnd(rnd.getSeed0() ^ SEED_MARKER_SALT0, rnd.getSeed1() ^ SEED_MARKER_SALT1);
     }
 
+    // The sequence a run of runSeedResumeFuzz draws its parquet row group size from, drawn from the run's without
+    // advancing it.
+    private static Rnd seedResumeRowGroupRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ SEED_RESUME_ROW_GROUP_SALT0, rnd.getSeed1() ^ SEED_RESUME_ROW_GROUP_SALT1);
+    }
+
     // The sequence a departure draws a crash at its frontier truncate from, drawn from the run's
     // without advancing it.
     private static Rnd frontierTruncateCrashRnd(Rnd rnd) {
@@ -2862,13 +2876,19 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // One refresh pass of runSeedResumeFuzz. A filtered seeding view whose sweep counted more base rows at its last
     // fed timestamp than the rows it fed there, so rows the filter rejected among them, has its next turn skip them
     // by that count. The pass records that shape when its one turn did: it skipped exactly those rows, and ran the
-    // filter over none of them again.
+    // filter over none of them again. A filtered view's resume from a root counts the base rows at the root's newest
+    // timestamp through the root's last row on the scan the filter's pushdown prunes, and its turn skips them by that
+    // count. The pass records the restart whose count passed a pruned row group: its turn skipped fewer rows than the
+    // base holds there.
     private static void runSeedResumeFuzzPass(
             LiveViewRefreshJob job,
             LiveViewInstance instance,
             boolean withWhere,
             IntHashSet shapes
-    ) {
+    ) throws SqlException {
+        final LiveViewSeedResumePlan resumePlan = instance.getSeedResumePlan();
+        final boolean isPositionOwed = withWhere
+                && (!instance.isSeedResumeAttempted() || resumePlan.isOwed(LiveViewSeedResumePlan.CHECK_POSITION));
         final long lastFedTsRows = instance.getSeedLastFedTsRows();
         final long lastFedTsBaseRows = instance.getSeedLastFedTsBaseRows();
         final boolean isSkipOverRejectedRowsDue = withWhere
@@ -2886,6 +2906,35 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore == lastFedTsBaseRows
                 && stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) == refilteredBefore) {
             shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT);
+        }
+        if (isPositionOwed
+                && instance.isSeedResumeAttempted()
+                && resumePlan.getKeyTs() != Numbers.LONG_NULL
+                && !resumePlan.isOwed(LiveViewSeedResumePlan.CHECK_POSITION)
+                && stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT) - resumesBefore == 1
+                && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore
+                < countBaseRowsThroughPassingRow(resumePlan.getKeyTs(), resumePlan.getKeyTsRows())) {
+            shapes.add(SEED_RESUME_SHAPE_RESTART_FILTERED_PAST_PRUNED_ROW_GROUP);
+        }
+    }
+
+    // The base rows at ts, in the base's order, through the passingRows-th one WHERE i > 0 passes, or -1 when fewer
+    // pass there.
+    private static long countBaseRowsThroughPassingRow(long ts, long passingRows) throws SqlException {
+        try (
+                RecordCursorFactory factory = select("SELECT i FROM base WHERE ts = " + ts + "::timestamp");
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final Record record = cursor.getRecord();
+            long rows = 0;
+            long passed = 0;
+            while (passed < passingRows && cursor.hasNext()) {
+                rows++;
+                if (record.getLong(0) > 0) {
+                    passed++;
+                }
+            }
+            return passed == passingRows ? rows : -1;
         }
     }
 
@@ -9731,6 +9780,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         setCurrentMicros(MicrosTimestampDriver.floor("2025-12-31T00:00:00.000000Z"));
         // A turn sweeps as many rows as a root covers, so a long seed seals many roots.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        // Row groups of a few rows, so the pushdown of WHERE i > 0 prunes row groups inside the ties of a converted
+        // day, and with them rows a resume counts at its root's newest timestamp.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4 + seedResumeRowGroupRnd(rnd).nextInt(4));
         final int rowCount = 60 + rnd.nextInt(140);
         final int symCount = 1 + rnd.nextInt(SYMBOLS.length);
         final int variant = FIXED_WIDTH_VARIANTS[rnd.nextInt(FIXED_WIDTH_VARIANTS.length)];
