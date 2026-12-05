@@ -3933,7 +3933,7 @@ public class CairoEngine implements Closeable, WriterSource {
         return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
     }
 
-    public boolean releaseIdleWalWriters() {
+    public boolean releaseIdleUnpoolableWalWriters() {
         boolean isRemoved = false;
         Throwable failure = null;
         try {

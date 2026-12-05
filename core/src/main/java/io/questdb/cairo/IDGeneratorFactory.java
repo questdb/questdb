@@ -133,6 +133,11 @@ public class IDGeneratorFactory {
             } while (next != x);
             return next + 1;
         }
+
+        @Override
+        public void resync() {
+            // Reads directly from the shared mapping on every call; no cached batch to discard.
+        }
     }
 
     static class SyncIDGenerator extends AbstractIDGenerator {
@@ -247,8 +252,8 @@ public class IDGeneratorFactory {
             final long mem = uniqueIdMem;
             if (mem != 0) {
                 // Discard any cached batch so the next getNextId() allocates strictly above every
-                // id persisted to the mapping (e.g. ids downloaded while this node was a replica,
-                // where fetch_max could not advance past a pre-allocated batch ceiling).
+                // id persisted to the mapping, even when an external writer's monotonic max update
+                // did not exceed the previously pre-allocated batch ceiling.
                 final long fileId = Unsafe.getLongVolatile(mem);
                 if (fileId > end) {
                     end = fileId;

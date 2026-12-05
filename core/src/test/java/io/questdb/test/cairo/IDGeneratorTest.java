@@ -57,15 +57,11 @@ public class IDGeneratorTest extends AbstractCairoTest {
             for (int commitMode : new int[]{CommitMode.NOSYNC, CommitMode.ASYNC, CommitMode.SYNC, CommitMode.ADAPTIVE}) {
                 for (int step : new int[]{1, 512}) {
                     final String fileName = "id_generator_floor_" + commitMode + "_" + step + ".test";
-                    final CairoConfiguration cfg = new CairoConfigurationWrapper(configuration) {
-                        @Override
-                        public int getCommitMode() {
-                            return commitMode;
-                        }
-                    };
+                    final CairoConfiguration cfg = configWithCommitMode(commitMode);
                     try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(cfg, fileName, step)) {
                         // Safe no-op before open().
                         generator.ensureAtLeast(10);
+                        generator.resync();
                         generator.open();
                         Assert.assertEquals(1, generator.getNextId());
 
@@ -99,18 +95,8 @@ public class IDGeneratorTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             for (int step : new int[]{1, 512}) {
                 final String fileName = "id_generator_external_floor_" + step + ".test";
-                final CairoConfiguration syncCfg = new CairoConfigurationWrapper(configuration) {
-                    @Override
-                    public int getCommitMode() {
-                        return CommitMode.ADAPTIVE;
-                    }
-                };
-                final CairoConfiguration externalCfg = new CairoConfigurationWrapper(configuration) {
-                    @Override
-                    public int getCommitMode() {
-                        return CommitMode.NOSYNC;
-                    }
-                };
+                final CairoConfiguration syncCfg = configWithCommitMode(CommitMode.ADAPTIVE);
+                final CairoConfiguration externalCfg = configWithCommitMode(CommitMode.NOSYNC);
                 try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(syncCfg, fileName, step)) {
                     generator.open();
                     for (int i = 0; i < 10; i++) {
@@ -230,65 +216,10 @@ public class IDGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSyncModeResyncDiscardsCachedBatch() throws Exception {
+    public void testSyncModeResyncConcurrent() throws Exception {
         assertMemoryLeak(() -> {
-            final CairoConfiguration externalConfig = new CairoConfigurationWrapper(configuration) {
-                @Override
-                public int getCommitMode() {
-                    return CommitMode.NOSYNC;
-                }
-            };
-            for (int commitMode : new int[]{CommitMode.SYNC, CommitMode.ASYNC, CommitMode.ADAPTIVE}) {
-                final String fileName = "id_generator_resync_" + commitMode + ".test";
-                final CairoConfiguration syncConfig = new CairoConfigurationWrapper(configuration) {
-                    @Override
-                    public int getCommitMode() {
-                        return commitMode;
-                    }
-                };
-                try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(syncConfig, fileName, 512)) {
-                    // Safe before open().
-                    Assert.assertEquals(0, generator.getCurrentId());
-                    generator.resync();
-
-                    generator.open();
-                    // Tenure 1: allocates 1, writes 512 to file, keeps base=1, end=512.
-                    Assert.assertEquals(1, generator.getNextId());
-                    Assert.assertEquals(1, generator.getCurrentId());
-
-                    // Peer allocates 2; replica's fetch_max(512, 2) leaves file at 512.
-                    // Resync must discard the cached 2..512 batch and be idempotent.
-                    generator.resync();
-                    generator.resync();
-                    Assert.assertEquals(512, generator.getCurrentId());
-                    Assert.assertEquals(513, generator.getNextId());
-
-                    // External writer advances the file past the cached end (1024 -> 1500).
-                    try (IDGenerator external = IDGeneratorFactory.newIDGenerator(externalConfig, fileName, 1)) {
-                        external.open();
-                        external.ensureAtLeast(1500);
-                    }
-                    Assert.assertEquals(1500, generator.getCurrentId());
-                    generator.resync();
-                    Assert.assertEquals(1501, generator.getNextId());
-
-                    // reset() clears both on-disk and in-memory state.
-                    generator.reset();
-                    Assert.assertEquals(0, generator.getCurrentId());
-                    generator.ensureAtLeast(10);
-                    Assert.assertEquals(11, generator.getNextId());
-                }
-            }
-
-            // Concurrent getNextId() + resync() + ensureAtLeast() must yield unique ids.
             final String concFile = "id_generator_resync_concurrent.test";
-            final CairoConfiguration adaptiveCfg = new CairoConfigurationWrapper(configuration) {
-                @Override
-                public int getCommitMode() {
-                    return CommitMode.ADAPTIVE;
-                }
-            };
-            try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(adaptiveCfg, concFile, 16)) {
+            try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(configWithCommitMode(CommitMode.ADAPTIVE), concFile, 16)) {
                 generator.open();
                 final int count = 500;
                 final LongList idsA = new LongList(count);
@@ -340,6 +271,57 @@ public class IDGeneratorTest extends AbstractCairoTest {
                 Assert.assertEquals(count * 2, unique.size());
             }
         });
+    }
+
+    @Test
+    public void testSyncModeResyncDiscardsCachedBatch() throws Exception {
+        assertMemoryLeak(() -> {
+            final CairoConfiguration externalConfig = configWithCommitMode(CommitMode.NOSYNC);
+            for (int commitMode : new int[]{CommitMode.SYNC, CommitMode.ASYNC, CommitMode.ADAPTIVE}) {
+                final String fileName = "id_generator_resync_" + commitMode + ".test";
+                try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(configWithCommitMode(commitMode), fileName, 512)) {
+                    // Safe before open().
+                    Assert.assertEquals(0, generator.getCurrentId());
+                    generator.resync();
+
+                    generator.open();
+                    // Allocates 1, writes 512 to file, keeps base=1, end=512.
+                    Assert.assertEquals(1, generator.getNextId());
+                    Assert.assertEquals(1, generator.getCurrentId());
+
+                    // Another writer claims 2; a monotonic max update leaves the file at 512.
+                    // Resync must discard the cached 2..512 batch and be idempotent.
+                    generator.resync();
+                    generator.resync();
+                    Assert.assertEquals(512, generator.getCurrentId());
+                    Assert.assertEquals(513, generator.getNextId());
+
+                    // External writer advances the file past the cached end (1024 -> 1500).
+                    try (IDGenerator external = IDGeneratorFactory.newIDGenerator(externalConfig, fileName, 1)) {
+                        external.open();
+                        external.ensureAtLeast(1500);
+                    }
+                    Assert.assertEquals(1500, generator.getCurrentId());
+                    generator.resync();
+                    Assert.assertEquals(1501, generator.getNextId());
+
+                    // reset() clears both on-disk and in-memory state.
+                    generator.reset();
+                    Assert.assertEquals(0, generator.getCurrentId());
+                    generator.ensureAtLeast(10);
+                    Assert.assertEquals(11, generator.getNextId());
+                }
+            }
+        });
+    }
+
+    private CairoConfiguration configWithCommitMode(int commitMode) {
+        return new CairoConfigurationWrapper(configuration) {
+            @Override
+            public int getCommitMode() {
+                return commitMode;
+            }
+        };
     }
 
     private Set<Long> testGenerateId(CairoConfiguration configuration, int commitMode, int step, int count) throws Exception {

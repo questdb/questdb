@@ -385,6 +385,16 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
+    private void disposeOnReturn(Entry<T> e, int index, T tenant, TableToken tableToken) {
+        LOG.info().$("close on return [table=").$(tableToken)
+                .$(", dropped=").$(tenant.getRootEntry().dropped)
+                .$(", at=").$(e.index).$(':').$(index)
+                .I$();
+        tenant.goodbye();
+        e.assignTenant(index, null);
+        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+    }
+
     private T get0(TableToken tableToken, @Nullable T copyOfTenant, @Nullable ResourcePoolSupervisor<T> poolSupervisor) {
         Entry<T> rootEntry = getEntry(tableToken);
         Entry<T> e = rootEntry;
@@ -726,13 +736,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             // Fast path: if already dropped or declined by pool policy, dispose while we still hold
             // exclusive ownership of the slot so no concurrent get0() can borrow it first.
             if (tenant.getRootEntry().dropped || !shouldReturnToPool(tenant)) {
-                LOG.info().$("close on return [table=").$(tableToken)
-                        .$(", dropped=").$(tenant.getRootEntry().dropped)
-                        .$(", at=").$(e.index).$(':').$(index)
-                        .I$();
-                tenant.goodbye();
-                e.assignTenant(index, null);
-                Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+                disposeOnReturn(e, index, tenant, tableToken);
                 return false;
             }
 
@@ -752,15 +756,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                         Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
                         return true; // Tell caller not to close (already closed)
                     }
-                    LOG.info().$("close on return [table=").$(tableToken)
-                            .$(", dropped=").$(tenant.getRootEntry().dropped)
-                            .$(", at=").$(e.index).$(':').$(index)
-                            .I$();
-
-                    tenant.goodbye();
-                    e.assignTenant(index, null);
-                    Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-
+                    disposeOnReturn(e, index, tenant, tableToken);
                     return false;
                 }
             }

@@ -157,17 +157,11 @@ public final class Misc {
             @Nullable Throwable primary,
             @NotNull Throwable failure
     ) {
-        if (primary == null) {
-            return failure;
-        }
-        if (failure instanceof Error && !(primary instanceof Error)) {
+        if (failure instanceof Error && primary != null && !(primary instanceof Error)) {
             failure.addSuppressed(primary);
             return failure;
         }
-        if (primary != failure) {
-            primary.addSuppressed(failure);
-        }
-        return primary;
+        return foldCleanupFailure(primary, failure);
     }
 
     public static <T extends Closeable> T free(T object) {

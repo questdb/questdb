@@ -31,8 +31,7 @@ import java.io.Closeable;
 public interface IDGenerator extends Closeable {
     void close();
 
-    default void ensureAtLeast(long minId) {
-    }
+    void ensureAtLeast(long minId);
 
     long getCurrentId();
 
@@ -46,6 +45,5 @@ public interface IDGenerator extends Closeable {
 
     void reset();
 
-    default void resync() {
-    }
+    void resync();
 }

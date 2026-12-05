@@ -245,7 +245,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                 u0.close();
 
                 pool.setPoolable(false);
-                pool.failNextCloseOnce();
+                pool.setCloseFailures(CairoException.critical(0).put("tenant close failed"));
                 try {
                     pool.releaseIdleUnpoolable();
                     Assert.fail("releaseIdleUnpoolable must surface the close failure");
@@ -254,7 +254,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                 }
 
                 // Every remaining slot across segments and entries was still closed and freed.
-                int closedCount = (t0.isClosed ? 1 : 0) + (t1.isClosed ? 1 : 0) + (t2.isClosed ? 1 : 0) + (u0.isClosed ? 1 : 0);
+                int closedCount = t0.closeCount.get() + t1.closeCount.get() + t2.closeCount.get() + u0.closeCount.get();
                 Assert.assertEquals("all non-failing idle tenants must be closed", 3, closedCount);
                 assertEverySlotFree(pool);
                 for (Map.Entry<CharSequence, AbstractMultiTenantPool.Entry<TestTenant>> me : pool.entries().entrySet()) {
@@ -374,11 +374,12 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                 final int index = t.getIndex();
                 final Thread returnThread = Thread.currentThread();
                 final AtomicInteger returnThreadCalls = new AtomicInteger();
+                final AtomicBoolean poolable = new AtomicBoolean(true);
                 final AtomicBoolean evictedByWorker = new AtomicBoolean(true);
 
                 pool.setReturnPolicy(tenant -> {
                     if (Thread.currentThread() == returnThread && returnThreadCalls.getAndIncrement() == 0) {
-                        pool.setPoolable(false);
+                        poolable.set(false);
                         try {
                             final Throwable thrown = runInThread(() -> evictedByWorker.set(pool.releaseIdleUnpoolable()));
                             if (thrown != null) {
@@ -390,34 +391,13 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                         }
                         return true;
                     }
-                    return pool.isPoolable();
+                    return poolable.get();
                 });
 
                 t.close();
 
                 Assert.assertEquals(2, returnThreadCalls.get());
                 Assert.assertFalse(evictedByWorker.get());
-                Assert.assertFalse(pool.isLastReturnPooled());
-                Assert.assertEquals(1, t.closeCount.get());
-                Assert.assertNull(entry.getTenant(index));
-                Assert.assertEquals(-1L, entry.getOwnerVolatile(index));
-            }
-        });
-    }
-
-    @Test
-    public void testReturnToPoolDisposesWhenPolicyFlipsAfterFence() throws Exception {
-        assertMemoryLeak(() -> {
-            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
-                final TestTenant t = pool.get(TOKEN);
-                final AbstractMultiTenantPool.Entry<TestTenant> entry = t.getEntry();
-                final int index = t.getIndex();
-                final AtomicInteger calls = new AtomicInteger();
-                pool.setReturnPolicy(tenant -> calls.getAndIncrement() == 0);
-
-                t.close();
-
-                Assert.assertEquals(2, calls.get());
                 Assert.assertFalse(pool.isLastReturnPooled());
                 Assert.assertEquals(1, t.closeCount.get());
                 Assert.assertNull(entry.getTenant(index));
@@ -585,12 +565,10 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     private static class TestPool extends AbstractMultiTenantPool<TestTenant> {
         // closes left before a physical close fails, -1 when closes do not fail
         private final AtomicInteger closesBeforeFailure = new AtomicInteger(-1);
-        private final AtomicBoolean failOnce = new AtomicBoolean();
         private final AtomicInteger failureScriptIdx = new AtomicInteger();
         private volatile Throwable[] failureScript;
         private volatile boolean isLastReturnPooled;
-        private volatile boolean isPoolable = true;
-        private volatile Predicate<TestTenant> returnPolicy;
+        private volatile Predicate<TestTenant> returnPolicy = tenant -> true;
 
         TestPool(CairoConfiguration configuration) {
             super(configuration, configuration.getReaderPoolMaxSegments(), configuration.getInactiveReaderTTL());
@@ -600,16 +578,8 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
             closesBeforeFailure.set(closeCount);
         }
 
-        void failNextCloseOnce() {
-            failOnce.set(true);
-        }
-
         boolean isLastReturnPooled() {
             return isLastReturnPooled;
-        }
-
-        boolean isPoolable() {
-            return isPoolable;
         }
 
         void setCloseFailures(Throwable... failures) {
@@ -618,7 +588,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         }
 
         void setPoolable(boolean isPoolable) {
-            this.isPoolable = isPoolable;
+            this.returnPolicy = tenant -> isPoolable;
         }
 
         void setReturnPolicy(Predicate<TestTenant> returnPolicy) {
@@ -643,8 +613,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
 
         @Override
         protected boolean shouldReturnToPool(TestTenant tenant) {
-            final Predicate<TestTenant> policy = returnPolicy;
-            return policy != null ? policy.test(tenant) : isPoolable;
+            return returnPolicy.test(tenant);
         }
 
         boolean returnTenant(TestTenant tenant) {
@@ -660,9 +629,6 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                 if (idx < script.length && script[idx] != null) {
                     CairoException.rethrowCleanupFailure(script[idx]);
                 }
-            }
-            if (failOnce.compareAndSet(true, false)) {
-                throw CairoException.critical(0).put("tenant close failed");
             }
             final int left = closesBeforeFailure.getAndUpdate(n -> n > 0 ? n - 1 : n);
             if (left == 0) {

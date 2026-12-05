@@ -662,9 +662,8 @@ public class TableSequencerAPI implements QuietCloseable {
 
     /**
      * Discards cached WAL id batches on every currently cached sequencer without opening new
-     * sequencers from disk. Safe to call on demote once writes are refused so a later promote's
-     * uploader startup scan observes an up-to-date {@code getCurrentWalId()} even if the final
-     * replica reload notification was dropped during downloader teardown.
+     * sequencers from disk, so subsequent {@code getCurrentWalId()} and {@code getNextWalId()}
+     * calls observe the latest persisted watermark.
      */
     public void resyncWalIdGenerators() {
         for (TableSequencerImpl sequencer : seqRegistry.values()) {
