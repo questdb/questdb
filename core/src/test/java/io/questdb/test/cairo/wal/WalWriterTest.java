@@ -60,7 +60,7 @@ import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
-import io.questdb.cairo.wal.ColumnarRowAppender;
+import io.questdb.cairo.ColumnarRowAppender;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.SymbolMapDiff;
 import io.questdb.cairo.wal.SymbolMapDiffEntry;
@@ -244,6 +244,33 @@ public class WalWriterTest extends AbstractCairoTest {
                     .returns("""
                             count\tmin\tmax
                             2\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testAddColumnAfterTableRename() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table before_rename (i int, ts timestamp) timestamp(ts) partition by day wal");
+            final TableToken token = engine.verifyTableName("before_rename");
+            try (WalWriter walWriter = engine.getWalWriter(token)) {
+                execute("rename table before_rename to after_rename");
+                // The writer still holds the token from before the rename, as an ILP writer does.
+                walWriter.addColumn("c", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+                TableWriter.Row row = walWriter.newRow(0);
+                row.putInt(0, 1);
+                row.putInt(2, 2);
+                row.append();
+                walWriter.commit();
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("after_rename")));
+            assertQuery("select * from after_rename")
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            i\tts\tc
+                            1\t1970-01-01T00:00:00.000000Z\t2
                             """);
         });
     }

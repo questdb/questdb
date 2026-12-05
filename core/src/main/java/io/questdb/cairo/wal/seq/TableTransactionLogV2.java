@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MemorySerializer;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
@@ -226,6 +227,33 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     }
 
     @Override
+    public long addDeltaTableSwitchEntry(long structureVersion, long timestamp) {
+        openTxnPart();
+        long appendOffset = txnPartMem.getAppendOffset();
+        try {
+            txnPartMem.putLong(structureVersion);
+            txnPartMem.putInt(DELTA_TABLE_SWITCH_WAL_ID);
+            txnPartMem.putInt(DELTA_TABLE_SWITCH_VERSION);
+            txnPartMem.putInt(TableWriteMode.DELTA_RUNS);
+            txnPartMem.putLong(timestamp);
+            txnPartMem.putLong(0L);
+            txnPartMem.putLong(0L);
+            txnPartMem.putLong(0L);
+            txnPartMem.putLong(0L);
+            // The record lives in a separate mapping; syncing only the header cannot persist it.
+            txnPartMem.sync(false);
+        } catch (Throwable th) {
+            txnPartMem.jumpTo(appendOffset);
+            throw th;
+        }
+        Unsafe.storeFence();
+        long nextTxn = maxTxn.incrementAndGet();
+        txnMem.putLong(MAX_TXN_OFFSET_64, nextTxn);
+        txnMem.sync(false);
+        return nextTxn;
+    }
+
+    @Override
     public long addEntry(long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
         openTxnPart();
         zeroPastTail();
@@ -253,16 +281,16 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     }
 
     @Override
-    public void beginMetadataChangeEntry(long newStructureVersion, MemorySerializer serializer, Object instance, long timestamp) {
+    public void beginMetadataChangeEntry(long newStructureVersion, MemorySerializer serializer, Object instance, long timestamp, int walId, int segmentId, int segmentTxn) {
         openTxnPart();
         zeroPastTail();
         startUnsyncedFrom();
 
         final long recordStart = txnPartMem.getAppendOffset();
         txnPartMem.putLong(newStructureVersion);
-        txnPartMem.putInt(STRUCTURAL_CHANGE_WAL_ID);
-        txnPartMem.putInt(-1);
-        txnPartMem.putInt(-1);
+        txnPartMem.putInt(walId);
+        txnPartMem.putInt(segmentId);
+        txnPartMem.putInt(segmentTxn);
         txnPartMem.putLong(timestamp);
         txnPartMem.putLong(serializer.getCommandType(instance));
         txnPartMem.putLong(0L);
@@ -331,7 +359,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
                 ? (TransactionLogCursorImpl) cursorHolder.getTransactionLogCursor(WAL_SEQUENCER_FORMAT_VERSION_V2)
                 : tlTransactionLogCursor.get();
         if (cursor == null) {
-            cursor = new TransactionLogCursorImpl(ff, configuration.getBypassWalFdCache(), txnLo, path, partTransactionCount);
+            cursor = new TransactionLogCursorImpl(this, ff, configuration.getBypassWalFdCache(), txnLo, path, partTransactionCount);
             if (cursorHolder != null) {
                 cursorHolder.registerTransactionLogCursor(WAL_SEQUENCER_FORMAT_VERSION_V2, cursor);
             } else {
@@ -340,11 +368,23 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             return cursor;
         }
         try {
-            return cursor.of(ff, configuration.getBypassWalFdCache(), txnLo, path, partTransactionCount);
+            return cursor.of(this, ff, configuration.getBypassWalFdCache(), txnLo, path, partTransactionCount);
         } catch (Throwable th) {
             cursor.close();
             throw th;
         }
+    }
+
+    @Override
+    public boolean isDeltaTableSwitchTail() {
+        long lastTxn = maxTxn.get();
+        if (lastTxn > 0) {
+            long prevTxn = lastTxn - 1;
+            openTxnPart(prevTxn);
+            long lastPartTxn = prevTxn % partTransactionCount;
+            return WalUtils.DELTA_TABLE_SWITCH_WAL_ID == txnPartMem.getInt(lastPartTxn * RECORD_SIZE + TX_LOG_WAL_ID_OFFSET);
+        }
+        return false;
     }
 
     @Override
@@ -360,6 +400,29 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     }
 
     @Override
+    public long getPackStartTxn() {
+        long packStartTxn = txnMem.getLong(PACK_START_TXN_OFFSET_64);
+        PackTransport.checkPackStartTxn(packStartTxn);
+        return packStartTxn;
+    }
+
+    @Override
+    public void setPackStartTxn(long packStartTxn) {
+        PackTransport.checkBoundary(getPackStartTxn(), packStartTxn, maxTxn.get());
+        if (getPackStartTxn() != packStartTxn) {
+            txnMem.putLong(PACK_START_TXN_OFFSET_64, packStartTxn);
+            // This interpretation must reach the device before a sequencer frame address.
+            try {
+                fdatasyncTxnLog();
+            } catch (Throwable th) {
+                // A failed activation must be retried and flushed, including on the same mapping.
+                txnMem.putLong(PACK_START_TXN_OFFSET_64, 0L);
+                throw th;
+            }
+        }
+    }
+
+    @Override
     public long lastTxn() {
         return maxTxn.get();
     }
@@ -371,6 +434,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             openTxnMem(path);
         }
 
+        PackTransport.checkPackStartTxn(txnMem.getLong(PACK_START_TXN_OFFSET_64));
         long lastTxn = txnMem.getLong(MAX_TXN_OFFSET_64);
         partTransactionCount = txnMem.getInt(HEADER_SEQ_PART_SIZE_32);
         if (partTransactionCount < 1) {
@@ -521,6 +585,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         // A new log has no field and no slot, whatever an existing file held in those bytes.
         txnMem.putLong(UNSYNCED_FROM_TXN_OFFSET_64, 0L);
         txnMem.putLong(KNOWN_MAX_TXN_OFFSET_64, 0L);
+        txnMem.putLong(PACK_START_TXN_OFFSET_64, 0L);
         sync0();
     }
 
@@ -863,6 +928,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         private boolean bypassFdCache;
         private FilesFacade ff;
         private long headerFd;
+        private long packStartTxn;
         private long partFd = -1;
         private long partId = -1;
         private long partMapSize;
@@ -872,10 +938,10 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         private long txnLo;
         private long txnOffset;
 
-        public TransactionLogCursorImpl(FilesFacade ff, boolean bypassWalFdCache, long txnLo, final @Transient Path path, int partTransactionCount) {
+        public TransactionLogCursorImpl(TableTransactionLogV2 log, FilesFacade ff, boolean bypassWalFdCache, long txnLo, final @Transient Path path, int partTransactionCount) {
             rootPath = new Path();
             try {
-                of(ff, bypassWalFdCache, txnLo, path, partTransactionCount);
+                of(log, ff, bypassWalFdCache, txnLo, path, partTransactionCount);
             } catch (Throwable th) {
                 close();
                 throw th;
@@ -902,6 +968,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             final long newTxnCount = ff.readNonNegativeLong(headerFd, MAX_TXN_OFFSET_64);
             boolean extended = newTxnCount > txnCount;
             if (extended) {
+                refreshPackStartTxn();
                 txnCount = newTxnCount;
             }
             return extended;
@@ -978,7 +1045,11 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         @Override
         public boolean hasNext() {
             if (txn >= txnCount) {
-                txnCount = ff.readNonNegativeLong(headerFd, MAX_TXN_OFFSET_64);
+                final long newTxnCount = ff.readNonNegativeLong(headerFd, MAX_TXN_OFFSET_64);
+                if (newTxnCount > txnCount) {
+                    refreshPackStartTxn();
+                }
+                txnCount = newTxnCount;
                 if (txn >= txnCount) {
                     return false;
                 }
@@ -990,22 +1061,23 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             return true;
         }
 
-        // Verify the per-record CRC in the reserved trailing slot, if present. calculateCvAreaChecksum never
-        // returns 0, so a stored 0 means "no CRC written". That has three causes the slot cannot tell apart, and
-        // all three read the record unverified, since rejecting them would suspend a table on records an older
-        // QuestDB wrote correctly:
-        //   (1) a record written by a binary that predates the per-record CRC. Its body is valid.
-        //   (2) an absent record: an all-zero slot the cursor reached because the header's MAX_TXN became
-        //       durable ahead of the record body. No real record carries walId 0 (writers use walId >= 1,
-        //       STRUCTURAL_CHANGE_WAL_ID = -1, DROP_TABLE_WAL_ID = -2), and ApplyWal2TableJob rejects walId 0,
-        //       so nothing is applied from it.
-        //   (3) a torn write that zeroed only this slot. The checksum cannot catch it.
-        // A non-zero stored CRC that does not match the body means a torn or partially written record.
+        @Override
+        public boolean isPacked() {
+            return PackTransport.isPacked(txn, packStartTxn, getWalId());
+        }
+
+        // Legacy WAL records may predate checksums. Packed records are written by this
+        // format and require a CRC: walId 0 is a valid pack ID, so it cannot distinguish
+        // an empty slot from an address as the WAL replay path historically did.
         private void verifyRecordChecksum() {
             final long recordBase = address + txnOffset;
             final long storedCrc = Unsafe.getLong(recordBase + RESERVED_OFFSET);
             if (storedCrc == 0L) {
-                // No checksum for this record: read it unverified.
+                if (PackTransport.isPacked(txn + 1, packStartTxn, Unsafe.getInt(recordBase + TX_LOG_WAL_ID_OFFSET))) {
+                    throw CairoException.critical(CairoException.METADATA_VALIDATION)
+                            .put("missing CRC on packed sequencer record [txn=").put(txn + 1).put(']');
+                }
+                // Legacy records may predate checksums.
                 return;
             }
             TxnLogRecordVerifier.verify(txn, recordBase, RESERVED_OFFSET, storedCrc, txnOffset);
@@ -1066,7 +1138,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         }
 
         @NotNull
-        private TransactionLogCursorImpl of(FilesFacade ff, boolean bypassFdCache, long txnLo, @Transient Path path, int partTransactionCount) {
+        private TransactionLogCursorImpl of(TableTransactionLogV2 log, FilesFacade ff, boolean bypassFdCache, long txnLo, @Transient Path path, int partTransactionCount) {
             this.ff = ff;
             close();
             this.partTransactionCount = partTransactionCount;
@@ -1077,6 +1149,9 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             rootPath.of(path);
 
             if (newTxnCount > -1L) {
+                // The open log's mapped header serves the boundary without a read. It follows the count,
+                // as a writer persists the boundary before the transactions it applies to.
+                packStartTxn = log.getPackStartTxn();
                 this.txnCount = newTxnCount;
                 assert txnLo > -1;
                 this.txn = txnLo;
@@ -1109,6 +1184,18 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
                 }
             }
             this.txnOffset = (zeroBasedTxn % partTransactionCount) * RECORD_SIZE;
+        }
+
+        // Called once the count grows, before txnCount takes it. A boundary at or below the count read before
+        // it is final: writers set it to the next transaction and undo a failed activation before appending.
+        // An unset boundary, or one past that count, may still change and is read again.
+        private void refreshPackStartTxn() {
+            if (packStartTxn == 0 || packStartTxn > txnCount) {
+                packStartTxn = ff.readNonNegativeLong(headerFd, PACK_START_TXN_OFFSET_64);
+                if (packStartTxn < 0) {
+                    throw CairoException.critical(ff.errno()).put("could not read pack boundary");
+                }
+            }
         }
     }
 }

@@ -34,6 +34,7 @@ import io.questdb.cairo.SymbolMapWriter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.mig.EngineMigration;
 import io.questdb.cairo.mig.Mig1002;
@@ -114,6 +115,11 @@ public class Mig1002Test extends AbstractCairoTest {
     @Test
     public void testEngineMigrationRunsOnCompositeTable() throws Exception {
         assertEngineMigrationOnStorageVersion(ColumnType.COMPOSITE_STORAGE_VERSION, true);
+    }
+
+    @Test
+    public void testEngineMigrationRunsOnDeltaTable() throws Exception {
+        assertEngineMigrationOnStorageVersion(TableUtils.META_FORMAT_VERSION_DELTA, TableWriteMode.DELTA_RUNS, true);
     }
 
     @Test
@@ -760,17 +766,39 @@ public class Mig1002Test extends AbstractCairoTest {
         }
     }
 
+    private static void writeWriteMode(int writeMode) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final long mem = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+        try (Path path = new Path().of(configuration.getDbRoot()).concat(engine.verifyTableName("t")).concat(TableUtils.META_FILE_NAME)) {
+            final long fd = ff.openRW(path.$(), configuration.getWriterFileOpenOpts());
+            Assert.assertTrue(fd > -1);
+            try {
+                TableUtils.writeIntOrFail(ff, fd, TableUtils.META_OFFSET_WRITE_MODE, writeMode, mem, path);
+            } finally {
+                ff.close(fd);
+            }
+        } finally {
+            Unsafe.free(mem, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
     /**
      * A table at {@link ColumnType#VERSION} carries one of four storage versions in {@code _meta}: plain,
      * composite, downgrade-locked or both. The migration must run on each and leave the marker as it is, and
      * must leave a table of a newer release alone.
      */
     private void assertEngineMigrationOnStorageVersion(int storageVersion, boolean isMigrated) throws Exception {
+        assertEngineMigrationOnStorageVersion(storageVersion, TableWriteMode.WAL_SEGMENTS, isMigrated);
+    }
+
+    // A Delta-mode table keeps a version above ColumnType.MAX_STORAGE_VERSION: its write mode marks it.
+    private void assertEngineMigrationOnStorageVersion(int storageVersion, int writeMode, boolean isMigrated) throws Exception {
         assertMemoryLeak(() -> {
             createTableWithStaleNullFlag();
             engine.clear();
             Assert.assertEquals("every writer locks its table", ColumnType.DOWNGRADE_LOCKED_STORAGE_VERSION, readStorageVersion());
             writeStorageVersion(storageVersion);
+            writeWriteMode(writeMode);
             writeMigrationVersion(ColumnType.MIGRATION_VERSION - 1);
 
             EngineMigration.migrateEngineTo(engine, ColumnType.VERSION, ColumnType.MIGRATION_VERSION, false);

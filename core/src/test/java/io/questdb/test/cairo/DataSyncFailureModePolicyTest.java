@@ -249,8 +249,9 @@ public class DataSyncFailureModePolicyTest extends AbstractCairoTest {
                 filesUsing(Pattern.compile("dataSyncFailureCarry\\("), "CairoException dataSyncFailureCarry(")
         );
         // Configured reads are classified exceptions, not new flush gates. K: boot (RecoveryCoordinator,
-        // TableConverter), promotion (EntCairoEngine), local WAL/view/REBASE truth, lifecycle anchors
-        // (TableWriter, WalPurgeJob, WalEvents) and primary-only upload. U: configuration definitions,
+        // TableConverter), promotion (EntCairoEngine), local WAL/view/REBASE truth (including Delta's event segments, event
+        // log and partition directories), lifecycle anchors (TableWriter, WalPurgeJob, WalEvents)
+        // and primary-only upload (WalUploader). U: configuration definitions,
         // one-shot structural/checkpoint writers, lazy column/index seeds, cold storage's existing grade,
         // COPY (no replica ingress, including the import task), CREATE TABLE's file creation (TableUtils skips the
         // per-symbol msync in nosync). CairoEngine and V1/V2 own the live resolution; the WAL table scan
@@ -270,10 +271,11 @@ public class DataSyncFailureModePolicyTest extends AbstractCairoTest {
                         + "RecoveryCoordinator.java, SequencerMetadata.java, SettingsStore.java, SqlCompilerImpl.java, "
                         + "TableConverter.java, TableSequencerAPI.java, TableSequencerImpl.java, TableSnapshotRestore.java, TableTransactionLog.java, "
                         + "TableTransactionLogV1.java, TableTransactionLogV2.java, TableUtils.java, TableWriter.java, TxWriter.java, ViewWalWriter.java, "
-                        + "WalEventWriter.java, WalPurgeJob.java, WalUtils.java, WalWriter.java, WalWriterBase.java]"
+                        + "WalEventAppender.java, WalEventWriter.java, WalPurgeJob.java, WalUtils.java, WalWriter.java, WalWriterBase.java]"
                         + (hasEnterpriseSources() ?
-                        "+[ColdStorageTaskJob.java, EntCairoEngine.java, EntPropServerConfiguration.java, PrimaryRoleState.java, "
-                        + "StoragePolicyWriterCommand.java, StoragePolicyWriterImpl.java, WalEvents.java]"
+                        "+[ColdStorageTaskJob.java, DeltaEventLog.java, DeltaTransactionEvent.java, EntCairoEngine.java, "
+                        + "EntPropServerConfiguration.java, PrimaryRoleState.java, StoragePolicyWriterCommand.java, "
+                        + "StoragePolicyWriterImpl.java, WalEvents.java, WalUploader.java]"
                         : ""),
                 filesUsing(Pattern.compile("getCommitMode\\(\\)"), null)
         );

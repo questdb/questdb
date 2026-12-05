@@ -68,6 +68,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
     private MemoryMR transitionMeta;
     private int ttlHoursOrMonths;
     private boolean walEnabled;
+    private int writeMode;
     private int writerColumnCount;
 
     public TableReaderMetadata(CairoConfiguration configuration, TableToken tableToken) {
@@ -134,6 +135,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         expiryPredicate = null;
         expiryCleanupIntervalMicros = 0;
         tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
+        writeMode = TableWriteMode.WAL_SEGMENTS;
         dedupMode = TableUtils.DEDUP_MODE_UPSERT;
         writerColumnCount = 0;
     }
@@ -258,6 +260,12 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         return ttlHoursOrMonths;
     }
 
+    @Override
+    public int getWriteMode() {
+        // A mode-only conversion keeps the schema version; checkout refreshes the canonical token.
+        return tableToken != null && tableToken.isDelta() ? TableWriteMode.DELTA_RUNS : writeMode;
+    }
+
     public int getWriterColumnCount() {
         return writerColumnCount;
     }
@@ -355,6 +363,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         this.expiryPredicate = null;
         this.expiryCleanupIntervalMicros = 0;
         this.tableFormat = TableUtils.getTableFormat(mem);
+        this.writeMode = TableUtils.getWriteMode(mem);
         this.dedupMode = TableUtils.getDedupMode(mem);
         this.columnMetadata.clear();
         this.timestampIndex = -1;
@@ -428,6 +437,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         this.walEnabled = newMetaMem.getBool(TableUtils.META_OFFSET_WAL_ENABLED);
         this.ttlHoursOrMonths = TableUtils.getTtlHoursOrMonths(newMetaMem);
         this.tableFormat = TableUtils.getTableFormat(newMetaMem);
+        this.writeMode = TableUtils.getWriteMode(newMetaMem);
         this.dedupMode = TableUtils.getDedupMode(newMetaMem);
 
         int shiftLeft = 0, existingIndex = 0;

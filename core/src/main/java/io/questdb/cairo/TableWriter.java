@@ -79,6 +79,7 @@ import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WriterRowUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.cairo.wal.seq.TableMetadataChange;
 import io.questdb.cairo.wal.seq.TableSequencerImpl;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.ConvertOperatorImpl;
@@ -636,6 +637,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     // The highest seqTxn this writer's own flush of the sequencer log covered, -1 before one; see
     // isPostingSealCoveredBySavePoint(). Volatile: a seal on an O3 worker thread asks too.
     private volatile long postingSealDurableSeqTxn = -1;
+    // A staging writer under the COPY work directory, not on the table's own root.
+    private boolean privateRootWriter;
     private boolean processingQueue;
     // A writer of a WAL table at the database root publishes its committed txn to the table's tracker when it is
     // released; a staging writer under the COPY work directory has a _txn of its own and does not.
@@ -778,7 +781,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // A writer holding a non-WAL token for a WAL table does not enrol it either: COPY into a new table
             // holds one until the next restart, and every write through it bypasses the WAL, so a rewind to an
             // anchor would lose those writes. The table enrols at the first open with its WAL token.
-            final boolean privateRootWriter = !Chars.equals(root, configuration.getDbRoot());
+            this.privateRootWriter = !Chars.equals(root, configuration.getDbRoot());
             this.publishesCommittedTxn = !privateRootWriter && tableToken.isWal();
             this.adaptiveEnrollmentPending = !privateRootWriter
                     && tableToken.isWal()
@@ -896,7 +899,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             this.appendTimestampSetter = timestampSetter;
             discardWalLag("open");
             configureAppendPosition();
-            purgeUnusedPartitionsAtOpen(privateRootWriter);
+            if (metadata.getWriteMode() != TableWriteMode.DELTA_RUNS) {
+                purgeUnusedPartitionsAtOpen();
+            }
             foldCompositePartitionsWhenMergeAppendDisabled();
             minSplitPartitionTimestamp = findMinSplitPartitionTimestamp();
             clearTodoLog();
@@ -1112,7 +1117,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // Existing rows get a column top, so only delta-active partitions block a new index.
         // A Delta switch applied after WalWriter's check reaches a WAL table here through WAL apply,
         // where a throw would suspend it for good, so add the column without the index.
-        if (indexType != IndexType.NONE && txWriter.hasAnyDeltaActive()) {
+        // A Delta table's catalogs index their rows below.
+        final boolean isDeltaIndexed = indexType != IndexType.NONE && metadata.getWriteMode() == TableWriteMode.DELTA_RUNS;
+        if (indexType != IndexType.NONE && !isDeltaIndexed && txWriter.hasAnyDeltaActive()) {
             if (!tableToken.isWal()) {
                 throw CairoException.invalidMetadataRecoverable("cannot create index, table has a delta-active partition", columnName);
             }
@@ -1161,6 +1168,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (txWriter.getTransientRowCount() > 0 || isLastPartitionComposite() || !PartitionBy.isPartitioned(partitionBy)) {
             try {
                 openNewColumnFiles(columnName, columnType, indexType, indexValueBlockCapacity);
+            } catch (CairoException e) {
+                runFragile(RECOVER_FROM_COLUMN_OPEN_FAILURE, e);
+            }
+        }
+
+        if (isDeltaIndexed) {
+            // Every existing row is a NULL key, which the catalogs index before _meta names the column.
+            try {
+                addColdDeltaIndex(columnIndex, getSeqTxn(), true);
             } catch (CairoException e) {
                 runFragile(RECOVER_FROM_COLUMN_OPEN_FAILURE, e);
             }
@@ -1222,48 +1238,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
         TableColumnMetadata columnMetadata = metadata.getColumnMetadata(columnIndex);
 
-        checkIndexCreation(columnName);
-
-        commit();
-
-        if (columnMetadata.isIndexed()) {
-            bumpMetadataVersionOnWalIndexSkip();
-            throw CairoException.invalidMetadataRecoverable("column is already indexed", columnName);
+        // A Delta table's catalogs index their rows: no native index is built.
+        final boolean isDelta = metadata.getWriteMode() == TableWriteMode.DELTA_RUNS;
+        if (!isDelta) {
+            checkIndexCreation(columnName);
+            commit();
         }
 
+        final IntList coveringColumnIndices = resolveIndexCovers(columnName, columnIndex, coveringColumnNames);
         final int existingType = columnMetadata.getColumnType();
         LOG.info().$("adding index to '").$safe(columnName).$("' [")
                 .$(ColumnType.nameOf(existingType)).$(", path=").$substr(pathRootSize, path).I$();
-
-        if (!ColumnType.isSymbol(existingType)) {
-            LOG.error().$("cannot create index for [column='").$safe(columnName)
-                    .$(", type=").$(ColumnType.nameOf(existingType))
-                    .$(", path=").$substr(pathRootSize, path).I$();
-            throw CairoException.invalidMetadataRecoverable("cannot create index, column type is not SYMBOL", columnName);
-        }
-
-        IntList coveringColumnIndices = null;
-        if (coveringColumnNames != null && coveringColumnNames.size() > 0) {
-            coveringColumnIndices = new IntList(coveringColumnNames.size());
-            int indexedColumnWriterIdx = metadata.getColumnMetadata(columnIndex).getWriterIndex();
-            for (int i = 0, n = coveringColumnNames.size(); i < n; i++) {
-                CharSequence covName = coveringColumnNames.get(i);
-                int covDense = metadata.getColumnIndexQuiet(covName);
-                if (covDense == -1) {
-                    throw CairoException.invalidMetadataRecoverable("INCLUDE column does not exist", covName);
-                }
-                int covWriter = metadata.getColumnMetadata(covDense).getWriterIndex();
-                if (covWriter == indexedColumnWriterIdx) {
-                    throw CairoException.invalidMetadataRecoverable("INCLUDE must not contain the indexed column", covName);
-                }
-                for (int j = 0; j < i; j++) {
-                    if (coveringColumnIndices.getQuick(j) == covWriter) {
-                        throw CairoException.invalidMetadataRecoverable("duplicate column in INCLUDE", covName);
-                    }
-                }
-                coveringColumnIndices.add(covWriter);
-            }
-        }
 
         // Set covering column indices before writeIndex so that
         // configureCoveringIfNeeded can find them during index rebuild.
@@ -1271,15 +1256,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
         // Parquet partitions merged by QuestDB 9.3.4 - 10.0.1 carry stale column tops. Repair them in this same
         // transaction, so the new index is built over the tops the data really has.
-        prepareStaleParquetPartitionReindexes();
+        if (!isDelta) {
+            prepareStaleParquetPartitionReindexes();
+        }
 
         final SymbolColumnIndexer indexer = new SymbolColumnIndexer(configuration, indexType);
         boolean isTxnWriteStarted = false;
         try {
-            writeIndex(columnName, indexValueBlockSize, indexType, columnIndex, indexer);
-
+            if (!isDelta) {
+                writeIndex(columnName, indexValueBlockSize, indexType, columnIndex, indexer);
+            }
             columnMetadata.setIndexType(indexType);
             columnMetadata.setIndexValueBlockCapacity(indexValueBlockSize);
+            if (isDelta) {
+                // The catalogs take the definition from this metadata, and publish it before _meta names it.
+                addColdDeltaIndex(columnIndex, getSeqTxn(), false);
+            }
 
             // set the index flag in metadata and create new _meta.swp
             rewriteAndSwapMetadata(metadata);
@@ -1399,6 +1391,26 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         final long rowsAffected = applyOutsideWal(alterOp, contextAllowsAnyStructureChanges);
         checkDebugInvariants("alter");
         return rowsAffected;
+    }
+
+    public long applySequencedMetadataChange(
+            long seqTxn,
+            long newStructureVersion,
+            TableMetadataChange metadataChange
+    ) throws AlterTableContextException {
+        if (getColumnStructureVersion() != newStructureVersion - 1) {
+            throw CairoException.critical(0)
+                    .put("unexpected new WAL structure version [walStructure=").put(newStructureVersion)
+                    .put(", tableStructureVersion=").put(getColumnStructureVersion())
+                    .put(']');
+        }
+        setSeqTxn(seqTxn);
+        try {
+            return metadataChange.apply(this, true);
+        } catch (Throwable th) {
+            setSeqTxn(seqTxn - 1);
+            throw th;
+        }
     }
 
     @Override
@@ -2153,6 +2165,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    /**
+     * Runs the column checks of {@link #addIndex} without changing the table. A Delta table runs them before it
+     * sequences the command: every node's replay would skip a command that fails them.
+     */
+    public void checkAddIndex(@NotNull CharSequence columnName, @Nullable ObjList<CharSequence> coveringColumnNames) {
+        final int columnIndex = metadata.getColumnIndexQuiet(columnName);
+        if (columnIndex == -1) {
+            throw CairoException.invalidMetadataRecoverable("column does not exist", columnName);
+        }
+        resolveIndexCovers(columnName, columnIndex, coveringColumnNames);
+    }
+
     public boolean checkScoreboardHasReadersBeforeLastCommittedTxn() {
         final long txn = txWriter.getTxn();
         // Scoreboard first: besides answering, it pushes the scoreboard's max txn up to this txn.
@@ -2231,6 +2255,39 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    /**
+     * Publishes already durable partition catalogs and canonical symbol counts in one table transaction.
+     */
+    public void commitDeltaTxn(long seqTxn, long minTimestamp, long maxTimestamp) {
+        if (metadata.getWriteMode() != TableWriteMode.DELTA_RUNS || seqTxn != txWriter.getSeqTxn() + 1) {
+            throw CairoException.critical(0).put("invalid Delta table publication [table=").put(tableToken)
+                    .put(", applied=").put(txWriter.getSeqTxn()).put(", txn=").put(seqTxn).put(']');
+        }
+        // This writer's own grade, as for every other commit here, not the raw global mode.
+        final int commitMode = effectiveCommitMode;
+        if (commitMode != CommitMode.NOSYNC) {
+            for (int i = 0, n = denseSymbolMapWriters.size(); i < n; i++) {
+                denseSymbolMapWriters.getQuick(i).sync(commitMode == CommitMode.ASYNC);
+            }
+        }
+        // Delta Runs leave base row counts unchanged, but the last partition's size slot may be stale.
+        txWriter.updateLastPartitionSize();
+        txWriter.finishPartitionSizeUpdate(Math.min(txWriter.getMinTimestamp(), minTimestamp), Math.max(txWriter.getMaxTimestamp(), maxTimestamp));
+        txWriter.bumpPartitionTableVersion();
+        txWriter.setSeqTxn(seqTxn);
+        commitTxWriter();
+    }
+
+    /**
+     * Delta's counterpart of the purge at writer open, which a Delta table skips. Call only after accepted Delta
+     * descriptors have been recovered and attached.
+     */
+    public void purgeUnpublishedDeltaPartitions() {
+        if (PartitionBy.isPartitioned(partitionBy)) {
+            removeNonAttachedPartitions(true);
+        }
+    }
+
     public void commitSeqTxn(long seqTxn) {
         txWriter.setSeqTxn(seqTxn);
         commitTxWriter();
@@ -2244,8 +2301,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         commitTxWriterAndPublishPendingPostingSealPurges(effectiveCommitMode);
     }
 
+    // A null WAL path commits only persisted lag, through the same merge and publication path.
     public void commitWalInsertTransactions(
-            @Transient Path walPath,
+            @Nullable @Transient Path walPath,
             long seqTxn,
             TableWriterPressureControl pressureControl,
             long txnCommitTimestamp
@@ -2266,15 +2324,20 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         hasTtlEvictedPartitionsSinceLastCommit = false;
         txWriter.beginPartitionSizeUpdate();
         walApplyCommitTimestamp = txnCommitTimestamp;
-        long commitToTimestamp = walTxnDetails.getCommitToTimestamp(seqTxn);
-        if (!avgRecordSizeMeasured && !avgRecordSizeFromWal) {
+        final boolean isLagCommit = walPath == null;
+        long commitToTimestamp = isLagCommit ? WalTxnDetails.FORCE_FULL_COMMIT : walTxnDetails.getCommitToTimestamp(seqTxn);
+        if (!isLagCommit && !avgRecordSizeMeasured && !avgRecordSizeFromWal) {
             sampleWalRecordSize(walPath, seqTxn);
         }
-        int transactionBlock = calculateInsertTransactionBlock(seqTxn, pressureControl);
+        int transactionBlock = isLagCommit ? 1 : calculateInsertTransactionBlock(seqTxn, pressureControl);
         // Read before the apply changes the lag: with lag pending, calculateInsertTransactionBlock() returns 1
         // without walking the transactions, and the flag is the previous block's.
-        boolean isBlockCutByRowLimit = txWriter.getLagRowCount() == 0 && walTxnDetails.isLastBlockCutByRowLimit();
-        bufferClusterTxnRanges(seqTxn, transactionBlock);
+        boolean isBlockCutByRowLimit = !isLagCommit && txWriter.getLagRowCount() == 0 && walTxnDetails.isLastBlockCutByRowLimit();
+        if (isLagCommit) {
+            o3ClusterTxnRanges.clear();
+        } else {
+            bufferClusterTxnRanges(seqTxn, transactionBlock);
+        }
         // Capture wall clock once to reduce syscalls. Used for:
         // - commit latency threshold check in processWalCommit()
         // - recording last WAL commit timestamp
@@ -2286,7 +2349,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         walRowsProcessed = 0;
 
         try {
-            if (transactionBlock == 1) {
+            if (isLagCommit) {
+                walApplySeqTxn = seqTxn;
+                initDeltaPartitions(txWriter.getLagMinTimestamp(), txWriter.getLagMaxTimestamp());
+                committed = txWriter.getLagRowCount() == 0 || processWalCommit(
+                        null, true, 0, 0, Long.MAX_VALUE, Long.MIN_VALUE, null,
+                        commitToTimestamp, 0, true, pressureControl, wallClockMicros
+                );
+            } else if (transactionBlock == 1) {
                 committed = processWalCommit(walPath, seqTxn, pressureControl, commitToTimestamp, wallClockMicros);
             } else {
                 try {
@@ -2329,7 +2399,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             walApplySeqTxn = -1;
         }
 
-        walTxnDetails.setIncrementRowsCommitted(walRowsProcessed);
+        if (!isLagCommit) {
+            walTxnDetails.setIncrementRowsCommitted(walRowsProcessed);
+        }
         if (committed) {
             assert txWriter.getLagRowCount() == 0;
 
@@ -2347,7 +2419,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             lastWalCommitTimestampMicros = wallClockMicros;
             housekeep(wallClockMicros);
             shrinkO3Mem();
-            if (configuration.getWalApplyBlockSize() > 0) {
+            if (!isLagCommit && configuration.getWalApplyBlockSize() > 0) {
                 learnWalBlockCopyRatios();
                 if (isBlockCutByRowLimit) {
                     growWalBlockRows();
@@ -2690,6 +2762,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         }
         return rewritten;
+    }
+
+    public void completeDeltaTableSwitch(long seqTxn) {
+        if (txWriter.getSeqTxn() < seqTxn) {
+            txWriter.setSeqTxn(seqTxn);
+            txWriter.bumpPartitionTableVersion();
+            commitTxWriterAndPublishPendingPostingSealPurges(CommitMode.SYNC);
+        }
+        if (metadata.getWriteMode() != TableWriteMode.DELTA_RUNS) {
+            metadata.setWriteMode(TableWriteMode.DELTA_RUNS);
+            rewriteAndSwapMetadata(metadata, false);
+        }
+        // A failed directory/todo sync can leave the new mode visible in memory.
+        // Re-establish both durable boundaries on every pending-switch retry.
+        syncDeltaTableDirectory(path.trimTo(pathSize));
+        clearTodoLog(true);
     }
 
     @Override
@@ -3807,6 +3895,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
+     * Commit already applied WAL lag without reading or accepting another WAL transaction.
+     */
+    public void forceWalLagCommit(TableWriterPressureControl pressureControl) {
+        if (txWriter.getLagTxnCount() > 0 || txWriter.getLagRowCount() > 0) {
+            commitWalInsertTransactions(null, getAppliedSeqTxn(), pressureControl, configuration.getMicrosecondClock().getTicks());
+        }
+    }
+
+    /**
      * Under SYNC, makes the names an operation has just added to an existing partition directory survive a power
      * loss before the commit that names them: the column files DROP INDEX and UPDATE hard-link under a new name
      * txn, the covering sidecars linked with them and the index files UPDATE rebuilds. Runs after the last link or
@@ -4067,6 +4164,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             return -partitionIndex - 1;
         }
         return partitionIndex;
+    }
+
+    public PartitionDeltaWriter getPartitionDeltaWriter() {
+        if (!partitionDeltaWriterInitialized) {
+            partitionDeltaWriter = configuration.newPartitionDeltaWriter();
+            partitionDeltaWriterInitialized = true;
+        }
+        return partitionDeltaWriter;
     }
 
     public int getPartitionIndexByTimestamp(long timestamp) {
@@ -4768,6 +4873,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     // default: keep the steps that rarely run in helpers, such as newRowOpenPartition() and newRowSwitchPartition().
     // TableWriterNewRowInliningTest checks the size.
     private Row newRow0(long timestamp) {
+        if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            throw CairoException.nonCritical().put("native row writes are not supported for Delta tables");
+        }
         if (rowAction != ROW_ACTION_NO_TIMESTAMP) {
             timestampDriver.validateBounds(timestamp);
         }
@@ -4844,6 +4952,39 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         } catch (Throwable e) {
             freeColumns(false);
             throw e;
+        }
+    }
+
+    public void prepareDeltaTableBases() {
+        syncColumns(CommitMode.SYNC);
+        // A fast-lag commit drops the covered-column maps that a full seal rebuilds the sidecars from.
+        configureCoveringForLastPartitionFastLag();
+        for (int i = 0, n = denseIndexers.size(); i < n; i++) {
+            ColumnIndexer indexer = denseIndexers.getQuick(i);
+            indexer.seal();
+            indexer.getWriter().sync(false);
+        }
+        // Seal visibility is committed at the old seqTxn before a catalog captures it.
+        commitTxWriterAndPublishPendingPostingSealPurges(CommitMode.SYNC);
+        closeActivePartition(false);
+        try (Path syncPath = new Path()) {
+            for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+                syncPath.of(configuration.getDbRoot()).concat(tableToken);
+                setPathForNativePartition(syncPath, timestampType, partitionBy, getPartitionTimestamp(i), getPartitionNameTxn(i));
+                if (!txWriter.isPartitionParquet(i) && !txWriter.getPartitionHasDelta(i)) {
+                    try (Frame frame = engine.getFrameFactory().openRO(syncPath, getPartitionTimestamp(i), metadata, columnVersionWriter, getPartitionSize(i))) {
+                        for (int column = 0, count = metadata.getColumnCount(); column < count; column++) {
+                            try (var ignored = frame.createColumn(column)) {
+                                // Open every required source file, respecting deleted and all-top columns.
+                            }
+                        }
+                    }
+                }
+                syncDeltaTableFiles(syncPath);
+            }
+            syncPath.of(configuration.getDbRoot()).concat(tableToken).concat(COLUMN_VERSION_FILE_NAME);
+            syncDeltaTableFile(syncPath, false);
+            syncDeltaTableDirectory(syncPath.of(configuration.getDbRoot()).concat(tableToken));
         }
     }
 
@@ -5046,7 +5187,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * This method leaves symbol files intact.
      */
     public final void removeAllPartitions() {
-        if (size() == 0) {
+        // Not size(): a Delta partition's rows are in Runs, outside the base row counts.
+        if (txWriter.getPartitionCount() == 0) {
             return;
         }
 
@@ -5291,6 +5433,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         } finally {
                             path.trimTo(pathSize);
                         }
+                    }
+                } else if (metadata.isColumnIndexed(index) && index < indexers.size()) {
+                    // No partition is open to rebind to, but an O3 posting seal can leave the indexer open on the
+                    // last partition it sealed. Release it, so no later seal, e.g. before a Delta table switch,
+                    // writes under the old name; the next partition open binds it under the new one.
+                    ColumnIndexer indexer = indexers.getQuick(index);
+                    if (indexer != null) {
+                        indexer.releaseIndexWriterNoTruncate();
                     }
                 }
                 configureCoveringIndexesOf(index);
@@ -5790,6 +5940,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     public void skipWalTransactions(long seqTxn) {
+        if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            throw CairoException.nonCritical().put("cannot skip accepted Delta transactions");
+        }
         for (int i = 0, n = getPartitionCount(); i < n; i++) {
             if (isPartitionDeltaActive(i)) {
                 final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
@@ -6209,6 +6362,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      *                                         {@link Long#MAX_VALUE} to drain the whole queue without a time bound.
      */
     public void tick(boolean contextAllowsAnyStructureChanges, long deadlineMicros) {
+        if (tableToken.isWal() && engine.getTableSequencerAPI().isDeltaTableSwitchPending(tableToken)) {
+            return;
+        }
         // Some alter table trigger commit() which trigger tick()
         // If already inside the tick(), do not re-enter it.
         processCommandQueue(contextAllowsAnyStructureChanges, deadlineMicros);
@@ -6651,6 +6807,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    /**
+     * Builds the index of every Delta partition's catalog at {@code seqTxn}, before {@code _meta} names it, so a
+     * reader that sees the index finds it in every partition.
+     */
+    private void addColdDeltaIndex(int columnIndex, long seqTxn, boolean isNewColumn) {
+        final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
+        for (int partitionIndex = 0, n = txWriter.getPartitionCount(); partitionIndex < n; partitionIndex++) {
+            if (deltaWriter == null || !txWriter.getPartitionHasDelta(partitionIndex)) {
+                throw CairoException.critical(0).put("cannot index a Delta table partition without a catalog [table=").put(tableToken)
+                        .put(", partitionTimestamp=").ts(timestampType, txWriter.getPartitionTimestampByIndex(partitionIndex))
+                        .put(']');
+            }
+            deltaWriter.addIndex(this, partitionIndex, columnIndex, seqTxn, isNewColumn);
+        }
+    }
+
     private void addColumnToMeta(
             CharSequence columnName,
             int columnType,
@@ -6750,6 +6922,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     columnVersionWriter.getColumnTopQuick(partitionTimestamp, covCol),
                     isAllNull ? -1 : findParquetColumnIndex(parquetMetadata, covCol)
             );
+        }
+    }
+
+    // Before the stale partition versions just found are removed: makes a SYNC table's recovered _txn durable, and
+    // lets the asynchronous purge remove such versions of a table on its own root.
+    private void allowAsyncPartitionPurge() {
+        if (partitionRemoveCandidates.size() > 0 && effectiveCommitMode == CommitMode.SYNC) {
+            txWriter.rewriteAndFsync();
+        }
+        final int flushCommitMode = getFlushCommitMode();
+        if (!privateRootWriter && (flushCommitMode == CommitMode.SYNC || flushCommitMode == CommitMode.ADAPTIVE)) {
+            engine.markPartitionPurgeSafe(tableToken);
         }
     }
 
@@ -8281,6 +8465,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void clearTodoLog() {
+        clearTodoLog(false);
+    }
+
+    private void clearTodoLog(boolean strict) {
         try {
             todoMem.putLong(0, ++todoTxn); // write txn, reader will first read txn at offset 24 and then at offset 0
             Unsafe.storeFence(); // make sure we do not write hash before writing txn (view from another thread)
@@ -8297,6 +8485,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             if (engine.isDataSyncFailureFatal(th)) {
                 distressed = true;
                 engine.handleDataSyncFailure(th);
+            }
+            if (strict) {
+                throw th;
             }
             // Otherwise the out-of-date _todo_ is ignored, as it always was: its txn no longer matches.
             handleHousekeepingException(th);
@@ -8770,15 +8961,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
-     * The storage version that {@code _meta} should carry for the table's current shape: raised by the
-     * Delta marker while it holds Delta partitions, by the composite marker while it holds composite
-     * partitions, and by the downgrade lock while this instance writes {@code _cv} checksum trailers or
-     * {@code _meta} already carries the lock (a writer of a downgrade start keeps it: the trailers it stands
-     * for are still in {@code _cv} until the start's unlock pass removes them). See
-     * {@link ColumnType#storageVersion(boolean, boolean, boolean)}. Used when a full meta rewrite must
-     * reproduce the elevated version.
+     * The storage version that {@code _meta} should carry for the table's current shape. A Delta table always
+     * keeps {@link TableUtils#META_FORMAT_VERSION_DELTA}. Any other table's is raised by the Delta marker while it
+     * holds Delta partitions, by the composite marker while it holds composite partitions, and by the downgrade
+     * lock while this instance writes {@code _cv} checksum trailers or {@code _meta} already carries the lock (a
+     * writer of a downgrade start keeps it: the trailers it stands for are still in {@code _cv} until the start's
+     * unlock pass removes them). See {@link ColumnType#storageVersion(boolean, boolean, boolean)}. Used when a full
+     * meta rewrite must reproduce the elevated version.
      */
     private int storageVersionForCurrentState() {
+        if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            return META_FORMAT_VERSION_DELTA;
+        }
         return ColumnType.storageVersion(
                 compositePartitionCount > 0,
                 txWriter.hasAnyDeltaActive(),
@@ -9056,6 +9250,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void configureAppendPosition() {
+        if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            // Delta bases are immutable. Opening native append mappings would truncate a new empty base.
+            return;
+        }
         final boolean partitioned = PartitionBy.isPartitioned(partitionBy);
         if (this.txWriter.getMaxTimestamp() > Long.MIN_VALUE || !partitioned) {
             initLastPartition(this.txWriter.getMaxTimestamp());
@@ -9871,12 +10069,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         try {
             final int primaryColumnIndex = getPrimaryColumnIndex(columnIndex);
             final MemoryMA lagMem = columns.getQuick(primaryColumnIndex);
-            final MemoryCR mappedMem = o3Columns.getQuick(primaryColumnIndex);
+            final boolean hasMappedRows = mappedRowHi > mappedRowLo;
+            final MemoryCR mappedMem = hasMappedRows ? o3Columns.getQuick(primaryColumnIndex) : null;
             final MemoryCARW destMem = o3MemColumns2.getQuick(primaryColumnIndex);
 
             final int shl = ColumnType.pow2SizeOf(columnType);
             destMem.jumpTo(mergeCount << shl);
-            final long srcMapped = mappedMem.addressOf(mappedRowLo << shl) - (mappedRowLo << shl);
+            final long srcMapped = hasMappedRows ? mappedMem.addressOf(mappedRowLo << shl) - (mappedRowLo << shl) : 0;
             long lagMemOffset = lagRows > 0 ? (txWriter.getTransientRowCount() - getColumnTop(columnIndex)) << shl : 0;
             long lagAddr = mapAppendColumnBuffer(lagMem, lagMemOffset, lagRows << shl, false);
             try {
@@ -9891,7 +10090,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                             .put(", lagRows=").put(lagRows)
                             .put(']');
                 }
-                if (srcMapped == 0) {
+                if (hasMappedRows && srcMapped == 0) {
                     throw CairoException.critical(0)
                             .put("cannot sort WAL data, rows are missing [table").put(tableToken.getTableName())
                             .put(", column=").put(getColumnNameSafe(columnIndex))
@@ -9962,8 +10161,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             final int primaryIndex = getPrimaryColumnIndex(columnIndex);
             final int secondaryIndex = primaryIndex + 1;
 
-            final MemoryCR o3dataMem = o3Columns.getQuick(primaryIndex);
-            final MemoryCR o3auxMem = o3Columns.getQuick(secondaryIndex);
+            final boolean hasMappedRows = mappedRowHi > mappedRowLo;
+            final MemoryCR o3dataMem = hasMappedRows ? o3Columns.getQuick(primaryIndex) : null;
+            final MemoryCR o3auxMem = hasMappedRows ? o3Columns.getQuick(secondaryIndex) : null;
             final MemoryMA lagDataMem = columns.getQuick(primaryIndex);
             final MemoryMA lagAuxMem = columns.getQuick(secondaryIndex);
 
@@ -9972,11 +10172,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
             ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
 
-            final long srcMappedDataAddr = o3dataMem.addressOf(0);
-            final long srcMappedAuxAddr = o3auxMem.addressOf(0);
+            final long srcMappedDataAddr = hasMappedRows ? o3dataMem.addressOf(0) : 0;
+            final long srcMappedAuxAddr = hasMappedRows ? o3auxMem.addressOf(0) : 0;
 
-            final long src1DataSize = columnTypeDriver.getDataVectorSize(srcMappedAuxAddr, mappedRowLo, mappedRowHi - 1);
-            assert o3dataMem.size() >= src1DataSize;
+            final long src1DataSize = hasMappedRows ? columnTypeDriver.getDataVectorSize(srcMappedAuxAddr, mappedRowLo, mappedRowHi - 1) : 0;
+            assert !hasMappedRows || o3dataMem.size() >= src1DataSize;
             final long lagAuxOffset = lagRows > 0 ? columnTypeDriver.getAuxVectorOffset(txWriter.getTransientRowCount() - getColumnTop(columnIndex)) : 0;
             final long lagAuxSize = columnTypeDriver.getAuxVectorSize(lagRows);
             final long signedLagAuxAddr = lagRows > 0 ? mapAppendColumnBuffer(lagAuxMem, lagAuxOffset, lagAuxSize, false) : 0;
@@ -10362,7 +10562,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    private long deduplicateSortedIndex(long longIndexLength, long indexSrcAddr, long indexDstAddr, long tempIndexAddr, long lagRows) {
+    private long deduplicateSortedIndex(long longIndexLength, long indexSrcAddr, long indexDstAddr, long tempIndexAddr, long lagRows, boolean hasMappedRows) {
         int dedupKeyIndex = 0;
         long dedupCommitAddr = 0;
         final long dedupRowCount;
@@ -10393,19 +10593,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                             // Map column buffers for lag rows for deduplication
                             long lagKeyAddr = lagRows > 0 ? mapAppendColumnBuffer(columns.get(getPrimaryColumnIndex(i)), lagMemOffset, lagMapSize, false) : 0L;
                             DedupColumnCommitAddresses.setReservedValuesSet1(addr, lagKeyAddr, lagMemOffset, lagMapSize);
-                            long o3ColumnData = o3Columns.get(getPrimaryColumnIndex(i)).addressOf(0);
                             // A commit without rows, e.g. a seed transaction of REBASE WAL, maps no column
                             // data, and the dedup then reads the rows of the WAL lag only.
-                            assert o3ColumnData != 0 || longIndexLength == lagRows;
+                            long o3ColumnData = hasMappedRows ? o3Columns.get(getPrimaryColumnIndex(i)).addressOf(0) : 0;
+                            assert !hasMappedRows || o3ColumnData != 0;
 
                             DedupColumnCommitAddresses.setColAddressValues(addr, o3ColumnData);
                             DedupColumnCommitAddresses.setO3DataAddressValues(addr, Math.abs(lagKeyAddr));
                         } else {
                             ColumnTypeDriver driver = ColumnType.getDriver(columnType);
-                            MemoryCR o3VarColumn = o3Columns.get(getPrimaryColumnIndex(i));
-                            long o3ColumnVarDataAddr = o3VarColumn.addressOf(0);
-                            long o3ColumnVarAuxAddr = o3Columns.get(getSecondaryColumnIndex(i)).addressOf(0);
-                            long o3ColumnVarDataSize = o3VarColumn.addressHi() - o3ColumnVarDataAddr;
+                            MemoryCR o3VarColumn = hasMappedRows ? o3Columns.get(getPrimaryColumnIndex(i)) : null;
+                            long o3ColumnVarDataAddr = hasMappedRows ? o3VarColumn.addressOf(0) : 0;
+                            long o3ColumnVarAuxAddr = hasMappedRows ? o3Columns.get(getSecondaryColumnIndex(i)).addressOf(0) : 0;
+                            long o3ColumnVarDataSize = hasMappedRows ? o3VarColumn.addressHi() - o3ColumnVarDataAddr : 0;
                             DedupColumnCommitAddresses.setColAddressValues(addr, o3ColumnVarAuxAddr, o3ColumnVarDataAddr, o3ColumnVarDataSize);
 
                             if (lagRows > 0) {
@@ -12001,14 +12201,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         return parquetPartitionIndexBuilder;
     }
 
-    private PartitionDeltaWriter getPartitionDeltaWriter() {
-        if (!partitionDeltaWriterInitialized) {
-            partitionDeltaWriter = configuration.newPartitionDeltaWriter();
-            partitionDeltaWriterInitialized = true;
-        }
-        return partitionDeltaWriter;
-    }
-
     /**
      * The live squash tracker of the folder at {@code partitionIndex} - see {@link TableUtils#readPartitionSquashTracker}.
      */
@@ -13038,14 +13230,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
-     * Whether the last partition refuses to be opened and positioned for an in-place append, so every commit into it
-     * has to go through the O3 path instead: it is parquet, it is composite, or the table is a merge-append table.
+     * Whether the last partition refuses to be opened and positioned for an in-place append: it is parquet or
+     * composite, or the table uses merge-append or Delta Runs. Delta bases stay immutable; new rows go into Runs.
      * An empty table has no last partition to block. For the table-wide rule, which holds from the empty table on and
      * says nothing about parquet or composite partitions, use {@link #isMergeAppendTable()}.
      */
     private boolean isLastPartitionAppendBlocked() {
         return txWriter.getPartitionCount() > 0
-                && (isLastPartitionParquet() || isLastPartitionComposite() || isMergeAppendTable());
+                && (isLastPartitionParquet() || isLastPartitionComposite() || isMergeAppendTable()
+                || metadata.getWriteMode() == TableWriteMode.DELTA_RUNS);
     }
 
     private boolean isLastPartitionClosed() {
@@ -15537,6 +15730,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // moved on - isLastPartitionClosed() only looks at the first column - and the writer's close would
             // then truncate the file back over every row a later merge-append wrote into it. A parquet last
             // partition is closed too: the rest of columns[] maps nothing, or an earlier native partition.
+            // Delta also keeps its adopted native base closed; ADD COLUMN must not open only the new column.
             final int lastPartitionIndex = txWriter.getPartitionCount() - 1;
             final boolean lastPartitionComposite = lastPartitionIndex > -1 && txWriter.isPartitionComposite(lastPartitionIndex);
             final boolean lastPartitionClosed = isLastPartitionAppendBlocked();
@@ -15941,6 +16135,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // assert is a redundant consumer-side check that the invariant still holds.
             assert !tableToken.isWal() || !asyncWriterCommand.isStructural()
                     : "structural command must not reach a WAL table's async command queue";
+            if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                throw CairoException.nonCritical().put("legacy writer command is not supported for Delta tables");
+            }
             affectedRowsCount = applyOutsideWal(asyncWriterCommand, contextAllowsAnyStructureChanges);
         } catch (TableReferenceOutOfDateException ex) {
             LOG.info()
@@ -16571,7 +16768,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 setPathForNativePartition(other, timestampType, partitionBy, timestamp, txn);
                 other.$();
                 if (deltaWriter != null) {
-                    deltaWriter.cancel(other);
+                    deltaWriter.cancel(engine, tableToken, other);
                 }
                 // txn >= lastCommittedTxn means there are some versions found in the table directory
                 // that are not attached to the table most likely as a result of a rollback.
@@ -16579,7 +16776,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 // so no checkpoint or reader can reference them - safe to remove immediately.
                 if ((!anyReadersBeforeCommittedTxn && !checkpointInProgress) || txn >= lastCommittedTxn) {
                     engine.getPartitionOverwriteControl().notifyPartitionMutates(tableToken, timestampType, timestamp, txn, 0);
-                    if (deltaWriter != null && !deltaWriter.purge(other)) {
+                    if (deltaWriter != null && !deltaWriter.purge(engine, tableToken, other)) {
                         // Delta files of this version remain; the async purge retries both.
                         scheduleAsyncPurge = true;
                     } else if (!ff.unlinkOrRemove(other, LOG)) {
@@ -16614,7 +16811,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     // returns true if the tx was committed into the table and can be made visible to readers
     // returns false if the tx was only copied to LAG and not committed - in this case the tx is not visible to readers
     private boolean processWalCommit(
-            @Transient Path walPath,
+            @Nullable @Transient Path walPath,
             boolean ordered,
             long rowLo,
             long rowHi,
@@ -16627,9 +16824,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             TableWriterPressureControl pressureControl,
             long wallClockMicros
     ) {
+        final boolean hasIncomingRows = rowHi > rowLo;
         int initialSize = segmentFileCache.getWalMappedColumns().size();
         int timestampIndex = metadata.getTimestampIndex();
-        int walRootPathLen = walPath.size();
+        int walRootPathLen = hasIncomingRows ? walPath.size() : 0;
         long maxTimestamp = txWriter.getMaxTimestamp();
         if (isLastPartitionClosed()) {
             if (isEmptyTable()) {
@@ -16674,8 +16872,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             boolean forceFullCommit = commitToTimestamp == WalTxnDetails.FORCE_FULL_COMMIT;
             final long maxLagRows = getWalMaxLagRows();
             final long walLagMaxTimestampBefore = txWriter.getLagMaxTimestamp();
-            segmentFileCache.mmapSegments(metadata, walPath, walIdSegmentId, rowLo, rowHi);
-            o3Columns = segmentFileCache.getWalMappedColumns();
+            if (hasIncomingRows) {
+                segmentFileCache.mmapSegments(metadata, walPath, walIdSegmentId, rowLo, rowHi);
+                o3Columns = segmentFileCache.getWalMappedColumns();
+            }
             final long newMinLagTimestamp = Math.min(o3TimestampMin, txWriter.getLagMinTimestamp());
             long initialPartitionTimestampHi = partitionTimestampHi;
 
@@ -16747,7 +16947,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                                     || (configuration.getWalMaxLagTxnCount() > 0 && txWriter.getLagTxnCount() > configuration.getWalMaxLagTxnCount());
                 }
 
-                if (!needFullCommit || canFastCommitNew) {
+                if (hasIncomingRows && (!needFullCommit || canFastCommitNew)) {
                     // Don't commit anything, move everything to lag area of last partition instead.
                     // This usually happens when WAL transactions are very small, so it's faster
                     // to squash several of them together before writing anything to all the partitions.
@@ -16787,6 +16987,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     walLagRowCount = txWriter.getLagRowCount();
                     totalUncommitted = walLagRowCount + commitRowCount;
                 }
+                if (totalUncommitted == 0) {
+                    return true;
+                }
 
                 // Re-valuate WAL lag min/max with impact of the current transaction.
                 txWriter.setLagMinTimestamp(Math.min(o3TimestampMin, txWriter.getLagMinTimestamp()));
@@ -16795,8 +16998,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 boolean needsDedup = isCommitDedupMode();
 
                 long timestampAddr = 0;
-                MemoryCR walTimestampColumn = segmentFileCache.getWalMappedColumns().getQuick(getPrimaryColumnIndex(timestampIndex));
-                o3Columns = remapWalSymbols(mapDiffCursor, rowLo, rowHi, walPath);
+                MemoryCR walTimestampColumn = hasIncomingRows ? segmentFileCache.getWalMappedColumns().getQuick(getPrimaryColumnIndex(timestampIndex)) : null;
+                if (hasIncomingRows) {
+                    o3Columns = remapWalSymbols(mapDiffCursor, rowLo, rowHi, walPath);
+                }
 
                 if (needsOrdering || needsDedup) {
                     if (needsOrdering) {
@@ -16813,8 +17018,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         MemoryMA timestampColumn = columns.get(getPrimaryColumnIndex(timestampIndex));
                         final long tsLagOffset = txWriter.getTransientRowCount() << 3;
                         final long tsLagSize = walLagRowCount << 3;
-                        final long mappedTimestampIndexAddr = walTimestampColumn.addressOf(rowLo << 4);
                         timestampAddr = o3TimestampMem.getAddress();
+                        final long mappedTimestampIndexAddr = hasIncomingRows ? walTimestampColumn.addressOf(rowLo << 4) : timestampAddr;
 
                         final long tsLagBufferAddr = mapAppendColumnBuffer(timestampColumn, tsLagOffset, tsLagSize, false);
                         try {
@@ -16828,7 +17033,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                                     txWriter.getLagMinTimestamp(),
                                     txWriter.getLagMaxTimestamp()
                             );
-                            assert rowCount == totalUncommitted : "radix sort error, result: " + rowCount + " expected " + totalUncommitted;
+                            if (rowCount != totalUncommitted) {
+                                throw CairoException.critical(0).put("invalid WAL or lag timestamps [result=").put(rowCount)
+                                        .put(", expected=").put(totalUncommitted).put(']');
+                            }
                         } finally {
                             mapAppendColumnBufferRelease(tsLagBufferAddr, tsLagOffset, tsLagSize);
                         }
@@ -16846,7 +17054,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                                 timestampAddr,
                                 dedupTimestampAddr,
                                 o3TimestampMemCpy.addressOf(0),
-                                walLagRowCount
+                                walLagRowCount,
+                                hasIncomingRows
                         );
                         if (deduplicatedRowCount > 0) {
                             // There are timestamp duplicates, reshuffle the records
@@ -16896,8 +17105,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             if (memColumnShifted) {
                 clearMemColumnShifts();
             }
-            walPath.trimTo(walRootPathLen);
-            segmentFileCache.closeWalFiles(isLastSegmentUsage || !success, walIdSegmentId, initialSize);
+            if (hasIncomingRows) {
+                walPath.trimTo(walRootPathLen);
+                segmentFileCache.closeWalFiles(isLastSegmentUsage || !success, walIdSegmentId, initialSize);
+            }
         }
     }
 
@@ -18923,19 +19134,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    // Before removing stale partition versions at open, make a SYNC table's recovered _txn durable and mark the
-    // table safe for the asynchronous purge only when this is the real table root.
-    private void purgeUnusedPartitionsAtOpen(boolean isPrivateRoot) {
+    private void purgeUnusedPartitionsAtOpen() {
         if (PartitionBy.isPartitioned(partitionBy)) {
             try {
                 ff.iterateDir(path.$(), removePartitionDirsNotAttached);
-                if (partitionRemoveCandidates.size() > 0 && effectiveCommitMode == CommitMode.SYNC) {
-                    txWriter.rewriteAndFsync();
-                }
-                final int flushCommitMode = getFlushCommitMode();
-                if (!isPrivateRoot && (flushCommitMode == CommitMode.SYNC || flushCommitMode == CommitMode.ADAPTIVE)) {
-                    engine.markPartitionPurgeSafe(tableToken);
-                }
+                allowAsyncPartitionPurge();
                 processPartitionRemoveCandidates();
                 final boolean adaptive = effectiveCommitMode == CommitMode.ADAPTIVE && tableToken.isWal();
                 for (int i = 0, n = partitionMovesFound.size(); i < n; i += 2) {
@@ -19002,13 +19205,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
         deltaWriter.readBaseSource(this, partitionIndex, deltaBaseSource);
         final int kind = deltaBaseSource.getKind();
-        if (kind != PartitionFrameSource.PARQUET && kind != PartitionFrameSource.REMOTE_PARQUET) {
+        if (kind != PartitionFrameSource.PARQUET
+                && kind != PartitionFrameSource.REMOTE_PARQUET
+                && kind != PartitionFrameSource.BASE_LOCAL_PARQUET) {
             return false;
         }
         // The catalog's base can sit in either slot and outgrow the _txn Parquet size.
         final long committedBytes = deltaBaseSource.getMetadataCommittedBytes();
         final Path metaPath = Path.getThreadLocal2(path).trimTo(pathSize);
-        setPathForNativePartition(metaPath, timestampType, partitionBy, txWriter.getPartitionTimestampByIndex(partitionIndex), deltaBaseSource.getPartitionNameTxn());
+        final long metadataNameTxn = kind == PartitionFrameSource.BASE_LOCAL_PARQUET
+                ? txWriter.getPartitionNameTxn(partitionIndex)
+                : deltaBaseSource.getPartitionNameTxn();
+        setPathForNativePartition(metaPath, timestampType, partitionBy, txWriter.getPartitionTimestampByIndex(partitionIndex), metadataNameTxn);
+        deltaBaseSource.appendBasePath(metaPath);
         metaPath.concat(deltaBaseSource.getMetadataSlot() == 0 ? PARQUET_METADATA_FILE_NAME : PARQUET_METADATA_B_FILE_NAME);
         final long fd = openRO(ff, metaPath.$(), LOG);
         final long addr;
@@ -20006,10 +20215,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    private void removeNonAttachedPartitions() {
+    private void removeNonAttachedPartitions(boolean allowAsyncPurge) {
         LOG.debug().$("purging non attached partitions [path=").$substr(pathRootSize, path.$()).I$();
         try {
             ff.iterateDir(path.$(), removePartitionDirsNotAttached);
+            if (allowAsyncPurge) {
+                allowAsyncPartitionPurge();
+            }
             processPartitionRemoveCandidates();
         } finally {
             // Only the scan at writer open acts on the moves the scan finds
@@ -20738,6 +20950,54 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
+     * Checks that ADD INDEX can index the column with these INCLUDE columns, and returns their writer indexes, or
+     * null without any. WAL apply tolerates these errors and skips the command.
+     */
+    private @Nullable IntList resolveIndexCovers(
+            CharSequence columnName,
+            int columnIndex,
+            @Nullable ObjList<CharSequence> coveringColumnNames
+    ) {
+        final TableColumnMetadata columnMetadata = metadata.getColumnMetadata(columnIndex);
+        if (columnMetadata.isIndexed()) {
+            bumpMetadataVersionOnWalIndexSkip();
+            throw CairoException.invalidMetadataRecoverable("column is already indexed", columnName);
+        }
+
+        final int existingType = columnMetadata.getColumnType();
+        if (!ColumnType.isSymbol(existingType)) {
+            LOG.error().$("cannot create index for [column='").$safe(columnName)
+                    .$(", type=").$(ColumnType.nameOf(existingType))
+                    .$(", path=").$substr(pathRootSize, path).I$();
+            throw CairoException.invalidMetadataRecoverable("cannot create index, column type is not SYMBOL", columnName);
+        }
+
+        IntList coveringColumnIndices = null;
+        if (coveringColumnNames != null && coveringColumnNames.size() > 0) {
+            coveringColumnIndices = new IntList(coveringColumnNames.size());
+            int indexedColumnWriterIdx = columnMetadata.getWriterIndex();
+            for (int i = 0, n = coveringColumnNames.size(); i < n; i++) {
+                CharSequence covName = coveringColumnNames.get(i);
+                int covDense = metadata.getColumnIndexQuiet(covName);
+                if (covDense == -1) {
+                    throw CairoException.invalidMetadataRecoverable("INCLUDE column does not exist", covName);
+                }
+                int covWriter = metadata.getColumnMetadata(covDense).getWriterIndex();
+                if (covWriter == indexedColumnWriterIdx) {
+                    throw CairoException.invalidMetadataRecoverable("INCLUDE must not contain the indexed column", covName);
+                }
+                for (int j = 0; j < i; j++) {
+                    if (coveringColumnIndices.getQuick(j) == covWriter) {
+                        throw CairoException.invalidMetadataRecoverable("duplicate column in INCLUDE", covName);
+                    }
+                }
+                coveringColumnIndices.add(covWriter);
+            }
+        }
+        return coveringColumnIndices;
+    }
+
+    /**
      * Rebuilds an index instead of linking it unless {@code canLinkIndexFiles}, or when its column got a top or
      * produceNativeFromParquet() changed its top. QuestDB 10.0.1 and older built the parquet index of a column
      * from a stale top, which the conversion replaces with the top the decoded rows imply.
@@ -20946,9 +21206,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void rewriteAndSwapMetadata(TableWriterMetadata metadata) {
+        rewriteAndSwapMetadata(metadata, true);
+    }
+
+    private void rewriteAndSwapMetadata(TableWriterMetadata metadata, boolean incrementVersion) {
         final int metadataEffectiveCommitMode = metaSwapCommitMode(getFlushCommitMode());
         // create new _meta.swp
-        this.metaSwapIndex = rewriteMetadata(metadata, metadataEffectiveCommitMode);
+        this.metaSwapIndex = rewriteMetadata(metadata, incrementVersion, metadataEffectiveCommitMode);
 
         // validate new meta
         validateSwapMeta();
@@ -20969,7 +21233,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         metadata.setStorageVersion(storageVersionForCurrentState());
     }
 
-    private int rewriteMetadata(TableWriterMetadata metadata, int commitMode) {
+    private int rewriteMetadata(TableWriterMetadata metadata, boolean incrementVersion, int commitMode) {
         try {
             int columnCount = metadata.getColumnCount();
             int index = openMetaSwapFile(ff, ddlMem, path, pathSize, configuration.getMaxSwapFileCount());
@@ -20985,7 +21249,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             ddlMem.putInt(metadata.getMaxUncommittedRows());
             ddlMem.putLong(metadata.getO3MaxLag());
 
-            int version = txWriter.getMetadataVersion() + 1;
+            int version = txWriter.getMetadataVersion() + (incrementVersion ? 1 : 0);
             metadata.setMetadataVersion(version);
             ddlMem.putLong(metadata.getMetadataVersion());
             ddlMem.putBool(metadata.isWalEnabled());
@@ -20993,6 +21257,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             ddlMem.putInt(metadata.getTtlHoursOrMonths());
             ddlMem.putInt(metadata.getTableFormat());
             ddlMem.putInt(metadata.getDedupMode());
+            ddlMem.putInt(metadata.getWriteMode());
 
             ddlMem.jumpTo(META_OFFSET_COLUMN_TYPES);
             for (int i = 0; i < columnCount; i++) {
@@ -23533,6 +23798,70 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    private void syncDeltaTableDirectory(Path syncPath) {
+        if (!Os.isWindows()) {
+            ff.fsyncAndClose(openRO(ff, syncPath.$(), LOG));
+        }
+    }
+
+    private void syncDeltaTableFile(Path syncPath, boolean listed) {
+        final long size = ff.length(syncPath.$());
+        long fd = -1;
+        if (size >= 0) {
+            fd = Os.isWindows() ? ff.openRW(syncPath.$(), CairoConfiguration.O_NONE) : ff.openRO(syncPath.$());
+        }
+        if (fd < 0) {
+            final int errno = ff.errno();
+            // While the writer holds the table, only purge jobs delete its files, and only obsolete versions.
+            // A listed file they removed before its sync is not part of the base.
+            if (listed && !ff.exists(syncPath.$())) {
+                return;
+            }
+            throw CairoException.critical(errno).put(size < 0 ? "missing Delta base file [path=" : "cannot open Delta base file [path=")
+                    .put(syncPath).put(']');
+        }
+        try {
+            if (ff.length(fd) != size) {
+                throw CairoException.critical(0).put("Delta base changed during sync [path=").put(syncPath).put(']');
+            }
+            ff.fsync(fd);
+        } finally {
+            ff.close(fd);
+        }
+    }
+
+    private void syncDeltaTableFiles(Path syncPath) {
+        final int len = syncPath.size();
+        final long find = ff.findFirst(syncPath.$());
+        if (find <= 0) {
+            throw CairoException.critical(ff.errno()).put("cannot sync Delta base [path=").put(syncPath).put(']');
+        }
+        try {
+            int next;
+            do {
+                long name = ff.findName(find);
+                if (Files.notDots(name)) {
+                    int type = ff.findType(find);
+                    syncPath.trimTo(len).concat(name);
+                    if (type == Files.DT_DIR) {
+                        syncDeltaTableFiles(syncPath);
+                    } else if (type == Files.DT_FILE) {
+                        syncDeltaTableFile(syncPath, true);
+                    } else {
+                        throw CairoException.nonCritical().put("unsupported linked Delta base file [path=").put(syncPath).put(']');
+                    }
+                }
+            } while ((next = ff.findNext(find)) > 0);
+            if (next < 0) {
+                throw CairoException.critical(ff.errno()).put("cannot list Delta base [path=").put(syncPath).put(']');
+            }
+        } finally {
+            ff.findClose(find);
+            syncPath.trimTo(len);
+        }
+        syncDeltaTableDirectory(syncPath);
+    }
+
     // System tables (sys.*, telemetry, query trace) are written by background jobs, not by users.
     // Counting their commits and rows would show write activity on an idle node, so they are left out.
     private TableWriterMetrics tableWriterMetrics() {
@@ -24535,7 +24864,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     void purgeUnusedPartitions() {
         if (PartitionBy.isPartitioned(partitionBy)) {
-            removeNonAttachedPartitions();
+            removeNonAttachedPartitions(false);
         }
     }
 

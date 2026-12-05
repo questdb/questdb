@@ -102,6 +102,7 @@ public class TableTransactionLog implements Closeable {
      * @param formatVersion the header's format version
      * @param maxTxn        the header's max txn
      * @param unsyncedFrom  the header's flushed-through txn, at the same offset in both formats
+     * @param packStartTxn  the header's pack boundary, at the same offset in both formats
      * @param commitMode    the configured commit mode
      * @param policy        the engine's current local durability policy
      */
@@ -111,6 +112,7 @@ public class TableTransactionLog implements Closeable {
             int formatVersion,
             long maxTxn,
             long unsyncedFrom,
+            long packStartTxn,
             int commitMode,
             LocalDurabilityPolicy policy
     ) {
@@ -121,6 +123,7 @@ public class TableTransactionLog implements Closeable {
                     fd,
                     maxTxn,
                     unsyncedFrom,
+                    packStartTxn,
                     mode == CommitMode.ADAPTIVE || mode == CommitMode.SYNC
             );
             case WAL_SEQUENCER_FORMAT_VERSION_V2 -> TableTransactionLogV2.isTailCertain(
@@ -290,11 +293,26 @@ public class TableTransactionLog implements Closeable {
         return instance;
     }
 
-    long addEntry(long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
-        return lastTxn = txnLogFile.addEntry(structureVersion, walId, segmentId, segmentTxn, timestamp, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
+    long addDeltaTableSwitchEntry(long structureVersion, long timestamp) {
+        try {
+            return txnLogFile.addDeltaTableSwitchEntry(structureVersion, timestamp);
+        } finally {
+            // Header publication can precede a sync failure. Admission must still see the
+            // accepted switch rather than mistake that failure for a reversible append.
+            lastTxn = txnLogFile.lastTxn();
+        }
     }
 
-    void beginMetadataChangeEntry(long newStructureVersion, MemorySerializer serializer, Object instance, long timestamp) {
+    long addEntry(long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
+        try {
+            return txnLogFile.addEntry(structureVersion, walId, segmentId, segmentTxn, timestamp, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
+        } finally {
+            // Header publication can precede a sync failure; this is still an accepted transaction.
+            lastTxn = txnLogFile.lastTxn();
+        }
+    }
+
+    void beginMetadataChangeEntry(long newStructureVersion, MemorySerializer serializer, Object instance, long timestamp, int walId, int segmentId, int segmentTxn) {
         if (newStructureVersion != txnMetaMemIndex.getAppendOffset() / Long.BYTES) {
             if (instance instanceof AlterOperation) {
                 throw CairoException.critical(0).put("possible corruption in transaction metadata [table=")
@@ -309,7 +327,7 @@ public class TableTransactionLog implements Closeable {
                     .put(']');
         }
 
-        txnLogFile.beginMetadataChangeEntry(newStructureVersion, serializer, instance, timestamp);
+        txnLogFile.beginMetadataChangeEntry(newStructureVersion, serializer, instance, timestamp, walId, segmentId, segmentTxn);
 
         txnMetaMem.putInt(0);
         long varMemBegin = txnMetaMem.getAppendOffset();
@@ -365,6 +383,10 @@ public class TableTransactionLog implements Closeable {
         return maxMetadataVersion.get();
     }
 
+    long getPackStartTxn() {
+        return txnLogFile.getPackStartTxn();
+    }
+
     @NotNull
     TableMetadataChangeLog getTableMetadataChangeLog(long structureVersionLo, MemorySerializer serializer) {
         return getTableMetadataChangeLog(structureVersionLo, serializer, null);
@@ -400,6 +422,10 @@ public class TableTransactionLog implements Closeable {
         return cursor;
     }
 
+    boolean isDeltaTableSwitchTail() {
+        return txnLogFile.isDeltaTableSwitchTail();
+    }
+
     boolean isDropped() {
         return txnLogFile.isDropped();
     }
@@ -428,6 +454,10 @@ public class TableTransactionLog implements Closeable {
         serializer.fromSink(alterToDeserializeTo, txnMetaMem, txnMetaOffset, txnMetaOffset + recordSize);
         txnMetaMem.jumpTo(txnMetaOffset + recordSize);
         return alterToDeserializeTo;
+    }
+
+    void setPackStartTxn(long packStartTxn) {
+        txnLogFile.setPackStartTxn(packStartTxn);
     }
 
     private static class TableMetadataChangeLogImpl implements TableMetadataChangeLog {

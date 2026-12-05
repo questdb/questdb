@@ -1069,7 +1069,7 @@ public class AdaptiveEpochCrashTest extends AbstractAdaptiveCrashTest {
             engine.releaseInactiveTableSequencers();
             ff.reset(tt, whole);
             new CheckWalTransactionsJob(engine).run();
-            engine.getTableSequencerAPI().forAllWalTables(new ObjHashSet<>(), true, (tableId, token, lastTxn) -> {
+            engine.getTableSequencerAPI().forAllWalTables(new ObjHashSet<>(), true, (tableId, token, lastTxn, packStartTxn) -> {
             });
             Assert.assertEquals(0, ff.tornSequencerOpens);
             Assert.assertEquals(0, ff.wholeSequencerOpens);
