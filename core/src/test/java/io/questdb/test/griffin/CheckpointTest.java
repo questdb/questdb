@@ -1576,6 +1576,26 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCheckpointRestoreLeavesDeltaActiveNativePartitionWithoutCatalog() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, false, "[s.d, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaActiveParquetPartitionWithoutCatalog() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, false, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredNativeBase() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, true, "[s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredParquetBase() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, true, "[_pm, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
     public void testCheckpointRestoreRebuiltPmClearsSealStampAndRemote() throws Exception {
         // A _pm rebuilt from data.parquet takes the footer's stamp, not the one a seal wrote or an
         // upload keyed, so the restore clears both marks: the partition falls back to released
@@ -6784,6 +6804,71 @@ public class CheckpointTest extends AbstractCairoTest {
             // countCheck at offset +24 remains unchanged
             // This creates: valueCount=11, countCheck=10 (torn write simulation)
         }
+    }
+
+    // The Delta catalog owns a Delta-active partition's base and indexes. A base that a compaction retired leaves
+    // neither its POSTING index nor its data in the partition directory, and a partition whose catalog setup has not
+    // committed HAS_DELTA keeps its base data. The restore repairs the ordinary partition's missing .pk only, at the
+    // server default and when it rebuilds every column index.
+    private void assertRestoreLeavesDeltaActivePartition(boolean isParquet, boolean hasDelta, String expectedDeltaPartitionFiles) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING INCLUDE (v), v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 1, '2024-01-01T00:00:00'),
+                    ('b', 2, '2024-01-01T01:00:00'),
+                    ('a', 3, '2024-01-02T00:00:00'),
+                    ('b', 4, '2024-01-02T01:00:00')
+                    """);
+            if (isParquet) {
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            }
+            final long deltaPartitionTimestamp = MicrosTimestampDriver.floor("2024-01-01");
+            try (TableWriter writer = getWriter("t")) {
+                final int partitionIndex = writer.getPartitionIndexByTimestamp(deltaPartitionTimestamp);
+                if (!isParquet) {
+                    // The Delta switch stamps a native base; the offset-3 word of a parquet partition is its file size.
+                    writer.getTxWriter().setPartitionSeqTxn(partitionIndex, 1);
+                }
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(deltaPartitionTimestamp);
+                writer.getTxWriter().setPartitionHasDelta(partitionIndex, hasDelta);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            final TableToken tableToken = engine.verifyTableName("t");
+            final File tableDir = new File(configuration.getDbRoot(), tableToken.getDirName());
+            final File deltaPartitionDir = isParquet
+                    ? findParquetPartitionDir(tableDir, "2024-01-01")
+                    : findNativePartitionDir(tableDir, "2024-01-01", "s.d");
+            final File ordinaryPartitionDir = findNativePartitionDir(tableDir, "2024-01-02", "s.d");
+            engine.clear();
+            Assert.assertTrue(new File(deltaPartitionDir, "s.pk").delete());
+            if (hasDelta) {
+                Assert.assertTrue(new File(deltaPartitionDir, isParquet ? "data.parquet" : "s.d").delete());
+            }
+            Assert.assertEquals(expectedDeltaPartitionFiles, Arrays.toString(listFiles(deltaPartitionDir, "")));
+
+            for (boolean isRebuildingIndexes : new boolean[]{false, true}) {
+                engine.clear();
+                Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").delete());
+                try (
+                        Path tablePath = new Path().of(configuration.getDbRoot()).concat(tableToken).slash();
+                        TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                ) {
+                    restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), isRebuildingIndexes);
+                }
+
+                Assert.assertEquals(expectedDeltaPartitionFiles, Arrays.toString(listFiles(deltaPartitionDir, "")));
+                Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").exists());
+                // The Delta catalog serves the Delta-active partition, and OSS has no Delta reader: query the ordinary one.
+                assertQuery("SELECT count(), sum(v) FROM t WHERE ts IN '2024-01-02' AND s = 'a'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("CoveringIndex")
+                        .returns("count\tsum\n1\t3\n");
+            }
+        });
     }
 
     private void assertRestoreRefusesDelta(boolean flaggedAtCapture) throws Exception {
