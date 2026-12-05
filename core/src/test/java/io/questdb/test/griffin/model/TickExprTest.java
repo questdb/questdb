@@ -15528,6 +15528,666 @@ public class TickExprTest {
     }
 
     @Test
+    public void testAppendedUnionAndCompileStaticMergeWorkDebtAmortization() throws Exception {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-06-15T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final LongList out = new LongList();
+        final LongList bindOut = new LongList();
+        final LongList oracle = new LongList();
+        final StringSink sink = new StringSink();
+
+        // Schedule covering every UTC day in 1990..2027 (in microseconds, as TickCalendarService specifies).
+        final LongList allDaysSchedule = new LongList();
+        for (LocalDate d = LocalDate.of(1990, 1, 1); !d.isAfter(LocalDate.of(2027, 12, 31)); d = d.plusDays(1)) {
+            final long dayStart = MicrosTimestampDriver.INSTANCE.parseFloorLiteral(d + "T00:00:00.000000Z");
+            allDaysSchedule.add(dayStart, dayStart + Micros.DAY_MICROS - 1);
+        }
+        final CairoConfiguration allDaysUnmergedCfg = customCalendarConfiguration(allDaysSchedule, 100_000, 100_001);
+
+        // 1A. HDR_PARSE_FIRST_BIT (isAppendedUnion == true) must amortize unionRange() and
+        //     shouldFlushRangeEnd() with mergeWorkDebt, matching the bind-variable path 1:1.
+        //     (a) Descending and ping-pong static brackets (T=16, M=4,096 -> M/T=256).
+        final CairoConfiguration calT16M4096 = customCalendarConfiguration(allDaysSchedule, 16, 4_096);
+        final String overflowTrigger4k = "2025-06-15T[00..23]:[00..59]:[00,02,04]"; // 4,320 own extents > 4,096; merges under ;10s
+        final StringBuilder desc2Days = new StringBuilder("2025-05-[02,01]T[");
+        final StringBuilder pp2Days = new StringBuilder("2025-05-[02,01]T[");
+        for (int h = 23; h >= 0; h--) {
+            if (h < 23) {
+                desc2Days.append(',');
+            }
+            desc2Days.append(String.format("%02d", h));
+        }
+        for (int lo = 0, hi = 23; lo <= hi; lo++, hi--) {
+            if (lo > 0) {
+                pp2Days.append(',');
+            }
+            pp2Days.append(String.format("%02d", hi));
+            if (lo < hi) {
+                pp2Days.append(',').append(String.format("%02d", lo));
+            }
+        }
+        desc2Days.append("]:[");
+        pp2Days.append("]:[");
+        for (int m = 59; m >= 0; m--) {
+            if (m < 59) {
+                desc2Days.append(',');
+            }
+            desc2Days.append(String.format("%02d", m));
+        }
+        for (int lo = 0, hi = 59; lo <= hi; lo++, hi--) {
+            if (lo > 0) {
+                pp2Days.append(',');
+            }
+            pp2Days.append(String.format("%02d", hi));
+            if (lo < hi) {
+                pp2Days.append(',').append(String.format("%02d", lo));
+            }
+        }
+        desc2Days.append("]:00");
+        pp2Days.append("]:00");
+
+        for (String body : new String[]{desc2Days.toString(), pp2Days.toString()}) {
+            final String expr = "[$today," + overflowTrigger4k + "," + body + "]#TOUCHCAL;10s";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT16M4096, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                out.clear();
+                final long unionBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                final long ownBefore = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting();
+                compiled.evaluate(out, now);
+                final long compUnionOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - unionBefore;
+                final long compOwnOps = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting() - ownBefore;
+
+                bindOut.clear();
+                sink.clear();
+                final long bindBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                IntervalUtils.parseTickExpr(driver, calT16M4096, expr, 0, expr.length(), 0, bindOut, sink, now);
+                final long bindUnionOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - bindBefore;
+
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, allDaysUnmergedCfg, expr, 0, expr.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+                Assert.assertEquals(oracle, bindOut);
+                Assert.assertEquals(bindUnionOps, compUnionOps);
+                Assert.assertEquals(compUnionOps, compOwnOps);
+                Assert.assertTrue("expected amortized parseFirst unionRange ops (< 25,000), got " + compUnionOps, compUnionOps < 25_000L);
+            }
+        }
+
+        //     (b) compileStaticElement() (isStaticOwnExtent == true, NO HDR_PARSE_FIRST_BIT):
+        //         descending static bracket within M=4,096 amortizes during compileTickExpr().
+        {
+            final String staticDescExpr = "[$today," + desc2Days + "]#TOUCHCAL;10s";
+            final long ownBefore = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT16M4096, staticDescExpr, 0, staticDescExpr.length(), 0)) {
+                final long compileOwnOps = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting() - ownBefore;
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+
+                bindOut.clear();
+                sink.clear();
+                final long bindBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                IntervalUtils.parseTickExpr(driver, calT16M4096, staticDescExpr, 0, staticDescExpr.length(), 0, bindOut, sink, now);
+                final long bindUnionOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - bindBefore;
+
+                Assert.assertEquals(bindOut, out);
+                Assert.assertEquals(bindUnionOps, compileOwnOps);
+                Assert.assertTrue("expected amortized compileStaticElement ops (< 20,000), got " + compileOwnOps, compileOwnOps < 20_000L);
+            }
+        }
+
+        //     (c) Descending date-variable list elements ($today-k), descending small-bracketed
+        //         elements (shouldFlushRangeEnd), and large time-list slots under isAppendedUnion == true.
+        final CairoConfiguration calT16M2048 = customCalendarConfiguration(allDaysSchedule, 16, 2_048);
+        final String overflowTrigger2k = "2025-06-15T[00..23]:[00..59]:[00,30]"; // 2,880 own extents > 2,048; merges under ;30s
+        {
+            final StringBuilder descDateVars = new StringBuilder("[$today,").append(overflowTrigger2k);
+            final StringBuilder descSmallBrk = new StringBuilder("[$today,").append(overflowTrigger2k);
+            LocalDate d = LocalDate.of(2025, 6, 13);
+            for (int i = 1; i <= 1_200; i++, d = d.minusDays(2)) {
+                descDateVars.append(",$today-").append(i * 2).append('d');
+                descSmallBrk.append(',').append(d).append("T[12]:00:00");
+            }
+            descDateVars.append("]#TOUCHCAL;30s");
+            descSmallBrk.append("]#TOUCHCAL;30s");
+
+            // Descending nested time-list slots with bracketed suffixes (slotLeaves >= threshold)
+            final StringBuilder descTimeSlots = new StringBuilder("[$today,").append(overflowTrigger2k).append(",2025-05-01T[");
+            for (int h = 23; h >= 0; h--) {
+                if (h < 23) {
+                    descTimeSlots.append(',');
+                }
+                descTimeSlots.append(String.format("%02d:", h));
+            }
+            descTimeSlots.append("][58,56,54,52,50,48,46,44,42,40,38,36,34,32,30,28,26,24,22,20,18,16,14,12,10,08,06,04,02,00]:00]#TOUCHCAL;30s");
+
+            for (String expr : new String[]{descDateVars.toString(), descSmallBrk.toString(), descTimeSlots.toString()}) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT16M2048, expr, 0, expr.length(), 0)) {
+                    Assert.assertTrue(compiled.isParsedOnEvaluation());
+                    out.clear();
+                    final long u0 = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                    compiled.evaluate(out, now);
+                    final long compOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - u0;
+
+                    bindOut.clear();
+                    sink.clear();
+                    final long b0 = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                    IntervalUtils.parseTickExpr(driver, calT16M2048, expr, 0, expr.length(), 0, bindOut, sink, now);
+                    final long bindOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - b0;
+
+                    Assert.assertEquals(bindOut, out);
+                    Assert.assertEquals(bindOps, compOps);
+                    Assert.assertTrue("expected amortized ops (< 20,000), got " + compOps, compOps < 20_000L);
+                }
+            }
+        }
+
+        //     (d) Over-cap failure preservation under isAppendedUnion == true before a covering element.
+        {
+            final CairoConfiguration calT8M16 = customCalendarConfiguration(allDaysSchedule, 8, 16);
+            final String overCapBeforeCover = "[2025-06-15T[10,09,08,07,06,05,04,03,02,01,00]:[00,30]:00,$today]#TOUCHCAL;30m";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT8M16, overCapBeforeCover, 0, overCapBeforeCover.length(), 13)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                out.clear();
+                out.add(3L, 4L);
+                try {
+                    compiled.evaluate(out, now);
+                    Assert.fail("Expected cap error before covering $today");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                    Assert.assertEquals(13, e.getPosition());
+                }
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(3L, out.getQuick(0));
+                Assert.assertEquals(4L, out.getQuick(1));
+            }
+        }
+
+        //     (e) flushListCalendarTail() with hasCalendarMergedPrefix == true and isAppendedUnion == true.
+        //         Sparse-4 schedule from 2018..2026 so $today-2500d..$today (T15:00) overflows raw M=2,048
+        //         and shrinks to ~625 intervals; every day in 2010..2017 trades so descending even days
+        //         strictly before 2018 stay disjoint under ;24h and amortize in flushListCalendarTail().
+        final LongList calTailSchedule = new LongList();
+        int calTailIdx = 0;
+        for (LocalDate d = LocalDate.of(2010, 1, 1); !d.isAfter(LocalDate.of(2026, 12, 31)); d = d.plusDays(1), calTailIdx++) {
+            if (d.getYear() < 2018 || (calTailIdx % 4 == 0)) {
+                final long dayStart = MicrosTimestampDriver.INSTANCE.parseFloorLiteral(d + "T00:00:00.000000Z");
+                calTailSchedule.add(dayStart, dayStart + Micros.DAY_MICROS - 1);
+            }
+        }
+        {
+            final CairoConfiguration calTailT8M2048 = customCalendarConfiguration(calTailSchedule, 8, 2_048);
+            final CairoConfiguration calTailUnmerged = customCalendarConfiguration(calTailSchedule, 100_000, 100_001);
+            // [2019..2025]-[01..12]-[01..28] = 2,352 own extents > 2,048 -> HDR_PARSE_FIRST_BIT;
+            // consecutive days coalesce under ;24h into 84 windows <= 2,048.
+            // Descending even days in 2010..2017 = 8 * 12 * 14 = 1,344 disjoint intervals strictly before 2018.
+            final String calTailExpr = "[$today-2500d..$today,[2019..2025]-[01..12]-[01..28],"
+                    + "[2017,2016,2015,2014,2013,2012,2011,2010]-[12,11,10,09,08,07,06,05,04,03,02,01]-[28,26,24,22,20,18,16,14,12,10,08,06,04,02]]T15:00#TOUCHCAL;24h";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calTailT8M2048, calTailExpr, 0, calTailExpr.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                out.clear();
+                final long u0 = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                final long own0 = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting();
+                final long rng0 = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+                compiled.evaluate(out, now);
+                final long compOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - u0;
+                final long compOwnOps = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting() - own0;
+                final long rngOps = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - rng0;
+                Assert.assertTrue("expected range prefix flush to run", rngOps > 2_000L);
+
+                bindOut.clear();
+                sink.clear();
+                final long b0 = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                IntervalUtils.parseTickExpr(driver, calTailT8M2048, calTailExpr, 0, calTailExpr.length(), 0, bindOut, sink, now);
+                final long bindOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - b0;
+
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, calTailUnmerged, calTailExpr, 0, calTailExpr.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+                Assert.assertEquals(oracle, bindOut);
+                Assert.assertEquals(bindOps, compOps);
+                Assert.assertEquals(compOps, compOwnOps);
+                Assert.assertTrue("expected amortized flushListCalendarTail ops (< 20,000), got " + compOps, compOps < 20_000L);
+            }
+
+            // Lenient parse (checks == 0 -> intervalLimit < 0) through flushListCalendarTail().
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calTailT8M2048, calTailExpr, 0, calTailExpr.length(), 0, out, sink, now, 0);
+            Assert.assertEquals(oracle, out);
+
+            // flushListCalendarTail() with intervalLimit >= 0 and totalBefore > intervalLimit
+            // shrinking back within cap after calendar filtering (2009 has no trading sessions),
+            // plus lenient checks == 0 (intervalLimit < 0) where 57 > 32 > 16 still triggers
+            // flushListCalendarPrefix() and flushListCalendarTail().
+            final CairoConfiguration calTailT8M16 = customCalendarConfiguration(calTailSchedule, 8, 16);
+            final String calTailOverThenShrink = "[$today-56d..$today,2009-01-[01..16]]T15:00#TOUCHCAL";
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calTailUnmerged, calTailOverThenShrink, 0, calTailOverThenShrink.length(), 0, oracle, sink, now);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calTailT8M16, calTailOverThenShrink, 0, calTailOverThenShrink.length(), 0, out, sink, now);
+            Assert.assertEquals(oracle, out);
+            Assert.assertTrue(out.size() / 2 <= 16);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, calTailT8M16, calTailOverThenShrink, 0, calTailOverThenShrink.length(), 0, out, sink, now, 0);
+            Assert.assertEquals(oracle, out);
+        }
+
+        // 1B. Propagate lastKnownIntervalLimit between mergeRange and rangeMergeRange in expandDateList0():
+        //     a leading zoneless range that builds mergeWorkDebt > 0 followed by a small bracketed element
+        //     must neither fail assert lastKnownIntervalLimit >= 0 nor bypass mergeWorkDebt.
+        {
+            final CairoConfiguration thr8Max2048 = intervalLimitConfiguration(8, 2_048);
+            final String rangeThenBracket = "[$today..$today, 2025-01-[20..20]T12:00:00]T[07,06,05,04,03,02,01,00]:[07,06,05,04,03,02,01,00]:00";
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, rangeThenBracket, 0, rangeThenBracket.length(), 0, oracle, sink, now);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max2048, rangeThenBracket, 0, rangeThenBracket.length(), 0, out, sink, now);
+            Assert.assertEquals(oracle, out);
+            Assert.assertEquals(65, out.size() / 2);
+
+            // Lenient checks == 0 leaves rangeMergeRange.lastKnownIntervalLimit == -1 (false branch on exit).
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max2048, rangeThenBracket, 0, rangeThenBracket.length(), 0, out, sink, now, 0);
+            Assert.assertEquals(oracle, out);
+
+            // Over-cap small bracketed element right after a debt-building range must still fail at cap
+            // before a trailing covering element (verifying lastKnownIntervalLimit == 64 is propagated).
+            final CairoConfiguration thr8Max64 = intervalLimitConfiguration(8, 64);
+            final String rangeThenOverCapBracket = "[$today..$today, 2025-01-[20..20]T12:00:00, 2025]T[07,06,05,04,03,02,01,00]:[07,06,05,04,03,02,01,00]:00";
+            try {
+                out.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, thr8Max64, rangeThenOverCapBracket, 0, rangeThenOverCapBracket.length(), 11, out, sink, now);
+                Assert.fail("Expected cap error on small bracketed element after debt-building range");
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 64)", e.getFlyweightMessage());
+                Assert.assertEquals(11, e.getPosition());
+            }
+
+            // Empty business-day range after an already-cached lastKnownIntervalLimit preserves the limit.
+            final long satNoon = driver.parseFloorLiteral("2025-06-14T12:00:00.000000Z");
+            final String cachedLimitThenEmptyRange = "[2025-01-20T[07,06,05,04,03,02,01,00]:[07,06,05,04,03,02,01,00]:00,$today..$today+0bd,2025-01-[19..19]T12:00:00,2025]";
+            try {
+                out.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, thr8Max64, cachedLimitThenEmptyRange, 0, cachedLimitThenEmptyRange.length(), 23, out, sink, satNoon);
+                Assert.fail("Expected cap error after empty business-day range");
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 64)", e.getFlyweightMessage());
+                Assert.assertEquals(23, e.getPosition());
+            }
+
+            // expandTimeListBracket() post-slot merge branches:
+            // (1) isDiscardOnly == true without suffix brackets (lenient empty business-day range),
+            // (2) inside a date-variable range (rangeMaxIntervals >= 0) with suffix brackets below threshold,
+            // (3) outside range with slotLeaves < threshold, slotLeaves >= threshold & shouldFlushRangeEnd == true,
+            //     and slotLeaves >= threshold & shouldFlushRangeEnd == false (debt > slotLeaves).
+            final String discardTimeList = "[$now]T[09:00,10:00]";
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, discardTimeList, 0, discardTimeList.length(), 0, oracle, sink, now);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max64, discardTimeList, 0, discardTimeList.length(), 0, out, sink, now, 0);
+            Assert.assertEquals(oracle, out);
+            Assert.assertEquals(2, out.size());
+
+            final CairoConfiguration thr16Max64 = intervalLimitConfiguration(16, 64);
+            for (String timeListExpr : new String[]{
+                    "[$today..$today+1d]T[09:,10:][00,02,04,06,08,10]:00",
+                    "2025-05-01T[09:,10:][00,02,04,06]:00",
+                    "2025-05-01T[09:@+05:00,10:@+05:00][00,02,04,06,08]:00",
+                    "2025-05-01T[09:,10:][00..09]:00",
+                    "[2025-05-02T[19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00]:00,2025-05-01T[09:,08:][00..09]:00]"
+            }) {
+                final CairoConfiguration cfg = timeListExpr.startsWith("[$today") ? thr16Max64 : thr8Max64;
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, unmergedConfiguration, timeListExpr, 0, timeListExpr.length(), 0, oracle, sink, now);
+                out.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, cfg, timeListExpr, 0, timeListExpr.length(), 0, out, sink, now);
+                Assert.assertEquals(timeListExpr, oracle, out);
+            }
+
+            // unionRange() with intervalLimit >= 0 and totalBefore > intervalLimit shrinking back to <= intervalLimit.
+            final CairoConfiguration thr8Max16Local = intervalLimitConfiguration(8, 16);
+            final StringBuilder overThenDedupe = new StringBuilder("[");
+            LocalDate du = LocalDate.of(2025, 1, 1);
+            for (int i = 0; i < 16; i++, du = du.plusDays(2)) {
+                if (i > 0) {
+                    overThenDedupe.append(',');
+                }
+                overThenDedupe.append(du);
+            }
+            for (int i = 0; i < 8; i++) {
+                overThenDedupe.append(",2025-01-01");
+            }
+            overThenDedupe.append(']');
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, unmergedConfiguration, overThenDedupe, 0, overThenDedupe.length(), 0, oracle, sink, now);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16Local, overThenDedupe, 0, overThenDedupe.length(), 0, out, sink, now);
+            Assert.assertEquals(oracle, out);
+            Assert.assertEquals(16, out.size() / 2);
+        }
+
+        // 1C. flushListCalendarTail() charges only non-append prefix shift overhead (not tailMergedCount
+        //     or calendar session splits): ascending 2-session calendar streams keep mergeWorkDebt == 0
+        //     and flush on every threshold batch instead of backing off exponentially.
+        {
+            final LongList splitMinSchedule = new LongList();
+            int smIdx = 0;
+            for (LocalDate d = LocalDate.of(2020, 1, 1); !d.isAfter(LocalDate.of(2026, 12, 31)); d = d.plusDays(1), smIdx++) {
+                final long dayStart = MicrosTimestampDriver.INSTANCE.parseFloorLiteral(d + "T00:00:00.000000Z");
+                if (d.getYear() < 2026) {
+                    if (smIdx % 4 == 0) {
+                        splitMinSchedule.add(dayStart, dayStart + Micros.DAY_MICROS - 1);
+                    }
+                } else {
+                    final long t15 = dayStart + 15L * Micros.HOUR_MICROS;
+                    splitMinSchedule.add(t15, t15 + 20L * Micros.SECOND_MICROS - 1);
+                    splitMinSchedule.add(t15 + 40L * Micros.SECOND_MICROS, t15 + 60L * Micros.SECOND_MICROS - 1);
+                }
+            }
+            final CairoConfiguration splitT16M1024 = customCalendarConfiguration(splitMinSchedule, 16, 1_024);
+            final CairoConfiguration splitUnmerged = customCalendarConfiguration(splitMinSchedule, 100_000, 100_001);
+            // 160 ascending days in 2026 (10 exact batches of 16) via a single bracketed static element:
+            // each batch splits 16 -> 32 sessions and appends to the prefix.
+            final String splitAscExpr = "[$today-1200d..$today,2026-[01..08]-[01..20]]T15:00#TOUCHCAL";
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, splitUnmerged, splitAscExpr, 0, splitAscExpr.length(), 0, oracle, sink, now);
+            out.clear();
+            sink.clear();
+            final long u0 = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            IntervalUtils.parseTickExpr(driver, splitT16M1024, splitAscExpr, 0, splitAscExpr.length(), 0, out, sink, now);
+            final long ascOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - u0;
+            Assert.assertEquals(oracle, out);
+            // Exact cadence: 10 batches of 16 -> each batch runs tailUnion(16) + prefixAppend(32 + 2) = 50 -> 500 total.
+            // Before 1C, double-counted overhead inflated mergeWorkDebt exponentially and skipped batches.
+            Assert.assertEquals(500L, ascOps);
+
+            // Empty-after-calendar tail (tailAfterFilter == 0) in flushListCalendarTail() pays down debt cleanly.
+            final String emptyTailExpr = "[$today-1200d..$today,2019-01-[01..24]]T15:00#TOUCHCAL";
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, splitUnmerged, emptyTailExpr, 0, emptyTailExpr.length(), 0, oracle, sink, now);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, splitT16M1024, emptyTailExpr, 0, emptyTailExpr.length(), 0, out, sink, now);
+            Assert.assertEquals(oracle, out);
+        }
+
+        // 2A. checkStaticIntervalCount() and flushStaticIntervals() reuse compileMergeRange + unionAppendedIntervals():
+        //     (a) Window fallback pass (isStaticCapChecked == false) with K >> M + T disjoint static dates
+        //         amortizes instead of re-sorting on every element, and covers pending == 0 in flushStaticIntervals.
+        {
+            final CairoConfiguration calT32M256 = customCalendarConfiguration(allDaysSchedule, 32, 256);
+            final StringBuilder fallbackExpr = new StringBuilder("[$today");
+            LocalDate d = LocalDate.of(2025, 6, 13);
+            for (int i = 0; i < 1_200; i++, d = d.minusDays(2)) {
+                fallbackExpr.append(',').append(d);
+            }
+            fallbackExpr.append("]#TOUCHCAL;1m");
+            final String expr = fallbackExpr.toString();
+            final long c0 = IntervalUtils.getCompileStaticMergeIntervalCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT32M256, expr, 0, expr.length(), 0)) {
+                final long compileStaticOps = IntervalUtils.getCompileStaticMergeIntervalCountForTesting() - c0;
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                // Without 2A, ~912 full quicksorts of 289..1,200 intervals ran (~680,000+ ops).
+                Assert.assertTrue("expected amortized compile-static fallback ops (< 15,000), got " + compileStaticOps,
+                        compileStaticOps > 0L && compileStaticOps < 15_000L);
+            }
+
+            // Exact K = M + T + 1 (256 + 32 + 1 = 289) triggers the mid-loop merge on the last static element,
+            // leaving pending == 0 when flushStaticIntervals() calls checkStaticIntervalCount(slack = 0).
+            final StringBuilder exactPendingZero = new StringBuilder("[$today");
+            d = LocalDate.of(2025, 6, 13);
+            for (int i = 0; i < 289; i++, d = d.minusDays(2)) {
+                exactPendingZero.append(',').append(d);
+            }
+            exactPendingZero.append("]#TOUCHCAL;1m");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT32M256, exactPendingZero, 0, exactPendingZero.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+            }
+        }
+
+        //     (b) isStaticCapChecked == true: M disjoint static dates + N duplicate/overlapping descending dates
+        //         amortize via unionAppendedIntervals + mergeWorkDebt instead of full-quicksorting M + T every T elements.
+        {
+            final CairoConfiguration thr16Max512 = intervalLimitConfiguration(16, 512);
+            final StringBuilder dupsExpr = new StringBuilder("[$today");
+            LocalDate d = LocalDate.of(2025, 6, 13);
+            for (int i = 0; i < 511; i++, d = d.minusDays(2)) {
+                dupsExpr.append(',').append(d);
+            }
+            for (int i = 0; i < 1_600; i++) {
+                dupsExpr.append(",2022-08-27"); // matches earliest interval (landing == 0)
+            }
+            dupsExpr.append(']');
+            final String expr = dupsExpr.toString();
+            final long c0 = IntervalUtils.getCompileStaticMergeIntervalCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr16Max512, expr, 0, expr.length(), 0)) {
+                final long compileStaticOps = IntervalUtils.getCompileStaticMergeIntervalCountForTesting() - c0;
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+                // Without 2A, ~100 full quicksorts of 528 intervals ran (~52,800+ ops).
+                Assert.assertTrue("expected amortized compile-static dup ops (< 6,000), got " + compileStaticOps,
+                        compileStaticOps > 0L && compileStaticOps < 6_000L);
+            }
+        }
+
+        //     (c) Multi-segment static lists split by date-variable ranges, compileImpreciseDateWithTime(),
+        //         and expandCompiledStaticRepeatChunked().
+        {
+            final CairoConfiguration calT8M16 = customCalendarConfiguration(allDaysSchedule, 8, 16);
+            final CairoConfiguration thr8Max16 = intervalLimitConfiguration(8, 16);
+
+            // Multi-segment window fallback with 3 static segments separated by ranges:
+            // seg1 (26 disjoint > 16+8 -> mergedLim == size before range),
+            // seg2 (4 elements <= 16 -> mergedLim == 0 < size before range, cumulative > 16 -> COMPILE_FALLBACK_PARSE),
+            // seg3 (2 elements -> hits flushedStaticCount < 0 reset branch).
+            final StringBuilder multiSegFallback = new StringBuilder("[");
+            LocalDate d = LocalDate.of(2025, 6, 13);
+            for (int i = 0; i < 26; i++, d = d.minusDays(2)) {
+                if (i > 0) {
+                    multiSegFallback.append(',');
+                }
+                multiSegFallback.append(d);
+            }
+            multiSegFallback.append(",$today..$today+1d,2025-01-01,2025-01-03,2025-01-05,2025-01-07,$today+3d..$today+4d,2025-02-01,2025-02-03]#TOUCHCAL;1m");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT8M16, multiSegFallback, 0, multiSegFallback.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+            }
+
+            // Multi-segment own-extent list: seg1 (10 <= 16) + seg2 (10 <= 16) = 20 > 16 triggers
+            // cumulative COMPILE_OWN_EXTENT_OVERFLOW, then window fallback unions seg1 and seg2 (;3d coalesces
+            // each 2-day-spaced segment into 1 interval -> 3 surviving intervals <= 16 matching the oracle).
+            final String multiSegOwn = "["
+                    + "2025-01-01,2025-01-03,2025-01-05,2025-01-07,2025-01-09,2025-01-11,2025-01-13,2025-01-15,2025-01-17,2025-01-19,"
+                    + "$today..$today,"
+                    + "2025-03-01,2025-03-03,2025-03-05,2025-03-07,2025-03-09,2025-03-11,2025-03-13,2025-03-15,2025-03-17,2025-03-19"
+                    + "]#TOUCHCAL;3d";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT8M16, multiSegOwn, 0, multiSegOwn.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, allDaysUnmergedCfg, multiSegOwn, 0, multiSegOwn.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+                Assert.assertEquals(3, out.size() / 2);
+            }
+
+            // flushStaticIntervals() slack=0 overflow when max < count <= max + threshold (16 < 18 <= 24):
+            // (1) isStaticOwnExtent == true resets watermark and falls back to window pass (;3d coalesces to 2),
+            // (2) isStaticOwnExtent == false throws cap error at flushStaticIntervals().
+            final StringBuilder eighteenDisjoint = new StringBuilder("[$today");
+            d = LocalDate.of(2025, 1, 1);
+            for (int i = 0; i < 18; i++, d = d.plusDays(2)) {
+                eighteenDisjoint.append(',').append(d);
+            }
+            final String eighteenOwnCal = eighteenDisjoint + "]#TOUCHCAL;3d";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT8M16, eighteenOwnCal, 0, eighteenOwnCal.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, allDaysUnmergedCfg, eighteenOwnCal, 0, eighteenOwnCal.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+                Assert.assertEquals(2, out.size() / 2);
+            }
+            final String eighteenNoCal = eighteenDisjoint + "]";
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, thr8Max16, eighteenNoCal, 0, eighteenNoCal.length(), 17)) {
+                Assert.fail("Expected cap error in flushStaticIntervals");
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(17, e.getPosition());
+            }
+
+            // compileBracketListElements0() mid-loop cap error (25 > 16 + 8) when !isStaticOwnExtent.
+            final StringBuilder twentyFiveDisjoint = new StringBuilder("[$today");
+            d = LocalDate.of(2025, 1, 1);
+            for (int i = 0; i < 25; i++, d = d.plusDays(2)) {
+                twentyFiveDisjoint.append(',').append(d);
+            }
+            twentyFiveDisjoint.append(']');
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, thr8Max16, twentyFiveDisjoint, 0, twentyFiveDisjoint.length(), 19)) {
+                Assert.fail("Expected mid-loop cap error in compileBracketListElements0");
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(19, e.getPosition());
+            }
+
+            // flushStaticIntervals() window-fallback single-element segment before a range (size == 2 -> size > 2 false)
+            // followed by an already-merged 26-element segment (size == mergedLim -> size > mergedLim false at cumulative check).
+            final StringBuilder singleBeforeRangeAndMergedSeg = new StringBuilder("[2025-01-01,$today..$today");
+            d = LocalDate.of(2025, 6, 13);
+            for (int i = 0; i < 26; i++, d = d.minusDays(2)) {
+                singleBeforeRangeAndMergedSeg.append(',').append(d);
+            }
+            singleBeforeRangeAndMergedSeg.append("]#TOUCHCAL;1m");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT8M16, singleBeforeRangeAndMergedSeg, 0, singleBeforeRangeAndMergedSeg.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+            }
+
+            // flushStaticIntervals() cumulative overflow with a 1-element trailing segment (size == 2 -> size > 2 false).
+            final StringBuilder sixteenThenOne = new StringBuilder("[");
+            d = LocalDate.of(2025, 1, 1);
+            for (int i = 0; i < 16; i++, d = d.plusDays(2)) {
+                if (i > 0) {
+                    sixteenThenOne.append(',');
+                }
+                sixteenThenOne.append(d);
+            }
+            sixteenThenOne.append(",$today..$today,2025-03-01]#TOUCHCAL;3d");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, calT8M16, sixteenThenOne, 0, sixteenThenOne.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, allDaysUnmergedCfg, sixteenThenOne, 0, sixteenThenOne.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+            }
+
+            // Multi-segment non-calendar list: seg1 fits (10 <= 16), seg2 fits (8 raw -> 5 unique, total 15 <= 16).
+            final String multiSegCoalesce = "["
+                    + "2025-01-01,2025-01-03,2025-01-05,2025-01-07,2025-01-09,2025-01-11,2025-01-13,2025-01-15,2025-01-17,2025-01-19,"
+                    + "$today..$today,"
+                    + "2025-03-01,2025-03-03,2025-03-05,2025-03-07,2025-03-09,2025-03-01,2025-03-03,2025-03-05"
+                    + "]";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, multiSegCoalesce, 0, multiSegCoalesce.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, unmergedConfiguration, multiSegCoalesce, 0, multiSegCoalesce.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+            }
+
+            // compileImpreciseDateWithTime() hitting checkStaticIntervalCount() (fits via overlap, throws over cap,
+            // and bracketed imprecise month after an already-merged static prefix preserves compileMergeRange state).
+            final String impreciseFit = "[$today,2025-01]T09:00;25h";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, impreciseFit, 0, impreciseFit.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, unmergedConfiguration, impreciseFit, 0, impreciseFit.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+            }
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, thr8Max16, "[$today,2025-01]T09:00", 0, 22, 9)) {
+                Assert.fail("Expected cap error on imprecise static date");
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(9, e.getPosition());
+            }
+            final CairoConfiguration thr8Max64 = intervalLimitConfiguration(8, 64);
+            final StringBuilder bracketImpreciseAfterMerge = new StringBuilder("[$today");
+            for (int i = 0; i < 74; i++) {
+                bracketImpreciseAfterMerge.append(",2025-01-01");
+            }
+            bracketImpreciseAfterMerge.append(",2025-[02]]T09:00");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max64, bracketImpreciseAfterMerge, 0, bracketImpreciseAfterMerge.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, unmergedConfiguration, bracketImpreciseAfterMerge, 0, bracketImpreciseAfterMerge.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+                Assert.assertEquals(30, out.size() / 2);
+            }
+
+            // expandCompiledStaticRepeatChunked() hitting checkStaticIntervalCount() (collapses within cap and
+            // throws over cap on a day-filtered repeat that bypasses checkUnfilteredRepeatCap).
+            final String repeatFit = "[$today,2025-01-01T00:00:00;2m;1m;40]";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, repeatFit, 0, repeatFit.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, now);
+                oracle.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(driver, unmergedConfiguration, repeatFit, 0, repeatFit.length(), 0, oracle, sink, now);
+                Assert.assertEquals(oracle, out);
+            }
+            final String repeatOver = "[$today,2025-01-01T00:00:00;1s;1d;40]#workday";
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, thr8Max16, repeatOver, 0, repeatOver.length(), 5)) {
+                Assert.fail("Expected cap error on compiled static repeat");
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(5, e.getPosition());
+            }
+        }
+
+        Assert.assertTrue(IntervalUtils.getUnionScratchCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testParseTickExprChecksLeaveOtherExpressionsAlone() {
         // The checks change nothing for an expression without a range that starts after it ends,
         // and within the interval limit, whichever path of the parser it takes

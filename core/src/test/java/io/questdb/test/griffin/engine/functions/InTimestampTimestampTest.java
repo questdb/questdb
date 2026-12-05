@@ -3253,6 +3253,159 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickAppendedUnionAndPostRangeDebtAmortization() throws Exception {
+        // End-to-end SQL coverage for:
+        // 1. HDR_PARSE_FIRST_BIT descending #XNYS calendar+duration literal vs bind variable (1A)
+        // 2. Leading debt-building date-variable range followed by a small bracketed element (1B)
+        // 3. Multi-element descending static list with repeated earliest entries during compile (2A)
+        // across designated and non-designated TIMESTAMP / TIMESTAMP_NS columns, JIT on/off,
+        // and prepared bind re-execution.
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 8);
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 2_048);
+
+        // On Monday 2025-01-27, XNYS trades 14:30..21:00Z on Fri 2025-01-24 and Mon 2025-01-27.
+        // 2025-01-27T[00..23]:[00..59]:[00,30] has 2,880 own extents (> 2,048 -> HDR_PARSE_FIRST_BIT),
+        // merges to 1 window under ;30s in fallback, and is absorbed by $today at runtime;
+        // descending 2025-01-24T[23..00]:[59..00]:00 adds 1,440 disjoint slots in descending order.
+        final StringBuilder descDay = new StringBuilder("2025-01-24T[");
+        for (int h = 23; h >= 0; h--) {
+            if (h < 23) {
+                descDay.append(',');
+            }
+            descDay.append(String.format("%02d", h));
+        }
+        descDay.append("]:[");
+        for (int m = 59; m >= 0; m--) {
+            if (m < 59) {
+                descDay.append(',');
+            }
+            descDay.append(String.format("%02d", m));
+        }
+        descDay.append("]:00");
+        final String parseFirstExpr = "[$today,2025-01-27T[00..23]:[00..59]:[00,30]," + descDay + "]#XNYS;30s";
+        final String rangeThenBracketExpr = "[$today..$today,2025-01-[24..24]T15:00:00]T[07,06,05,04,03,02,01,00]:[07,06,05,04,03,02,01,00]:00";
+
+        // 2,040 descending disjoint 1-second intervals spaced by 2s from 15:00:00 down to 13:52:02
+        // (includes 14:29:00 and 15:00:00, excludes 15:00:45), followed by 400 duplicates of the
+        // earliest timestamp so compileStaticMerge amortizes via compileMergeRange.
+        final StringBuilder staticDupBuilder = new StringBuilder("[$today");
+        final int baseSec = 15 * 3_600;
+        for (int i = 0; i < 2_040; i++) {
+            final int sec = baseSec - i * 2;
+            staticDupBuilder.append(",2025-01-24T")
+                    .append(String.format("%02d:%02d:%02d", sec / 3_600, (sec % 3_600) / 60, sec % 60));
+        }
+        for (int i = 0; i < 400; i++) {
+            staticDupBuilder.append(",2025-01-24T13:52:02");
+        }
+        staticDupBuilder.append(']');
+        final String staticDupExpr = staticDupBuilder.toString();
+
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MONDAY_NOON);
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    execute("DROP TABLE IF EXISTS t_m3");
+                    execute("CREATE TABLE t_m3 (ts " + tsType + ", ts2 " + tsType + ", id INT) TIMESTAMP(ts) PARTITION BY DAY");
+                    execute("""
+                            INSERT INTO t_m3 VALUES
+                            ('2025-01-24T14:29:00.000000Z', '2025-01-24T14:29:00.000000Z', 1),
+                            ('2025-01-24T15:00:00.000000Z', '2025-01-24T15:00:00.000000Z', 2),
+                            ('2025-01-24T15:00:45.000000Z', '2025-01-24T15:00:45.000000Z', 3),
+                            ('2025-01-27T00:00:00.000000Z', '2025-01-27T00:00:00.000000Z', 4),
+                            ('2025-01-27T07:07:00.000000Z', '2025-01-27T07:07:00.000000Z', 5),
+                            ('2025-01-27T15:00:00.000000Z', '2025-01-27T15:00:00.000000Z', 6)
+                            """);
+
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            final long compileStart = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                            final long literalEvalOps;
+                            try (RecordCursorFactory factory = select("SELECT id FROM t_m3 WHERE " + col + " IN '" + parseFirstExpr + "' ORDER BY id")) {
+                                final long compileOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - compileStart;
+                                Assert.assertTrue("expected amortized SQL literal compile ops (< 40,000), got " + compileOps, compileOps < 40_000L);
+                                final long evalStart = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                                for (int pass = 0; pass < 2; pass++) {
+                                    assertFactory(factory)
+                                            .withContext(sqlExecutionContext)
+                                            .returns("""
+                                                    id
+                                                    2
+                                                    6
+                                                    """);
+                                }
+                                literalEvalOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - evalStart;
+                            }
+
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, parseFirstExpr);
+                            final long bindEvalOps;
+                            try (RecordCursorFactory factory = select("SELECT id FROM t_m3 WHERE " + col + " IN $1 ORDER BY id")) {
+                                final long evalStart = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                                for (int pass = 0; pass < 2; pass++) {
+                                    assertFactory(factory)
+                                            .withContext(sqlExecutionContext)
+                                            .returns("""
+                                                    id
+                                                    2
+                                                    6
+                                                    """);
+                                }
+                                bindEvalOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - evalStart;
+                            }
+                            // Literal evaluation must do no more merge work than the bind path and stay well below
+                            // unamortized work (without 1A, each evaluation shifted > 130,000 intervals).
+                            Assert.assertTrue(
+                                    "expected literalEvalOps <= bindEvalOps, got literal=" + literalEvalOps + " bind=" + bindEvalOps,
+                                    literalEvalOps > 0L && literalEvalOps <= bindEvalOps
+                            );
+                            Assert.assertTrue(
+                                    "expected amortized SQL eval ops (< 70,000), got " + literalEvalOps,
+                                    literalEvalOps < 70_000L
+                            );
+
+                            // 1B: range building mergeWorkDebt followed by small bracketed element
+                            assertQuery("SELECT id FROM t_m3 WHERE " + col + " IN '" + rangeThenBracketExpr + "' ORDER BY id")
+                                    .noLeakCheck()
+                                    .returns("""
+                                            id
+                                            2
+                                            4
+                                            5
+                                            """);
+
+                            // 2A: static list compile amortization with repeated earliest timestamps
+                            final long c0 = IntervalUtils.getCompileStaticMergeIntervalCountForTesting();
+                            assertQuery("SELECT id FROM t_m3 WHERE " + col + " IN '" + staticDupExpr + "' ORDER BY id")
+                                    .noLeakCheck()
+                                    .returns("""
+                                            id
+                                            1
+                                            2
+                                            4
+                                            5
+                                            6
+                                            """);
+                            final long compileOps = IntervalUtils.getCompileStaticMergeIntervalCountForTesting() - c0;
+                            // Without 2A, ~23 full quicksorts of 2,057 intervals ran (> 45,000 ops).
+                            Assert.assertTrue(
+                                    "expected amortized compile-static SQL ops (< 12,000), got " + compileOps,
+                                    compileOps > 0L && compileOps < 12_000L
+                            );
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            }
+        });
+    }
+
+    @Test
     public void testLongTickDateRangeOverIntervalLimitFailsAsQueryCompilesAndRuns() throws Exception {
         // 10 later days, then the 7 days before them up to "now", with a merge after every 8
         // intervals and a limit of 16. At 08:00 the range holds 16 intervals, as 09:00 today is still
