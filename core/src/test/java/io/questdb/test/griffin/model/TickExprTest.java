@@ -11847,15 +11847,29 @@ public class TickExprTest {
             Assert.assertEquals(9, e.getPosition());
         }
 
-        // 7. List-level tick calendar (#TESTCAL stripped at top level): batches merges below cap
-        //    and still rejects over-cap ranges before the calendar can shrink them.
+        // 7. List-level tick calendar (#TESTCAL / #WIDECAL stripped at top level): batches merges
+        //    below cap, lazily filters raw range overflow through the calendar when the kept result
+        //    fits, and rejects ranges whose post-calendar intervals still exceed the cap.
         final LongList narrowSchedule = new LongList();
         narrowSchedule.add(
                 MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01T00:00:00.000000Z"),
                 MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-10T00:00:00.000000Z")
         );
+        final LongList wideSchedule = new LongList();
+        wideSchedule.add(
+                MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2020-01-01T00:00:00.000000Z"),
+                MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2026-01-01T00:00:00.000000Z")
+        );
         final FactoryProvider calFp = new DefaultFactoryProvider() {
-            private final TickCalendarService service = name -> "TESTCAL".contentEquals(name) ? narrowSchedule : null;
+            private final TickCalendarService service = name -> {
+                if ("TESTCAL".contentEquals(name)) {
+                    return narrowSchedule;
+                }
+                if ("WIDECAL".contentEquals(name)) {
+                    return wideSchedule;
+                }
+                return null;
+            };
             private final TickCalendarServiceFactory factory = () -> service;
 
             @Override
@@ -11903,14 +11917,25 @@ public class TickExprTest {
         Assert.assertEquals(calOracle, out);
         Assert.assertTrue("list-level calendar numeric bracket should batch (<= 10), got " + calCapReads[0], calCapReads[0] <= 10);
 
-        final String calOverCap = "[$today-1024d..$today]T[09..09]:00#TESTCAL;1h";
+        // Narrow calendar shrinks 1,025 raw days down to the 10 days inside TESTCAL -> succeeds.
+        final String calShrunk = "[$today-1024d..$today]T[09..09]:00#TESTCAL;1h";
+        final LongList calShrunkOracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, calUnmergedCfg, calShrunk, 0, calShrunk.length(), 0, calShrunkOracle, sink, now);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, calCfg, calShrunk, 0, calShrunk.length(), 13, out, sink, now);
+        Assert.assertEquals(calShrunkOracle, out);
+
+        // Wide calendar keeps all 1,025 disjoint 1-hour intervals (> 1,024) -> still fails.
+        final String calOverCap = "[$today-1024d..$today]T[09..09]:00#WIDECAL;1h";
         try {
             out.clear();
             sink.clear();
             IntervalUtils.parseTickExpr(driver, calCfg, calOverCap, 0, calOverCap.length(), 13, out, sink, now);
-            Assert.fail("Expected cap error before list-level tick calendar shrinks range");
+            Assert.fail("Expected cap error when post-calendar range still exceeds max intervals");
         } catch (SqlException e) {
-            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
             Assert.assertEquals(13, e.getPosition());
         }
 

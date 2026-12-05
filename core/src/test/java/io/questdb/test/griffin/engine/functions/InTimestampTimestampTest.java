@@ -2326,6 +2326,83 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableRangeWithTickCalendarLazyFlush() throws Exception {
+        // Compiled date-variable ranges with a list tick calendar lazily flush raw range intervals
+        // through the calendar (and monotone forward fixed duration) when the raw count exceeds the
+        // interval cap. Verifies end-to-end SQL execution across designated and non-designated
+        // timestamp columns, literal and bind variable forms, JIT enabled/disabled, and TIMESTAMP /
+        // TIMESTAMP_NS.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                final boolean isNano = "TIMESTAMP_NS".equals(tsType);
+                final String suffix = isNano ? ".000000000Z" : ".000000Z";
+                execute("DROP TABLE IF EXISTS cal_range");
+                execute("CREATE TABLE cal_range AS ("
+                        + "SELECT dateadd('h', ((x - 1) % 2)::INT * 6, dateadd('d', ((x - 1) / 2)::INT, '2025-01-01T10:00:00.000000Z'::"
+                        + tsType + ")) ts, "
+                        + "dateadd('h', ((x - 1) % 2)::INT * 6, dateadd('d', ((x - 1) / 2)::INT, '2025-01-01T10:00:00.000000Z'::"
+                        + tsType + ")) ts_nd "
+                        + "FROM long_sequence(730)"
+                        + ") TIMESTAMP(ts) PARTITION BY MONTH");
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-12-31T12:00:00.000000Z"));
+                try {
+                    final String yearHourly = "[$today-365d..$today]T[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;1h";
+                    final String yearHourlyBare = "$today-365d..$todayT[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;1h";
+                    final String preMarketEmpty = "[$today-200d..$today]T[09:00,09:30,10:00,10:30,11:00,11:30,12:00]#XNYS;30m";
+                    final String nyThreeSlots = "[$today-1y..$today]T[09:30,12:00,15:30]@America/New_York#XNYS;30m";
+                    // 250 XNYS trading days in 2025 have a 16:00Z row inside [14:30, 21:30) / [14:30, 20:30).
+                    final String expected250 = "count\tmin\tmax\n250\t2025-01-02T16:00:00" + suffix + "\t2025-12-31T16:00:00" + suffix + "\n";
+                    final String expectedEmpty = "count\tmin\tmax\n0\t\t\n";
+
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (String col : new String[]{"ts", "ts_nd"}) {
+                            // Literal (list and bare)
+                            assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN '" + yearHourly + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expected250);
+                            assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN '" + yearHourlyBare + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expected250);
+                            assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN '" + preMarketEmpty + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expectedEmpty);
+
+                            // Bind variable parity
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, yearHourly);
+                            assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN $1")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expected250);
+                            bindVariableService.setStr(0, preMarketEmpty);
+                            assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN $1")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expectedEmpty);
+                        }
+
+                        // 1-year 3-slot named-zone range: literal and bind variable match each other
+                        // (16:00Z falls inside 12:00-12:30 EDT = 16:00-16:30Z during summer, 0 during EST).
+                        final StringSink litSink = new StringSink();
+                        printSql("SELECT count(), min(ts), max(ts) FROM cal_range WHERE ts IN '" + nyThreeSlots + "'", litSink);
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, nyThreeSlots);
+                        assertQuery("SELECT count(), min(ts), max(ts) FROM cal_range WHERE ts IN $1")
+                                .noLeakCheck().noRandomAccess().expectSize().returns(litSink.toString());
+                        assertQuery("SELECT count(), min(ts_nd), max(ts_nd) FROM cal_range WHERE ts_nd IN '" + nyThreeSlots + "'")
+                                .noLeakCheck().noRandomAccess().expectSize().returns(litSink.toString());
+                    }
+                    // Genuinely over-cap post-calendar range still fails SQL validation.
+                    assertException(
+                            "SELECT count() FROM cal_range WHERE ts IN '[$today-365d..$today]T[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;1m'",
+                            42,
+                            "Date range expansion produces too many intervals (max 1024)"
+                    );
+                } finally {
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    bindVariableService.clear();
+                    setCurrentMicros(-1);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDateVariableRangeWithTimeListInDstGap() throws Exception {
         // On 2024-03-31 London clocks skip from 01:00 to 02:00 local time, and $now - 2h = 01:40
         // local falls in that hour. The range compares the slots with it in local time: today's

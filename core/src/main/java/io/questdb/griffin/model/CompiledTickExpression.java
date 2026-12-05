@@ -143,6 +143,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private static final AtomicLong evaluateCallCount = new AtomicLong();
     private static final AtomicLong validateCallCount = new AtomicLong();
 
+    // True when a non-empty exchange schedule has a fixed-length post-calendar duration with
+    // non-negative intermediate prefix sums and a non-negative total delta, so extending hi by
+    // fixedDurationDelta commutes with interval union and overflow checks stay upward-closed.
+    private final boolean canApplyCalendarDurationEarly;
     // the interval limits, and the parser for an expression without IR
     private final CairoConfiguration configuration;
     private final DateLocale dateLocale;
@@ -210,6 +214,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // Assertion-gated observability: cumulative intervals sorted, merged, moved, or compared by the
     // final unionAndCheckLimit() across evaluations of this expression.
     private long finalUnionIntervalCount;
+    private boolean hasCalendarMergedPrefix;
     private boolean hasRangeAppliedDuration;
     // see setExpiryPolicy()
     private boolean isExpiryPolicy;
@@ -325,6 +330,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             this.fixedDurationMinTimestamp = 0L;
             this.fixedDurationMaxTimestamp = 0L;
         }
+        this.canApplyCalendarDurationEarly = hasDurationWithExchange
+                && exchangeSchedule != null
+                && exchangeSchedule.size() > 0
+                && hasFixedDelta
+                && fixedDelta >= 0L
+                && minPrefix >= 0L;
         if (!isBoundOnly && durationPartCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
             long minOffset = Long.MAX_VALUE;
             long maxOffset = Long.MIN_VALUE;
@@ -473,6 +484,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.tzRules = null;
         this.dateLocale = null;
         this.exchangeSchedule = null;
+        this.canApplyCalendarDurationEarly = false;
         this.fixedDurationDelta = 0L;
         this.fixedDurationMaxTimestamp = 0L;
         this.fixedDurationMinTimestamp = 0L;
@@ -536,6 +548,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return (hasDurationWithExchange ? HDR_DWE_BIT : 0L) | (dayFilterMask & HDR_DAY_MASK);
     }
 
+    static boolean isFixedDurationUnit(char unit) {
+        return switch (unit) {
+            case 'n', 'u', 'T', 's', 'm', 'h', 'd', 'w' -> true;
+            default -> false;
+        };
+    }
+
     private static void applyTimezone(
             long numericTzOffset,
             @Nullable TimeZoneRules tzRules,
@@ -571,13 +590,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             IntervalUtils.unionBracketExpandedIntervals(staticIntervals, 0);
         }
         return emptyCount;
-    }
-
-    static boolean isFixedDurationUnit(char unit) {
-        return switch (unit) {
-            case 'n', 'u', 'T', 's', 'm', 'h', 'd', 'w' -> true;
-            default -> false;
-        };
     }
 
     private static boolean isFixedOffsetExpr(long encoded) {
@@ -766,6 +778,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final int outStart = outIntervals.size();
         // the end of the intervals that the last merge after a day of a range left merged
         int mergedEnd = outStart;
+        hasCalendarMergedPrefix = false;
 
         // Emit the intervals of each date variable element, and run its day filter and timezone
         // steps on them, or on the intervals of each day of a range. The compiler applied the day
@@ -825,10 +838,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
         // The tick calendar filter and its duration apply to the whole result, in UTC. Own extents
         // can hold one another, as a day holds a minute of a static date, and the filter unions
-        // them before it intersects them. When preMergedStatic already holds (S intersect E),
-        // evaluate() intersects only the appended dynamic tail [mergedEnd, size) with E because
-        // ((S union D) intersect E) equals ((S intersect E) union (D intersect E)) on integer
-        // timestamps before duration application.
+        // them before it intersects them. When preMergedStatic already holds (S intersect E), or
+        // emitRange() already calendar-filtered [outStart, mergedEnd) (and applied a monotone
+        // forward fixed duration when canApplyCalendarDurationEarly holds), evaluate() processes
+        // only the appended tail [mergedEnd, size) because ((A union B) intersect E) equals
+        // ((A intersect E) union (B intersect E)) on integer timestamps, and a monotone non-shrinking
+        // fixed duration with non-negative intermediate prefix sums commutes with union.
         if (exchangeSchedule != null) {
             if (hasPreIntersectedStatic) {
                 if (outIntervals.size() > mergedEnd) {
@@ -845,6 +860,35 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
                     assert recordCalendarUnionIntervalCount(mergeCount);
                 }
+                if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
+                    return;
+                }
+            } else if (hasCalendarMergedPrefix) {
+                if (outIntervals.size() > mergedEnd) {
+                    final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
+                            timestampDriver,
+                            exchangeSchedule,
+                            outIntervals,
+                            mergedEnd,
+                            mergedEnd
+                    );
+                    assert recordCalendarUnionIntervalCount(calendarUnionCount);
+                    if (canApplyCalendarDurationEarly
+                            && outIntervals.size() > mergedEnd
+                            && !IntervalUtils.applyMonotoneForwardFixedDuration(outIntervals, mergedEnd, fixedDurationDelta, fixedDurationMaxTimestamp)) {
+                        failTimestampOverflow(outIntervals, outStart);
+                        return;
+                    }
+                }
+                if (hasDurationWithExchange && !canApplyCalendarDurationEarly) {
+                    if (mergedEnd > outStart && outIntervals.size() > mergedEnd) {
+                        final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
+                        assert recordCalendarUnionIntervalCount(mergeCount);
+                    }
+                    if (!applyDurationToAllIntervals(outIntervals, outStart)) {
+                        return;
+                    }
+                }
             } else {
                 final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
                         timestampDriver,
@@ -854,9 +898,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         mergedEnd
                 );
                 assert recordCalendarUnionIntervalCount(calendarUnionCount);
-            }
-            if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
-                return;
+                if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
+                    return;
+                }
             }
         }
 
@@ -865,11 +909,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // of a range (or pre-merged static run), so the union sorts only the ones after them.
         if (outIntervals.size() > outStart + 2) {
             final int finalMergedEnd;
-            if (hasDurationWithExchange) {
+            if (hasDurationWithExchange && !(hasCalendarMergedPrefix && canApplyCalendarDurationEarly)) {
                 finalMergedEnd = outStart;
             } else if (exchangeSchedule == null) {
                 finalMergedEnd = mergedEnd;
-            } else if (hasPreIntersectedStatic && mergedEnd > outStart && outIntervals.size() > mergedEnd) {
+            } else if ((hasPreIntersectedStatic || hasCalendarMergedPrefix) && mergedEnd > outStart && outIntervals.size() > mergedEnd) {
                 finalMergedEnd = mergedEnd;
             } else {
                 finalMergedEnd = outIntervals.size();
@@ -1737,9 +1781,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         final int maxExpandedLeaves = IntervalUtils.maxExpandedLeaves(configuration, maxIntervals);
         final boolean isLimitChecked = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0;
+        final boolean isCalendarRange = exchangeSchedule != null && exchangeSchedule.size() > 0;
         // below the threshold, the days only append their intervals
         final long mergeThresholdSize = outStart + 2L * mergeThreshold;
-        long mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+        long mergeSize = IntervalUtils.nextRangeMergeSize(
+                outStart, mergedEnd, mergeThreshold, maxIntervals, !hasCalendarMergedPrefix && isLimitChecked
+        );
         int coalesceIdx = -1;
         long currentDay = startDay;
         while (currentDay <= endDay) {
@@ -1752,6 +1799,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     clipHi,
                     out,
                     outStart,
+                    hasCalendarMergedPrefix ? mergedEnd : outStart,
                     mergeThresholdSize,
                     mergeSize,
                     maxIntervals,
@@ -1764,7 +1812,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (currentDay > endDay) {
                 break;
             }
-            if (mergeSize == mergedEnd + 2
+            if (!hasCalendarMergedPrefix
+                    && mergeSize == mergedEnd + 2
                     && out.size() == mergedEnd + 2
                     && coalesceIdx >= outStart
                     && coalesceIdx + 2 < mergedEnd
@@ -1778,18 +1827,56 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 currentDay = nextDay;
                 continue;
             }
-            final long lastLo = out.getQuick(out.size() - 2);
             assert countUnsortedMerge(out, mergedEnd);
-            rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
-            mergedEnd = out.size();
-            assert mergedEnd > outStart;
-            mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
-            coalesceIdx = mergeSize == mergedEnd + 2
-                    ? IntervalUtils.findIntervalIndex(out, outStart, mergedEnd, lastLo)
-                    : -1;
+            if (hasCalendarMergedPrefix) {
+                mergedEnd = flushCalendarRangeBatch(out, outStart, mergedEnd);
+                if (mergedEnd < 0) {
+                    return -1;
+                }
+                mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false);
+            } else {
+                final long lastLo = out.getQuick(out.size() - 2);
+                rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
+                if ((out.size() - outStart) / 2 > maxIntervals) {
+                    if (isCalendarRange) {
+                        // Lazy calendar flush: raw range intervals exceeded maxIntervals, so
+                        // intersect the already-unioned prefix with the tick calendar (and fold
+                        // any monotone forward fixed duration) before enforcing the cap.
+                        mergedEnd = flushCalendarPrefix(out, outStart);
+                        if (mergedEnd < 0) {
+                            return -1;
+                        }
+                        hasCalendarMergedPrefix = true;
+                        coalesceIdx = -1;
+                        mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false);
+                    } else if (isLimitChecked) {
+                        out.setPos(outStart);
+                        throw tickEvaluationException(position)
+                                .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
+                    } else {
+                        mergedEnd = out.size();
+                        assert mergedEnd > outStart;
+                        mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false);
+                        coalesceIdx = -1;
+                    }
+                } else {
+                    mergedEnd = out.size();
+                    assert mergedEnd > outStart;
+                    mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+                    coalesceIdx = mergeSize == mergedEnd + 2
+                            ? IntervalUtils.findIntervalIndex(out, outStart, mergedEnd, lastLo)
+                            : -1;
+                }
+            }
             final long nextDay = timestampDriver.addDays(currentDay, 1);
             assert nextDay > currentDay : "Date range iteration wrapped";
             currentDay = nextDay;
+        }
+        if (hasCalendarMergedPrefix && out.size() > mergedEnd) {
+            mergedEnd = flushCalendarRangeBatch(out, outStart, mergedEnd);
+            if (mergedEnd < 0) {
+                return -1;
+            }
         }
         hasRangeAppliedDuration = true;
         return mergedEnd;
@@ -1807,6 +1894,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             long clipHi,
             LongList out,
             int outStart,
+            int coalesceFloor,
             long mergeThresholdSize,
             long mergeSize,
             int maxIntervals,
@@ -1872,7 +1960,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     // a day of one interval that starts inside the interval before it, or right
                     // after it, as the days of a duration longer than a day do, extends that
                     // interval, as the union would
-                    if (dayStart > outStart) {
+                    if (dayStart > coalesceFloor) {
                         final long prevLo = out.getQuick(dayStart - 2);
                         final long prevHi = out.getQuick(dayStart - 1);
                         final long lo = out.getQuick(dayStart);
@@ -2155,6 +2243,62 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 yield Math.floorMod((long) offsetValue, 24L) * timestampDriver.fromHours(1);
             }
         };
+    }
+
+    private int flushCalendarPrefix(LongList out, int outStart) {
+        final int calUnion = IntervalUtils.applyTickCalendarFilter(
+                timestampDriver,
+                exchangeSchedule,
+                out,
+                outStart,
+                out.size()
+        );
+        assert recordCalendarUnionIntervalCount(calUnion);
+        if (canApplyCalendarDurationEarly
+                && out.size() > outStart
+                && !IntervalUtils.applyMonotoneForwardFixedDuration(out, outStart, fixedDurationDelta, fixedDurationMaxTimestamp)) {
+            failTimestampOverflow(out, outStart);
+            return -1;
+        }
+        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
+            out.setPos(outStart);
+            throw tickEvaluationException(position)
+                    .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
+        }
+        return out.size();
+    }
+
+    private int flushCalendarRangeBatch(LongList out, int outStart, int mergedEnd) {
+        if (out.size() > mergedEnd + 2) {
+            rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, mergedEnd, mergedEnd);
+        }
+        if (out.size() > mergedEnd) {
+            final int calUnion = IntervalUtils.applyTickCalendarFilter(
+                    timestampDriver,
+                    exchangeSchedule,
+                    out,
+                    mergedEnd,
+                    out.size()
+            );
+            assert recordCalendarUnionIntervalCount(calUnion);
+            if (canApplyCalendarDurationEarly
+                    && out.size() > mergedEnd
+                    && !IntervalUtils.applyMonotoneForwardFixedDuration(out, mergedEnd, fixedDurationDelta, fixedDurationMaxTimestamp)) {
+                failTimestampOverflow(out, outStart);
+                return -1;
+            }
+        }
+        if (mergedEnd > outStart && out.size() > mergedEnd) {
+            rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
+        }
+        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
+            out.setPos(outStart);
+            throw tickEvaluationException(position)
+                    .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
+        }
+        return out.size();
     }
 
     private boolean hasBridgeableStaticIntervals(LongList staticIntervals, int emptyCount, int singleVarCount, int rangeCount) {
