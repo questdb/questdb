@@ -91,7 +91,7 @@ public class LiveViewLogTimestampSourceTest {
                         delegate.$ts(x);
                         return this;
                     }
-
+                
                     @Override
                     public LogRecord $ts(final TimestampDriver driver, long x) {
                         delegate.$ts(
@@ -196,13 +196,13 @@ public class LiveViewLogTimestampSourceTest {
                         delegate.$ts(x);
                         return this;
                     }
-
+                
                     @Override
                     public LogRecord $ts(long x) {
                         delegate.$ts(MicrosTimestampDriver.INSTANCE, x);
                         return this;
                     }
-
+                
                     void log(long x) {
                         delegate.$ts(x);
                     }
