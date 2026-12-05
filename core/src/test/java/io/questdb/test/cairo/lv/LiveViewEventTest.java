@@ -55,10 +55,11 @@ import java.io.IOException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * {@link LiveViewEvent}'s level methods: what a {@link LiveViewEventListener} receives, and that a
- * log line is what it would be without one. Each case logs through a {@link LogFactory} of its own
- * whose only writer takes INFO and never consumes its ring, so a case reads the lines the logger
- * wrote straight off the ring, and fills it to have the logger drop one.
+ * {@link LiveViewEvent}'s level methods: what a {@link LiveViewEventListener} receives, that a log
+ * line is what it would be without one, and that each method writes its line at its own level.
+ * Each case logs through a {@link LogFactory} of its own whose only writer takes the levels the
+ * case gives it, INFO alone in all cases but one, and never consumes its ring, so a case reads the
+ * lines the logger wrote straight off the ring, and fills it to have the logger drop one.
  */
 public class LiveViewEventTest {
     private static final String LOGGER_NAME = "lv-event-test";
@@ -73,13 +74,38 @@ public class LiveViewEventTest {
     }
 
     @Test
+    public void testEachLevelMethodWritesAtItsOwnLevel() throws Exception {
+        // The factory's writer takes every level, so the ring holds each line with the header the
+        // logger wrote for it: a level method that called another level's logger method shows there,
+        // while the listener still receives the method's own level. The case logs the five lines
+        // without a listener, as production does, then with one.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestLog log = new TestLog(LogLevel.ALL)) {
+                logALineAtEachLevelAndAssertItsHeader(log);
+                Assert.assertEquals(0, received.size());
+
+                LiveViewEvent.setListener(listener);
+                logALineAtEachLevelAndAssertItsHeader(log);
+                Assert.assertEquals(
+                        "[UPGRADE_REBUILD_RESTATES_ROWS " + LogLevel.ADVISORY + " advisory [view=lv]"
+                                + ",REFRESH_BUDGET_EXHAUSTED " + LogLevel.CRITICAL + " critical [view=lv]"
+                                + ",SEGMENTS_SWEPT " + LogLevel.DEBUG + " debug [view=lv]"
+                                + ",REFRESH_FAILED " + LogLevel.ERROR + " error [view=lv]"
+                                + ",TIMELINE_RESTORED " + LogLevel.INFO + " info [view=lv]]",
+                        received.toString()
+                );
+            }
+        });
+    }
+
+    @Test
     public void testEventTextIsTheLogLinesMessage() throws Exception {
         // Every LogRecord method the event's record forwards, once: the event's text is the line the
         // logger wrote, without its timestamp, level and logger prefix.
         TestUtils.assertMemoryLeak(() -> {
             try (
                     DirectUtf8Sink direct = new DirectUtf8Sink(16);
-                    TestLog log = new TestLog()
+                    TestLog log = new TestLog(LogLevel.INFO)
             ) {
                 direct.put("d\u00e9");
                 LiveViewEvent.setListener(listener);
@@ -127,7 +153,7 @@ public class LiveViewEventTest {
         TestUtils.assertMemoryLeak(() -> {
             try (
                     DirectUtf8Sink direct = new DirectUtf8Sink(16);
-                    TestLog log = new TestLog()
+                    TestLog log = new TestLog(LogLevel.INFO)
             ) {
                 direct.put("ab");
                 LiveViewEvent.setListener(listener);
@@ -171,7 +197,7 @@ public class LiveViewEventTest {
         // The factory's writer takes INFO alone, so every other level is switched off and the logger
         // writes nothing for it; the listener still receives each event, with its level.
         TestUtils.assertMemoryLeak(() -> {
-            try (TestLog log = new TestLog()) {
+            try (TestLog log = new TestLog(LogLevel.INFO)) {
                 LiveViewEvent.setListener(listener);
                 final LogRecord debug = LiveViewEvent.SEGMENTS_SWEPT.debug(log.log);
                 Assert.assertTrue("the listener wants the line", debug.isEnabled());
@@ -196,7 +222,7 @@ public class LiveViewEventTest {
         // A full ring drops a line that does not wait for a slot. The listener receives it all the
         // same, on the logging thread, before the line's $() returns.
         TestUtils.assertMemoryLeak(() -> {
-            try (TestLog log = new TestLog()) {
+            try (TestLog log = new TestLog(LogLevel.INFO)) {
                 for (int i = 0, n = log.factory.getQueueDepth(); i < n; i++) {
                     log.log.info().$("fill ").$(i).$();
                 }
@@ -217,7 +243,7 @@ public class LiveViewEventTest {
     @Test
     public void testListenerReceivesEachLineOnce() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (TestLog log = new TestLog()) {
+            try (TestLog log = new TestLog(LogLevel.INFO)) {
                 LiveViewEvent.setListener(listener);
                 LiveViewEvent.TIMELINE_RESTORED.info(log.log).$("a").$();
                 LiveViewEvent.TIMELINE_RESTORED.info(log.log).$("b").I$();
@@ -237,7 +263,7 @@ public class LiveViewEventTest {
         // The log writes a throwable's frames; the event's text keeps the class and message of the
         // throwable, of each suppressed one and of each cause, and stops at a circular reference.
         TestUtils.assertMemoryLeak(() -> {
-            try (TestLog log = new TestLog()) {
+            try (TestLog log = new TestLog(LogLevel.INFO)) {
                 final IOException cause = new IOException("cause");
                 final IllegalStateException failure = new IllegalStateException("failure", cause);
                 failure.addSuppressed(new RuntimeException("suppressed"));
@@ -268,7 +294,7 @@ public class LiveViewEventTest {
         // No listener, as in production: the level method hands out the record the logger itself
         // hands out, so the event adds no record and no copy of the line.
         TestUtils.assertMemoryLeak(() -> {
-            try (TestLog log = new TestLog()) {
+            try (TestLog log = new TestLog(LogLevel.INFO)) {
                 final LogRecord viaEvent = LiveViewEvent.TIMELINE_RESTORED.info(log.log);
                 viaEvent.$("via event").$();
                 final LogRecord direct = log.log.info();
@@ -293,16 +319,42 @@ public class LiveViewEventTest {
         });
     }
 
-    // A logger of a factory of its own: its one writer takes INFO and never consumes, so the case
-    // reads the lines off the ring itself, and the ring fills after getQueueDepth() lines.
+    // Logs one line through each level method, then takes the five lines off the ring in that order
+    // and checks that each ends with the header the logger writes for its method's level. LogLevel
+    // supplies the headers, not literals: LogLevel.init() switches them to their verbose form for
+    // the whole JVM.
+    private static void logALineAtEachLevelAndAssertItsHeader(TestLog log) {
+        LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS.advisory(log.log).$("advisory [view=lv").I$();
+        LiveViewEvent.REFRESH_BUDGET_EXHAUSTED.critical(log.log).$("critical [view=lv").I$();
+        LiveViewEvent.SEGMENTS_SWEPT.debug(log.log).$("debug [view=lv").I$();
+        LiveViewEvent.REFRESH_FAILED.error(log.log).$("error [view=lv").I$();
+        LiveViewEvent.TIMELINE_RESTORED.info(log.log).$("info [view=lv").I$();
+        final String[] lineEnds = {
+                LogLevel.ADVISORY_HEADER + LOGGER_NAME + " advisory [view=lv]" + Misc.EOL,
+                LogLevel.CRITICAL_HEADER + LOGGER_NAME + " critical [view=lv]" + Misc.EOL,
+                LogLevel.DEBUG_HEADER + LOGGER_NAME + " debug [view=lv]" + Misc.EOL,
+                LogLevel.ERROR_HEADER + LOGGER_NAME + " error [view=lv]" + Misc.EOL,
+                LogLevel.INFO_HEADER + LOGGER_NAME + " info [view=lv]" + Misc.EOL
+        };
+        for (String lineEnd : lineEnds) {
+            final String line = log.takeLine();
+            Assert.assertTrue("the line ends with [" + lineEnd + "]: [" + line + ']', line.endsWith(lineEnd));
+        }
+        Assert.assertNull("each level method writes one line", log.takeLineOrNull());
+    }
+
+    // A logger of a factory of its own: its one writer takes the levels the case gives it and never
+    // consumes, so the case reads the lines off the ring itself, and the ring fills after
+    // getQueueDepth() lines. The writer's levels share its one ring, so the lines of every level
+    // come off it in the order the case logged them.
     private static class TestLog implements AutoCloseable {
         private final LogFactory factory = new LogFactory();
         private final Log log;
         private final AtomicReference<RingQueue<LogRecordUtf8Sink>> ring = new AtomicReference<>();
         private final AtomicReference<SCSequence> sequence = new AtomicReference<>();
 
-        private TestLog() {
-            factory.add(new LogWriterConfig(LogLevel.INFO, (ring, seq, level) -> {
+        private TestLog(int writerLevels) {
+            factory.add(new LogWriterConfig(writerLevels, (ring, seq, level) -> {
                 this.ring.set(ring);
                 this.sequence.set(seq);
                 return new LogWriter() {
