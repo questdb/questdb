@@ -2095,6 +2095,222 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateRangeFollowedByNonRangeElementsParityAndBounds() throws SqlException {
+        // After a day-level date-variable range exits with unmerged intervals below the cap,
+        // trailing non-range elements must not inherit the range's deferred tail into a premature
+        // "Bracket expansion" cap failure before a covering range or a subsequent date range runs,
+        // while hostile large non-range tails still compact in bounded memory and enforce the cap.
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final StringSink parseSink = new StringSink();
+        final LongList parsed = new LongList();
+        final LongList compiledOut = new LongList();
+
+        // 1. Pinned fuzz regression expressions (default [256, 1024], small [8, 64], and
+        // tiny mergeThreshold=3 [3, 16]): parsed and compiled both fail in the trailing range
+        // with "Date range expansion produces too many intervals".
+        final String fuzzDefault = "[$today - 273d..$today + 205d, $today - 359d, $today - 1054d..$today - 1036d]T[09:00,14:30,01:30]#workday;30m";
+        assertParsedAndCompiledFailIdentically(
+                driver,
+                configuration,
+                fuzzDefault,
+                now,
+                "Date range expansion produces too many intervals (max 1024)",
+                parseSink,
+                parsed,
+                compiledOut
+        );
+        final String fuzzSmall = "[$today + 632d..$today + 652d, $today - 1450d, $today - 551d..$today + 362d]T[09:00,14:30,01:30]@+02:00;30m";
+        assertParsedAndCompiledFailIdentically(
+                driver,
+                intervalLimitConfiguration(8, 64),
+                fuzzSmall,
+                now,
+                "Date range expansion produces too many intervals (max 64)",
+                parseSink,
+                parsed,
+                compiledOut
+        );
+        final String multiSingleSmall = "[$today..$today + 20d, $today + 100d, $today + 101d, $today + 102d, $today + 200d..$today + 220d]T[09:00,14:30,01:30];30m";
+        assertParsedAndCompiledFailIdentically(
+                driver,
+                intervalLimitConfiguration(8, 64),
+                multiSingleSmall,
+                now,
+                "Date range expansion produces too many intervals (max 64)",
+                parseSink,
+                parsed,
+                compiledOut
+        );
+        final String tinyThresholdRange = "[$today..$today + 4d, $today + 100d, $today + 200d..$today + 210d]T[09:00,14:30,17:00];30m";
+        assertParsedAndCompiledFailIdentically(
+                driver,
+                intervalLimitConfiguration(3, 16),
+                tinyThresholdRange,
+                now,
+                "Date range expansion produces too many intervals (max 16)",
+                parseSink,
+                parsed,
+                compiledOut
+        );
+
+        // 2. Trailing covering point-in-time range after range + single date(s) (dynamic, static,
+        // large post-range tail >= mergeThreshold, and tiny mergeThreshold=3): both parsed and
+        // compiled collapse to the single covering interval.
+        final long coverLo30k = now - driver.fromHours(30_000);
+        final long coverHi30k = now + driver.fromHours(30_000);
+        final LongList expectedCover30k = new LongList();
+        expectedCover30k.add(coverLo30k, coverHi30k);
+        final StringBuilder largeTailCover = new StringBuilder("[$today..$today + 340d");
+        for (int i = 0; i < 86; i++) {
+            largeTailCover.append(", $today + ").append(1000 + i).append('d');
+        }
+        largeTailCover.append(", $now - 30000h..$now + 30000h]T[09:00,14:30,17:00];1h");
+        for (String expr : new String[]{
+                "[$today..$today + 340d, $today + 1000d, $now - 30000h..$now + 30000h]T[09:00,14:30,17:00];1h",
+                "[$today..$today + 340d, 2027-01-01, $now - 30000h..$now + 30000h]T[09:00,14:30,17:00];1h",
+                largeTailCover.toString()
+        }) {
+            parsed.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, parsed, parseSink, now);
+            Assert.assertEquals(expr, expectedCover30k, parsed);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                compiledOut.clear();
+                compiled.evaluate(compiledOut, now);
+                Assert.assertEquals(expr, expectedCover30k, compiledOut);
+            }
+        }
+
+        final LongList expectedCover3k = new LongList();
+        expectedCover3k.add(now - driver.fromHours(3_000), now + driver.fromHours(3_000));
+        final String tinyThresholdCover = "[$today..$today + 4d, $today + 100d, $now - 3000h..$now + 3000h]T[09:00,14:30,17:00];1h";
+        final CairoConfiguration limit3x16 = intervalLimitConfiguration(3, 16);
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, limit3x16, tinyThresholdCover, 0, tinyThresholdCover.length(), 0, parsed, parseSink, now);
+        Assert.assertEquals(expectedCover3k, parsed);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, limit3x16, tinyThresholdCover, 0, tinyThresholdCover.length(), 0)) {
+            compiledOut.clear();
+            compiled.evaluate(compiledOut, now);
+            Assert.assertEquals(expectedCover3k, compiledOut);
+        }
+
+        // 3. Over-cap without a covering range or trailing range still fails identically with
+        // "Bracket expansion produces too many intervals" and preserves any pre-existing out prefix.
+        final String overCapFinal = "[$today..$today + 340d, $today + 1000d]T[09:00,14:30,17:00];1h";
+        assertParsedAndCompiledFailIdentically(
+                driver,
+                configuration,
+                overCapFinal,
+                now,
+                "Bracket expansion produces too many intervals (max 1024)",
+                parseSink,
+                parsed,
+                compiledOut
+        );
+        parsed.clear();
+        parsed.add(10L, 20L);
+        IntervalUtils.parseTickExpr(driver, configuration, largeTailCover.toString(), 0, largeTailCover.length(), 0, parsed, parseSink, now);
+        Assert.assertEquals(4, parsed.size());
+        Assert.assertEquals(10L, parsed.getQuick(0));
+        Assert.assertEquals(20L, parsed.getQuick(1));
+        Assert.assertEquals(coverLo30k, parsed.getQuick(2));
+        Assert.assertEquals(coverHi30k, parsed.getQuick(3));
+
+        // 4. Hostile duplicate non-range tail after a day range collapses via tailMergeRange in
+        // bounded memory, while hostile disjoint non-range tail fails fast at the cap.
+        final StringBuilder dupTail = new StringBuilder("[$today..$today + 1d");
+        for (int i = 0; i < 2_000; i++) {
+            dupTail.append(", 2024-01-01");
+        }
+        dupTail.append(']');
+        final long unionCountBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, dupTail, 0, dupTail.length(), 0, parsed, parseSink, now);
+        Assert.assertTrue(
+                "expected tailMergeRange to merge duplicate tail",
+                IntervalUtils.getUnionRangeMergeIntervalCountForTesting() > unionCountBefore
+        );
+        final LongList expectedDup = new LongList();
+        expectedDup.add(driver.parseFloorLiteral("2024-01-01T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2024-01-01T00:00:00.000000Z")));
+        expectedDup.add(driver.parseFloorLiteral("2025-01-24T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2025-01-25T00:00:00.000000Z")));
+        Assert.assertEquals(expectedDup, parsed);
+
+        final StringBuilder disjointTail = new StringBuilder("[$today..$today + 1d");
+        for (int i = 0; i < 1_300; i++) {
+            disjointTail.append(", $today + ").append(10 + 2 * i).append('d');
+        }
+        disjointTail.append(']');
+        parsed.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, disjointTail, 0, disjointTail.length(), 7, parsed, parseSink, now);
+            Assert.fail("expected disjoint non-range tail to exceed cap");
+        } catch (SqlException e) {
+            Assert.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+            Assert.assertEquals(7, e.getPosition());
+        }
+
+        // 5. Alternating empty business-day ranges cannot reset tailMergeRange to bypass the cap,
+        // and filtered-out day ranges preserve tail tracking below and above the merge threshold.
+        final StringBuilder emptyBdBypass = new StringBuilder("[$today..$today + 1d");
+        int offsetDays = 10;
+        for (int g = 0; g < 6; g++) {
+            emptyBdBypass.append(", $tomorrow..$tomorrow + 0bd");
+            for (int j = 0; j < 5; j++) {
+                emptyBdBypass.append(", $today + ").append(offsetDays).append('d');
+                offsetDays += 2;
+            }
+        }
+        emptyBdBypass.append(']');
+        parsed.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, intervalLimitConfiguration(8, 16), emptyBdBypass, 0, emptyBdBypass.length(), 11, parsed, parseSink, now);
+            Assert.fail("expected empty business-day ranges not to reset tail cap");
+        } catch (SqlException e) {
+            Assert.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage().toString());
+            Assert.assertEquals(11, e.getPosition());
+        }
+        // Filtered-out day range below merge threshold leaves outSize and outerMergeCount unchanged;
+        // filtered-out day range at >= mergeThreshold merges prior disjoint intervals (outSize stays
+        // equal while outerMergeCount advances) and resets tailMergeRange cleanly.
+        final String filteredRanges = "[$today..$today, $today..$today + 0d#Sat, "
+                + "$today + 10d, $today + 12d, $today + 14d, $today + 16d, $today + 18d, $today + 20d, $today + 22d, "
+                + "$today..$today + 0d#Sat, $today + 30d]";
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, intervalLimitConfiguration(8, 16), filteredRanges, 0, filteredRanges.length(), 0, parsed, parseSink, now);
+        Assert.assertEquals(9, parsed.size() / 2);
+
+        // 6. Lists without a day-level range keep tailMergeRange null, outer bracket merges
+        // (including merges that collapse back to the same mergedLim) resync tailMergeRange,
+        // and element-scoped timezone merges (ownMergeRangeDepth > 0) leave outerMergeCount intact.
+        final String noRangeList = "[$today, $today + 2d]";
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, intervalLimitConfiguration(8, 16), noRangeList, 0, noRangeList.length(), 0, parsed, parseSink, now);
+        Assert.assertEquals(2, parsed.size() / 2);
+
+        final String bracketResync = "[$today..$today + 1d, 2025-01-27T[00..23]:00:00, $today + 10d]";
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, intervalLimitConfiguration(8, 32), bracketResync, 0, bracketResync.length(), 0, parsed, parseSink, now);
+        Assert.assertEquals(26, parsed.size() / 2);
+
+        final long jan10 = driver.parseFloorLiteral("2025-01-10T12:00:00.000000Z");
+        final String sameMergedLimResync = "[2024-12-01, $today - 9d..$today, 2025-01-10T[00..14]:00]";
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, intervalLimitConfiguration(8, 16), sameMergedLimResync, 0, sameMergedLimResync.length(), 0, parsed, parseSink, jan10);
+        final LongList expectedSameMergedLim = new LongList();
+        expectedSameMergedLim.add(driver.parseFloorLiteral("2024-12-01T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2024-12-01T00:00:00.000000Z")));
+        expectedSameMergedLim.add(driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2025-01-10T00:00:00.000000Z")));
+        Assert.assertEquals(expectedSameMergedLim, parsed);
+
+        final String nestedOwnMergeRange = "[$today..$today + 1d, 2025-01-27T[00..11]:00@+02:00, $today + 10d]";
+        parsed.clear();
+        IntervalUtils.parseTickExpr(driver, intervalLimitConfiguration(8, 32), nestedOwnMergeRange, 0, nestedOwnMergeRange.length(), 0, parsed, parseSink, now);
+        Assert.assertEquals(14, parsed.size() / 2);
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testCompiledDateRangeWithNonPositiveMergeThreshold() throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long fridayNoon = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
@@ -17929,6 +18145,36 @@ public class TickExprTest {
         sink.put("$today");
         if (days != 0) {
             sink.put(days > 0 ? " + " : " - ").put(Math.abs(days)).put('d');
+        }
+    }
+
+    private static void assertParsedAndCompiledFailIdentically(
+            TimestampDriver driver,
+            CairoConfiguration cfg,
+            String expr,
+            long now,
+            String expectedError,
+            StringSink parseSink,
+            LongList parsed,
+            LongList compiledOut
+    ) throws SqlException {
+        parsed.clear();
+        try {
+            IntervalUtils.parseTickExpr(driver, cfg, expr, 0, expr.length(), 13, parsed, parseSink, now);
+            Assert.fail("parseTickExpr should fail: " + expr);
+        } catch (SqlException e) {
+            Assert.assertEquals(expr, expectedError, e.getFlyweightMessage().toString());
+            Assert.assertEquals(expr, 13, e.getPosition());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), 13)) {
+            compiledOut.clear();
+            try {
+                compiled.evaluate(compiledOut, now);
+                Assert.fail("compiled.evaluate should fail: " + expr);
+            } catch (CairoException e) {
+                Assert.assertEquals(expr, expectedError, e.getFlyweightMessage().toString());
+                Assert.assertEquals(expr, 13, e.getPosition());
+            }
         }
     }
 

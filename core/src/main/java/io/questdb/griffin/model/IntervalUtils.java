@@ -149,6 +149,7 @@ public final class IntervalUtils {
     // Bitmask flags returned by expandDateVariableRange()
     private static final int RANGE_CALENDAR_DURATION_APPLIED = 128;
     private static final int RANGE_CALENDAR_DURATION_UNAPPLIED = 256;
+    private static final int RANGE_DAY_ITERATED = 512;
     private static final int RANGE_EMPTY_DAY_RANGE = 8;
     private static final int RANGE_EMPTY_DAY_RANGE_WITH_CALENDAR = 16;
     private static final int RANGE_GLOBAL_TZ_USED = 1;
@@ -5464,6 +5465,10 @@ public final class IntervalUtils {
         }
         BracketExpansionCache listSuffixBracketCache = null;
         BracketExpansionCache elemBracketCache = null;
+        // expandDateList0() acquires this lazily after a non-empty day-level date-variable range so
+        // subsequent non-range elements compact and cap only the post-range tail, matching
+        // CompiledTickExpression.evaluate().
+        MergeRange tailMergeRange = null;
 
         try {
             for (int i = contentStart; i <= contentEnd; i++) {
@@ -5529,6 +5534,7 @@ public final class IntervalUtils {
                             }
                             // Handle date variable range - expand into multiple dates using a
                             // per-range dropped-interval budget matching CompiledTickExpression.emitRange().
+                            final int outSizeBeforeRange = out.size();
                             final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
                             final MergeRange rangeMergeRange = mergeRanges.next().ofChild(mergeRange.mergeBase, mergeRange);
                             rangeMergeRange.copyListCalendarFrom(mergeRange);
@@ -5537,6 +5543,7 @@ public final class IntervalUtils {
                             rangeMergeRange.overCapMergeDebt = mergeRange.overCapMergeDebt;
                             rangeMergeRange.isDurationValidated = mergeRange.isDurationValidated;
                             int rangeFlags;
+                            final boolean hasRangeMergedOuter;
                             try {
                                 rangeFlags = expandDateVariableRange(
                                         timestampDriver,
@@ -5569,6 +5576,7 @@ public final class IntervalUtils {
                                         listSuffixBracketCache
                                 );
                             } finally {
+                                hasRangeMergedOuter = rangeMergeRange.outerMergeCount != 0;
                                 mergeRange.copyBudgetStateFrom(rangeMergeRange);
                                 mergeRange.copyListCalendarFrom(rangeMergeRange);
                                 mergeRange.mergedLim = rangeMergeRange.mergedLim;
@@ -5579,6 +5587,13 @@ public final class IntervalUtils {
                                     mergeRange.emptyRangeFallbackDay = rangeMergeRange.emptyRangeFallbackDay;
                                 }
                                 mergeRanges.release(rangeMergeRange);
+                            }
+                            if ((rangeFlags & RANGE_DAY_ITERATED) != 0
+                                    && (out.size() != outSizeBeforeRange || hasRangeMergedOuter)) {
+                                if (tailMergeRange == null) {
+                                    tailMergeRange = mergeRanges.next();
+                                }
+                                tailMergeRange.ofChild(out.size(), mergeRange);
                             }
                             globalTzUsed |= (rangeFlags & RANGE_GLOBAL_TZ_USED) != 0;
                             suffixTimeUsed |= (rangeFlags & RANGE_SUFFIX_TIME_USED) != 0;
@@ -5710,8 +5725,9 @@ public final class IntervalUtils {
                     // '#' the parser strips, so the element has no tick calendar of its own
                     assert !isDurationAfterCalendar || activeExchangeSchedule == null;
 
-                    // Remember output size before parsing this element
+                    // Remember output size and outer merge count before parsing this element
                     int outSizeBeforeElement = out.size();
+                    final int outerMergeCountBeforeElement = mergeRange.outerMergeCount;
 
                     // Check if element already has a time component (contains 'T' followed by digit)
                     int elementTimeStart = -1;
@@ -6027,10 +6043,17 @@ public final class IntervalUtils {
                     // An element with a merge range of its own unions only its own intervals, and any
                     // element may end below the threshold since the last union of the list, so this check
                     // counts the intervals that the elements added since the last union of the list, after
-                    // each element's steps, against the list's merge watermark. The union then joins
-                    // finished intervals only.
-                    if (mergeRange.shouldMerge(configuration, out, isAppendedUnion)) {
-                        unionRange(timestampDriver, configuration, checks, out, isAppendedUnion, mergeRange, errorPos, "Bracket expansion");
+                    // each element's steps, against the list's merge watermark. After a non-empty day-level
+                    // date-variable range, tailMergeRange bounds only the post-range non-range tail so the
+                    // range's deferred intervals do not trigger a premature "Bracket expansion" cap error
+                    // before a list tick calendar, a covering trailing range, or a subsequent date range.
+                    if (tailMergeRange != null && mergeRange.outerMergeCount != outerMergeCountBeforeElement) {
+                        tailMergeRange.ofChild(mergeRange.mergedLim, mergeRange);
+                    }
+                    assert tailMergeRange == null || (tailMergeRange.mergeBase >= mergeRange.mergedLim && out.size() >= tailMergeRange.mergeBase);
+                    final MergeRange postElementMergeRange = tailMergeRange != null ? tailMergeRange : mergeRange;
+                    if (postElementMergeRange.shouldMerge(configuration, out, isAppendedUnion)) {
+                        unionRange(timestampDriver, configuration, checks, out, isAppendedUnion, postElementMergeRange, errorPos, "Bracket expansion");
                     }
 
                     elementStart = i + 1;
@@ -6153,6 +6176,9 @@ public final class IntervalUtils {
                 applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), seq, globalTzLo, globalTzHi, errorPos);
             }
         } finally {
+            if (tailMergeRange != null) {
+                tlMergeRanges.get().release(tailMergeRange);
+            }
             releaseBracketCache(tlBracketCaches.get(), listSuffixBracketCache);
             releaseBracketCache(tlBracketCaches.get(), elemBracketCache);
             releaseParsedSuffix(tlParsedSuffixes.get(), calendarDurationSuffix);
@@ -6903,7 +6929,7 @@ public final class IntervalUtils {
                     : RANGE_EMPTY_DAY_RANGE;
         }
         int flags = rangeGlobalTzUsed ? RANGE_GLOBAL_TZ_USED : 0;
-        flags |= RANGE_SUFFIX_TIME_USED;
+        flags |= RANGE_SUFFIX_TIME_USED | RANGE_DAY_ITERATED;
         if (!hasActiveElementCalendar || hasAppliedCalendarDuration || durationSemicolon < 0) {
             flags |= RANGE_SUFFIX_DURATION_USED;
         }
@@ -10869,6 +10895,8 @@ public final class IntervalUtils {
         private int mergeWorkDebt;
         // out.size() after the last union of the current merge range, or the start of the range
         private int mergedLim;
+        // Count of outer-scope (ownMergeRangeDepth == 0) unions completed on this merge range
+        private int outerMergeCount;
         // Unpaid non-append overhead from over-cap flushes that shrank back within the cap, so
         // first-time over-cap elements still flush for early cap checks while repeated at-cap
         // overlaps stay O(N).
@@ -10913,6 +10941,7 @@ public final class IntervalUtils {
             mergeBase = 0;
             mergeWorkDebt = 0;
             mergedLim = 0;
+            outerMergeCount = 0;
             overCapMergeDebt = 0;
             ownMergeRangeDepth = 0;
             rangeMaxIntervals = -1L;
@@ -11068,6 +11097,9 @@ public final class IntervalUtils {
         // Every union of the current merge range calls this.
         void merged(LongList out) {
             mergedLim = out.size();
+            if (ownMergeRangeDepth == 0) {
+                outerMergeCount++;
+            }
         }
 
         // Starts a drop-only merge range (used by CompiledTickExpression for dropped-interval tracking).
@@ -11099,6 +11131,7 @@ public final class IntervalUtils {
             this.mergeBase = base;
             this.mergeWorkDebt = 0;
             this.mergedLim = base;
+            this.outerMergeCount = 0;
             this.overCapMergeDebt = 0;
             this.ownMergeRangeDepth = 0;
             this.rangeMaxIntervals = -1L;

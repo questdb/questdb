@@ -342,6 +342,116 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testDateVariableRangeFollowedByNonRangeWithCalendar() throws SqlException {
+        // A day-level date-variable range that finishes just below maxIntervals (<= 1,024 raw
+        // slots) followed by non-range elements under a list tick calendar must not trip a
+        // premature "Bracket expansion" cap error before the calendar intersects the list.
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            final long jan24Start = driver.parseFloorLiteral("2025-01-24T00:00:00.000000Z");
+            final long dec30End = driver.parseFloorLiteral("2025-12-30T23:59:59.999999Z");
+            final long dec31End = driver.parseFloorLiteral("2025-12-31T23:59:59.999999Z");
+            final long oneMinMinusTick = driver.fromMinutes(1) - 1;
+            final long oneHour = driver.fromHours(1);
+            final long[] threeSlots = {
+                    driver.fromHours(9),
+                    driver.fromHours(14) + driver.fromMinutes(30),
+                    driver.fromHours(17)
+            };
+
+            final LongList expected340 = buildCalendarSlotOracle(driver, "XNYS", jan24Start, dec30End, threeSlots, oneMinMinusTick, 0L);
+            Assert.assertEquals(469, expected340.size() / 2);
+            final String expected340Str = intervalToString(driver, expected340);
+
+            final LongList expected340Dur1h = buildCalendarSlotOracle(driver, "XNYS", jan24Start, dec30End, threeSlots, oneMinMinusTick, oneHour);
+            Assert.assertEquals(469, expected340Dur1h.size() / 2);
+            final String expected340Dur1hStr = intervalToString(driver, expected340Dur1h);
+
+            final LongList expectedWithDec31 = buildCalendarSlotOracle(driver, "XNYS", jan24Start, dec31End, threeSlots, oneMinMinusTick, 0L);
+            Assert.assertEquals(471, expectedWithDec31.size() / 2);
+            final String expectedWithDec31Str = intervalToString(driver, expectedWithDec31);
+
+            // 1. 2-element #XNYS list (341*3=1,023 + 3=1,026 raw -> 469 post-XNYS), with and without ';1h'
+            assertCompiledStaticDate(
+                    configuration,
+                    driver,
+                    "[$today..$today + 340d, $today + 1000d]T[09:00,14:30,17:00]#XNYS",
+                    friday,
+                    expected340Str,
+                    true,
+                    false
+            );
+            assertCompiledStaticDate(
+                    configuration,
+                    driver,
+                    "[$today..$today + 340d, $today + 1000d]T[09:00,14:30,17:00]#XNYS;1h",
+                    friday,
+                    expected340Dur1hStr,
+                    true,
+                    false
+            );
+
+            // 2. Mixed range + static date (falls back to parse-on-evaluation): both literal and bind succeed
+            assertCompiledStaticDate(
+                    configuration,
+                    driver,
+                    "[$today..$today + 340d, 2025-12-31]T[09:00,14:30,17:00]#XNYS",
+                    friday,
+                    expectedWithDec31Str,
+                    true,
+                    true
+            );
+
+            // 3. Large post-range single-var tail (>= mergeThreshold=256) under #XNYS
+            final StringBuilder largeTail = new StringBuilder("[$today..$today + 340d");
+            for (int i = 0; i < 86; i++) {
+                largeTail.append(", $today + ").append(1000 + i).append('d');
+            }
+            largeTail.append("]T[09:00,14:30,17:00]#XNYS");
+            assertCompiledStaticDate(configuration, driver, largeTail.toString(), friday, expected340Str, true, false);
+
+            // 4. Interleaved range -> single -> range under #XNYS (second range triggers lazy calendar flush)
+            assertCompiledStaticDate(
+                    configuration,
+                    driver,
+                    "[$today..$today + 340d, $today + 1000d, $today + 2000d..$today + 2010d]T[09:00,14:30,17:00]#XNYS",
+                    friday,
+                    expected340Str,
+                    true,
+                    false
+            );
+
+            // 5. Tiny mergeThreshold=3 where a single 3-slot element equals the merge threshold
+            final long jan28End = driver.parseFloorLiteral("2025-01-28T23:59:59.999999Z");
+            final LongList expected5d = buildCalendarSlotOracle(driver, "XNYS", jan24Start, jan28End, threeSlots, oneMinMinusTick, 0L);
+            assertCompiledStaticDate(
+                    calendarConfiguration(3, 16),
+                    driver,
+                    "[$today..$today + 4d, $today + 100d]T[09:00,14:30,17:00]#XNYS",
+                    friday,
+                    intervalToString(driver, expected5d),
+                    true,
+                    false
+            );
+
+            // 6. Post-range non-range explosion (> maxIntervals raw slots from non-range elements
+            // alone) still fails with "Bracket expansion produces too many intervals (max 1024)".
+            final StringBuilder overCapTail = new StringBuilder("[$today..$today + 340d");
+            for (int i = 0; i < 350; i++) {
+                overCapTail.append(", $today + ").append(1000 + i).append('d');
+            }
+            overCapTail.append("]T[09:00,14:30,17:00]#XNYS");
+            Assert.assertEquals(
+                    "error: Bracket expansion produces too many intervals (max 1024)",
+                    parseTickExpr(driver, overCapTail.toString(), friday)
+            );
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testBareDateVariableWithTickCalendarKeepsDurationErrors() {
         // Each day and time slot of a bare date variable expression with a tick calendar still
         // parses with the duration, which fails it as it fails the same text without the tick
@@ -7498,6 +7608,35 @@ public class TickCalendarTest {
         }
     }
 
+    private static LongList buildCalendarSlotOracle(
+            TimestampDriver driver,
+            String calendar,
+            long rangeLo,
+            long rangeHi,
+            long[] slotOffsets,
+            long slotWidth,
+            long duration
+    ) {
+        final LongList xnysSessions = sessions(driver, calendar);
+        final LongList out = new LongList();
+        for (int i = 0, n = xnysSessions.size(); i < n; i += 2) {
+            final long sLo = xnysSessions.getQuick(i);
+            final long sHi = xnysSessions.getQuick(i + 1);
+            if (sHi < rangeLo || sLo > rangeHi) {
+                continue;
+            }
+            final long dayStart = driver.startOfDay(sLo, 0);
+            for (long offset : slotOffsets) {
+                final long lo = Math.max(dayStart + offset, Math.max(sLo, rangeLo));
+                final long hi = Math.min(dayStart + offset + slotWidth, Math.min(sHi, rangeHi));
+                if (lo <= hi) {
+                    out.add(lo, hi + duration);
+                }
+            }
+        }
+        return union(out);
+    }
+
     private static LongList buildX24h() {
         final long day = Micros.DAY_MICROS;
         final LongList sessions = new LongList();
@@ -8676,9 +8815,12 @@ public class TickCalendarTest {
             final LongList list = new LongList();
             // the intervals of the list after its last union
             int listMergedLim = 0;
+            int tailBase = -1;
+            int tailMergedLim = 0;
             boolean hasCalendarMergedPrefix = false;
             for (int i = 0, n = elements.size(); i < n; i++) {
                 final Element element = elements.getQuick(i);
+                boolean isListMerged = false;
                 if (element.slots() == null) {
                     if (element.isRange()) {
                         int coalesceInterval = -1;
@@ -8759,6 +8901,8 @@ public class TickCalendarTest {
                                 return rangeError;
                             }
                         }
+                        tailBase = list.size() / 2;
+                        tailMergedLim = tailBase;
                         continue;
                     }
                     addDay(element.first(), zone, list);
@@ -8778,6 +8922,7 @@ public class TickCalendarTest {
                                     unionFrom(list, rangeBase);
                                 }
                                 rangeMergedLim = list.size() / 2;
+                                isListMerged |= !isZoned;
                                 if (rangeMergedLim - rangeBase > maxIntervals) {
                                     return bracketError;
                                 }
@@ -8792,6 +8937,7 @@ public class TickCalendarTest {
                             unionFrom(list, rangeBase);
                         }
                         rangeMergedLim = list.size() / 2;
+                        isListMerged |= !isZoned;
                         if (rangeMergedLim - rangeBase > maxIntervals) {
                             return bracketError;
                         }
@@ -8802,7 +8948,19 @@ public class TickCalendarTest {
                         listMergedLim = rangeMergedLim;
                     }
                 }
-                if (list.size() / 2 - listMergedLim >= threshold) {
+                if (tailBase >= 0 && isListMerged) {
+                    tailBase = listMergedLim;
+                    tailMergedLim = listMergedLim;
+                }
+                if (tailBase >= 0) {
+                    if (list.size() / 2 - tailMergedLim >= threshold) {
+                        unionFrom(list, tailBase);
+                        tailMergedLim = list.size() / 2;
+                        if (tailMergedLim - tailBase > maxIntervals) {
+                            return bracketError;
+                        }
+                    }
+                } else if (list.size() / 2 - listMergedLim >= threshold) {
                     if (hasCalendarMergedPrefix) {
                         flushCalendarTail(list, listMergedLim, calendar, duration);
                     } else {

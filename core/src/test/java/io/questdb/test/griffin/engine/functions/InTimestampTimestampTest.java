@@ -2403,6 +2403,70 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableRangeWithTrailingNonRangeBindParity() throws Exception {
+        // Multi-element date-variable range lists followed by non-range elements must produce the
+        // same results (or exact same cap error) for bind variables ($1) and literals across
+        // designated and non-designated columns, JIT on/off, and TIMESTAMP / TIMESTAMP_NS.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("DROP TABLE IF EXISTS range_tail");
+                execute("CREATE TABLE range_tail (ts " + tsType + ", ts_nd " + tsType + ") TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("""
+                        INSERT INTO range_tail VALUES
+                        ('2025-01-24T09:00:00.000000Z', '2025-01-24T09:00:00.000000Z'),
+                        ('2025-01-24T14:30:00.000000Z', '2025-01-24T14:30:00.000000Z'),
+                        ('2025-01-24T17:00:00.000000Z', '2025-01-24T17:00:00.000000Z'),
+                        ('2025-06-16T14:30:00.000000Z', '2025-06-16T14:30:00.000000Z'),
+                        ('2025-06-16T17:00:00.000000Z', '2025-06-16T17:00:00.000000Z'),
+                        ('2025-12-31T14:30:00.000000Z', '2025-12-31T14:30:00.000000Z'),
+                        ('2027-10-20T14:30:00.000000Z', '2027-10-20T14:30:00.000000Z')
+                        """);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z"));
+                try {
+                    final String xnysDynamic = "[$today..$today + 340d, $today + 1000d]T[09:00,14:30,17:00]#XNYS";
+                    final String xnysStatic = "[$today..$today + 340d, 2025-12-31]T[09:00,14:30,17:00]#XNYS";
+                    final String coverDynamic = "[$today..$today + 340d, $today + 1000d, $now - 30000h..$now + 30000h]T[09:00,14:30,17:00];1h";
+                    final String coverStatic = "[$today..$today + 340d, 2027-01-01, $now - 30000h..$now + 30000h]T[09:00,14:30,17:00];1h";
+                    final String overCapTrailingRange = "[$today - 273d..$today + 205d, $today - 359d, $today - 1054d..$today - 1036d]T[09:00,14:30,01:30]#workday;30m";
+                    final String expected4 = "count\n4\n";
+                    final String expected5 = "count\n5\n";
+                    final String expected7 = "count\n7\n";
+
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (String col : new String[]{"ts", "ts_nd"}) {
+                            for (String[] pair : new String[][]{
+                                    {xnysDynamic, expected4},
+                                    {xnysStatic, expected5},
+                                    {coverDynamic, expected7},
+                                    {coverStatic, expected7}
+                            }) {
+                                assertQuery("SELECT count() FROM range_tail WHERE " + col + " IN '" + pair[0] + "'")
+                                        .noLeakCheck().noRandomAccess().expectSize().returns(pair[1]);
+                                bindVariableService.clear();
+                                bindVariableService.setStr(0, pair[0]);
+                                assertQuery("SELECT count() FROM range_tail WHERE " + col + " IN $1")
+                                        .noLeakCheck().noRandomAccess().expectSize().returns(pair[1]);
+                            }
+                            final String litOverCap = "SELECT count() FROM range_tail WHERE " + col + " IN '" + overCapTrailingRange + "'";
+                            assertException(litOverCap, litOverCap.indexOf('\''), "Date range expansion produces too many intervals (max 1024)");
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, overCapTrailingRange);
+                            final String bindOverCap = "SELECT count() FROM range_tail WHERE " + col + " IN $1";
+                            assertException(bindOverCap, bindOverCap.indexOf("$1"), "Date range expansion produces too many intervals (max 1024)");
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    bindVariableService.clear();
+                    setCurrentMicros(-1);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDateVariableRangeWithTimeListInDstGap() throws Exception {
         // On 2024-03-31 London clocks skip from 01:00 to 02:00 local time, and $now - 2h = 01:40
         // local falls in that hour. The range compares the slots with it in local time: today's
