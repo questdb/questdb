@@ -193,6 +193,7 @@ public class LiveViewsFunctionFactory implements FunctionFactory {
         private static final int COLUMN_LAST_PROCESSED_SEQTXN = 16;
         private static final int COLUMN_LV_CONSUMED_SEQTXN = 18;
         private static final int COLUMN_O3_BOUNDARY_REPLAY_ROWS = 23;
+        private static final int COLUMN_O3_LOST_ROWS_REBUILD_COUNT = 65;
         private static final int COLUMN_O3_OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT = 57;
         private static final int COLUMN_O3_OPEN_SEGMENT_KEYED_RESUME_COUNT = 56;
         private static final int COLUMN_O3_REJECTED_COUNT = 12;
@@ -508,6 +509,9 @@ public class LiveViewsFunctionFactory implements FunctionFactory {
                         case COLUMN_O3_OPEN_SEGMENT_KEYED_RESUME_COUNT -> instance.getO3OpenSegmentKeyedResumeCount();
                         case COLUMN_O3_OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT ->
                                 instance.getO3OpenSegmentColdKeyedReplayCount();
+                        // Repairs that rebuilt the view from its boundary over a base that lost
+                        // rows the view keeps, recomputing the values those rows fed without them.
+                        case COLUMN_O3_LOST_ROWS_REBUILD_COUNT -> instance.getO3LostRowsRebuildCount();
                         // Independent volatile fields: the worker publishes nothing spanning the
                         // three, so of() has nothing to snapshot. With the feature off the
                         // effective value is the configured cadence.
@@ -749,6 +753,7 @@ public class LiveViewsFunctionFactory implements FunctionFactory {
             metadata.add(new TableColumnMetadata("checkpoint_recovery_reason", ColumnType.STRING));        // 62
             metadata.add(new TableColumnMetadata("base_apply_wait_seqtxn", ColumnType.LONG));              // 63
             metadata.add(new TableColumnMetadata("base_apply_wait_micros", ColumnType.LONG));              // 64
+            metadata.add(new TableColumnMetadata("o3_lost_rows_rebuild_count", ColumnType.LONG));          // 65
             METADATA = metadata;
         }
     }
