@@ -1821,7 +1821,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
             case TYPE_DATE -> DateFormatUtils.appendDateTime(sink, cursor.getDate());
             case TYPE_TIMESTAMP -> MicrosFormatUtils.appendDateTime(sink, cursor.getTimestamp());
             case TYPE_TIMESTAMP_NANOS -> MicrosFormatUtils.appendDateTime(sink, cursor.getTimestamp() / 1000);
-            case TYPE_CHAR -> sink.putAscii((char) cursor.getShort());
+            case TYPE_CHAR -> sink.put((char) cursor.getShort());
             // The IPv4 NULL sentinel (bit pattern 0) is filtered upstream by
             // cursor.isNull() in the calling per-row loop (added together
             // with the IPv4 arm in isCurrentValueSentinelNull); this arm

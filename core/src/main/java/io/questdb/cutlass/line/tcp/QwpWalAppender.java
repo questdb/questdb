@@ -696,11 +696,12 @@ public class QwpWalAppender implements QuietCloseable {
                          ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG -> {
                         switch (cursor) {
                             case QwpGeoHashColumnCursor geoHashCursor -> {
-                                if (ColumnType.isGeoHash(columnType)) {
-                                    int wireBits = geoHashCursor.getPrecision();
-                                    if (wireBits != ColumnType.getGeoHashBits(columnType)) {
-                                        throw geoHashPrecisionMismatchException(columnType, wireBits, tableBlock, col);
-                                    }
+                                if (!ColumnType.isGeoHash(columnType)) {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
+                                int wireBits = geoHashCursor.getPrecision();
+                                if (wireBits != ColumnType.getGeoHashBits(columnType)) {
+                                    throw geoHashPrecisionMismatchException(columnType, wireBits, tableBlock, col);
                                 }
                                 appender.putGeoHashColumn(columnIndex, geoHashCursor, rowCount, columnType);
                             }
