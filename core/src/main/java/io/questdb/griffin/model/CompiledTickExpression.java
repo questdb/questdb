@@ -787,6 +787,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     if (!emitSingleVar(word, outIntervals, outStart)) {
                         return;
                     }
+                    evaluatedWorkUnits += DateVariableExpr.isDayLevel(word) ? Math.max(1, timeOverrideCount) : 1;
                     hasAppliedDuration = true;
                     applyElementSteps(outIntervals, elementStart);
                     pos++;
@@ -1810,8 +1811,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             @Nullable IntervalUtils.MergeRange dropTarget
     ) {
         assert DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay);
+        final int activeDayWorkUnits = Math.max(1, timeOverrideCount);
         while (currentDay <= endDay) {
-            if (evaluatedWorkUnits >= maxExpandedLeaves) {
+            final boolean isSkippedWeekend;
+            if (isBusinessDay) {
+                final int dow = timestampDriver.getDayOfWeek(currentDay);
+                isSkippedWeekend = dow == SATURDAY || dow == SUNDAY;
+            } else {
+                isSkippedWeekend = false;
+            }
+            final int dayWorkUnits = isSkippedWeekend ? 1 : activeDayWorkUnits;
+            if (dayWorkUnits > maxExpandedLeaves - evaluatedWorkUnits) {
                 out.setPos(outStart);
                 if (isLenient) {
                     return Numbers.LONG_NULL;
@@ -1820,7 +1830,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         .put(IntervalUtils.MAX_EXPANDED_LEAVES_ERROR_PREFIX)
                         .put(" (max ").put(maxExpandedLeaves).put(')');
             }
-            if ((++evaluatedWorkUnits & 0x3FF) == 0) {
+            final int prevWorkUnits = evaluatedWorkUnits;
+            evaluatedWorkUnits = prevWorkUnits + dayWorkUnits;
+            if ((prevWorkUnits >>> 10) != (evaluatedWorkUnits >>> 10)) {
                 try {
                     circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 } catch (CairoException e) {
@@ -1828,14 +1840,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     throw e;
                 }
             }
-            if (isBusinessDay) {
-                int dow = timestampDriver.getDayOfWeek(currentDay);
-                if (dow == SATURDAY || dow == SUNDAY) {
-                    final long nextDay = timestampDriver.addDays(currentDay, 1);
-                    assert nextDay > currentDay : "Date range iteration wrapped";
-                    currentDay = nextDay;
-                    continue;
-                }
+            if (isSkippedWeekend) {
+                final long nextDay = timestampDriver.addDays(currentDay, 1);
+                assert nextDay > currentDay : "Date range iteration wrapped";
+                currentDay = nextDay;
+                continue;
             }
             final int dayStart = out.size();
             if (!emitDayInterval(currentDay, out)) {

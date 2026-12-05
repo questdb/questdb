@@ -5514,6 +5514,9 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 final String deepExpr = "2024-01-01T" + "[@+00:00]".repeat(8) + "[09:00]";
                 final String overLeavesStatic = "2024-01-01T[00..23]:[00..59]:[00..01]";
                 final String overLeavesDynamic = "$today..$today+2000d";
+                final String overLeavesMultiSlot = "[$today..$today+699d]T[09:00,09:00,09:00];24h";
+                final String overLeavesRepeatBracket = "2024-01-01T00:00:00.[0..0];2s;1s;50000000";
+                final String overLeavesRepeatPlain = "2024-01-01T00:00:00;1s;0s;50000000";
                 execute("""
                         CREATE TABLE t_limits AS (
                             SELECT
@@ -5549,7 +5552,13 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 final String expectedLeafErr = "Interval expansion exceeds maximum leaf count (max 2000)";
                 for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                     sqlExecutionContext.setJitMode(jitMode);
-                    for (String expr : new String[]{overLeavesStatic, overLeavesDynamic}) {
+                    for (String expr : new String[]{
+                            overLeavesStatic,
+                            overLeavesDynamic,
+                            overLeavesMultiSlot,
+                            overLeavesRepeatBracket,
+                            overLeavesRepeatPlain
+                    }) {
                         for (String col : new String[]{"ts", "ts2"}) {
                             final String litSql = "SELECT count() FROM t_limits WHERE " + col + " IN '" + expr + "'";
                             assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), expectedLeafErr);
@@ -5575,20 +5584,22 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                         .returns("count\n24\n");
 
                 // Lenient evaluation (compile probe / background job) returns empty instead of throwing
-                // when a date-variable range exceeds maxExpandedLeaves.
-                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                        ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO),
-                        configuration, overLeavesDynamic, 0, overLeavesDynamic.length(), 0);
-                     SqlExecutionContextImpl lenientCtx = new SqlExecutionContextImpl(engine, 0)) {
-                    lenientCtx.with(sqlExecutionContext.getSecurityContext(), null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
-                    lenientCtx.setCompileProbe(true);
-                    compiled.init(null, lenientCtx);
-                    final LongList lenientOut = new LongList();
-                    lenientOut.add(5L, 6L);
-                    compiled.evaluate(lenientOut);
-                    Assert.assertEquals(2, lenientOut.size());
-                    Assert.assertEquals(5L, lenientOut.getQuick(0));
-                    Assert.assertEquals(6L, lenientOut.getQuick(1));
+                // when a date-variable range (plain or multi-slot) exceeds maxExpandedLeaves.
+                for (String lenientOverExpr : new String[]{overLeavesDynamic, overLeavesMultiSlot}) {
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO),
+                            configuration, lenientOverExpr, 0, lenientOverExpr.length(), 0);
+                         SqlExecutionContextImpl lenientCtx = new SqlExecutionContextImpl(engine, 0)) {
+                        lenientCtx.with(sqlExecutionContext.getSecurityContext(), null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                        lenientCtx.setCompileProbe(true);
+                        compiled.init(null, lenientCtx);
+                        final LongList lenientOut = new LongList();
+                        lenientOut.add(5L, 6L);
+                        compiled.evaluate(lenientOut);
+                        Assert.assertEquals(lenientOverExpr, 2, lenientOut.size());
+                        Assert.assertEquals(5L, lenientOut.getQuick(0));
+                        Assert.assertEquals(6L, lenientOut.getQuick(1));
+                    }
                 }
             } finally {
                 bindVariableService.clear();
@@ -5608,6 +5619,16 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             final String staticExpr = "2024-01-01T[00..23]:[00..59]";
             final String dynamicExpr = "$today..$today+1500d";
             final String boundOnlyExpr = "$todayT[09:00@+05:00]:[00..59].[00..24]";
+            final StringBuilder slots600 = new StringBuilder("[$today..$today+2d]T[");
+            for (int s = 0; s < 600; s++) {
+                if (s > 0) {
+                    slots600.append(',');
+                }
+                slots600.append("09:00");
+            }
+            slots600.append("];24h");
+            final String multiSlotDynamicExpr = slots600.toString();
+            final String repeatStaticExpr = "2024-01-01T00:00:00;2s;1s;1024";
             execute("""
                     CREATE TABLE t_cb AS (
                         SELECT
@@ -5656,7 +5677,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                         };
 
                         // 1. Direct CompiledTickExpression.validate(ctx) and init(ctx)+evaluate()+close()
-                        for (String expr : new String[]{dynamicExpr, boundOnlyExpr}) {
+                        for (String expr : new String[]{dynamicExpr, boundOnlyExpr, multiSlotDynamicExpr}) {
                             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                                     ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO),
                                     configuration, expr, 0, expr.length(), 0)) {
@@ -5698,6 +5719,8 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                             ctx.setJitMode(jitMode);
                             for (String sql : new String[]{
                                     "SELECT count() FROM t_cb WHERE ts IN '" + staticExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts IN '" + repeatStaticExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts IN '" + multiSlotDynamicExpr + "'",
                                     "SELECT count() FROM t_cb WHERE ts NOT IN '" + staticExpr + "'",
                                     "SELECT count() FROM t_cb WHERE ts = '2024-01-02' OR ts IN '" + staticExpr + "'",
                                     "SELECT count() FROM t_cb WHERE ts IN '" + dynamicExpr + "'",

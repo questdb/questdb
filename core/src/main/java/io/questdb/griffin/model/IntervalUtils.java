@@ -1337,6 +1337,7 @@ public final class IntervalUtils {
             } else {
                 parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveSeqLim, position, out, IntervalOperation.INTERSECT, DURATION_APPLY);
             }
+            checkEncodedRepeatBudget(configuration, circuitBreaker, out, outSize, position);
             applyLastEncodedInterval(timestampDriver, out);
             // Day filter applies BEFORE timezone conversion (based on local time)
             if (dayFilterMask != 0) {
@@ -2362,6 +2363,53 @@ public final class IntervalUtils {
         }
     }
 
+    private static void checkEncodedRepeatBudget(
+            CairoConfiguration configuration,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker,
+            LongList out,
+            int outStart,
+            int errorPos
+    ) throws SqlException {
+        final int idx = out.size() - 4;
+        if (decodePeriodType(out, idx) != PeriodType.NONE) {
+            final int count = decodePeriodCount(out, idx);
+            if (count > 1) {
+                int maxLeaves = Math.max(1, configuration.getSqlIntervalMaxExpandedLeaves());
+                if (count > maxLeaves) {
+                    maxLeaves = Math.max(maxLeaves, configuration.getSqlIntervalMaxIntervalsAfterMerge());
+                    if (count > maxLeaves) {
+                        out.setPos(outStart);
+                        throw SqlException.$(errorPos, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                                .put(" (max ").put(maxLeaves).put(')');
+                    }
+                }
+                if (count >= 1024 && circuitBreaker != null) {
+                    try {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    } catch (CairoException e) {
+                        out.setPos(outStart);
+                        throw e;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void checkEncodedRepeatWorkUnits(MergeRange mergeRange, LongList out, int errorPos) throws SqlException {
+        final int idx = out.size() - 4;
+        if (decodePeriodType(out, idx) != PeriodType.NONE) {
+            final int count = decodePeriodCount(out, idx);
+            if (count > 1) {
+                try {
+                    mergeRange.checkAdditionalWorkUnits(count - 1, errorPos);
+                } catch (SqlException | CairoException e) {
+                    out.setPos(idx);
+                    throw e;
+                }
+            }
+        }
+    }
+
     // The static intervals of a date list that compileTickExpr() compiles are final: in UTC, after
     // the day filter. Once they exceed the cap by more than slack, this unions them, as evaluate()
     // would, and returns whether the union still exceeds the cap under isChecked. A list within the
@@ -3025,6 +3073,7 @@ public final class IntervalUtils {
 
                     final int dayLo = staticIntervals.size();
                     parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, staticIntervals, IntervalOperation.INTERSECT, DURATION_APPLY);
+                    assert decodePeriodType(staticIntervals, staticIntervals.size() - 4) == PeriodType.NONE;
                     applyLastEncodedInterval(timestampDriver, staticIntervals);
                     finishStaticIntervals(timestampDriver, staticIntervals, dayLo, postFilterMask, numericTzOffset, tzRules);
                     // compileMode() leaves no IR to a list with a tick calendar, a duration and such an element
@@ -3271,6 +3320,7 @@ public final class IntervalUtils {
                         IntervalOperation.INTERSECT,
                         isStaticOwnExtent ? (isDurationValidated ? DURATION_SKIP : DURATION_VALIDATE_ONLY) : DURATION_APPLY
                 );
+                checkEncodedRepeatWorkUnits(compileMergeRange, tmp, position);
                 applyLastEncodedInterval(timestampDriver, tmp);
                 assert tmp.size() >= 2;
                 applyPendingSteps(timestampDriver, configuration, TICK_CHECK_ALL, tmp, elementSteps, null, LIMIT_UNREAD, false, position, "Bracket expansion");
@@ -4236,11 +4286,6 @@ public final class IntervalUtils {
             int globalTzLo,           // start of global timezone in globalTzSeq (-1 if none)
             int globalTzHi            // end of global timezone in globalTzSeq (-1 if none)
     ) throws SqlException {
-        int maxBracketDepth = configuration.getSqlIntervalMaxBracketDepth();
-        if (depth > maxBracketDepth) {
-            throw SqlException.$(errorPos, "Too many bracket groups (max ").put(maxBracketDepth).put(')');
-        }
-
         // Find first bracket starting from pos
         int bracketStart = -1;
         for (int i = pos; i < dateLim; i++) {
@@ -4332,6 +4377,7 @@ public final class IntervalUtils {
         // Determine zero-padding width based on position in timestamp
         // Use sink content for accurate analysis after prior bracket expansions
         int padWidth = determinePadWidth(sink);
+        final int maxBracketDepth = configuration.getSqlIntervalMaxBracketDepth();
 
         // Track if any time list bracket was found in recursive calls
         boolean foundTimeListBracket = false;
@@ -4402,9 +4448,13 @@ public final class IntervalUtils {
                 }
             }
 
+            if (depth >= maxBracketDepth) {
+                throw SqlException.$(errorPos, "Too many bracket groups (max ").put(maxBracketDepth).put(')');
+            }
+
             // Expand range (or single value if value == rangeEnd)
-            for (int v = value; v <= rangeEnd; v++) {
-                appendPaddedInt(sink, v, padWidth);
+            for (long v = value; v <= rangeEnd; v++) {
+                appendPaddedInt(sink, (int) v, padWidth);
                 if (expandBracketsRecursive(
                         timestampDriver, configuration, checks, seq, bracketEnd + 1, dateLim, fullLim,
                         errorPos, out, sink, depth + 1, false, mergeRange,
@@ -6109,6 +6159,7 @@ public final class IntervalUtils {
 
         final ObjectStackPool<StringSink> sinks = hasSuffixBrackets ? tlExpansionSinks.get() : null;
         final StringSink recursionSink = sinks != null ? sinks.next() : null;
+        final int maxBracketDepth = configuration.getSqlIntervalMaxBracketDepth();
 
         try {
             while (i < bracketEnd) {
@@ -6145,7 +6196,6 @@ public final class IntervalUtils {
 
                 // Count this time-list bracket toward the bracket-depth budget so chained time lists
                 // (including leaf time lists without suffix brackets) cannot bypass maxBracketDepth.
-                int maxBracketDepth = configuration.getSqlIntervalMaxBracketDepth();
                 if (depth >= maxBracketDepth) {
                     throw SqlException.$(errorPos, "Too many bracket groups (max ").put(maxBracketDepth).put(')');
                 }
@@ -7338,6 +7388,7 @@ public final class IntervalUtils {
                 }
             }
         }
+        checkEncodedRepeatWorkUnits(mergeRange, out, errorPos);
         applyLastEncodedInterval(timestampDriver, out);
     }
 
@@ -8983,6 +9034,26 @@ public final class IntervalUtils {
             mergeWorkDebt = 0;
             mergedLim = 0;
             rangeMaxIntervals = -1L;
+        }
+
+        void checkAdditionalWorkUnits(int extraUnits, int errorPos) throws SqlException {
+            if (extraUnits > maxExpandedLeaves - leafCount) {
+                // Lazily enforce the maxIntervalsAfterMerge floor only on the slow path so
+                // expressions under the leaf budget never add extra configuration getter calls.
+                if (!isMaxExpandedLeavesClampedToCap) {
+                    maxExpandedLeaves = Math.max(maxExpandedLeaves, configuration.getSqlIntervalMaxIntervalsAfterMerge());
+                    isMaxExpandedLeavesClampedToCap = true;
+                }
+                if (extraUnits > maxExpandedLeaves - leafCount) {
+                    throw SqlException.$(errorPos, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                            .put(" (max ").put(maxExpandedLeaves).put(')');
+                }
+            }
+            final int prev = leafCount;
+            leafCount = prev + extraUnits;
+            if ((prev >>> 10) != (leafCount >>> 10)) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
         }
 
         void checkWorkUnit(int errorPos) throws SqlException {

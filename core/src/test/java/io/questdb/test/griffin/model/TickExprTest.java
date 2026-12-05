@@ -18079,6 +18079,55 @@ public class TickExprTest {
     }
 
     @Test
+    public void testBracketDepthGetterCallsAndMaxIntRangeEnd() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. IntervalUtils reads getSqlIntervalMaxBracketDepth() per bracket group, not per leaf or per time-list slot.
+        final int[] depthGetterCalls = {0};
+        final CairoConfiguration countingDepthCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxBracketDepth() {
+                depthGetterCalls[0]++;
+                return super.getSqlIntervalMaxBracketDepth();
+            }
+        };
+
+        out.clear();
+        final String singleNumeric1000 = "2024-01-01T00:00:00.[0..999]";
+        IntervalUtils.parseTickExpr(timestampDriver, countingDepthCfg, singleNumeric1000, 0, singleNumeric1000.length(), 0, out, new StringSink(), mondayNow());
+        Assert.assertEquals(2, out.size());
+        Assert.assertTrue("expected O(bracket groups) depth reads (<= 2) for 1,000 leaves, got " + depthGetterCalls[0], depthGetterCalls[0] <= 2);
+
+        depthGetterCalls[0] = 0;
+        out.clear();
+        final String timeList100Slots = "2024-01-01T[" + repeatedValues("09:00", 100) + "]";
+        IntervalUtils.parseTickExpr(timestampDriver, countingDepthCfg, timeList100Slots, 0, timeList100Slots.length(), 0, out, new StringSink(), mondayNow());
+        Assert.assertEquals(2, out.size());
+        Assert.assertTrue("expected O(bracket groups) depth reads (<= 2) for 100 time-list slots, got " + depthGetterCalls[0], depthGetterCalls[0] <= 2);
+
+        // 2. Non-positive maxBracketDepth (0 and -1) rejects both numeric and time-list brackets,
+        //    while syntax errors at the depth limit preserve exact error precedence.
+        for (int maxDepth : new int[]{0, -1}) {
+            final CairoConfiguration zeroCfg = new DefaultCairoConfiguration(".") {
+                @Override
+                public int getSqlIntervalMaxBracketDepth() {
+                    return maxDepth;
+                }
+            };
+            assertTickExprErrorAtMonday(zeroCfg, "2024-01-[01]", "Too many bracket groups (max " + maxDepth + ")");
+            assertTickExprErrorAtMonday(zeroCfg, "2024-01-01T[09:00]", "Too many bracket groups (max " + maxDepth + ")");
+        }
+        assertTickExprErrorAtMonday(configuration, "[1]-[1]-[1]T[1]:[1]:[1].[1][1][bad]", "Expected number in bracket expansion");
+        assertTickExprErrorAtMonday(configuration, "[1]-[1]-[1]T[1]:[1]:[1].[1][1][]", "Empty bracket expansion");
+        assertTickExprErrorAtMonday(configuration, "[1]-[1]-[1]T[1]:[1]:[1].[1][1][09:[00]]", "Nested brackets not supported in time list");
+
+        // 3. rangeEnd == Integer.MAX_VALUE fails cleanly as an invalid date without int-loop wraparound.
+        assertTickExprErrorAtMonday(configuration, "2024-01-01T00:00:00.[2147483647..2147483647]", "Invalid date");
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDstGapBracketExpansionRespectsIntervalLimit() throws SqlException {
         final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
         final TimestampDriver driver = timestampType.getDriver();
@@ -18540,6 +18589,245 @@ public class TickExprTest {
             addLocalBlock(expected16, LocalDateTime.of(2024, 1, 1, 9, 0), ZoneOffset.UTC, 16 * Micros.SECOND_MICROS);
             assertTickExprIntervals(clampedCfg, expected16, "2024-01-01T09:00:[00..15]");
             assertTickExprErrorAtMonday(clampedCfg, "2024-01-01T09:00:[00..16]", "Interval expansion exceeds maximum leaf count (max 16)");
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testMultiSlotCompiledRangeLeafBudget() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration leafCfg = leafLimitConfiguration(8, 16, 64);
+
+        // Multi-slot compiled IR ranges count Math.max(1, timeOverrideCount) work units per
+        // active day and 1 per skipped business-day weekend, matching parseTickExpr exactly.
+        // Plain days: 21 * 3 = 63 <= 64 succeeds; 22 * 3 = 66 > 64 fails.
+        // Business days from Monday: 19 active days * 3 + 6 skipped weekend days = 63 <= 64;
+        // 20 active days * 3 + 6 skipped weekend days = 66 > 64.
+        // Single day var + range: 1 * 3 + 20 * 3 = 63 <= 64; 1 * 3 + 21 * 3 = 66 > 64.
+        // Point-in-time var ($now) + range: 1 + 21 * 3 = 64 <= 64; 1 + 22 * 3 = 67 > 64.
+        for (String[] pair : new String[][]{
+                {"[$today..$today+20d]T[09:00,09:00,09:00];24h", "[$today..$today+21d]T[09:00,09:00,09:00];24h"},
+                {"[$today..$today+18bd]T[09:00,09:00,09:00];24h", "[$today..$today+19bd]T[09:00,09:00,09:00];24h"},
+                {"[$today-1d,$today..$today+19d]T[09:00,09:00,09:00];24h", "[$today-1d,$today..$today+20d]T[09:00,09:00,09:00];24h"},
+                {"[$now,$today..$today+20d]T[09:00,09:00,09:00];24h", "[$now,$today..$today+21d]T[09:00,09:00,09:00];24h"}
+        }) {
+            final String within = pair[0];
+            final String beyond = pair[1];
+            final LongList parsedWithin = new LongList();
+            parseTickExprAtMonday(leafCfg, parsedWithin, within);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, within, 0, within.length(), 0)) {
+                Assert.assertFalse(within + " should compile to IR", compiled.isParsedOnEvaluation());
+                final LongList evalWithin = new LongList();
+                compiled.validate(mondayNow());
+                compiled.evaluate(evalWithin, mondayNow());
+                Assert.assertEquals(within, intervalToString(timestampDriver, parsedWithin).toString(), intervalToString(timestampDriver, evalWithin).toString());
+            }
+
+            assertTickExprErrorAtMonday(leafCfg, beyond, "Interval expansion exceeds maximum leaf count (max 64)");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, beyond, 0, beyond.length(), 13)) {
+                Assert.assertFalse(beyond + " should compile to IR", compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(mondayNow());
+                    Assert.fail("Expected validate() leaf limit error for " + beyond);
+                } catch (SqlException e) {
+                    Assert.assertEquals(beyond, 13, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                final LongList evalOut = new LongList();
+                evalOut.add(7L, 8L);
+                try {
+                    compiled.evaluate(evalOut, mondayNow());
+                    Assert.fail("Expected evaluate() leaf limit error for " + beyond);
+                } catch (CairoException e) {
+                    Assert.assertEquals(beyond, 13, e.getPosition());
+                    Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+                Assert.assertEquals(beyond + " must unwind out", 2, evalOut.size());
+                Assert.assertEquals(7L, evalOut.getQuick(0));
+                Assert.assertEquals(8L, evalOut.getQuick(1));
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testRepeatingSuffixRespectsMaxExpandedLeavesAndBreaker() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration leafCfg = leafLimitConfiguration(8, 16, 64);
+
+        // 1. Exact boundaries across bracketed, non-bracketed, multi-leaf, compileStaticElement,
+        //    and compileImpreciseDateWithTime repeating suffixes (overlapping and zero-period).
+        out.clear();
+        parseTickExprAtMonday(leafCfg, out, "2024-01-01T00:00:00");
+        Assert.assertEquals(2, out.size());
+        for (String within : new String[]{
+                "2024-01-01T00:00:00.[0..0];2s;1s;1",
+                "2024-01-01T00:00:00.[0..0];2s;1s;64",
+                "2024-01-01T00:00:00.[0..0];1s;0s;64",
+                "2024-01-01T00:00:00.[0..7];2s;1s;8",
+                "2024-01-01T00:00:00;2s;1s;1",
+                "2024-01-01T00:00:00;2s;1s;64",
+                "2024-01-01T00:00:00;1s;0s;64"
+        }) {
+            out.clear();
+            parseTickExprAtMonday(leafCfg, out, within);
+            Assert.assertTrue(within + " should produce intervals", out.size() >= 2);
+        }
+
+        for (String beyond : new String[]{
+                "2024-01-01T00:00:00.[0..0];2s;1s;65",
+                "2024-01-01T00:00:00.[0..0];1s;0s;65",
+                "2024-01-01T00:00:00.[0..7];2s;1s;9",
+                "2024-01-01T00:00:00;2s;1s;65",
+                "2024-01-01T00:00:00;1s;0s;65",
+                "2024-01-01T00:00:00;1s;1m;65",
+                "2024-01-01T00:00:00.[0..0];2s;1s;50000000",
+                "2024-01-01T00:00:00.[0..0];1s;0s;50000000",
+                "2024-01-01T00:00:00.[0..0];2s;1s;2147483647",
+                "2024-01-01T00:00:00;2s;1s;50000000",
+                "2024-01-01T00:00:00;1s;0s;50000000",
+                "2024-01-01T00:00:00;2s;1s;2147483647",
+                "[$today..$today];2s;1s;65",
+                "[$today..$today];1s;0s;50000000"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            peakOut.add(10L, 20L);
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, leafCfg, beyond, 0, beyond.length(), 17, peakOut, new StringSink(), mondayNow());
+                Assert.fail("Expected leaf limit error for " + beyond);
+            } catch (SqlException e) {
+                Assert.assertEquals(beyond, 17, e.getPosition());
+                Assert.assertEquals(beyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+            Assert.assertEquals(beyond + " must unwind out", 2, peakOut.size());
+            Assert.assertEquals(10L, peakOut.getQuick(0));
+            Assert.assertEquals(20L, peakOut.getQuick(1));
+            Assert.assertTrue(beyond + " must fail before expanding huge repeat into out, peak=" + peakOut.peak, peakOut.peak <= 160);
+        }
+
+        // 2. compileStaticElement (non-bracketed) enforces repeating-suffix work units before
+        //    applyLastEncodedInterval(), and parse-on-eval imprecise date + repeating suffix
+        //    enforces the same budget during validate()/evaluate() and parseTickExpr().
+        final String compileWithinOne = "[$today,2024-01-01T00:00:00;2s;1s;1]";
+        final String compileWithinMax = "[$today,2024-01-01T00:00:00;2s;1s;64]";
+        final String compileImprecisePlain = "[$today,2024-01]T00:00:00;24h";
+        final String parseOnEvalWithin = "[$today,2024-01]T00:00:00;24h;1s;2";
+        try (CompiledTickExpression c0 = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileWithinOne, 0, compileWithinOne.length(), 0);
+             CompiledTickExpression c1 = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileWithinMax, 0, compileWithinMax.length(), 0);
+             CompiledTickExpression cImprecise = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileImprecisePlain, 0, compileImprecisePlain.length(), 0);
+             CompiledTickExpression c2 = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, parseOnEvalWithin, 0, parseOnEvalWithin.length(), 0)) {
+            Assert.assertFalse(c0.isParsedOnEvaluation());
+            Assert.assertFalse(c1.isParsedOnEvaluation());
+            Assert.assertFalse(cImprecise.isParsedOnEvaluation());
+            cImprecise.validate(mondayNow());
+            Assert.assertTrue(c2.isParsedOnEvaluation());
+            c2.validate(mondayNow());
+        }
+        for (String compileBeyond : new String[]{
+                "[$today,2024-01-01T00:00:00;2s;1s;65]",
+                "[$today,2024-01-01T00:00:00;1s;0s;50000000]"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, compileBeyond, 0, compileBeyond.length(), 21)) {
+                Assert.fail("Expected compileTickExpr leaf limit error for " + compileBeyond);
+            } catch (SqlException e) {
+                Assert.assertEquals(compileBeyond, 21, e.getPosition());
+                Assert.assertEquals(compileBeyond, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+            }
+        }
+        for (String parseOnEvalRepeat : new String[]{
+                "[$today,2024-01]T00:00:00;24h;1s;3",
+                "[$today,2024-01]T00:00:00;24h;0s;10000000"
+        }) {
+            assertTickExprErrorAtMonday(leafCfg, parseOnEvalRepeat, "Interval expansion exceeds maximum leaf count (max 64)");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, leafCfg, parseOnEvalRepeat, 0, parseOnEvalRepeat.length(), 21)) {
+                Assert.assertTrue(parseOnEvalRepeat, compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(mondayNow());
+                    Assert.fail("Expected validate() leaf limit error for " + parseOnEvalRepeat);
+                } catch (SqlException e) {
+                    Assert.assertEquals(parseOnEvalRepeat, 21, e.getPosition());
+                    Assert.assertEquals(parseOnEvalRepeat, "Interval expansion exceeds maximum leaf count (max 64)", e.getFlyweightMessage().toString());
+                }
+            }
+        }
+
+        // 3. Custom CairoConfiguration with maxExpandedLeaves < maxIntervalsAfterMerge clamps lazily
+        //    to maxIntervalsAfterMerge on both bracketed and non-bracketed repeating suffixes.
+        final CairoConfiguration clampedCfg = leafLimitConfiguration(8, 16, 10);
+        for (String expr16 : new String[]{"2024-01-01T00:00:00;2s;1s;16", "2024-01-01T00:00:00.[0..0];2s;1s;16"}) {
+            out.clear();
+            parseTickExprAtMonday(clampedCfg, out, expr16);
+            Assert.assertTrue(out.size() >= 2);
+        }
+        assertTickExprErrorAtMonday(clampedCfg, "2024-01-01T00:00:00;2s;1s;17", "Interval expansion exceeds maximum leaf count (max 16)");
+        assertTickExprErrorAtMonday(clampedCfg, "2024-01-01T00:00:00.[0..0];2s;1s;17", "Interval expansion exceeds maximum leaf count (max 16)");
+        assertTickExprErrorAtMonday(clampedCfg, "[2024-01-01T00:00:[00..10],2024-01-01T00:00:00;2s;1s;10]", "Interval expansion exceeds maximum leaf count (max 16)");
+
+        // 4. Disjoint repeating pre-check error precedence stays unchanged.
+        assertTickExprErrorAtMonday(
+                configuration,
+                "[2024-01-01,2024-01-02;1h;1d;1000000]",
+                "Bracket expansion produces too many intervals (max 1024)"
+        );
+
+        // 5. Repeating suffixes crossing 1,024 work units poll the circuit breaker before expanding,
+        //    and succeed when the caller passes a null breaker or a breaker that does not trip.
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver, configuration, "2024-01-01T00:00:00;2s;1s;1024", 0, 30, 0,
+                out, new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, null
+        );
+        Assert.assertTrue(out.size() >= 2);
+        for (String repeatCase : new String[]{
+                "2024-01-01T00:00:00;2s;1s;1024",
+                "2024-01-01T00:00:00.[0..0];2s;1s;1024"
+        }) {
+            final TrippingCircuitBreaker passingBreaker = new TrippingCircuitBreaker(2, true);
+            out.clear();
+            IntervalUtils.parseTickExpr(
+                    timestampDriver, configuration, repeatCase, 0, repeatCase.length(), 0,
+                    out, new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, passingBreaker
+            );
+            Assert.assertEquals(repeatCase, 1, passingBreaker.checkCount);
+            Assert.assertEquals(repeatCase, 2, out.size());
+        }
+        for (boolean isCancel : new boolean[]{true, false}) {
+            for (String repeatCase : new String[]{
+                    "2024-01-01T00:00:00;2s;1s;1024",
+                    "2024-01-01T00:00:00.[0..0];2s;1s;1024"
+            }) {
+                final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(1, isCancel);
+                out.clear();
+                out.add(9L, 10L);
+                try {
+                    IntervalUtils.parseTickExpr(
+                            timestampDriver, configuration, repeatCase, 0, repeatCase.length(), 0,
+                            out, new StringSink(), mondayNow(), IntervalUtils.TICK_CHECK_ALL, breaker
+                    );
+                    Assert.fail("Expected circuit breaker interruption for " + repeatCase);
+                } catch (CairoException e) {
+                    Assert.assertTrue(repeatCase, e.isInterruption());
+                    Assert.assertEquals(repeatCase, isCancel, e.isCancellation());
+                }
+                Assert.assertEquals(repeatCase, 1, breaker.checkCount);
+                Assert.assertEquals(repeatCase + " must unwind out", 2, out.size());
+                Assert.assertEquals(9L, out.getQuick(0));
+                Assert.assertEquals(10L, out.getQuick(1));
+            }
+            final TrippingCircuitBreaker compileBreaker = new TrippingCircuitBreaker(1, isCancel);
+            final String compileRepeat = "[$today,2024-01-01T00:00:00;2s;1s;1024]";
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, compileRepeat, 0, compileRepeat.length(), 0, compileBreaker)) {
+                Assert.fail("Expected compileTickExpr circuit breaker interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            Assert.assertEquals(1, compileBreaker.checkCount);
         }
 
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
