@@ -49,6 +49,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /**
  * {@link AbstractMultiTenantPool#lock(TableToken)} either takes the lock of the entry or leaves the entry as it found
@@ -364,6 +365,133 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testReturnToPoolDisposesAfterConcurrentReleaseIdleUnpoolable() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant t = pool.get(TOKEN);
+                final AbstractMultiTenantPool.Entry<TestTenant> entry = t.getEntry();
+                final int index = t.getIndex();
+                final Thread returnThread = Thread.currentThread();
+                final AtomicInteger returnThreadCalls = new AtomicInteger();
+                final AtomicBoolean evictedByWorker = new AtomicBoolean(true);
+
+                pool.setReturnPolicy(tenant -> {
+                    if (Thread.currentThread() == returnThread && returnThreadCalls.getAndIncrement() == 0) {
+                        pool.setPoolable(false);
+                        try {
+                            final Throwable thrown = runInThread(() -> evictedByWorker.set(pool.releaseIdleUnpoolable()));
+                            if (thrown != null) {
+                                throw new AssertionError(thrown);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        return true;
+                    }
+                    return pool.isPoolable();
+                });
+
+                t.close();
+
+                Assert.assertEquals(2, returnThreadCalls.get());
+                Assert.assertFalse(evictedByWorker.get());
+                Assert.assertFalse(pool.lastReturnToPoolResult());
+                Assert.assertEquals(1, t.closeCount.get());
+                Assert.assertNull(entry.getTenant(index));
+                Assert.assertEquals(-1L, entry.getOwnerVolatile(index));
+            }
+        });
+    }
+
+    @Test
+    public void testReturnToPoolDisposesWhenPolicyFlipsAfterFence() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant t = pool.get(TOKEN);
+                final AbstractMultiTenantPool.Entry<TestTenant> entry = t.getEntry();
+                final int index = t.getIndex();
+                final AtomicInteger calls = new AtomicInteger();
+                pool.setReturnPolicy(tenant -> calls.getAndIncrement() == 0);
+
+                t.close();
+
+                Assert.assertEquals(2, calls.get());
+                Assert.assertFalse(pool.lastReturnToPoolResult());
+                Assert.assertEquals(1, t.closeCount.get());
+                Assert.assertNull(entry.getTenant(index));
+                Assert.assertEquals(-1L, entry.getOwnerVolatile(index));
+            }
+        });
+    }
+
+    @Test
+    public void testReturnToPoolFastPathPreventsConcurrentGetBorrowingDeclinedTenant() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant declined = pool.get(TOKEN);
+                final AbstractMultiTenantPool.Entry<TestTenant> entry = declined.getEntry();
+                final int index = declined.getIndex();
+                final AtomicInteger calls = new AtomicInteger();
+                final AtomicReference<TestTenant> borrowed = new AtomicReference<>();
+                final CountDownLatch borrowedLatch = new CountDownLatch(1);
+                final CountDownLatch releaseBorrower = new CountDownLatch(1);
+                final AtomicReference<Throwable> borrowerError = new AtomicReference<>();
+                final Thread borrower = new Thread(() -> {
+                    TestTenant b = null;
+                    try {
+                        b = pool.get(TOKEN);
+                        borrowed.set(b);
+                    } catch (Throwable th) {
+                        borrowerError.set(th);
+                    } finally {
+                        borrowedLatch.countDown();
+                        try {
+                            releaseBorrower.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        if (b != null) {
+                            b.close();
+                        }
+                    }
+                });
+
+                pool.setReturnPolicy(tenant -> {
+                    if (tenant == declined && calls.getAndIncrement() == 0) {
+                        borrower.start();
+                        try {
+                            borrowedLatch.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return false;
+                });
+
+                try {
+                    declined.close();
+                    if (borrowerError.get() != null) {
+                        throw new AssertionError(borrowerError.get());
+                    }
+                    Assert.assertNotNull(borrowed.get());
+                    Assert.assertNotSame(declined, borrowed.get());
+                    Assert.assertFalse(pool.lastReturnToPoolResult());
+                    Assert.assertEquals(1, declined.closeCount.get());
+                    Assert.assertNull(entry.getTenant(index));
+                    Assert.assertEquals(-1L, entry.getOwnerVolatile(index));
+                } finally {
+                    releaseBorrower.countDown();
+                    if (borrower.getState() != Thread.State.NEW) {
+                        borrower.join();
+                    }
+                }
+            }
+        });
+    }
+
     // Takes n tenants at once, each from its own slot, and returns them
     private static void assertCapacity(TestPool pool, int n) {
         final TestTenant[] tenants = new TestTenant[n];
@@ -460,7 +588,9 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         private final AtomicInteger failureScriptIdx = new AtomicInteger();
         private final AtomicBoolean failOnce = new AtomicBoolean();
         private volatile Throwable[] failureScript;
+        private volatile boolean lastReturnResult;
         private volatile boolean poolable = true;
+        private volatile Predicate<TestTenant> returnPolicy;
 
         TestPool(CairoConfiguration configuration) {
             super(configuration, configuration.getReaderPoolMaxSegments(), configuration.getInactiveReaderTTL());
@@ -474,6 +604,14 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
             failOnce.set(true);
         }
 
+        boolean isPoolable() {
+            return poolable;
+        }
+
+        boolean lastReturnToPoolResult() {
+            return lastReturnResult;
+        }
+
         void setCloseFailures(Throwable... failures) {
             failureScriptIdx.set(0);
             failureScript = failures;
@@ -481,6 +619,10 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
 
         void setPoolable(boolean poolable) {
             this.poolable = poolable;
+        }
+
+        void setReturnPolicy(Predicate<TestTenant> returnPolicy) {
+            this.returnPolicy = returnPolicy;
         }
 
         @Override
@@ -501,11 +643,14 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
 
         @Override
         protected boolean shouldReturnToPool(TestTenant tenant) {
-            return poolable;
+            final Predicate<TestTenant> policy = returnPolicy;
+            return policy != null ? policy.test(tenant) : poolable;
         }
 
         boolean returnTenant(TestTenant tenant) {
-            return returnToPool(tenant);
+            final boolean returned = returnToPool(tenant);
+            lastReturnResult = returned;
+            return returned;
         }
 
         void tenantClosing() {
