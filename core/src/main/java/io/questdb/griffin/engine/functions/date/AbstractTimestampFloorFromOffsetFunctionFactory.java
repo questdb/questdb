@@ -305,6 +305,12 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         // add()/dateadd use the lowercase microsecond unit while ceil/floor use the uppercase one
         final char addUnit = unit == 'U' ? 'u' : unit;
         final int size = intervals.size();
+        // Cache the last transition-free UTC span [cachedFrom, cachedNextDst) across intervals.
+        // Because getNextDST(x) returns the first transition strictly after x, any window
+        // [walkLo, walkHi] with cachedFrom <= walkLo and walkHi < cachedNextDst has no
+        // transitions in (walkLo, walkHi], so gap adjustment is a no-op.
+        long cachedFrom = Long.MAX_VALUE;
+        long cachedNextDst = Long.MIN_VALUE;
         for (int i = startIndex; i < size; i += 2) {
             final long lo = intervals.getQuick(i);
             final long hi = intervals.getQuick(i + 1);
@@ -346,27 +352,53 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 // margin of pieceLo (when gapBucket < lo <= bucket) or pieceHi (when
                 // gapBucket <= hi < bucket). Interior transitions leave both buckets inside
                 // [lo, hi], so wide finite intervals only walk the two endpoint windows in O(1).
-                if (pieceLo == Long.MIN_VALUE || pieceHi == Long.MAX_VALUE || pieceLo + margin >= pieceHi - margin) {
-                    final long walkLo = (pieceLo != Long.MIN_VALUE ? pieceLo : pieceHi) - margin;
-                    final long walkHi = (pieceHi != Long.MAX_VALUE ? pieceHi : pieceLo) + margin;
-                    if (!adjustFloorGapsInWindow(
-                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, scratch, walkLo, walkHi, intervals
-                    )) {
-                        intervals.setPos(size);
-                        return MonotonicTimestampFunction.NONE;
+                final boolean isTwoWindows = pieceLo != Long.MIN_VALUE && pieceHi != Long.MAX_VALUE
+                        && pieceLo + margin < pieceHi - margin;
+                long walkLo = (pieceLo != Long.MIN_VALUE ? pieceLo : pieceHi) - margin;
+                long walkHi = isTwoWindows ? pieceLo + margin : (pieceHi != Long.MAX_VALUE ? pieceHi : pieceLo) + margin;
+                for (int w = 0; ; ) {
+                    if (walkLo < cachedFrom || walkHi >= cachedNextDst) {
+                        long transition = tzRules.getNextDST(walkLo);
+                        if (transition <= walkLo) {
+                            intervals.setPos(size);
+                            return MonotonicTimestampFunction.NONE;
+                        }
+                        if (transition > walkHi) {
+                            cachedFrom = walkLo;
+                            cachedNextDst = transition;
+                        } else {
+                            long instant = walkLo;
+                            long offset = tzRules.getOffset(instant);
+                            while (true) {
+                                final long nextOffset = tzRules.getOffset(transition);
+                                if (nextOffset > offset) {
+                                    pieceLo = adjustSpringForwardGap(
+                                            timestampDriver, floorFunc, addUnit, stride, lo, hi,
+                                            pieceLo, transition + offset, transition + nextOffset, intervals
+                                    );
+                                }
+                                offset = nextOffset;
+                                instant = transition;
+                                transition = tzRules.getNextDST(instant);
+                                if (transition <= instant) {
+                                    intervals.setPos(size);
+                                    return MonotonicTimestampFunction.NONE;
+                                }
+                                if (transition > walkHi) {
+                                    cachedFrom = instant;
+                                    cachedNextDst = transition;
+                                    break;
+                                }
+                            }
+                        }
                     }
-                } else {
-                    final long origPieceLo = pieceLo;
-                    if (!adjustFloorGapsInWindow(
-                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, scratch, origPieceLo - margin, origPieceLo + margin, intervals
-                    ) || !adjustFloorGapsInWindow(
-                            tzRules, timestampDriver, floorFunc, addUnit, stride, lo, hi, scratch, pieceHi - margin, pieceHi + margin, intervals
-                    )) {
-                        intervals.setPos(size);
-                        return MonotonicTimestampFunction.NONE;
+                    if (!isTwoWindows || w == 1) {
+                        break;
                     }
+                    w = 1;
+                    walkLo = pieceHi - margin;
+                    walkHi = pieceHi + margin;
                 }
-                pieceLo = scratch.getLo();
             }
             if (pieceLo <= pieceHi) {
                 intervals.add(pieceLo, pieceHi);
@@ -460,58 +492,37 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         return !returnUtc && effectiveOffset == 0 && invertBucketWidth > 0;
     }
 
-    private static boolean adjustFloorGapsInWindow(
-            TimeZoneRules tzRules,
+    private static long adjustSpringForwardGap(
             TimestampDriver timestampDriver,
             TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
             char addUnit,
             int stride,
             long lo,
             long hi,
-            Interval piece,
-            long walkLo,
-            long walkHi,
+            long pieceLo,
+            long gapLo,
+            long gapHi,
             LongList intervals
     ) {
-        long pieceLo = piece.getLo();
-        long instant = walkLo;
-        long offset = tzRules.getOffset(instant);
-        while (true) {
-            final long transition = tzRules.getNextDST(instant);
-            if (transition <= instant) {
-                return false;
+        final long bucket = floorFunc.floor(gapHi - 1, stride, 0);
+        final long bucketHi = timestampDriver.add(bucket, addUnit, stride);
+        assert bucket <= gapHi - 1 && bucketHi > bucket;
+        if (bucket > gapLo && bucketHi > gapHi) {
+            // the local times [gapHi, bucketHi) floor to gapBucket rather than bucket
+            final long gapBucket = floorFunc.floor(gapLo, stride, 0);
+            assert gapBucket <= gapLo;
+            final boolean isBucketIn = bucket >= lo && bucket <= hi;
+            final boolean isGapBucketIn = gapBucket >= lo && gapBucket <= hi;
+            if (isBucketIn && !isGapBucketIn) {
+                // they leave the bucket, which the piece holds
+                intervals.add(pieceLo, gapHi - 1);
+                return bucketHi;
             }
-            if (transition > walkHi) {
-                break;
+            if (!isBucketIn && isGapBucketIn) {
+                intervals.add(gapHi, bucketHi - 1);
             }
-            final long nextOffset = tzRules.getOffset(transition);
-            if (nextOffset > offset) {
-                // clocks spring forward over the local times [gapLo, gapHi)
-                final long gapLo = transition + offset;
-                final long gapHi = transition + nextOffset;
-                final long bucket = floorFunc.floor(gapHi - 1, stride, 0);
-                final long bucketHi = timestampDriver.add(bucket, addUnit, stride);
-                assert bucket <= gapHi - 1 && bucketHi > bucket;
-                if (bucket > gapLo && bucketHi > gapHi) {
-                    // the local times [gapHi, bucketHi) floor to gapBucket rather than bucket
-                    final long gapBucket = floorFunc.floor(gapLo, stride, 0);
-                    assert gapBucket <= gapLo;
-                    final boolean isBucketIn = bucket >= lo && bucket <= hi;
-                    final boolean isGapBucketIn = gapBucket >= lo && gapBucket <= hi;
-                    if (isBucketIn && !isGapBucketIn) {
-                        // they leave the bucket, which the piece holds
-                        intervals.add(pieceLo, gapHi - 1);
-                        pieceLo = bucketHi;
-                    } else if (!isBucketIn && isGapBucketIn) {
-                        intervals.add(gapHi, bucketHi - 1);
-                    }
-                }
-            }
-            offset = nextOffset;
-            instant = transition;
         }
-        piece.of(pieceLo, piece.getHi());
-        return true;
+        return pieceLo;
     }
 
     private static boolean canSkipDstGapCorrection(TimestampDriver timestampDriver, int stride, char unit, long from, long offset) {

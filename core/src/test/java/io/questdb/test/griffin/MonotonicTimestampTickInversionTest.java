@@ -1418,6 +1418,377 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFloorNamedTzIntervalsCachesDstSpan() throws Exception {
+        final TimestampDriver micros = MicrosTimestampDriver.INSTANCE;
+        final TimestampDriver nanos = NanosTimestampDriver.INSTANCE;
+        final TimeZoneRules london = micros.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/London");
+        final TimeZoneRules newYork = micros.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "America/New_York");
+        final TimeZoneRules newYorkNanos = nanos.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "America/New_York");
+        final TimeZoneRules lordHowe = micros.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Australia/Lord_Howe");
+        final TimeZoneRules utc = micros.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "UTC");
+        final long minTs = 0L;
+        final long maxTs = micros.getMaxDesignatedTimestamp();
+        final long maxNanosTs = nanos.getMaxDesignatedTimestamp();
+        final long hourUs = micros.fromHours(1);
+        final long dayUs = micros.fromDays(1);
+        final long dayNs = nanos.fromDays(1);
+        final Interval scratch = new Interval();
+
+        // 1. Consecutive narrow intervals inside one transition-free season share a single getNextDST()
+        //    lookup and make zero getOffset() calls.
+        final CountingTimeZoneRules countedLondon = new CountingTimeZoneRules(london);
+        final LongList intervals = new LongList();
+        for (int day = 1; day <= 30; day++) {
+            final long lo = parseMicros(String.format("2024-01-%02dT09:00:00.000000Z", day));
+            intervals.add(lo, lo + hourUs - 1);
+        }
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, micros, countedLondon, 'h', 1, minTs, maxTs
+                )
+        );
+        Assert.assertEquals(60, intervals.size());
+        for (int day = 1; day <= 30; day++) {
+            final long expectedLo = parseMicros(String.format("2024-01-%02dT09:00:00.000000Z", day));
+            Assert.assertEquals(expectedLo, intervals.getQuick((day - 1) * 2));
+            Assert.assertEquals(expectedLo + hourUs - 1, intervals.getQuick((day - 1) * 2 + 1));
+        }
+        Assert.assertEquals("narrow transition-free season should call getNextDST once", 1, countedLondon.nextDstCalls);
+        Assert.assertEquals("transition-free season should skip getOffset completely", 0, countedLondon.offsetCalls);
+
+        // 2. Wide 5-day (#workday, > 2 * margin = 96h) intervals over a full year reuse the cache
+        //    across both endpoint windows and match independent single-interval inversion bit-for-bit.
+        final CountingTimeZoneRules countedNy = new CountingTimeZoneRules(newYork);
+        final LongList workdayInput = new LongList();
+        final long start2024 = parseMicros("2024-01-01T00:00:00.000000Z");
+        for (int w = 0; w < 52; w++) {
+            final long lo = start2024 + w * 7 * dayUs;
+            workdayInput.add(lo, lo + 5 * dayUs - 1);
+        }
+        intervals.clear();
+        intervals.add(workdayInput);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, micros, countedNy, 'h', 1, minTs, maxTs
+                )
+        );
+        assertMatchesSingleIntervalFloorOracle(intervals, workdayInput, micros, newYork, 'h', 1, minTs, maxTs);
+        Assert.assertTrue("expected cached 5d lookups, got nextDst=" + countedNy.nextDstCalls, countedNy.nextDstCalls <= 12);
+        Assert.assertTrue("expected cached 5d offset lookups, got offset=" + countedNy.offsetCalls, countedNy.offsetCalls <= 10);
+
+        // 3. Biweekly 10-day (> 4 * margin) intervals with gap-straddling 45m stride also cache both
+        //    endpoint windows and match the single-interval oracle.
+        countedLondon.reset();
+        final LongList biweeklyInput = new LongList();
+        for (int i = 0; i < 26; i++) {
+            final long lo = start2024 + i * 14 * dayUs;
+            biweeklyInput.add(lo, lo + 10 * dayUs - 1);
+        }
+        intervals.clear();
+        intervals.add(biweeklyInput);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, micros, countedLondon, 'm', 45, minTs, maxTs
+                )
+        );
+        assertMatchesSingleIntervalFloorOracle(intervals, biweeklyInput, micros, london, 'm', 45, minTs, maxTs);
+        Assert.assertTrue("expected cached 10d lookups, got nextDst=" + countedLondon.nextDstCalls, countedLondon.nextDstCalls <= 10);
+        Assert.assertTrue("expected cached 10d offset lookups, got offset=" + countedLondon.offsetCalls, countedLondon.offsetCalls <= 8);
+
+        // 4. Dense intervals straddling spring-forward and fall-back transitions (including 45m in London,
+        //    15m inside a 1h gap where bucketHi == gapHi, and 17m in Australia/Lord_Howe 30m DST):
+        //    covers all four (isBucketIn, isGapBucketIn) combinations, bucket > gapLo && bucketHi <= gapHi,
+        //    bucket == gapLo, post-transition cache update, and subsequent intervals with walkLo < transition.
+        for (Object[] spec : new Object[][]{
+                {london, 'm', 45, parseMicros("2024-03-29T00:00:00.000000Z")},
+                {london, 'm', 15, parseMicros("2024-03-29T00:00:00.000000Z")},
+                {london, 'h', 1, parseMicros("2024-03-29T00:00:00.000000Z")},
+                {london, 'm', 45, parseMicros("2024-10-25T00:00:00.000000Z")},
+                {lordHowe, 'm', 17, parseMicros("2024-10-04T00:00:00.000000Z")}
+        }) {
+            final TimeZoneRules rules = (TimeZoneRules) spec[0];
+            final char unit = (char) spec[1];
+            final int stride = (int) spec[2];
+            final long base = (long) spec[3];
+            final LongList denseInput = new LongList();
+            for (int i = 0; i < 160; i++) {
+                final long lo = base + i * micros.fromMinutes(45);
+                final long width = (i % 5 == 0) ? micros.fromMinutes(90) : micros.fromMinutes(30);
+                denseInput.add(lo, lo + width);
+            }
+            // Also append an interval aligned so walkLo == transition exactly, followed by later intervals.
+            final long transition = rules.getNextDST(base);
+            final long alignedLo = transition + micros.fromHours(48);
+            denseInput.add(alignedLo, alignedLo + hourUs - 1);
+            denseInput.add(alignedLo + 4 * dayUs, alignedLo + 4 * dayUs + hourUs - 1);
+            IntervalUtils.sortAndUnionInPlace(denseInput, 0);
+
+            intervals.clear();
+            intervals.add(denseInput);
+            Assert.assertEquals(
+                    MonotonicTimestampFunction.EXACT,
+                    TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                            intervals, 0, scratch, micros, rules, unit, stride, minTs, maxTs
+                    )
+            );
+            assertMatchesSingleIntervalFloorOracle(intervals, denseInput, micros, rules, unit, stride, minTs, maxTs);
+        }
+
+        // Explicit exact assertions for both spring-forward gap branches on 2024-03-31 Europe/London (45m stride,
+        // gap [01:00, 02:00), gapBucket=00:45, bucket=01:30, bucketHi=02:15):
+        // - !isBucketIn && isGapBucketIn: [00:45, 01:15] includes gapBucket (00:45) and excludes bucket (01:30),
+        //   pulling local [02:00, 02:15) = [01:00Z, 01:15Z) into the preimage -> [00:45Z, 01:14:59.999999Z].
+        // - isBucketIn && !isGapBucketIn: [01:30, 02:15] includes bucket (01:30) and excludes gapBucket (00:45),
+        //   removing local [02:00, 02:15) -> [01:15Z, 01:59:59.999999Z].
+        // - Follow with a post-transition interval to verify cachedFrom/cachedNextDst updated on walk exit.
+        countedLondon.reset();
+        intervals.clear();
+        intervals.add(parseMicros("2024-03-20T00:00:00.000000Z"), parseMicros("2024-03-31T00:45:00.000000Z"));
+        intervals.add(parseMicros("2024-03-31T01:30:00.000000Z"), parseMicros("2024-03-31T02:15:00.000000Z"));
+        intervals.add(parseMicros("2024-04-10T09:00:00.000000Z"), parseMicros("2024-04-10T09:44:59.999999Z"));
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, micros, countedLondon, 'm', 45, minTs, maxTs
+                )
+        );
+        assertIntervals(
+                intervals,
+                parseMicros("2024-03-20T00:00:00.000000Z"), parseMicros("2024-03-31T00:59:59.999999Z"),
+                parseMicros("2024-03-31T01:00:00.000000Z"), parseMicros("2024-03-31T01:14:59.999999Z"),
+                parseMicros("2024-03-31T01:15:00.000000Z"), parseMicros("2024-03-31T01:59:59.999999Z"),
+                parseMicros("2024-04-10T08:00:00.000000Z"), parseMicros("2024-04-10T08:44:59.999999Z")
+        );
+        // 2024-04-10 hits the post-transition span cached when 2024-03-31 exited its walk.
+        Assert.assertEquals(5, countedLondon.nextDstCalls);
+
+        // 5. Open-lo, open-hi, empty-after-floor, prefix preservation (startIndex = 2), and fixed-offset rules.
+        countedLondon.reset();
+        intervals.clear();
+        intervals.add(1L, 2L);
+        intervals.add(parseMicros("2024-01-10T00:00:00.000000Z"), parseMicros("2024-01-10T00:59:59.999999Z"));
+        intervals.add(parseMicros("2024-01-11T00:10:00.000000Z"), parseMicros("2024-01-11T00:20:00.000000Z")); // empty after 1h floor
+        intervals.add(Long.MIN_VALUE, parseMicros("2024-01-12T00:00:00.000000Z"));
+        intervals.add(parseMicros("2024-01-13T00:00:00.000000Z"), Long.MAX_VALUE);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 2, scratch, micros, countedLondon, 'h', 1, minTs, maxTs
+                )
+        );
+        assertIntervals(
+                intervals,
+                1L, 2L,
+                Long.MIN_VALUE, parseMicros("2024-01-12T00:59:59.999999Z"),
+                parseMicros("2024-01-13T00:00:00.000000Z"), Long.MAX_VALUE
+        );
+        Assert.assertEquals("all intervals in Jan 2024 share one cached span", 1, countedLondon.nextDstCalls);
+        Assert.assertEquals(0, countedLondon.offsetCalls);
+
+        final CountingTimeZoneRules countedUtc = new CountingTimeZoneRules(utc);
+        intervals.clear();
+        for (int i = 0; i < 30; i++) {
+            final long lo = start2024 + i * dayUs;
+            intervals.add(lo, lo + hourUs - 1);
+        }
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, micros, countedUtc, 'h', 1, minTs, maxTs
+                )
+        );
+        Assert.assertEquals(60, intervals.size());
+        Assert.assertEquals(start2024, intervals.getQuick(0));
+        Assert.assertEquals(start2024 + 29 * dayUs + hourUs - 1, intervals.getQuick(59));
+        Assert.assertEquals(1, countedUtc.nextDstCalls);
+        // Only localIntervalsToUtc() calls getOffset(0) once on the fixed-offset fast path.
+        Assert.assertEquals(1, countedUtc.offsetCalls);
+
+        // 6. Reverse-sorted intervals miss cleanly when walkLo < cachedFrom and still match the oracle.
+        final LongList reversedInput = new LongList();
+        for (int i = 19; i >= 0; i--) {
+            final long lo = start2024 + i * 14 * dayUs;
+            reversedInput.add(lo, lo + hourUs - 1);
+        }
+        intervals.clear();
+        intervals.add(reversedInput);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, micros, newYork, 'h', 1, minTs, maxTs
+                )
+        );
+        assertMatchesSingleIntervalFloorOracle(intervals, reversedInput, micros, newYork, 'h', 1, minTs, maxTs);
+
+        // 7. TIMESTAMP_NS wide 5-day intervals cache across both endpoint windows too.
+        final CountingTimeZoneRules countedNyNanos = new CountingTimeZoneRules(newYorkNanos);
+        final LongList nanoWorkdays = new LongList();
+        final long start2024Ns = nanos.parseFloorLiteral("2024-01-01T00:00:00.000000000Z");
+        for (int w = 0; w < 52; w++) {
+            final long lo = start2024Ns + w * 7 * dayNs;
+            nanoWorkdays.add(lo, lo + 5 * dayNs - 1);
+        }
+        intervals.clear();
+        intervals.add(nanoWorkdays);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, nanos, countedNyNanos, 'h', 1, minTs, maxNanosTs
+                )
+        );
+        assertMatchesSingleIntervalFloorOracle(intervals, nanoWorkdays, nanos, newYorkNanos, 'h', 1, minTs, maxNanosTs);
+        Assert.assertTrue("expected cached nano lookups, got nextDst=" + countedNyNanos.nextDstCalls, countedNyNanos.nextDstCalls <= 12);
+        Assert.assertTrue("expected cached nano offset lookups, got offset=" + countedNyNanos.offsetCalls, countedNyNanos.offsetCalls <= 10);
+
+        // 8. Multiple transitions within a single walk window (exercises transition <= walkHi loop continuation).
+        final long t1 = parseMicros("2024-06-10T01:00:00.000000Z");
+        final long t2 = parseMicros("2024-06-11T01:00:00.000000Z");
+        final TimeZoneRules doubleTransitionRules = new CountingTimeZoneRules(utc) {
+            @Override
+            public long getDstGapOffset(long localEpoch) {
+                return localEpoch >= t1 && localEpoch < t1 + hourUs ? localEpoch - t1 : 0L;
+            }
+
+            @Override
+            public long getLocalOffset(long localEpoch) {
+                return localEpoch >= t1 + hourUs && localEpoch < t2 + hourUs ? hourUs : 0L;
+            }
+
+            @Override
+            public long getLocalOffset(long localEpoch, int year) {
+                return getLocalOffset(localEpoch);
+            }
+
+            @Override
+            public boolean getLocalTransitionFreeRange(long localEpoch, long[] out) {
+                return false;
+            }
+
+            @Override
+            public long getNextDST(long utcEpoch) {
+                if (utcEpoch < t1) {
+                    return t1;
+                }
+                if (utcEpoch < t2) {
+                    return t2;
+                }
+                return Long.MAX_VALUE;
+            }
+
+            @Override
+            public long getOffset(long utcEpoch) {
+                if (utcEpoch < t1) {
+                    return 0L;
+                }
+                if (utcEpoch < t2) {
+                    return hourUs;
+                }
+                return 0L;
+            }
+
+            @Override
+            public boolean hasFixedOffset() {
+                return false;
+            }
+        };
+        intervals.clear();
+        intervals.add(parseMicros("2024-06-10T01:30:00.000000Z"), parseMicros("2024-06-10T03:00:00.000000Z"));
+        intervals.add(parseMicros("2024-06-15T00:00:00.000000Z"), parseMicros("2024-06-15T01:00:00.000000Z"));
+        Assert.assertEquals(
+                MonotonicTimestampFunction.EXACT,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 0, scratch, micros, doubleTransitionRules, 'm', 45, minTs, maxTs
+                )
+        );
+        // On 2024-06-10 with 45m stride, gap [01:00, 02:00) causes bucket 01:30..02:15 to re-floor
+        // [02:00, 02:15) to 00:45 (< lo), so the preimage of [01:30, 03:00] starts at local 02:15 = 01:15Z.
+        assertIntervals(
+                intervals,
+                parseMicros("2024-06-10T01:15:00.000000Z"), parseMicros("2024-06-10T02:44:59.999999Z"),
+                parseMicros("2024-06-15T00:00:00.000000Z"), parseMicros("2024-06-15T01:29:59.999999Z")
+        );
+
+        // 9. Fail-closed guards when getNextDST() fails to advance (both on the initial window check
+        //    and mid-walk after a spring-forward gap piece has already been appended): must return NONE
+        //    and restore intervals untouched including any prefix before startIndex.
+        final TimeZoneRulesMillis nonAdvancing = new TimeZoneRulesMillis(ZoneId.of("Europe/London").getRules());
+        final long base = parseMicros("2024-01-15T12:00:00.000000Z");
+        for (long hi : new long[]{base + hourUs, base + 5 * dayUs}) {
+            intervals.clear();
+            intervals.add(1L, 2L);
+            intervals.add(base, hi);
+            Assert.assertEquals(
+                    MonotonicTimestampFunction.NONE,
+                    TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                            intervals, 2, scratch, micros, nonAdvancing, 'h', 1, minTs, maxTs
+                    )
+            );
+            assertIntervals(intervals, 1L, 2L, base, hi);
+        }
+
+        final long springTransition = london.getNextDST(parseMicros("2024-03-01T00:00:00.000000Z"));
+        final TimeZoneRules failMidWalk = new CountingTimeZoneRules(london) {
+            @Override
+            public long getNextDST(long utcEpoch) {
+                return utcEpoch >= springTransition ? utcEpoch : super.getNextDST(utcEpoch);
+            }
+        };
+        final long springLo = parseMicros("2024-03-31T01:30:00.000000Z");
+        final long springHi = parseMicros("2024-03-31T03:00:00.000000Z");
+        intervals.clear();
+        intervals.add(1L, 2L);
+        intervals.add(springLo, springHi);
+        Assert.assertEquals(
+                MonotonicTimestampFunction.NONE,
+                TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                        intervals, 2, scratch, micros, failMidWalk, 'm', 45, minTs, maxTs
+                )
+        );
+        assertIntervals(intervals, 1L, 2L, springLo, springHi);
+    }
+
+    @Test
+    public void testFloorNamedTzMultiIntervalTickSqlParity() throws Exception {
+        // End-to-end SQL parity for multi-interval date-variable TICK predicates (narrow daily
+        // periodic repeats and wide 5-day #workday spans across DST transitions) under both
+        // TIMESTAMP and TIMESTAMP_NS, verifying filter-free interval scans match the row filter.
+        for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (ts " + type + ", ts2 " + type + ", v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                // Insert rows every 6 hours across 2023-01-01..2025-01-01 (covering 4 DST transitions)
+                // plus dense 15-minute rows around London 2024 spring-forward and fall-back.
+                final long step6h = 6L * 3_600_000_000L;
+                final String baseExpr = "('2023-01-01T00:00:00.000000Z'::timestamp + (x - 1) * " + step6h + ")::" + type;
+                final String springExpr = "('2024-03-30T00:00:00.000000Z'::timestamp + (x - 1) * 900_000_000)::" + type;
+                final String fallExpr = "('2024-10-26T00:00:00.000000Z'::timestamp + (x - 1) * 900_000_000)::" + type;
+                execute("INSERT INTO t SELECT " + baseExpr + ", " + baseExpr + ", x FROM long_sequence(2_920)");
+                execute("INSERT INTO t SELECT " + springExpr + ", " + springExpr + ", 10_000 + x FROM long_sequence(288)");
+                execute("INSERT INTO t SELECT " + fallExpr + ", " + fallExpr + ", 20_000 + x FROM long_sequence(288)");
+
+                setCurrentMicros(parseMicros("2024-12-15T12:00:00.000000Z"));
+                try {
+                    for (String predicate : new String[]{
+                            "timestamp_floor('1h', {ts}, null, '00:00', 'America/New_York') IN '$today - 400d;1h;1d;400'",
+                            "timestamp_floor('45m', {ts}, null, '00:00', 'Europe/London') IN '$today - 400d;2h;1d;400'",
+                            "timestamp_floor('1h', {ts}, null, '00:00', 'America/New_York') IN '[$today - 100w..$today]#workday'",
+                            "timestamp_floor('45m', {ts}, null, '00:00', 'Europe/London') IN '[$today - 100w..$today]#workday'"
+                    }) {
+                        assertNoRowFilter(predicate);
+                        assertSameRowsAsRowFilter(predicate);
+                        Assert.assertTrue(predicate, rowCount(predicate) > 0);
+                    }
+                } finally {
+                    setCurrentMicros(-1);
+                    execute("DROP TABLE t");
+                }
+            });
+        }
+    }
+
+    @Test
     public void testInexactChainsKeepRowFilter() throws Exception {
         // a chain that maps intervals back to wider ones, or not at all, keeps the predicate as a
         // row filter that selects the rows
@@ -5029,6 +5400,34 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         assertSameRowsAsRowFilter(predicate);
     }
 
+    private static void assertMatchesSingleIntervalFloorOracle(
+            LongList actual,
+            LongList input,
+            TimestampDriver driver,
+            TimeZoneRules tzRules,
+            char unit,
+            int stride,
+            long minTs,
+            long maxTs
+    ) {
+        final LongList expected = new LongList();
+        final LongList single = new LongList(4);
+        final Interval scratch = new Interval();
+        for (int i = 0, n = input.size(); i < n; i += 2) {
+            single.clear();
+            single.add(input.getQuick(i), input.getQuick(i + 1));
+            Assert.assertEquals(
+                    MonotonicTimestampFunction.EXACT,
+                    TimestampFloorFromOffsetFunctionFactory.invertFloorNamedTzIntervalsForTesting(
+                            single, 0, scratch, driver, tzRules, unit, stride, minTs, maxTs
+                    )
+            );
+            expected.add(single);
+        }
+        IntervalUtils.sortAndUnionInPlace(expected, 0);
+        Assert.assertEquals(expected, actual);
+    }
+
     private void assertSameRowsAsRowFilter(String predicate) throws SqlException {
         final String sql = "SELECT * FROM t WHERE " + predicate.replace("{ts}", "ts");
         try {
@@ -5041,6 +5440,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     private static class CountingTimeZoneRules implements TimeZoneRules {
         private final TimeZoneRules delegate;
         private int nextDstCalls;
+        private int offsetCalls;
 
         private CountingTimeZoneRules(TimeZoneRules delegate) {
             this.delegate = delegate;
@@ -5059,6 +5459,11 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         @Override
         public long getLocalOffset(long localEpoch) {
             return delegate.getLocalOffset(localEpoch);
+        }
+
+        @Override
+        public boolean getLocalTransitionFreeRange(long localEpoch, long[] out) {
+            return delegate.getLocalTransitionFreeRange(localEpoch, out);
         }
 
         @Override
@@ -5090,11 +5495,13 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
 
         @Override
         public long getOffset(long utcEpoch, int year) {
+            offsetCalls++;
             return delegate.getOffset(utcEpoch, year);
         }
 
         @Override
         public long getOffset(long utcEpoch) {
+            offsetCalls++;
             return delegate.getOffset(utcEpoch);
         }
 
@@ -5120,6 +5527,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
 
         private void reset() {
             nextDstCalls = 0;
+            offsetCalls = 0;
         }
     }
 
