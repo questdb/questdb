@@ -769,12 +769,6 @@ public class MatViewRefreshLimitPendingTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertViewRows(CairoEngine engine, SqlExecutionContext context, String expected) throws Exception {
-        final StringSink sink = new StringSink();
-        TestUtils.printSql(engine, context, "price_1h ORDER BY ts", sink);
-        TestUtils.assertEquals(expected, sink);
-    }
-
     // The base holds rows at 10:10 and 12:00 on 2024-09-10, the FULL refresh builds the view's 10:00 and 12:00 buckets,
     // and the clock reads 12:30: with REFRESH LIMIT 1 HOUR the frozen zone ends at the 11:00 bucket floor. The view has
     // no limit.
@@ -806,6 +800,10 @@ public class MatViewRefreshLimitPendingTest extends AbstractCairoTest {
 
     private static TableToken viewToken() {
         return engine.verifyTableName("price_1h");
+    }
+
+    private void assertViewRows(CairoEngine engine, SqlExecutionContext context, String expected) throws Exception {
+        assertQuery("price_1h ORDER BY ts").withEngine(engine).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns(expected);
     }
 
     // Opens a new engine on the database, as a restart does, and runs the check on it, see AlterMatViewAsTest.
