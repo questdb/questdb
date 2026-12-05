@@ -7,7 +7,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -30,10 +29,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.parseSingleTable;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 public class QwpSchemaStringGeoHashE2ETest extends AbstractQwpWebSocketTest {
     private static final String CORPUS = "/io/questdb/client/cutlass/qwp/string-geohash-conversions.tsv";
@@ -362,25 +361,11 @@ public class QwpSchemaStringGeoHashE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void assertResponse(WebSocketClient client, boolean success, String part) {
-        AtomicReference<WebSocketResponse> ref = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse response = new WebSocketResponse();
-                Assert.assertTrue(response.readFrom(ptr, len));
-                ref.set(response);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close " + code + ": " + reason);
-            }
-        }, 5_000));
-        Assert.assertNotNull(ref.get());
-        Assert.assertEquals(success, ref.get().isSuccess());
-        Assert.assertEquals(0, ref.get().getSequence());
+        WebSocketResponse response = receiveResponse(client);
+        Assert.assertEquals(success, response.isSuccess());
+        Assert.assertEquals(0, response.getSequence());
         if (part != null) {
-            Assert.assertTrue(ref.get().getErrorMessage(), ref.get().getErrorMessage().contains(part));
+            Assert.assertTrue(response.getErrorMessage(), response.getErrorMessage().contains(part));
         }
     }
 

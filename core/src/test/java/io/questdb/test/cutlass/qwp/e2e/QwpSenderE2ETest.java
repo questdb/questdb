@@ -31,8 +31,6 @@ import io.questdb.client.Sender;
 import io.questdb.client.SenderError;
 import io.questdb.client.SenderErrorHandler;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
@@ -67,6 +65,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_GEOHASH;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 /**
  * End-to-end tests for the QWP (QuestDB Wire Protocol) WebSocket sender.
@@ -5247,12 +5247,9 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             byte[] payload
     ) throws Exception {
         WebSocketResponse response;
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertFalse(client.isQwpSchemaEnabled());
             table.getOrCreateColumn("v", io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_BINARY, true)
                     .addBinary(payload);
             table.nextRow();
@@ -5320,34 +5317,12 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
                 "table=" + table, "column=v", "inputType=" + inputType, "targetType=GEOHASH");
     }
 
-    private static WebSocketResponse receiveResponse(WebSocketClient client) {
-        AtomicReference<WebSocketResponse> result = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse response = new WebSocketResponse();
-                Assert.assertTrue(response.readFrom(ptr, len, false));
-                result.set(response);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertNotNull(result.get());
-        return result.get();
-    }
-
     private static void sendLegacyNaN(int port, String tableName, String source, boolean withBitmap, String target) throws Exception {
         long rawBits = source.equals("float") ? 0x7fc00000L : 0x7ff8000000000000L;
         WebSocketResponse response;
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertFalse(client.isQwpSchemaEnabled());
             byte wireType = source.equals("float") ? QwpConstants.TYPE_FLOAT : QwpConstants.TYPE_DOUBLE;
             QwpTableBuffer.ColumnBuffer value = table.getOrCreateColumn("v", wireType, withBitmap);
             if (source.equals("float")) {
@@ -5397,12 +5372,9 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     private static void sendLegacyFloatingLongEdges(
             int port, String tableName, boolean floatSource, long belowBits, long atBits
     ) throws Exception {
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertFalse(client.isQwpSchemaEnabled());
             QwpTableBuffer.ColumnBuffer source = table.getOrCreateColumn("source", QwpConstants.TYPE_VARCHAR, true);
             QwpTableBuffer.ColumnBuffer value = table.getOrCreateColumn("v",
                     floatSource ? QwpConstants.TYPE_FLOAT : QwpConstants.TYPE_DOUBLE, false);
@@ -5439,12 +5411,9 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
 
     private static void sendLegacyFloatingLongAbove(int port, String tableName, boolean floatSource, long bits) throws Exception {
         WebSocketResponse response;
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertFalse(client.isQwpSchemaEnabled());
             byte wireType = floatSource ? QwpConstants.TYPE_FLOAT : QwpConstants.TYPE_DOUBLE;
             QwpTableBuffer.ColumnBuffer value = table.getOrCreateColumn("v", wireType, false);
             if (floatSource) value.addFloat(Float.intBitsToFloat((int) bits));

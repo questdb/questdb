@@ -11,7 +11,6 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
@@ -36,6 +35,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectSchemaClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.describe;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
@@ -53,7 +54,7 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
                 String legacyTable = "legacy_string_" + target.name().toLowerCase(Locale.ROOT);
                 execute("create table " + tableName + " (case_id long, value " + target.sqlType + ", ts timestamp) timestamp(ts) partition by day wal");
                 execute("create table " + legacyTable + " (case_id long, value " + target.sqlType + ", ts timestamp) timestamp(ts) partition by day wal");
-                try (WebSocketClient client = connectSchema(port);
+                try (WebSocketClient client = connectSchemaClient(port);
                      QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                      QwpTableBuffer table = new QwpTableBuffer(tableName)) {
                     QwpSchemaResponse schema = describe(client, requestId++, tableName);
@@ -96,11 +97,9 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
                 String tableName = "legacy_string_invalid_" + rejected++;
                 execute("create table " + tableName + " (value " + vector.target.sqlType + ", ts timestamp) timestamp(ts) partition by day wal");
                 WebSocketResponse response;
-                try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+                try (WebSocketClient client = connectLegacyClient(port);
                      QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                      QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-                    client.connect("127.0.0.1", port);
-                    client.upgrade("/write/v4", null);
                     table.getOrCreateColumn("value", io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_VARCHAR, true).addString(vector.input);
                     table.nextRow();
                     int length = encoder.encode(table);
@@ -132,11 +131,9 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
             for (int i = 0; i < inputs.length; i++) {
                 String tableName = "legacy_long_wrap_" + i;
                 execute("create table " + tableName + " (value long, ts timestamp) timestamp(ts) partition by day wal");
-                try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+                try (WebSocketClient client = connectLegacyClient(port);
                      QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                      QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-                    client.connect("127.0.0.1", port);
-                    client.upgrade("/write/v4", null);
                     table.getOrCreateColumn("value", io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_VARCHAR, true).addString(inputs[i]);
                     table.nextRow();
                     int length = encoder.encode(table);
@@ -153,7 +150,7 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
     public void testFailureRollbackAndDuplicateFirstWins() throws Exception {
         runInContext(port -> {
             execute("create table schema_string_rows (value byte, only_b long, ts timestamp) timestamp(ts) partition by day wal");
-            try (WebSocketClient client = connectSchema(port);
+            try (WebSocketClient client = connectSchemaClient(port);
                  QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                  QwpTableBuffer table = new QwpTableBuffer("schema_string_rows")) {
                 QwpSchemaBinding binding = new QwpSchemaBinding(table, describe(client, 900, "schema_string_rows"));
@@ -189,7 +186,7 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
                 for (boolean withOmission : new boolean[]{false, true}) {
                     String tableName = "schema_string_null_" + target.name().toLowerCase(Locale.ROOT) + (withOmission ? "_bitmap" : "_plain");
                     execute("create table " + tableName + " (value " + target.sqlType + ", ts timestamp) timestamp(ts) partition by day wal");
-                    try (WebSocketClient client = connectSchema(port);
+                    try (WebSocketClient client = connectSchemaClient(port);
                          QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                          QwpTableBuffer table = new QwpTableBuffer(tableName)) {
                         QwpSchemaBinding binding = new QwpSchemaBinding(table, describe(client, requestId++, tableName));
@@ -247,7 +244,7 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
             execute("create table schema_string_numeric_sf (i int, f float, d double, ts timestamp) timestamp(ts) partition by day wal");
             File sfRoot = temp.newFolder("qwp-schema-string-numeric-sf");
             String slot = new File(sfRoot, "default").getAbsolutePath();
-            try (WebSocketClient client = connectSchema(port);
+            try (WebSocketClient client = connectSchemaClient(port);
                  QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                  QwpTableBuffer table = new QwpTableBuffer("schema_string_numeric_sf")) {
                 QwpSchemaBinding binding = new QwpSchemaBinding(table, describe(client, 901, "schema_string_numeric_sf"));
@@ -334,21 +331,6 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
         Assert.assertFalse(table.hasNextRow());
     }
 
-    private static WebSocketClient connectSchema(int port) {
-        WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
-        boolean success = false;
-        try {
-            client.requestQwpSchema();
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertTrue(client.isQwpSchemaEnabled());
-            success = true;
-            return client;
-        } finally {
-            if (!success) client.close();
-        }
-    }
-
     private static List<Vector> readVectors() throws Exception {
         List<Vector> result = new ArrayList<>();
         try (InputStream stream = QwpSchemaStringNumericE2ETest.class.getResourceAsStream(CORPUS)) {
@@ -389,12 +371,9 @@ public class QwpSchemaStringNumericE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void sendLegacyAccepted(int port, String tableName, List<Vector> vectors) throws Exception {
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertFalse(client.isQwpSchemaEnabled());
             int row = 0;
             for (Vector vector : vectors) {
                 if (!vector.invalid) {

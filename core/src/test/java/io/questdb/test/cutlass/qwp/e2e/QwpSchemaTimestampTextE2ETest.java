@@ -7,8 +7,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -32,9 +30,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 public class QwpSchemaTimestampTextE2ETest extends AbstractQwpWebSocketTest {
     private static final String CORPUS = "/io/questdb/test/cutlass/qwp/e2e/timestamp-to-text.tsv";
@@ -184,10 +182,9 @@ public class QwpSchemaTimestampTextE2ETest extends AbstractQwpWebSocketTest {
                 + (bitmap ? "_bitmap" : "_plain");
         execute("create table " + tableName + " (v " + target.sqlType
                 + ", ts timestamp) timestamp(ts) partition by day wal");
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            connectLegacyClient(client, port);
             table.getOrCreateColumn("v", source.wireType, true).addLong(Long.MIN_VALUE);
             table.nextRow();
             if (bitmap) {
@@ -221,7 +218,9 @@ public class QwpSchemaTimestampTextE2ETest extends AbstractQwpWebSocketTest {
             }
             Assert.assertFalse(wire.hasNextRow());
             client.sendBinary(frame, length);
-            assertOk(client);
+            WebSocketResponse response = receiveResponse(client);
+            Assert.assertTrue(response.getErrorMessage(), response.isSuccess());
+            Assert.assertEquals(0, response.getSequence());
         }
         drainWalQueue();
         String expectedValue = source == Source.MICRO ? "" : "1677-09-21T00:12:43.145Z";
@@ -278,26 +277,6 @@ public class QwpSchemaTimestampTextE2ETest extends AbstractQwpWebSocketTest {
         Assert.assertEquals(50, valueCount);
         Assert.assertEquals(13, invalidCount);
         return vectors;
-    }
-
-    private static void assertOk(WebSocketClient client) {
-        AtomicReference<WebSocketResponse> response = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse value = new WebSocketResponse();
-                Assert.assertTrue(value.readFrom(ptr, len));
-                response.set(value);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertNotNull(response.get());
-        Assert.assertTrue(response.get().getErrorMessage(), response.get().isSuccess());
-        Assert.assertEquals(0, response.get().getSequence());
     }
 
     private enum Source {

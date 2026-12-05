@@ -12,8 +12,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
@@ -33,8 +31,8 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectSchemaClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.describe;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.parseSingleTable;
@@ -126,11 +124,9 @@ public class QwpSchemaFloatingNumericE2ETest extends AbstractQwpWebSocketTest {
                 if (!vector.invalid || vector.isApprovedLegacyLongClamp()) continue;
                 String tableName = "legacy_invalid_float_" + tableId++;
                 createTable(tableName, vector.target);
-                try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+                try (WebSocketClient client = connectLegacyClient(port);
                      QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                      QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-                    client.connect("127.0.0.1", port);
-                    client.upgrade("/write/v4", null);
                     vector.append(table);
                     table.nextRow();
                     int length = encoder.encode(table);
@@ -294,12 +290,9 @@ public class QwpSchemaFloatingNumericE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void sendLegacyAccepted(int port, String table, List<Vector> vectors) throws Exception {
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer buffer = new QwpTableBuffer(table)) {
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertFalse(client.isQwpSchemaEnabled());
             int row = 0;
             for (Vector vector : vectors) {
                 if (!vector.invalid) {
@@ -379,21 +372,8 @@ public class QwpSchemaFloatingNumericE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void assertOk(WebSocketClient client) {
-        AtomicReference<WebSocketResponse> result = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse response = new WebSocketResponse();
-                Assert.assertTrue(response.readFrom(ptr, len, true));
-                result.set(response);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertTrue(result.get().getErrorMessage(), result.get().isSuccess());
+        WebSocketResponse result = receiveResponse(client);
+        Assert.assertTrue(result.getErrorMessage(), result.isSuccess());
     }
 
     private enum Input {

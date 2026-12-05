@@ -7,8 +7,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -25,9 +23,9 @@ import org.junit.Test;
 import java.time.temporal.ChronoUnit;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 public class QwpSchemaTextSourceNullE2ETest extends AbstractQwpWebSocketTest {
     private static final long UUID_HI = 0x123e4567e89b12d3L;
@@ -81,10 +79,9 @@ public class QwpSchemaTextSourceNullE2ETest extends AbstractQwpWebSocketTest {
         long[] values = bitmap
                 ? new long[]{Long.MIN_VALUE}
                 : new long[]{0, -1, 1, Long.MIN_VALUE + 1, Long.MAX_VALUE, Long.MIN_VALUE};
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            connectLegacyClient(client, port);
             for (int row = 0; row < (bitmap ? 2 : values.length); row++) {
                 table.getOrCreateColumn("case_id", QwpConstants.TYPE_LONG, false).addLong(row);
                 if (!bitmap || row == 0) {
@@ -117,10 +114,9 @@ public class QwpSchemaTextSourceNullE2ETest extends AbstractQwpWebSocketTest {
         String tableName = "legacy_long256_" + target.toLowerCase(Locale.ROOT) + (bitmap ? "_bitmap" : "_plain");
         execute("create table " + tableName
                 + " (case_id long, v " + target + ", ts timestamp) timestamp(ts) partition by day wal");
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            connectLegacyClient(client, port);
             for (int row = 0; row < (bitmap ? 2 : 1); row++) {
                 table.getOrCreateColumn("case_id", QwpConstants.TYPE_LONG, false).addLong(row);
                 if (row == 0) {
@@ -161,10 +157,9 @@ public class QwpSchemaTextSourceNullE2ETest extends AbstractQwpWebSocketTest {
                 {0, Long.MIN_VALUE},
                 {Long.MIN_VALUE, Long.MIN_VALUE}
         };
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            connectLegacyClient(client, port);
             for (int row = 0; row < (bitmap ? 2 : values.length); row++) {
                 table.getOrCreateColumn("case_id", QwpConstants.TYPE_LONG, false).addLong(row);
                 if (!bitmap || row == 0) {
@@ -269,21 +264,7 @@ public class QwpSchemaTextSourceNullE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void assertOk(WebSocketClient client) {
-        AtomicReference<WebSocketResponse> response = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse value = new WebSocketResponse();
-                Assert.assertTrue(value.readFrom(ptr, len, false));
-                response.set(value);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertNotNull(response.get());
-        Assert.assertTrue(response.get().getErrorMessage(), response.get().isSuccess());
+        WebSocketResponse response = receiveResponse(client);
+        Assert.assertTrue(response.getErrorMessage(), response.isSuccess());
     }
 }

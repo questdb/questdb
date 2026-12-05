@@ -7,7 +7,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -30,10 +29,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.parseSingleTable;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 public class QwpSchemaStringLong256E2ETest extends AbstractQwpWebSocketTest {
     private static final String CORPUS = "/io/questdb/client/cutlass/qwp/string-long256-conversions.tsv";
@@ -176,25 +175,11 @@ public class QwpSchemaStringLong256E2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void assertResponse(WebSocketClient client, boolean success, long sequence, String messagePart) {
-        AtomicReference<WebSocketResponse> response = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse parsed = new WebSocketResponse();
-                Assert.assertTrue(parsed.readFrom(ptr, len));
-                response.set(parsed);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close " + code + ": " + reason);
-            }
-        }, 5_000));
-        Assert.assertNotNull(response.get());
-        Assert.assertEquals(success, response.get().isSuccess());
-        Assert.assertEquals(sequence, response.get().getSequence());
+        WebSocketResponse response = receiveResponse(client);
+        Assert.assertEquals(success, response.isSuccess());
+        Assert.assertEquals(sequence, response.getSequence());
         if (messagePart != null)
-            Assert.assertTrue(response.get().getErrorMessage(), response.get().getErrorMessage().contains(messagePart));
+            Assert.assertTrue(response.getErrorMessage(), response.getErrorMessage().contains(messagePart));
     }
 
     private static List<Vector> readVectors() throws Exception {

@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.cutlass.http.client.WebSocketClient;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
+import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.client.std.Decimal128;
@@ -126,7 +127,7 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
 
     // Sends one row of the wire type to the table's column c, on a connection of its
     // own because the server answers a rejected frame with an error.
-    private static boolean isTaken(
+    private static WebSocketResponse sendRow(
             int port,
             boolean isSchemaSupported,
             QwpWebSocketEncoder encoder,
@@ -148,7 +149,7 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
             encoder.getBuffer().reset();
             int length = encoder.encode(buffer);
             client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
-            return receiveResponse(client).isSuccess();
+            return receiveResponse(client);
         }
     }
 
@@ -165,15 +166,24 @@ public class QwpWireTypeMatrixE2ETest extends AbstractQwpWebSocketTest {
                     execute("CREATE TABLE " + table + " (k LONG, c " + columnType + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                     long storedCount = 0;
                     for (Wire wire : WIRES) {
+                        boolean isExpected = wire.columnTypes.contains(columnType);
                         boolean isTaken = false;
                         int rowCount = wire.hasNullBitmap ? wire.valueCount + 1 : wire.valueCount;
                         for (int v = 0; v < rowCount; v++) {
-                            if (isTaken(port, isSchemaSupported, encoder, table, wire, v, storedCount)) {
+                            WebSocketResponse response = sendRow(port, isSchemaSupported, encoder, table, wire, v, storedCount);
+                            if (response.isSuccess()) {
                                 isTaken = true;
                                 storedCount++;
+                            } else if (!isExpected) {
+                                String errorMessage = response.getErrorMessage();
+                                if (response.getStatus() != WebSocketResponse.STATUS_SCHEMA_MISMATCH) {
+                                    failures.add(wire.name + " -> " + columnType + " [row=" + v + "]: expected STATUS_SCHEMA_MISMATCH, got status="
+                                            + response.getStatus() + " (" + errorMessage + ')');
+                                } else if (errorMessage == null || !errorMessage.contains("column=c")) {
+                                    failures.add(wire.name + " -> " + columnType + " [row=" + v + "]: missing column name in error: " + errorMessage);
+                                }
                             }
                         }
-                        boolean isExpected = wire.columnTypes.contains(columnType);
                         if (isTaken != isExpected) {
                             failures.add(wire.name + " -> " + columnType + (isTaken ? ": taken" : ": rejected"));
                         }

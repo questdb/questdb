@@ -6,8 +6,6 @@
 package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
@@ -21,9 +19,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 /**
  * Characterizes existing unflagged FLOAT/DOUBLE to text ingestion only.
@@ -75,10 +73,9 @@ public class QwpSchemaFloatingTextE2ETest extends AbstractQwpWebSocketTest {
                 + ", ts timestamp) timestamp(ts) partition by day wal");
         int valueCount = input == Input.FLOAT ? FLOAT_BITS.length : DOUBLE_BITS.length;
         int rowCount = valueCount + (bitmap ? 1 : 0);
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            connectLegacyClient(client, port);
             QwpTableBuffer.ColumnBuffer caseId = table.getOrCreateColumn("case_id", QwpConstants.TYPE_LONG, false);
             QwpTableBuffer.ColumnBuffer value = table.getOrCreateColumn("v", input.wireType, true);
             for (int row = 0; row < valueCount; row++) {
@@ -97,7 +94,7 @@ public class QwpSchemaFloatingTextE2ETest extends AbstractQwpWebSocketTest {
             int length = encoder.encode(table);
             assertRawWire(encoder, length, input, bitmap, rowCount);
             client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
-            assertOk(client);
+            Assert.assertEquals(WebSocketResponse.STATUS_OK, receiveResponse(client).getStatus());
         }
         drainWalQueue();
         String[] expectedText = input == Input.FLOAT ? FLOAT_TEXT : DOUBLE_TEXT;
@@ -161,25 +158,6 @@ public class QwpSchemaFloatingTextE2ETest extends AbstractQwpWebSocketTest {
             Assert.assertEquals(bitmap ? row == rowCount - 1 : nan, table.isColumnNull(1));
         }
         Assert.assertFalse(table.hasNextRow());
-    }
-
-    private static void assertOk(WebSocketClient client) {
-        AtomicReference<WebSocketResponse> response = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse value = new WebSocketResponse();
-                Assert.assertTrue(value.readFrom(ptr, len));
-                response.set(value);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertNotNull(response.get());
-        Assert.assertEquals(WebSocketResponse.STATUS_OK, response.get().getStatus());
     }
 
     private enum Input {

@@ -11,7 +11,6 @@ import io.questdb.client.std.Decimal128;
 import io.questdb.client.std.Decimal256;
 import io.questdb.client.std.Decimal64;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -29,9 +28,9 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 public class QwpSchemaNativeDecimalE2ETest extends AbstractQwpWebSocketTest {
     private static final String CORPUS = "/io/questdb/client/cutlass/qwp/native-decimal-conversions.tsv";
@@ -189,7 +188,12 @@ public class QwpSchemaNativeDecimalE2ETest extends AbstractQwpWebSocketTest {
             }
             int length = encoder.encode(table);
             client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
-            assertResponse(client, success);
+            WebSocketResponse response = receiveResponse(client);
+            Assert.assertEquals(success, response.isSuccess());
+            Assert.assertEquals(0, response.getSequence());
+            if (!success) {
+                Assert.assertTrue(response.getErrorMessage(), response.getErrorMessage().contains("decimal"));
+            }
         }
         drainWalQueue();
         assertQuery("select count(), count(value) from " + tableName)
@@ -214,30 +218,6 @@ public class QwpSchemaNativeDecimalE2ETest extends AbstractQwpWebSocketTest {
                 break;
             default:
                 Assert.fail("unknown source type " + v.sourceType);
-        }
-    }
-
-    private static void assertResponse(WebSocketClient client, boolean success) {
-        AtomicReference<WebSocketResponse> responseRef = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long ptr, int len) {
-                WebSocketResponse response = new WebSocketResponse();
-                Assert.assertTrue(response.readFrom(ptr, len));
-                responseRef.set(response);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close " + code + ": " + reason);
-            }
-        }, 5_000));
-        Assert.assertNotNull(responseRef.get());
-        Assert.assertEquals(success, responseRef.get().isSuccess());
-        Assert.assertEquals(0, responseRef.get().getSequence());
-        if (!success) {
-            Assert.assertTrue(responseRef.get().getErrorMessage(),
-                    responseRef.get().getErrorMessage().contains("decimal"));
         }
     }
 

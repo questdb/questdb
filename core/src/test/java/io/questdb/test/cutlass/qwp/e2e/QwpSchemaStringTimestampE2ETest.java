@@ -7,7 +7,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -34,10 +33,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.assertUtf8;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 public class QwpSchemaStringTimestampE2ETest extends AbstractQwpWebSocketTest {
     private static final String CORPUS = "/io/questdb/client/cutlass/qwp/string-to-timestamp.tsv";
@@ -257,7 +256,9 @@ public class QwpSchemaStringTimestampE2ETest extends AbstractQwpWebSocketTest {
                 }
                 Assert.assertFalse(wire.hasNextRow());
                 client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
-                assertOk(client);
+                WebSocketResponse response = receiveResponse(client);
+                Assert.assertTrue(response.getErrorMessage(), response.isSuccess());
+                Assert.assertEquals(0, response.getSequence());
             }
             drainWalQueue();
             assertQuery("select cast(value as long) value, value is null n from legacy_string_ts_wire")
@@ -398,26 +399,6 @@ public class QwpSchemaStringTimestampE2ETest extends AbstractQwpWebSocketTest {
         }
         Assert.assertEquals("ten runtime inputs exercise both targets", 20, vectors.size());
         return vectors;
-    }
-
-    private static void assertOk(WebSocketClient client) {
-        AtomicReference<WebSocketResponse> response = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long payloadPtr, int payloadLen) {
-                WebSocketResponse parsed = new WebSocketResponse();
-                Assert.assertTrue(parsed.readFrom(payloadPtr, payloadLen));
-                response.set(parsed);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertNotNull(response.get());
-        Assert.assertTrue(response.get().getErrorMessage(), response.get().isSuccess());
-        Assert.assertEquals(0, response.get().getSequence());
     }
 
     private static String decodeUtf16(String hex) {

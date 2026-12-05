@@ -8,7 +8,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
@@ -35,11 +34,11 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectSchemaClient;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.describe;
 import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.parseSingleTable;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 public class QwpSchemaBinaryE2ETest extends AbstractQwpWebSocketTest {
     private static final String VECTORS = "/io/questdb/client/cutlass/qwp/binary-input.tsv";
@@ -477,22 +476,8 @@ public class QwpSchemaBinaryE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void assertOk(WebSocketClient client) {
-        AtomicReference<WebSocketResponse> response = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long payloadPtr, int payloadLen) {
-                WebSocketResponse parsed = new WebSocketResponse();
-                Assert.assertTrue(parsed.readFrom(payloadPtr, payloadLen, true));
-                response.set(parsed);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertNotNull(response.get());
-        Assert.assertTrue(response.get().getErrorMessage(), response.get().isSuccess());
+        WebSocketResponse response = receiveResponse(client);
+        Assert.assertTrue(response.getErrorMessage(), response.isSuccess());
     }
 
     private static void putBytes(long ptr, byte[] bytes) {

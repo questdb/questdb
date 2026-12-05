@@ -27,7 +27,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
@@ -60,7 +59,7 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
         runInContext(port -> {
             java.io.File sfRoot = temp.newFolder("qwp-schema-coordinator");
             String slot = new java.io.File(sfRoot, "default").getAbsolutePath();
-            try (WebSocketClient client = connectCoordinator(port);
+            try (WebSocketClient client = connectSchemaClient(port);
                  CursorSendEngine cursorEngine = new CursorSendEngine(slot, 1 << 20);
                  CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
                          client,
@@ -310,23 +309,6 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
         return "ws::addr=localhost:" + port
                 + ";schema_mode=auto;auto_flush_rows=2147483647;auto_flush_bytes=0;"
                 + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;";
-    }
-
-    private static WebSocketClient connectCoordinator(int port) {
-        WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
-        boolean success = false;
-        try {
-            client.requestQwpSchema();
-            client.connect("127.0.0.1", port);
-            client.upgrade("/write/v4", null);
-            Assert.assertTrue(client.isQwpSchemaEnabled());
-            success = true;
-            return client;
-        } finally {
-            if (!success) {
-                client.close();
-            }
-        }
     }
 
     private static byte[] copy(QwpWebSocketEncoder encoder, int length) {

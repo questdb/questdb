@@ -26,8 +26,6 @@ package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
-import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
-import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -38,18 +36,18 @@ import io.questdb.client.std.Decimal64;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpFixedWidthColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpGeoHashColumnCursor;
-import io.questdb.cutlass.qwp.protocol.QwpMessageCursor;
 import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
-import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.time.temporal.ChronoUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_GEOHASH;
 import static io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_LONG;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.connectLegacyClient;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.parseSingleTable;
+import static io.questdb.test.cutlass.qwp.e2e.QwpSchemaE2ETestUtils.receiveResponse;
 
 /**
  * End-to-end tests for QWP WebSocket type conversions.
@@ -2039,10 +2037,9 @@ public class QwpWebSocketTypeConversionE2ETest extends AbstractQwpWebSocketTest 
             long firstTimestamp,
             long secondTimestamp
     ) throws Exception {
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            connectLegacy(client, port);
             QwpTableBuffer.ColumnBuffer value = table.getOrCreateColumn("value", TYPE_LONG, false);
             QwpTableBuffer.ColumnBuffer timestamp = table.getOrCreateColumn("ts", TYPE_LONG, false);
             value.addLong(42);
@@ -2085,10 +2082,9 @@ public class QwpWebSocketTypeConversionE2ETest extends AbstractQwpWebSocketTest 
     }
 
     private static void sendLegacyGeoHash(int port, String tableName, long[] values) throws Exception {
-        try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+        try (WebSocketClient client = connectLegacyClient(port);
              QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(tableName)) {
-            connectLegacy(client, port);
             QwpTableBuffer.ColumnBuffer timestamp = table.getOrCreateColumn("ts", TYPE_LONG, false);
             QwpTableBuffer.ColumnBuffer value = table.getOrCreateColumn("col", TYPE_GEOHASH, true);
             for (int row = 0; row < values.length; row++) {
@@ -2129,23 +2125,13 @@ public class QwpWebSocketTypeConversionE2ETest extends AbstractQwpWebSocketTest 
         }
     }
 
-    private static void connectLegacy(WebSocketClient client, int port) {
-        client.connect("127.0.0.1", port);
-        client.upgrade("/write/v4", null);
-        Assert.assertFalse(client.isQwpSchemaEnabled());
-    }
-
     private static QwpTableBlockCursor parseLegacyFrame(
             QwpWebSocketEncoder encoder,
             int length,
             int columnCount,
             int rowCount
     ) throws Exception {
-        QwpMessageCursor message = new QwpMessageCursor();
-        message.of(encoder.getBuffer().getBufferPtr(), length, new ObjList<>());
-        Assert.assertTrue(message.hasNextTable());
-        QwpTableBlockCursor wire = message.nextTable();
-        Assert.assertFalse(message.hasNextTable());
+        QwpTableBlockCursor wire = parseSingleTable(encoder, length);
         Assert.assertEquals(columnCount, wire.getColumnCount());
         Assert.assertEquals(rowCount, wire.getRowCount());
         return wire;
@@ -2153,22 +2139,8 @@ public class QwpWebSocketTypeConversionE2ETest extends AbstractQwpWebSocketTest 
 
     private static void sendAndAssertOk(WebSocketClient client, QwpWebSocketEncoder encoder, int length) {
         client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
-        AtomicReference<WebSocketResponse> response = new AtomicReference<>();
-        Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
-            @Override
-            public void onBinaryMessage(long payloadPtr, int payloadLen) {
-                WebSocketResponse parsed = new WebSocketResponse();
-                Assert.assertTrue(parsed.readFrom(payloadPtr, payloadLen));
-                response.set(parsed);
-            }
-
-            @Override
-            public void onClose(int code, String reason) {
-                Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
-            }
-        }, 5_000));
-        Assert.assertNotNull(response.get());
-        Assert.assertTrue(response.get().getErrorMessage(), response.get().isSuccess());
-        Assert.assertEquals(0, response.get().getSequence());
+        WebSocketResponse response = receiveResponse(client);
+        Assert.assertTrue(response.getErrorMessage(), response.isSuccess());
+        Assert.assertEquals(0, response.getSequence());
     }
 }
