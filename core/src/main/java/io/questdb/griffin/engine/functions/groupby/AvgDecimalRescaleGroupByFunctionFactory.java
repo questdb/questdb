@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -88,6 +89,8 @@ public class AvgDecimalRescaleGroupByFunctionFactory implements FunctionFactory 
             throw SqlException.$(scalePosition, "rescaled decimal has precision that exceeds maximum of ").put(Decimals.MAX_PRECISION)
                     .put(": ").put(targetPrecision);
         }
-        return newInstance(arg, position, targetScale);
+        final Function result = newInstance(arg, position, targetScale);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 }
