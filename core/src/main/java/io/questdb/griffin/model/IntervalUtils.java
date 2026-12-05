@@ -8382,8 +8382,8 @@ public final class IntervalUtils {
     // of the range, and checks the interval count of the range against the cap. Intervals before the
     // watermark already hold the untouched output of the previous union of the range, so
     // unionAppendedIntervals() sorts only the newly added tail and merges it into them. When
-    // mergeRange.isDiscardOnly holds (validateTimeSuffix() without TICK_CHECK_INTERVAL_LIMIT), this
-    // drops [mergeBase, size) in O(1) while still enforcing any lenient discardLimit.
+    // mergeRange.isDiscardOnly holds (validateTimeSuffix() with no interval limit check), this
+    // drops [mergeBase, size) in O(1) without sorting or retaining scratch intervals.
     private static void unionRange(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
@@ -8396,13 +8396,7 @@ public final class IntervalUtils {
     ) throws SqlException {
         final int mergeBase = mergeRange.mergeBase;
         if (mergeRange.isDiscardOnly) {
-            if (mergeRange.discardLimit >= 0) {
-                mergeRange.discardedCount += (out.size() - mergeBase) / 2;
-                if (mergeRange.discardedCount > mergeRange.discardLimit) {
-                    throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
-                            .put(mergeRange.discardLimit).put(')');
-                }
-            }
+            assert !hasIntervalLimitCheck(checks);
             out.setPos(mergeBase);
             mergeRange.merged(out);
             return;
@@ -8732,10 +8726,9 @@ public final class IntervalUtils {
             // the caller's leaf budget and circuit breaker
             final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
             final MergeRange mergeRange = mergeRanges.next().ofChild(0, parentMergeRange);
-            final boolean isStrictLimitChecked = (checks & TICK_CHECK_INTERVAL_LIMIT) != 0;
+            final boolean isLimitChecked = hasIntervalLimitCheck(checks);
             mergeRange.isAnyFormatDateOnly = isAnyFormatDateOnly;
-            mergeRange.isDiscardOnly = !isStrictLimitChecked;
-            mergeRange.discardLimit = !isStrictLimitChecked ? effectiveIntervalLimit(configuration, checks) : LIMIT_UNREAD;
+            mergeRange.isDiscardOnly = !isLimitChecked;
             try {
                 expandBracketsRecursive(
                         timestampDriver,
@@ -8756,12 +8749,8 @@ public final class IntervalUtils {
                         -1,
                         -1
                 );
-                if (isStrictLimitChecked) {
+                if (isLimitChecked) {
                     unionRange(timestampDriver, configuration, checks, intervals, false, mergeRange, errorPos, "Bracket expansion");
-                } else if (mergeRange.discardLimit >= 0
-                        && mergeRange.discardedCount + intervals.size() / 2 > mergeRange.discardLimit) {
-                    throw SqlException.$(errorPos, "Bracket expansion produces too many intervals (max ")
-                            .put(mergeRange.discardLimit).put(')');
                 }
             } finally {
                 parentMergeRange.copyBudgetStateFrom(mergeRange);
@@ -9536,10 +9525,6 @@ public final class IntervalUtils {
         @Nullable LongList listExchangeSchedule;
         private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         private CairoConfiguration configuration;
-        // Safety cap on discarded leaves in discard-only validateTimeSuffix() mode (LIMIT_UNREAD
-        // when unchecked).
-        private long discardLimit = LIMIT_UNREAD;
-        private long discardedCount;
         // Lazily allocated list of unioned intervals dropped by local steps (day filters, DST
         // gaps and $now clips), bounded at DROPPED_INTERVAL_LIMIT_MULTIPLIER * intervalLimit.
         private @Nullable LongList droppedIntervals;
@@ -9550,7 +9535,7 @@ public final class IntervalUtils {
         private long emptyRangeFallbackDay = Numbers.LONG_NULL;
         private boolean isAnyFormatDateOnly;
         // Drops intervals in [mergeBase, size) on each incremental merge instead of sorting/merging
-        // them; validateTimeSuffix() sets this only when TICK_CHECK_INTERVAL_LIMIT is off.
+        // them; validateTimeSuffix() sets this only when no interval limit check is active.
         private boolean isDiscardOnly;
         private boolean isDurationValidated;
         // True while expandTimeListBracket() expands a zoneless slot's suffix brackets inside a
@@ -9589,8 +9574,6 @@ public final class IntervalUtils {
             canApplyListDurationEarly = false;
             circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             configuration = null;
-            discardLimit = LIMIT_UNREAD;
-            discardedCount = 0;
             droppedMergedLim = 0;
             emptyRangeFallbackDay = Numbers.LONG_NULL;
             hasCalendarMergedPrefix = false;
@@ -9773,8 +9756,6 @@ public final class IntervalUtils {
             this.canApplyListDurationEarly = false;
             this.circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             this.configuration = null;
-            this.discardLimit = LIMIT_UNREAD;
-            this.discardedCount = 0;
             this.droppedMergedLim = 0;
             this.emptyRangeFallbackDay = Numbers.LONG_NULL;
             this.hasCalendarMergedPrefix = false;

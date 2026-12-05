@@ -570,14 +570,181 @@ public class WalTickExprTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLenientContiguousTimeSuffixOverDiscardLimitInWalUpdate() throws Exception {
+        // Under the default interval cap (max=1,024, lenient cap 8 * max = 8,192), a contiguous
+        // or coalescing ignored time suffix with more than 8,192 raw leaves merges within the cap
+        // at compile time and must apply identically during lenient WAL apply and COMPILE VIEW
+        // rather than tripping a raw-leaf cap and applying as NULL (which turns NOT IN into
+        // match-all and IN into match-none).
+        assertMemoryLeak(() -> {
+            final long t1200 = MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z");
+            final String ascending10800 = "[$now]T[00..02]:[00..59]:[00..59]";
+            final String descending10800 = "[$now]T[02,01,00]:[00..59]:[00..59]";
+            final String interleaved9600 = "[$now]T00:[00..15]:[00..59].[0,2,4,6,8,1,3,5,7,9]";
+            final String pointRange10800 = "[$now - 1h..$now]T[00..02]:[00..59]:[00..59]";
+
+            for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                final String suffix = "TIMESTAMP_NS".equals(tsType) ? "000Z" : "Z";
+                final String expectedExcludeNow = "ts\tv\n"
+                        + "2025-01-24T11:00:00.000000" + suffix + "\t2\n"
+                        + "2025-01-24T12:00:00.000000" + suffix + "\t1\n"
+                        + "2025-01-24T13:00:00.000000" + suffix + "\t2\n";
+                final String expectedOnlyNow = "ts\tv\n"
+                        + "2025-01-24T11:00:00.000000" + suffix + "\t1\n"
+                        + "2025-01-24T12:00:00.000000" + suffix + "\t3\n"
+                        + "2025-01-24T13:00:00.000000" + suffix + "\t1\n";
+                final String expectedExcludeNowNonDesig = "ts\tv\n"
+                        + "2025-01-24T11:00:00.000000" + suffix + "\t4\n"
+                        + "2025-01-24T12:00:00.000000" + suffix + "\t1\n"
+                        + "2025-01-24T13:00:00.000000" + suffix + "\t4\n";
+                final String expectedExcludeRange = "ts\tv\n"
+                        + "2025-01-24T11:00:00.000000" + suffix + "\t1\n"
+                        + "2025-01-24T12:00:00.000000" + suffix + "\t1\n"
+                        + "2025-01-24T13:00:00.000000" + suffix + "\t5\n";
+
+                setCurrentMicros(t1200);
+                for (boolean isWal : new boolean[]{true, false}) {
+                    final String tbl = (isWal ? "wt_contig_" : "nwt_contig_") + tsType.toLowerCase();
+                    execute("CREATE TABLE " + tbl + " (ts " + tsType + ", ts2 " + tsType + ", k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY"
+                            + (isWal ? " WAL" : " BYPASS WAL"));
+                    execute("""
+                            INSERT INTO %s VALUES
+                            ('2025-01-24T11:00:00.000000Z', '2025-01-24T11:00:00.000000Z', 'a', 1),
+                            ('2025-01-24T12:00:00.000000Z', '2025-01-24T12:00:00.000000Z', 'a', 1),
+                            ('2025-01-24T13:00:00.000000Z', '2025-01-24T13:00:00.000000Z', 'a', 1)
+                            """.formatted(tbl));
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+
+                    // 1. Designated ts NOT IN ascending, descending, and interleaved > 8,192-leaf suffixes
+                    for (String expr : new String[]{ascending10800, descending10800, interleaved9600}) {
+                        update("UPDATE " + tbl + " SET v = 1");
+                        if (isWal) {
+                            drainWalQueue();
+                        }
+                        update("UPDATE " + tbl + " SET v = 2 WHERE ts NOT IN '" + expr + "'");
+                        if (isWal) {
+                            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                            drainWalQueue();
+                            Assert.assertEquals(expr, 1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+                            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(tbl)));
+                        }
+                        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+                        assertQuery("SELECT ts, v FROM " + tbl + " ORDER BY ts")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns(expectedExcludeNow);
+                    }
+
+                    // 2. Designated ts IN 10,800-leaf contiguous suffix updates only the $now row
+                    update("UPDATE " + tbl + " SET v = 1");
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+                    update("UPDATE " + tbl + " SET v = 3 WHERE ts IN '" + ascending10800 + "'");
+                    if (isWal) {
+                        drainWalQueue();
+                        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(tbl)));
+                    }
+                    assertQuery("SELECT ts, v FROM " + tbl + " ORDER BY ts")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns(expectedOnlyNow);
+
+                    // 3. Non-designated ts2 NOT IN 10,800-leaf contiguous suffix
+                    update("UPDATE " + tbl + " SET v = 1");
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+                    update("UPDATE " + tbl + " SET v = 4 WHERE ts2 NOT IN '" + ascending10800 + "'");
+                    if (isWal) {
+                        drainWalQueue();
+                        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(tbl)));
+                    }
+                    assertQuery("SELECT ts, v FROM " + tbl + " ORDER BY ts")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns(expectedExcludeNowNonDesig);
+
+                    // 4. Point-in-time range [$now - 1h..$now] with 10,800-leaf contiguous suffix
+                    update("UPDATE " + tbl + " SET v = 1");
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+                    update("UPDATE " + tbl + " SET v = 5 WHERE ts NOT IN '" + pointRange10800 + "'");
+                    if (isWal) {
+                        drainWalQueue();
+                        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(tbl)));
+                    }
+                    assertQuery("SELECT ts, v FROM " + tbl + " ORDER BY ts")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns(expectedExcludeRange);
+                }
+            }
+
+            // 5. Empty day-range fallback compiled when active (22:59:50Z) and applied when empty (23:00:10Z),
+            //    plus COMPILE VIEW over a 10,800-leaf contiguous suffix under default max=1,024.
+            final long t225950 = MicrosFormatUtils.parseTimestamp("2025-01-24T22:59:50.000000Z");
+            final long t230010 = MicrosFormatUtils.parseTimestamp("2025-01-24T23:00:10.000000Z");
+            final String fallbackExpr = "[$now, $now + 1h..$today]T[00..02]:[00..59]:[00..59]";
+            setCurrentMicros(t225950);
+            execute("CREATE TABLE wt_contig_fb (ts TIMESTAMP, k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO wt_contig_fb VALUES
+                    ('2025-01-24T22:59:50.000000Z', 'a', 1),
+                    ('2025-01-24T23:00:10.000000Z', 'a', 1)
+                    """);
+            drainWalQueue();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                setCurrentMicros(t225950);
+                sqlExecutionContext.initNow();
+                final CompiledQuery cq = compiler.compile("UPDATE wt_contig_fb SET v = 2 WHERE ts NOT IN '" + fallbackExpr + "'", sqlExecutionContext);
+                setCurrentMicros(t230010);
+                sqlExecutionContext.initNow();
+                try (OperationFuture fut = cq.execute(null)) {
+                    fut.await();
+                }
+            }
+            long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            drainWalQueue();
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wt_contig_fb")));
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+            assertQuery("SELECT ts, v FROM wt_contig_fb ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2025-01-24T22:59:50.000000Z\t2
+                            2025-01-24T23:00:10.000000Z\t1
+                            """);
+
+            setCurrentMicros(t225950);
+            execute("CREATE VIEW wt_contig_v AS (SELECT * FROM wt_contig_fb PIVOT (sum(v) FOR k IN (SELECT DISTINCT k FROM wt_contig_fb WHERE ts NOT IN '" + ascending10800 + "')))");
+            setCurrentMicros(t230010);
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            execute("COMPILE VIEW wt_contig_v");
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        });
+    }
+
+    @Test
     public void testLenientTimeSuffixValidationAvoidsQuadraticMerges() throws Exception {
         // When a date list pairs $now with a range that clips to <= max intervals at compile time
         // (22:59:50Z) but turns empty at commit/recompile time (23:00:10Z), lenient WAL apply and
-        // COMPILE VIEW paths invoke validateTimeSuffix() in discard-only mode (0 merge ops, bounded
-        // scratch) under the lenient safety cap, and strict high-cap SELECTs stay linear via
-        // unionAppendedIntervals() + mergeWorkDebt amortization. Raise max intervals to 200,000 so
-        // the 172,800-leaf suffix stays within both the compile-time dropped-interval cap and the
-        // lenient WAL safety cap.
+        // COMPILE VIEW paths invoke validateTimeSuffix() under TICK_CHECK_LENIENT_INTERVAL_LIMIT
+        // with unionAppendedIntervals() + mergeWorkDebt amortization (linear merge ops, bounded
+        // scratch after exit), matching strict high-cap ALTER and SELECT. Raise max intervals to
+        // 200,000 so the 172,800-leaf suffix stays within both the compile-time dropped-interval
+        // cap and the lenient WAL safety cap.
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 200_000);
             final String expr = "[$now, $now + 1h..$today]T[00..23]:[00..59]:[00..59].[5,0]";
@@ -608,7 +775,9 @@ public class WalTickExprTest extends AbstractCairoTest {
             long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
             drainWalQueue();
             Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
-            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            final long walTsMergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("expected linear merge ops in lenient WAL UPDATE, got " + walTsMergeOps, walTsMergeOps <= 400_000L);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wal_suffix_t")));
             assertQuery("SELECT ts, v FROM wal_suffix_t ORDER BY ts")
                     .noLeakCheck()
@@ -635,7 +804,9 @@ public class WalTickExprTest extends AbstractCairoTest {
             mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
             drainWalQueue();
             Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
-            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            final long walTs2MergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("expected linear merge ops in lenient WAL UPDATE ts2, got " + walTs2MergeOps, walTs2MergeOps <= 400_000L);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
             assertQuery("SELECT ts, v FROM wal_suffix_t ORDER BY ts")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -685,7 +856,9 @@ public class WalTickExprTest extends AbstractCairoTest {
             mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
             execute("COMPILE VIEW wal_suffix_v");
             Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
-            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            final long compileViewMergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("expected linear merge ops in COMPILE VIEW, got " + compileViewMergeOps, compileViewMergeOps <= 400_000L);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
 
             // 5. Strict SELECT with max >> threshold stays linear in merge ops
             callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();

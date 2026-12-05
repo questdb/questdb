@@ -2034,8 +2034,10 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                         Assert.assertEquals(2 * 128, intervals.size());
                     }
 
-                    // 5. Lenient validateTimeSuffix() stays discard-only (0 merge ops) while
-                    //    enforcing the 8 * max safety cap both mid-expansion and post-loop.
+                    // 5. Lenient validateTimeSuffix() merges under the 8 * max safety cap
+                    //    (enforcing merged interval count both mid-expansion and post-loop so
+                    //    contiguous/coalescing > 8 * max-leaf suffixes succeed while disjoint
+                    //    runaways stop early in linear work).
                     final String suffixWithinCap = "[$now, $now + 13h..$today]T[00..01]:[00..59]:00";
                     try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, suffixWithinCap, 0, suffixWithinCap.length(), 0)) {
                         Assert.assertTrue(suffixWithinCap, compiled.isParsedOnEvaluation());
@@ -2044,29 +2046,63 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                         intervals.clear();
                         compiled.evaluate(intervals);
                         Assert.assertEquals(suffixWithinCap, 2, intervals.size());
-                        Assert.assertEquals(suffixWithinCap, 0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+                        final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+                        Assert.assertTrue(suffixWithinCap + " mergeOps=" + mergeOps, mergeOps > 0L && mergeOps <= 256L);
+                        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
                     }
                     final String suffixOverCapMid = "[$now, $now + 13h..$today]T[00..23]:[00..59]:00";
                     try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, suffixOverCapMid, 0, suffixOverCapMid.length(), 0)) {
                         Assert.assertTrue(suffixOverCapMid, compiled.isParsedOnEvaluation());
-                        compiled.init(null, engineJob);
-                        final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
-                        intervals.clear();
-                        compiled.evaluate(intervals);
-                        Assert.assertEquals(suffixOverCapMid, 0, intervals.size());
-                        Assert.assertEquals(suffixOverCapMid, 0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+                        for (SqlExecutionContextImpl ctx : new SqlExecutionContextImpl[]{engineJob, compileProbe}) {
+                            compiled.init(null, ctx);
+                            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                            intervals.clear();
+                            compiled.evaluate(intervals);
+                            Assert.assertEquals(suffixOverCapMid, 0, intervals.size());
+                            final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+                            Assert.assertTrue(suffixOverCapMid + " mergeOps=" + mergeOps, mergeOps > 0L && mergeOps <= 512L);
+                            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+                        }
                     }
-                    // 3 * 43 = 129 leaves with mergeThreshold=8, discardLimit=128: batches 1..16
-                    // discard 128 leaves cleanly and leaf 129 trips the post-loop discardLimit check.
+                    // 3 * 43 = 129 disjoint leaves with mergeThreshold=8, lenient cap=128: batches
+                    // 1..16 merge 128 intervals cleanly and leaf 129 trips the post-loop unionRange().
                     final String suffixOverCapPost = "[$now, $now + 13h..$today]T[00..02]:[00..42]:00";
                     try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, suffixOverCapPost, 0, suffixOverCapPost.length(), 0)) {
                         Assert.assertTrue(suffixOverCapPost, compiled.isParsedOnEvaluation());
-                        compiled.init(null, engineJob);
-                        intervals.clear();
-                        compiled.evaluate(intervals);
-                        Assert.assertEquals(suffixOverCapPost, 0, intervals.size());
+                        for (SqlExecutionContextImpl ctx : new SqlExecutionContextImpl[]{engineJob, compileProbe}) {
+                            compiled.init(null, ctx);
+                            intervals.clear();
+                            compiled.evaluate(intervals);
+                            Assert.assertEquals(suffixOverCapPost, 0, intervals.size());
+                        }
                     }
-                    // Unchecked (checks=0) validateTimeSuffix() discards without cap (0 merge ops).
+                    // Contiguous, descending, interleaved, overlapping-duration, and duplicate
+                    // suffixes with > 8 * max = 128 raw leaves merge within the cap and succeed.
+                    for (String coalescingOverRawCap : new String[]{
+                            "[$now]T[00..02]:[00..59]",
+                            "[$now]T[02,01,00]:[00..59]",
+                            "[$now]T00:00:[00..15].[0,2,4,6,8,1,3,5,7,9]",
+                            "[$now, $now + 13h..$today]T[00..02]:[00..59]:00;2m",
+                            "[$now]T[09:00,10:00,09:00,10:00,09:00,10:00]:[00..59]",
+                            "[$now]T[09:00,10:00,09:00,10:00,09:00,10:00]:[00..59].0"
+                    }) {
+                        final long expectedHi = coalescingOverRawCap.endsWith(";2m")
+                                ? driver.add(monday, 'm', 2) - 1
+                                : monday;
+                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, coalescingOverRawCap, 0, coalescingOverRawCap.length(), 0)) {
+                            Assert.assertTrue(coalescingOverRawCap, compiled.isParsedOnEvaluation());
+                            for (SqlExecutionContextImpl ctx : new SqlExecutionContextImpl[]{engineJob, compileProbe}) {
+                                compiled.init(null, ctx);
+                                intervals.clear();
+                                compiled.evaluate(intervals);
+                                Assert.assertEquals(coalescingOverRawCap, 2, intervals.size());
+                                Assert.assertEquals(coalescingOverRawCap, monday, intervals.getQuick(0));
+                                Assert.assertEquals(coalescingOverRawCap, expectedHi, intervals.getQuick(1));
+                                Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+                            }
+                        }
+                    }
+                    // Unchecked (checks=0) validateTimeSuffix() stays discard-only without cap (0 merge ops).
                     final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
                     intervals.clear();
                     IntervalUtils.parseTickExpr(driver, cfg, suffixOverCapMid, 0, suffixOverCapMid.length(), 0, intervals, new StringSink(), monday, 0);
