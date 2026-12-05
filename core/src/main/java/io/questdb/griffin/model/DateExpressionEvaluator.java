@@ -259,6 +259,10 @@ public class DateExpressionEvaluator {
                 : MICRO_FULL_DAY_RANGE_ERROR;
     }
 
+    static SqlException fullDayRangeException(int position, TimestampDriver driver) {
+        return SqlException.$(position, fullDayRangeErrorMessage(driver)).setTickEvalLimit(true);
+    }
+
     /**
      * Returns whether a day midnight {@code dayStart} represents a full day whose start,
      * {@link TimestampDriver#endOfDay(long)}, and next-day midnight {@link TimestampDriver#addDays(long, int)}
@@ -437,6 +441,10 @@ public class DateExpressionEvaluator {
                 : MICRO_TIMESTAMP_RANGE_ERROR;
     }
 
+    static SqlException timestampRangeException(int position, TimestampDriver driver) {
+        return SqlException.$(position, timestampRangeErrorMessage(driver)).setTickEvalLimit(true);
+    }
+
     private static int dayOfWeek(long timestamp, long dayDuration) {
         // 1970-01-01 (day 0) is Thursday (4); floorDiv/floorMod avoid overflow near Long.MIN_VALUE.
         final long days = Math.floorDiv(timestamp, dayDuration);
@@ -452,13 +460,13 @@ public class DateExpressionEvaluator {
     ) {
         final byte varType = (byte) ((encoded >>> DateVariableExpr.VAR_SHIFT) & 0x3);
         if (evaluateVar(driver, varType, now) == Numbers.LONG_NULL) {
-            return SqlException.$(errorPos, timestampRangeErrorMessage(driver));
+            return timestampRangeException(errorPos, driver);
         }
         if (!DateVariableExpr.hasKnownOffsetUnit(driver, encoded)) {
             final char unitChar = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
             return SqlException.$(unitErrorPos, "Invalid time unit: ").put(unitChar);
         }
-        return SqlException.$(errorPos, timestampRangeErrorMessage(driver));
+        return timestampRangeException(errorPos, driver);
     }
 
     private static boolean isVarBoundary(CharSequence seq, int pos, int lim) {

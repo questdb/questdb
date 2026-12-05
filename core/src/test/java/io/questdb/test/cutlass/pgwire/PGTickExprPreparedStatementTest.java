@@ -283,6 +283,100 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     }
 
     @Test
+    public void testAlterPartitionPreparedParseOnEvalCrossesLimitsAtWalApply() throws Exception {
+        // Reusing a PGWire named prepared ALTER TABLE ... PARTITION WHERE statement across clock
+        // boundaries (T1 -> T2) without recompiling must not suspend the WAL table when a
+        // parse-on-evaluation TICK literal crosses the 1,024 interval cap or TIMESTAMP_NS bounds.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            final long mar01At12 = MicrosFormatUtils.parseTimestamp("2025-03-01T12:00:00.000000Z");
+            final long mar01At08 = MicrosFormatUtils.parseTimestamp("2025-03-01T08:00:00.000000Z");
+            final long apr01At12 = MicrosFormatUtils.parseTimestamp("2025-04-01T12:00:00.000000Z");
+            final long dec10_2026 = MicrosFormatUtils.parseTimestamp("2026-12-10T12:00:00.000000Z");
+            final long dec09_2026 = MicrosFormatUtils.parseTimestamp("2026-12-09T12:00:00.000000Z");
+
+            final String numBracket = "[$today - 1M..$today]T[00..16]:[00,30]:00;1m";
+            final String slotTz = "[$now..$today + 512d]T[09:00@+00:00,11:00@+01:00]";
+            final String nsDayLo = "$today - 127548dT[00..01]:00";
+            final String nsDurHi = "$today + 85953dT[00..01]:00;2d";
+
+            final Object[][] cases = {
+                    {"pg_b2_drop_in", "TIMESTAMP", "DROP PARTITION WHERE ts IN '" + numBracket + "'", mar01At12, apr01At12},
+                    {"pg_b2_drop_not_in", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN '" + numBracket + "'", mar01At12, apr01At12},
+                    {"pg_b2_detach", "TIMESTAMP", "DETACH PARTITION WHERE ts IN '" + numBracket + "'", mar01At12, apr01At12},
+                    {"pg_b2_conv", "TIMESTAMP", "CONVERT PARTITION TO PARQUET WHERE ts IN '" + numBracket + "'", mar01At12, apr01At12},
+                    {"pg_b2_slot_tz", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN '" + slotTz + "'", mar01At12, mar01At08},
+                    {"pg_b2_ns_lo", "TIMESTAMP_NS", "DROP PARTITION WHERE ts NOT IN '" + nsDayLo + "'", dec10_2026, dec09_2026},
+                    {"pg_b2_ns_hi", "TIMESTAMP_NS", "DROP PARTITION WHERE ts NOT IN '" + nsDurHi + "'", dec09_2026, dec10_2026}
+            };
+
+            setCurrentMicros(mar01At12);
+            try (Statement st = connection.createStatement()) {
+                for (Object[] c : cases) {
+                    final String name = (String) c[0];
+                    final String tsType = (String) c[1];
+                    st.execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    st.execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                }
+            }
+            drainWalQueue();
+
+            // Parse once at T1, execute at T1 (within bounds), then reuse the same named
+            // statement at T2 (crossing interval cap or TIMESTAMP_NS bounds).
+            try (RawPGClient raw = new RawPGClient(port)) {
+                for (int i = 0; i < cases.length; i++) {
+                    final Object[] c = cases[i];
+                    final String name = (String) c[0];
+                    final String alter = (String) c[2];
+                    final long t1 = (Long) c[3];
+                    final long t2 = (Long) c[4];
+                    final String stmtName = "s_b2_" + i;
+
+                    currentMicros = t1;
+                    raw.parseOrFail(stmtName, "ALTER TABLE " + name + " " + alter);
+                    if (!alter.contains("NOT IN")) {
+                        // Positive IN matches nothing in 2024-01-01..03 at T1; verifies T1 execution too.
+                        raw.bindExecuteOrFail(stmtName);
+                        drainWalQueue();
+                    }
+
+                    currentMicros = t2;
+                    raw.bindExecuteOrFail(stmtName);
+                }
+            }
+            drainWalQueue();
+
+            for (Object[] c : cases) {
+                final String name = (String) c[0];
+                final TableToken token = engine.verifyTableName(name);
+                Assert.assertFalse(name + " must not suspend", engine.getTableSequencerAPI().isSuspended(token));
+                final long seqTxn = engine.getTableSequencerAPI().lastTxn(token);
+                Assert.assertEquals(name + " writerTxn must catch up to sequencerTxn", seqTxn, engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals(name + " partitions intact", 3, reader.getPartitionCount());
+                    Assert.assertEquals(name + " rows intact", 3L, reader.size());
+                    for (int p = 0; p < 3; p++) {
+                        Assert.assertFalse(name + " must not convert to parquet", reader.getTxFile().isPartitionParquet(p));
+                    }
+                }
+                try (Statement st = connection.createStatement()) {
+                    st.execute("INSERT INTO " + name + " VALUES ('2024-01-04T12:00:00.000000Z', 4)");
+                }
+            }
+            drainWalQueue();
+
+            for (Object[] c : cases) {
+                final String name = (String) c[0];
+                final TableToken token = engine.verifyTableName(name);
+                Assert.assertFalse(name + " must stay unsuspended after insert", engine.getTableSequencerAPI().isSuspended(token));
+                assertTableVs(connection, name, "v[INTEGER]\n1\n2\n3\n4\n");
+            }
+        });
+    }
+
+    @Test
     public void testMultiKeyOrderByLimitPreparedBeforeRangeStartRunsAfterIt() throws Exception {
         // An unfiltered multi-key ORDER BY ts DESC query probes its LIMIT expression in
         // SqlOptimiser.pushLimitFromChooseToNone(). Parsing at 03:00 must succeed while execution

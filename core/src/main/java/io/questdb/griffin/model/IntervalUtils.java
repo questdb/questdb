@@ -86,9 +86,10 @@ public final class IntervalUtils {
      */
     public static final int TICK_CHECK_RANGE_ORDER = 1;
     /**
-     * Marks a range-order failure as WAL-recoverable so WAL apply of
+     * Marks clock- and limit-dependent TICK evaluation failures (reversed date-variable ranges,
+     * interval/leaf caps, and timestamp range overflows) as WAL-recoverable so WAL apply of
      * {@code ALTER TABLE ... PARTITION WHERE} fails closed without dropping partitions or
-     * suspending the table when a clock-dependent range starts after it ends at commit time.
+     * suspending the table when evaluation crosses a boundary at commit time.
      */
     public static final int TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER = 1 << 4;
     public static final int TICK_CHECK_ALL = TICK_CHECK_RANGE_ORDER | TICK_CHECK_INTERVAL_LIMIT;
@@ -2810,8 +2811,7 @@ public final class IntervalUtils {
             }
             if (count - maxBridged > maxCount) {
                 encodedOut.setPos(unwindPos);
-                throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
-                        .put(intervalLimit).put(')');
+                throw tooManyIntervalsException(errorPos, expansion, intervalLimit);
             }
         }
     }
@@ -5690,7 +5690,7 @@ public final class IntervalUtils {
                         dateVarSink.clear();
                         if (DateVariableExpr.isDayLevel(encoded)) {
                             if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, resolvedTimestamp)) {
-                                throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+                                throw DateExpressionEvaluator.fullDayRangeException(errorPos, timestampDriver);
                             }
                             // $today, $yesterday, $tomorrow, optionally shifted by whole days - format as date only
                             appendDate(timestampDriver, resolvedTimestamp, dateVarSink);
@@ -6341,11 +6341,11 @@ public final class IntervalUtils {
         final boolean isEndDay = DateVariableExpr.isDayLevel(endEncoded);
         long startDay = isStartDay ? DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0) : Numbers.LONG_NULL;
         if (isStartDay && !DateExpressionEvaluator.isFullDayInRange(timestampDriver, startDay)) {
-            throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+            throw DateExpressionEvaluator.fullDayRangeException(errorPos, timestampDriver);
         }
         long endDay = isEndDay ? DateExpressionEvaluator.safeStartOfDay(timestampDriver, endTimestamp, 0) : Numbers.LONG_NULL;
         if (isEndDay && !DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay)) {
-            throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+            throw DateExpressionEvaluator.fullDayRangeException(errorPos, timestampDriver);
         }
 
         // Validate start <= end. A whole-day endpoint starts the range at the start of its day,
@@ -6504,13 +6504,13 @@ public final class IntervalUtils {
         if (!isStartDay) {
             startDay = DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0);
             if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, startDay)) {
-                throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+                throw DateExpressionEvaluator.fullDayRangeException(errorPos, timestampDriver);
             }
         }
         if (!isEndDay) {
             endDay = DateExpressionEvaluator.safeStartOfDay(timestampDriver, endTimestamp, 0);
             if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay)) {
-                throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+                throw DateExpressionEvaluator.fullDayRangeException(errorPos, timestampDriver);
             }
         }
         final boolean isClipped = !isStartDay || !isEndDay;
@@ -6906,8 +6906,7 @@ public final class IntervalUtils {
                             coalesceIdx = -1;
                         } else {
                             if (isLimitChecked && intervalCount > intervalLimit) {
-                                throw SqlException.$(errorPos, "Date range expansion produces too many intervals (max ")
-                                        .put(intervalLimit).put(')');
+                                throw tooManyIntervalsException(errorPos, "Date range expansion", intervalLimit);
                             }
                             final int newMergedEnd = mergeRange.mergedLim;
                             assert newMergedEnd > outSizeBeforeExpansion;
@@ -7893,7 +7892,7 @@ public final class IntervalUtils {
             if (mergeRange.canApplyListDurationEarly
                     && out.size() > mergedEnd
                     && !applyMonotoneForwardFixedDuration(out, mergedEnd, mergeRange.listDurationDelta, mergeRange.listDurationMaxTimestamp)) {
-                throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
+                throw DateExpressionEvaluator.timestampRangeException(position, timestampDriver);
             }
         }
         if (durationLo >= 0) {
@@ -7953,7 +7952,7 @@ public final class IntervalUtils {
         if (mergeRange.canApplyListDurationEarly
                 && out.size() > outStart
                 && !applyMonotoneForwardFixedDuration(out, outStart, mergeRange.listDurationDelta, mergeRange.listDurationMaxTimestamp)) {
-            throw SqlException.$(errorPos, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
+            throw DateExpressionEvaluator.timestampRangeException(errorPos, timestampDriver);
         }
         mergeRange.merged(out);
         mergeRange.hasCalendarMergedPrefix = true;
@@ -7962,8 +7961,7 @@ public final class IntervalUtils {
         if (intervalLimit >= 0) {
             mergeRange.lastKnownIntervalLimit = intervalLimit;
             if (intervalCount > intervalLimit) {
-                throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
-                        .put(intervalLimit).put(')');
+                throw tooManyIntervalsException(errorPos, expansion, intervalLimit);
             }
         }
     }
@@ -7991,7 +7989,7 @@ public final class IntervalUtils {
             if (mergeRange.canApplyListDurationEarly
                     && out.size() > mergedEnd
                     && !applyMonotoneForwardFixedDuration(out, mergedEnd, mergeRange.listDurationDelta, mergeRange.listDurationMaxTimestamp)) {
-                throw SqlException.$(errorPos, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
+                throw DateExpressionEvaluator.timestampRangeException(errorPos, timestampDriver);
             }
         }
         final int tailAfterFilter = (out.size() - mergedEnd) / 2;
@@ -8014,8 +8012,7 @@ public final class IntervalUtils {
         if (intervalLimit >= 0) {
             mergeRange.lastKnownIntervalLimit = intervalLimit;
             if (intervalCount > intervalLimit) {
-                throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
-                        .put(intervalLimit).put(')');
+                throw tooManyIntervalsException(errorPos, expansion, intervalLimit);
             }
         }
         if (isDateVarRange) {
@@ -8598,6 +8595,12 @@ public final class IntervalUtils {
         return false;
     }
 
+    private static SqlException maxExpandedLeavesException(int position, int maxLeaves) {
+        return SqlException.$(position, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                .put(" (max ").put(maxLeaves).put(')')
+                .setTickEvalLimit(true);
+    }
+
     /**
      * Unions intervals in the range [startIndex, end) where [startIndex, mergedEnd) already holds
      * the untouched sorted, disjoint, non-adjacent output of an earlier union, and checks the
@@ -8619,8 +8622,7 @@ public final class IntervalUtils {
             int intervalCount = (out.size() - startIndex) / 2;
             final long intervalLimit = effectiveIntervalLimit(configuration, checks);
             if (intervalLimit >= 0 && intervalCount > intervalLimit) {
-                throw SqlException.$(errorPos, "Bracket expansion produces too many intervals (max ")
-                        .put(intervalLimit).put(')');
+                throw tooManyIntervalsException(errorPos, "Bracket expansion", intervalLimit);
             }
         }
     }
@@ -9725,8 +9727,7 @@ public final class IntervalUtils {
         if (intervalLimit >= 0) {
             mergeRange.lastKnownIntervalLimit = intervalLimit;
             if (intervalCount > intervalLimit) {
-                throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
-                        .put(intervalLimit).put(')');
+                throw tooManyIntervalsException(errorPos, expansion, intervalLimit);
             }
         }
         mergeRange.updateWorkDebt(Math.max(0, mergedCount - pendingBefore), pendingBefore, intervalCount, intervalLimit >= 0 && totalBefore > intervalLimit);
@@ -9752,6 +9753,13 @@ public final class IntervalUtils {
             suffix.clear();
             pool.release(suffix);
         }
+    }
+
+    private static SqlException tooManyIntervalsException(int position, String expansion, long limit) {
+        return SqlException.$(position, expansion)
+                .put(" produces too many intervals (max ")
+                .put(limit).put(')')
+                .setTickEvalLimit(true);
     }
 
     /**
@@ -11010,8 +11018,7 @@ public final class IntervalUtils {
                     isMaxExpandedLeavesClampedToCap = true;
                 }
                 if (extraUnits > (long) maxExpandedLeaves - leafCount) {
-                    throw SqlException.$(errorPos, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
-                            .put(" (max ").put(maxExpandedLeaves).put(')');
+                    throw maxExpandedLeavesException(errorPos, maxExpandedLeaves);
                 }
             }
             final int prev = leafCount;
@@ -11030,8 +11037,7 @@ public final class IntervalUtils {
                     isMaxExpandedLeavesClampedToCap = true;
                 }
                 if (leafCount >= maxExpandedLeaves) {
-                    throw SqlException.$(errorPos, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
-                            .put(" (max ").put(maxExpandedLeaves).put(')');
+                    throw maxExpandedLeavesException(errorPos, maxExpandedLeaves);
                 }
             }
             if ((++leafCount & CIRCUIT_BREAKER_CHECK_MASK) == 0) {
@@ -11107,8 +11113,7 @@ public final class IntervalUtils {
         ) throws SqlException {
             final long exceededLimit = checkDroppedLimit(configuration, checks, knownLimit, forceCheck);
             if (exceededLimit >= 0) {
-                throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
-                        .put(exceededLimit).put(')');
+                throw tooManyIntervalsException(errorPos, expansion, exceededLimit);
             }
         }
 
@@ -11446,7 +11451,7 @@ public final class IntervalUtils {
         ) throws SqlException {
             if (hasFixedDelta) {
                 if (timestamp < minTimestamp || timestamp > maxTimestamp) {
-                    throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
+                    throw DateExpressionEvaluator.timestampRangeException(position, timestampDriver);
                 }
                 return timestamp + fixedDelta;
             }
@@ -11456,7 +11461,7 @@ public final class IntervalUtils {
                     timestampDriver, parts, 0, parts.size(), timestamp, circuitBreaker
             );
             if (result == Numbers.LONG_NULL) {
-                throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
+                throw DateExpressionEvaluator.timestampRangeException(position, timestampDriver);
             }
             return result;
         }
@@ -11585,7 +11590,7 @@ public final class IntervalUtils {
                 }
                 timestamp = DateExpressionEvaluator.safeAdd(timestampDriver, timestamp, c, partValue);
                 if (timestamp == Numbers.LONG_NULL) {
-                    throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
+                    throw DateExpressionEvaluator.timestampRangeException(position, timestampDriver);
                 }
                 if ((++partCount & CIRCUIT_BREAKER_PART_MASK) == 0) {
                     circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();

@@ -2965,10 +2965,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (isLenient) {
                 return;
             }
-            throw (e.isWalRecoverable()
-                    ? CairoException.partitionManipulationRecoverable()
-                    : CairoException.nonCritical())
-                    .position(e.getPosition()).put(e.getFlyweightMessage());
+            throw tickParseException(e);
         }
     }
 
@@ -3002,10 +2999,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (isLenient) {
                 return false;
             }
-            throw (e.isWalRecoverable()
-                    ? CairoException.partitionManipulationRecoverable()
-                    : CairoException.nonCritical())
-                    .position(e.getPosition()).put(e.getFlyweightMessage());
+            throw tickParseException(e);
         }
     }
 
@@ -3055,6 +3049,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return (checks & IntervalUtils.TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0
                 ? CairoException.partitionManipulationRecoverable().position(pos)
                 : CairoException.nonCritical().position(pos);
+    }
+
+    private CairoException tickParseException(SqlException e) {
+        final boolean isRecoverable = e.isWalRecoverable()
+                || (e.isTickEvalLimit() && (checks & IntervalUtils.TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0);
+        return (isRecoverable
+                ? CairoException.partitionManipulationRecoverable()
+                : CairoException.nonCritical())
+                .position(e.getPosition()).put(e.getFlyweightMessage());
     }
 
     /**

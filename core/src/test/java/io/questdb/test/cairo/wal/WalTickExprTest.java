@@ -26,9 +26,12 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TickCalendarServiceFactory;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
@@ -38,6 +41,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.griffin.engine.ops.UpdateOperation;
+import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
@@ -312,6 +316,240 @@ public class WalTickExprTest extends AbstractCairoTest {
                 assertPartitionState(legacyToken, 3, 0, 3);
             } finally {
                 bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testAlterPartitionWhereParseOnEvalCrossesLimitsFailsClosedWithoutSuspending() throws Exception {
+        // Parse-on-evaluation and parseFirst TICK literals in WAL ALTER TABLE ... PARTITION WHERE
+        // must fail closed as WAL-recoverable without suspending when the commit clock crosses
+        // the interval cap, expanded-leaves budget, or TIMESTAMP/TIMESTAMP_NS range bounds, while
+        // malformed legacy parse-on-eval literals still suspend and non-WAL ALTERs stay synchronous.
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        assertMemoryLeak(() -> {
+            try {
+                final long mar01At12 = MicrosFormatUtils.parseTimestamp("2025-03-01T12:00:00.000000Z");
+                final long mar01At08 = MicrosFormatUtils.parseTimestamp("2025-03-01T08:00:00.000000Z");
+                final long apr01At12 = MicrosFormatUtils.parseTimestamp("2025-04-01T12:00:00.000000Z");
+                final long jan24At12 = MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z");
+                final long jan27At12 = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+                final long dec10_2026 = MicrosFormatUtils.parseTimestamp("2026-12-10T12:00:00.000000Z");
+                final long dec09_2026 = MicrosFormatUtils.parseTimestamp("2026-12-09T12:00:00.000000Z");
+                final long dec11_2026 = MicrosFormatUtils.parseTimestamp("2026-12-11T12:00:00.000000Z");
+
+                // 1. All 4 ALTER PARTITION actions and both IN / NOT IN on a parse-on-eval numeric
+                // time bracket crossing the 1,024 interval cap (Mar 1: 29*34 = 986 <= 1024;
+                // Apr 1: 32*34 = 1088 > 1024).
+                final String numBracket = "[$today - 1M..$today]T[00..16]:[00,30]:00;1m";
+                assertParsedOnEvaluation(MicrosTimestampDriver.INSTANCE, numBracket);
+                setCurrentMicros(mar01At12);
+                execute("CREATE TABLE w_b2_actions (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_b2_actions VALUES "
+                        + "('2024-01-01T12:00:00.000000Z', 1), "
+                        + "('2024-01-02T12:00:00.000000Z', 2), "
+                        + "('2024-01-03T12:00:00.000000Z', 3)");
+                execute("ALTER TABLE w_b2_actions CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                drainWalQueue();
+                final TableToken actionsToken = engine.verifyTableName("w_b2_actions");
+                assertPartitionState(actionsToken, 3, 1, 3);
+
+                for (String op : new String[]{"IN", "NOT IN"}) {
+                    for (String action : new String[]{
+                            "DROP PARTITION",
+                            "DETACH PARTITION",
+                            "CONVERT PARTITION TO PARQUET",
+                            "CONVERT PARTITION TO NATIVE"
+                    }) {
+                        compileAtT1ExecuteAtT2(
+                                "ALTER TABLE w_b2_actions " + action + " WHERE ts " + op + " '" + numBracket + "'",
+                                mar01At12,
+                                apr01At12
+                        );
+                    }
+                }
+                drainWalQueue();
+                assertWalHealthyAndWritesApply(actionsToken, "w_b2_actions", 3, 1, 3, "2024-01-04T12:00:00.000000Z");
+
+                // 2. Remaining parse-on-eval shapes + parseFirst() crossing the default 1,024 cap:
+                // static+time-list, ISO Z, per-slot @tz range, repeating suffix, and parseFirst().
+                final Object[][] capCases = {
+                        {"w_b2_static_tl", "[2024-01-02T09:00, $now..$today + 511d]T[09:00,10:00]", mar01At12, mar01At08},
+                        {"w_b2_iso_z", "[$now..$today + 1024d]T09:00:00Z;1h", mar01At12, mar01At08},
+                        {"w_b2_slot_tz", "[$now..$today + 512d]T[09:00@+00:00,11:00@+01:00]", mar01At12, mar01At08},
+                        {"w_b2_repeat", "[$now..$today + 1d]T09:00;1m;1d;1024", mar01At12, mar01At08},
+                        {
+                                "w_b2_parse_first",
+                                "[$today - 2d..$today, 2025-01-22T[00..23]:[00..59]:00, 2025-01-23T[00..23]:[00..59]:00, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1m",
+                                jan24At12,
+                                jan27At12
+                        }
+                };
+                for (Object[] c : capCases) {
+                    final String name = (String) c[0];
+                    final String literal = (String) c[1];
+                    final long t1 = (Long) c[2];
+                    final long t2 = (Long) c[3];
+                    assertParsedOnEvaluation(MicrosTimestampDriver.INSTANCE, literal);
+                    setCurrentMicros(t1);
+                    execute("CREATE TABLE " + name + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                    drainWalQueue();
+                    final TableToken token = engine.verifyTableName(name);
+                    for (String op : new String[]{"IN", "NOT IN"}) {
+                        compileAtT1ExecuteAtT2(
+                                "ALTER TABLE " + name + " DROP PARTITION WHERE ts " + op + " '" + literal + "'",
+                                t1,
+                                t2
+                        );
+                    }
+                    drainWalQueue();
+                    assertWalHealthyAndWritesApply(token, name, 3, 0, 3, "2024-01-04T12:00:00.000000Z");
+                }
+
+                // 3. TIMESTAMP_NS and TIMESTAMP full-day, date-var, and duration overflows on
+                // parse-on-eval literals across lower (1677) and upper (2262 / 294247) bounds.
+                final Object[][] overflowCases = {
+                        // Lower TIMESTAMP_NS timestamp bound (1677-09-22 -> 1677-09-21T00:00 < min)
+                        {"w_b2_ns_ts_lo", "TIMESTAMP_NS", "$today - 127548dT[00..01]:00", dec10_2026, dec09_2026},
+                        // Lower TIMESTAMP_NS mixed-range full-day start bound (1677-09-21T12:00)
+                        {"w_b2_ns_mix_lo", "TIMESTAMP_NS", "[$now - 127548d..$today - 127547d]T[00..01]:00", dec10_2026, dec09_2026},
+                        // Upper TIMESTAMP_NS single-var full-day bound (2262-04-10 -> 2262-04-11)
+                        {"w_b2_ns_day_hi", "TIMESTAMP_NS", "$today + 85954dT[00..01]:00", dec09_2026, dec10_2026},
+                        // Upper TIMESTAMP_NS range startDay full-day bound (2262-04-11..2262-04-11)
+                        {"w_b2_ns_rng_slo", "TIMESTAMP_NS", "[$today + 85954d..$today + 85954d]T[00..01]:00", dec09_2026, dec10_2026},
+                        // Upper TIMESTAMP_NS range endDay full-day bound (2262-04-10..2262-04-11)
+                        {"w_b2_ns_rng_ehi", "TIMESTAMP_NS", "[$today + 85953d..$today + 85954d]T[00..01]:00", dec09_2026, dec10_2026},
+                        // Upper TIMESTAMP_NS mixed-range endDay full-day bound (2262-04-11T12:00)
+                        {"w_b2_ns_mix_hi", "TIMESTAMP_NS", "[$today + 85953d..$now + 85954d]T[00..01]:00", dec09_2026, dec10_2026},
+                        // Upper TIMESTAMP_NS timestamp bound (2262-04-10 -> 2262-04-12)
+                        {"w_b2_ns_ts_hi", "TIMESTAMP_NS", "$today + 85954dT[00..01]:00", dec09_2026, dec11_2026},
+                        // Upper TIMESTAMP_NS duration overflow (2262-04-09T01:00 + 2d -> 2262-04-10T01:00 + 2d)
+                        {"w_b2_ns_dur_hi", "TIMESTAMP_NS", "$today + 85953dT[00..01]:00;2d", dec09_2026, dec10_2026},
+                        // Upper TIMESTAMP (micros) duration overflow (2025-01-01 + 292222y -> 2025-01-15 + 292222y)
+                        {"w_b2_us_ts_hi", "TIMESTAMP", "$todayT[00..01]:00;292222y", MicrosFormatUtils.parseTimestamp("2025-01-01T12:00:00.000000Z"), MicrosFormatUtils.parseTimestamp("2025-01-15T12:00:00.000000Z")}
+                };
+                for (Object[] c : overflowCases) {
+                    final String name = (String) c[0];
+                    final String tsType = (String) c[1];
+                    final String literal = (String) c[2];
+                    final long t1 = (Long) c[3];
+                    final long t2 = (Long) c[4];
+                    final TimestampDriver driver = "TIMESTAMP_NS".equals(tsType)
+                            ? NanosTimestampDriver.INSTANCE
+                            : MicrosTimestampDriver.INSTANCE;
+                    assertParsedOnEvaluation(driver, literal);
+                    setCurrentMicros(t1);
+                    execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                    drainWalQueue();
+                    final TableToken token = engine.verifyTableName(name);
+                    for (String op : new String[]{"IN", "NOT IN"}) {
+                        compileAtT1ExecuteAtT2(
+                                "ALTER TABLE " + name + " DROP PARTITION WHERE ts " + op + " '" + literal + "'",
+                                t1,
+                                t2
+                        );
+                    }
+                    drainWalQueue();
+                    assertWalHealthyAndWritesApply(token, name, 3, 0, 3, "2024-01-04T12:00:00.000000Z");
+                }
+
+                // 4. Expanded-leaves budget (checkWorkUnit and checkAdditionalWorkUnits) crossing
+                // a configured limit on parse-on-eval literals fails closed without suspending.
+                setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES, 1520);
+                final Object[][] leafCases = {
+                        // 29*48 = 1,392 <= 1,520 at Mar 1; 32*48 = 1,536 > 1,520 at Apr 1 (merges to 29/32 intervals)
+                        {"w_b2_leaves_wu", "[$today - 1M..$today]T[00..23]:[00,30];1h", mar01At12, apr01At12},
+                        // 29*50 = 1,450 <= 1,520 at Mar 1; 32*50 = 1,600 > 1,520 at Apr 1 (hits checkAdditionalWorkUnits on day 31)
+                        {"w_b2_leaves_rep", "[$today - 1M..$today]T09:00;25h;1d;50", mar01At12, apr01At12}
+                };
+                for (Object[] c : leafCases) {
+                    final String name = (String) c[0];
+                    final String literal = (String) c[1];
+                    final long t1 = (Long) c[2];
+                    final long t2 = (Long) c[3];
+                    assertParsedOnEvaluation(MicrosTimestampDriver.INSTANCE, literal);
+                    setCurrentMicros(t1);
+                    execute("CREATE TABLE " + name + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                    drainWalQueue();
+                    final TableToken token = engine.verifyTableName(name);
+                    compileAtT1ExecuteAtT2(
+                            "ALTER TABLE " + name + " DROP PARTITION WHERE ts NOT IN '" + literal + "'",
+                            t1,
+                            t2
+                    );
+                    drainWalQueue();
+                    assertWalHealthyAndWritesApply(token, name, 3, 0, 3, "2024-01-04T12:00:00.000000Z");
+                }
+
+                // 5. Malformed legacy parse-on-eval WAL ALTERs must still suspend the table with 0
+                // partitions dropped.
+                setCurrentMicros(mar01At12);
+                final String[][] legacyBad = {
+                        {"w_b2_bad_unit", "$now - 1H"},
+                        {"w_b2_bad_tz", "[$today@Bogus/Zone]T[00..01]:00"},
+                        {"w_b2_bad_time", "[$today]T[25:00]"},
+                        {"w_b2_bad_dur", "[2025-01-01..$today]T[00..01]:00;bad"}
+                };
+                for (String[] c : legacyBad) {
+                    execute("CREATE TABLE " + c[0] + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + c[0] + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                    drainWalQueue();
+                    final TableToken token = engine.verifyTableName(c[0]);
+                    writeLegacyAlterDropPartition(token, "ALTER TABLE " + c[0] + " DROP PARTITION WHERE ts NOT IN '" + c[1] + "'");
+                    drainWalQueue();
+                    Assert.assertTrue(c[0] + " must suspend on malformed literal", engine.getTableSequencerAPI().isSuspended(token));
+                    assertPartitionState(token, 3, 0, 3);
+                }
+
+                // 6. Non-WAL ALTER with parse-on-eval over-limit / overflow stays synchronous.
+                setCurrentMicros(apr01At12);
+                execute("CREATE TABLE nw_b2 (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO nw_b2 VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+                final String nwCapSql = "ALTER TABLE nw_b2 DROP PARTITION WHERE ts NOT IN '" + numBracket + "'";
+                assertExceptionNoLeakCheck(nwCapSql, nwCapSql.indexOf('\''), "Bracket expansion produces too many intervals (max 1024)");
+                final String nwLeafSql = "ALTER TABLE nw_b2 DROP PARTITION WHERE ts NOT IN '[$today - 1M..$today]T[00..23]:[00,30];1h'";
+                assertExceptionNoLeakCheck(nwLeafSql, nwLeafSql.indexOf('\''), "Interval expansion exceeds maximum leaf count (max 1520)");
+                assertPartitionState(engine.verifyTableName("nw_b2"), 2, 0, 2);
+
+                setCurrentMicros(dec09_2026);
+                execute("CREATE TABLE nw_b2_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO nw_b2_ns VALUES ('2024-01-01T12:00:00.000000000Z', 1), ('2024-01-02T12:00:00.000000000Z', 2)");
+                final String nwNsTsSql = "ALTER TABLE nw_b2_ns DROP PARTITION WHERE ts NOT IN '$today - 127548dT[00..01]:00'";
+                assertExceptionNoLeakCheck(
+                        nwNsTsSql,
+                        nwNsTsSql.indexOf('\''),
+                        "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                );
+                setCurrentMicros(dec10_2026);
+                final String nwNsDaySql = "ALTER TABLE nw_b2_ns DROP PARTITION WHERE ts NOT IN '$today + 85954dT[00..01]:00'";
+                assertExceptionNoLeakCheck(
+                        nwNsDaySql,
+                        nwNsDaySql.indexOf('\''),
+                        "Date expression day is outside valid full-day TIMESTAMP_NS range [1677-09-22, 2262-04-10]"
+                );
+                assertPartitionState(engine.verifyTableName("nw_b2_ns"), 2, 0, 2);
+            } finally {
                 setCurrentMicros(-1);
             }
         });
@@ -1953,6 +2191,12 @@ public class WalTickExprTest extends AbstractCairoTest {
         }
     }
 
+    private void assertParsedOnEvaluation(TimestampDriver driver, String literal) throws Exception {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, literal, 0, literal.length(), 0)) {
+            Assert.assertTrue("expected parse-on-evaluation or parseFirst for " + literal, compiled.isParsedOnEvaluation());
+        }
+    }
+
     private void assertPartitionState(TableToken token, int expectedParts, int expectedParquet, long expectedRows) {
         try (TableReader reader = engine.getReader(token)) {
             Assert.assertEquals(expectedParts, reader.getPartitionCount());
@@ -1964,6 +2208,38 @@ public class WalTickExprTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals(expectedParquet, parquetCount);
+        }
+    }
+
+    private void assertWalHealthyAndWritesApply(
+            TableToken token,
+            String tableName,
+            int expectedParts,
+            int expectedParquet,
+            long expectedRows,
+            String followUpTs
+    ) throws Exception {
+        Assert.assertFalse(tableName + " must not suspend", engine.getTableSequencerAPI().isSuspended(token));
+        final long seqTxn = engine.getTableSequencerAPI().lastTxn(token);
+        Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+        assertPartitionState(token, expectedParts, expectedParquet, expectedRows);
+
+        // Subsequent writes must apply cleanly without manual intervention.
+        execute("INSERT INTO " + tableName + " VALUES ('" + followUpTs + "', 99)");
+        drainWalQueue();
+        Assert.assertFalse(tableName + " must stay unsuspended after insert", engine.getTableSequencerAPI().isSuspended(token));
+        Assert.assertEquals(seqTxn + 1, engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+        assertPartitionState(token, expectedParts + 1, expectedParquet, expectedRows + 1);
+    }
+
+    private void compileAtT1ExecuteAtT2(String sql, long t1, long t2) throws Exception {
+        setCurrentMicros(t1);
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final CompiledQuery cq = compiler.compile(sql, sqlExecutionContext);
+            setCurrentMicros(t2);
+            try (OperationFuture fut = cq.execute(null)) {
+                fut.await();
+            }
         }
     }
 
