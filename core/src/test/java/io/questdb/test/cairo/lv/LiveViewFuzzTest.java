@@ -430,6 +430,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // The seed pair of testFuzzClearedHeadLandsOnBothRoutes.
     private static final long CLEARED_HEAD_SEED0 = 896886180891510L;
     private static final long CLEARED_HEAD_SEED1 = 1795456659012L;
+    // The seed pairs of testFuzzAnchoredNanosBasePricesAKeyedSegmentRead and
+    // testFuzzAnchoredNanosBaseWithoutAKeyedSegmentRead.
+    private static final long ANCHORED_NANOS_KEYED_READ_SEED0 = 615025097050626630L;
+    private static final long ANCHORED_NANOS_KEYED_READ_SEED1 = 1235325578091082278L;
+    private static final long ANCHORED_NANOS_NO_KEYED_READ_SEED0 = -8330801915231837193L;
+    private static final long ANCHORED_NANOS_NO_KEYED_READ_SEED1 = -4661313189762307154L;
     // Salt the draws of a shutdown that cancels a lead drain ahead of a restart of runFuzz apart from the
     // run's sequence, for the same reason.
     private static final long SHUTDOWN_MID_DRAIN_SALT0 = 0x94D049BB133111EBL;
@@ -880,27 +886,36 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // nanoseconds. The recompute oracle holds as over a microsecond base. Every other variant
         // indexes sym, the odd or the even ones by the run's draw, so its segment repairs weigh a
         // keyed read, and a one-row index open price lets a segment as small as a fuzz run's price
-        // one. The batch asserts it repaired segments and weighed a keyed read of at least one. It
-        // does not assert a priced one: the walk counts a segment it cannot price as unpriced, and
-        // in some draws the indexed variants repair only such segments.
-        final Rnd rnd = TestUtils.generateRandom(LOG);
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
-        if (rnd.nextBoolean()) {
-            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1 + rnd.nextInt(8));
-        }
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
-        final int indexedVariantParity = rnd.nextInt(2);
-        assertMemoryLeak(() -> {
-            for (int v = 0; v < ANCHORED_VARIANT_COUNT; v++) {
-                runAnchoredFuzz(rnd, v, 120 + rnd.nextInt(180), rnd.nextBoolean(), rnd.nextBoolean(), true, v % 2 == indexedVariantParity);
-            }
-        });
-        coverage.log(LOG, "anchored nanos");
+        // one. After each run the batch asserts what holds for every draw: an unindexed run weighed
+        // no keyed read of a segment, and an indexed run that repaired a segment weighed a keyed
+        // read of one, priced or not. It asserts no coverage over the draw: an indexed run that
+        // seeds nearly all its rows before CREATE corrects only the open segment, and in some draws
+        // every indexed run does. testFuzzAnchoredNanosBasePricesAKeyedSegmentRead pins a batch
+        // that prices keyed reads of segments, and testFuzzAnchoredNanosBaseWithoutAKeyedSegmentRead
+        // one that weighs none.
+        runAnchoredNanosBaseBatch(TestUtils.generateRandom(LOG));
+    }
+
+    @Test
+    public void testFuzzAnchoredNanosBasePricesAKeyedSegmentRead() throws Exception {
+        // A pinned seed pair whose testFuzzAnchoredNanosBase batch repairs closed segments in each
+        // of its indexed runs and prices keyed reads of them. A priced read logs the segment's
+        // start, which the runs' nanosecond check reads. A generator change that stops producing
+        // it fails here.
+        runAnchoredNanosBaseBatch(TestUtils.generateRandom(LOG, ANCHORED_NANOS_KEYED_READ_SEED0, ANCHORED_NANOS_KEYED_READ_SEED1));
         coverage.assertReachedStat(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT);
-        Assert.assertTrue(
-                "no indexed variant weighed a keyed read of a segment\n" + coverage.table(),
-                coverage.get(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT) + coverage.get(LiveViewRefreshStats.KEYED_SCAN_UNPRICED_COUNT) > 0
-        );
+        coverage.assertReachedStat(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT);
+    }
+
+    @Test
+    public void testFuzzAnchoredNanosBaseWithoutAKeyedSegmentRead() throws Exception {
+        // A pinned seed pair whose testFuzzAnchoredNanosBase batch repairs closed segments in its
+        // unindexed runs alone: its indexed runs seed nearly all their rows before CREATE, and
+        // their few later rows correct only the open segment, so no run weighs a keyed read of a
+        // closed segment. The batch once asserted that one did, and failed on this pair.
+        runAnchoredNanosBaseBatch(TestUtils.generateRandom(LOG, ANCHORED_NANOS_NO_KEYED_READ_SEED0, ANCHORED_NANOS_NO_KEYED_READ_SEED1));
+        coverage.assertReachedStat(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT);
+        Assert.assertEquals("keyed reads of closed segments\n" + coverage.table(), 0, keyedSegmentReads());
     }
 
     @Test
@@ -6996,6 +7011,48 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
         execute("DROP LIVE VIEW lv");
         execute("DROP TABLE base");
+    }
+
+    // The batch of testFuzzAnchoredNanosBase: every anchored variant over a TIMESTAMP_NS base, with
+    // sym indexed in the odd or the even ones by a drawn parity. After each run it checks the keyed
+    // reads of closed segments that the run's refresh jobs weighed against the run's index:
+    // LiveViewRefreshJob.priceKeyedSegmentScans weighs keyed reads, priced or not, of the closed
+    // segments a segment repair takes over an indexed sym, and none over an unindexed one.
+    private void runAnchoredNanosBaseBatch(Rnd rnd) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        if (rnd.nextBoolean()) {
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1 + rnd.nextInt(8));
+        }
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        final int indexedVariantParity = rnd.nextInt(2);
+        assertMemoryLeak(() -> {
+            for (int v = 0; v < ANCHORED_VARIANT_COUNT; v++) {
+                final boolean isSymIndexed = v % 2 == indexedVariantParity;
+                final long segmentRepairsBefore = coverage.get(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT);
+                final long keyedSegmentReadsBefore = keyedSegmentReads();
+                runAnchoredFuzz(rnd, v, 120 + rnd.nextInt(180), rnd.nextBoolean(), rnd.nextBoolean(), true, isSymIndexed);
+                final long keyedSegmentReads = keyedSegmentReads() - keyedSegmentReadsBefore;
+                if (!isSymIndexed) {
+                    Assert.assertEquals(
+                            "unindexed variant " + v + " weighed a keyed read of a segment\n" + coverage.table(),
+                            0,
+                            keyedSegmentReads
+                    );
+                } else if (coverage.get(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT) > segmentRepairsBefore) {
+                    Assert.assertTrue(
+                            "indexed variant " + v + " repaired segments without weighing a keyed read of one\n" + coverage.table(),
+                            keyedSegmentReads > 0
+                    );
+                }
+            }
+        });
+        coverage.log(LOG, "anchored nanos");
+    }
+
+    // Sums the keyed reads of closed segments, priced or not, over the refresh jobs coverage
+    // absorbed: see LiveViewRefreshJob.priceKeyedSegmentScans.
+    private long keyedSegmentReads() {
+        return coverage.get(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT) + coverage.get(LiveViewRefreshStats.KEYED_SCAN_UNPRICED_COUNT);
     }
 
     // One commit of runAnchoredFuzz's rows, whose timestamps are nanoseconds when isNanos.
