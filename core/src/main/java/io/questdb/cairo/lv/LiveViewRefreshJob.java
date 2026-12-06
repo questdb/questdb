@@ -1123,14 +1123,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             stats.inc(LiveViewRefreshStats.REPAIR_ROOT_REMOVAL_COUNT);
             // DEBUG, not INFO: a stream of overlapping commits removes a root per commit.
             LiveViewEvent.SEAL_REMOVED_REPAIR_ROOT.debug(LOG).$("live view seal removed the repair root below the previous root [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", removedCheckpointId=").$(timelineResult.getRemovedCheckpointId())
                     .$(", checkpointId=").$(timelineResult.getCheckpointId()).I$();
         }
         if (timelineResult.getDroppedCheckpointId() != Numbers.LONG_NULL) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.SEAL_REPLACED_GROWN_ROOT.info(LOG).$("live view seal replaced the previous root, whose timestamp group grew after it was sealed [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", droppedCheckpointId=").$(timelineResult.getDroppedCheckpointId())
                     .$(", checkpointId=").$(timelineResult.getCheckpointId())
                     .$(", batchMinTs=").$ts(driver, batchMinTs)
@@ -1260,7 +1260,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
         } catch (Throwable t) {
             LiveViewEvent.TIMELINE_COMPACTION_FAILED.error(LOG).$("could not compact live view checkpoint timeline [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
         }
     }
@@ -1318,7 +1318,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (result.isSwept()) {
                 instance.recordCheckpointGcSweep(result.getLiveSegmentCount(), result.getObsoleteBytes());
                 LiveViewEvent.SEGMENTS_SWEPT.debug(LOG).$("swept live view checkpoint segments [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", purged=").$(result.getPurgedSegmentCount())
                         .$(", purgedBytes=").$(result.getPurgedBytes())
                         .$(", failed=").$(result.getFailedSegmentCount())
@@ -1331,7 +1331,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
         } catch (Throwable t) {
             LiveViewEvent.SEGMENT_SWEEP_FAILED.error(LOG).$("could not sweep live view checkpoint segments [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
         }
     }
@@ -1440,7 +1440,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 stats.inc(KEY_DOMAIN_SPLICE_DECLINE_COUNT);
                 final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                 LiveViewEvent.KEY_DOMAIN_SPLICE_DECLINED.info(LOG).$("live view checkpoint repair declined the key domain splice over an incompatible root, truncating instead [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", boundaries=").$(repairBoundaries.size())
                         .$(", lowTsInclusive=").$ts(driver, lowTsInclusive)
                         .$(", highTsExclusive=").$ts(driver, highTsExclusive).I$();
@@ -1481,7 +1481,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // an earlier repair and not yet re-sealed has nothing to splice into. A
             // generation a retire could not remove is refused here the same way.
             LiveViewEvent.REPAIR_CAPTURE_UNAVAILABLE.info(LOG).$("live view checkpoint timeline repair capture unavailable, truncating instead [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", lowTsInclusive=").$(lowTsInclusive)
                     .$(", highTsExclusive=").$(highTsExclusive)
                     .$(", chained=").$(isChained)
@@ -1900,7 +1900,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 runtime = buildRepairRuntime(instance);
             } catch (Throwable t) {
                 LiveViewEvent.ISOLATED_REPAIR_RUNTIME_BUILD_FAILED.error(LOG).$("live view could not build an isolated repair runtime, repairing through the primary one [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", error=").$(t).I$();
                 return null;
             }
@@ -1912,7 +1912,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // replay through: drop it and take the copy-aside path, which reads the
             // primary's own anchor window.
             LiveViewEvent.ISOLATED_REPAIR_RUNTIME_SHAPE_MISMATCH.error(LOG).$("live view isolated repair runtime does not match the primary anchor shape [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             instance.setRepairRuntime(null);
             return null;
         }
@@ -1943,7 +1943,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             );
             committed = true;
             LiveViewEvent.ISOLATED_REPAIR_RUNTIME_BUILT.info(LOG).$("live view built an isolated repair runtime [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             return runtime;
         } finally {
             if (!committed) {
@@ -2198,7 +2198,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // timeline ahead of its commit.
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.REPAIR_MARKER_WRITE_FAILED.error(LOG).$("could not write the live view checkpoint repair marker [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", floorTs=").$ts(driver, floorTs)
                     .$(", error=").$(t).I$();
             return false;
@@ -2433,7 +2433,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         if (instance.getApplyLagDeferTargetSeqTxn() != rebuildSeqTxn || !instance.isCheckpointRebuildDeferred()) {
             LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY.info(LOG).$("live view rebuild from the applied base waits for the base table to apply what the view consumed [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", cause=").$(cause)
                     .$(", rebuildSeqTxn=").$(rebuildSeqTxn)
                     .$(", appliedSeqTxn=").$(appliedSeqTxn).I$();
@@ -2679,7 +2679,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     lvConsumedPersisted = true;
                 } catch (CairoException e) {
                     LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_APPLY_FAILED.critical(LOG).$("could not advance live view consumed seqTxn after apply [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", advanceTo=").$(advanceTo)
                             .$(", error=").$safe(e.getFlyweightMessage()).I$();
                 }
@@ -2699,7 +2699,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     lvConsumedPersisted = true;
                 } catch (CairoException e) {
                     LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_ON_NO_ROW_CYCLE_FAILED.critical(LOG).$("could not advance live view consumed seqTxn on no-row cycle [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", advanceTo=").$(advanceTo)
                             .$(", error=").$safe(e.getFlyweightMessage()).I$();
                 }
@@ -3103,7 +3103,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 lvConsumedPersisted = true;
             } catch (CairoException e) {
                 LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_DEDUP_APPEND_FAILED.critical(LOG).$("could not advance live view consumed seqTxn after dedup forward append [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", effectiveSeqTxn=").$(effectiveSeqTxn)
                         .$(", error=").$safe(e.getFlyweightMessage()).I$();
             }
@@ -3623,7 +3623,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // the operator at a lower START FROM.
                 instance.setWarnedBelowLowerBoundDrop();
                 LiveViewEvent.ROWS_BELOW_START_FROM_DROPPED.advisory(LOG).$("live view is dropping in-order rows below its START FROM boundary [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", bound=").$ts(
                                 ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType()),
                                 viewLowerBoundTimestamp
@@ -3945,7 +3945,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // Recover by flushing the lead straight to disk - otherwise a
                     // retry would re-drain and double-advance the window functions.
                     LiveViewEvent.LEAD_PUBLISH_FAILED.error(LOG).$("live view lead publish failed, flushing the lead to disk [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", error=").$(t).I$();
                     published = false;
                 }
@@ -4010,7 +4010,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 lvConsumedPersisted = true;
             } catch (CairoException e) {
                 LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_ON_NO_ROW_FLUSH_FAILED.critical(LOG).$("could not advance live view consumed seqTxn on no-row flush [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", advanceTo=").$(advanceTo)
                         .$(", error=").$safe(e.getFlyweightMessage()).I$();
                 persistState(instance);
@@ -4162,7 +4162,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // rebuild from disk before publishing more lead rows; otherwise reads would resolve
             // these ids through a symbol table that assigns them different values.
             LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK.info(LOG).$("live view symbol ids are out of step with the committed symbols, serving flushed rows from disk [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             instance.setTierStale(true);
             restampSlot(instance, Numbers.LONG_NULL, 0);
             isSlotSubsetOfDisk = false;
@@ -4178,7 +4178,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             lvConsumedPersisted = true;
         } catch (CairoException e) {
             LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_FLUSH_FAILED.critical(LOG).$("could not advance live view consumed seqTxn after flush [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", advanceTo=").$(advanceTo)
                     .$(", error=").$safe(e.getFlyweightMessage()).I$();
         }
@@ -4306,7 +4306,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      */
     private void invalidateHeadOnO3(LiveViewInstance instance, long seqTxn, long txnMinTs, long latestSeenTs) {
         LiveViewEvent.O3_HEAD_CHECKPOINT_INVALIDATED.critical(LOG).$("live view out-of-order base commit; invalidating head checkpoint [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", baseSeqTxn=").$(seqTxn)
                 .$(", txnMinTs=").$(txnMinTs)
                 .$(", latestSeenTs=").$(latestSeenTs)
@@ -4365,7 +4365,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         event.critical(LOG).$(isRetiring
                         ? "live view checkpoint seal keeps failing, retiring the timeline and backing off [view="
                         : "live view checkpoint seal keeps failing, keeping the timeline and backing off [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", consecutiveFailures=").$(streak)
                 .$(", backoffMicros=").$(backoffUs).I$();
     }
@@ -4502,7 +4502,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             );
         } catch (Throwable t) {
             LiveViewEvent.TIMELINE_RETIRE_FAILED.error(LOG).$("could not retire live view checkpoint timeline [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
         }
         boolean isTimelineKept;
@@ -4515,7 +4515,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             isTimelineKept = engine.getConfiguration().getFilesFacade().exists(retireFilePath.$());
         } catch (Throwable t) {
             LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED.error(LOG).$("could not check the live view checkpoint timeline after a retire [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             isTimelineKept = true;
         }
@@ -4526,7 +4526,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } else if (instance.isCheckpointTimelineRetirePending()) {
             instance.clearCheckpointTimelineRetirePending();
             LiveViewEvent.LEFTOVER_TIMELINE_REMOVED.info(LOG).$("live view removed the checkpoint timeline an earlier retire left behind [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
         }
     }
 
@@ -4541,7 +4541,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         try (Path checkpointsDir = new Path()) {
             if (isNewlyKept) {
                 LiveViewEvent.RETIRED_TIMELINE_KEPT.critical(LOG).$("live view could not remove the checkpoint timeline it retired, refusing it until a retire removes it [view=")
-                        .$(instance.getDefinition().getViewName()).I$();
+                        .$safe(instance.getDefinition().getViewName()).I$();
             }
             checkpointsDir.of(engine.getConfiguration().getDbRoot())
                     .concat(instance.getLiveViewToken())
@@ -4557,7 +4557,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 );
             } catch (Throwable t) {
                 LiveViewEvent.KEPT_TIMELINE_REPAIR_MARKER_UNREADABLE.error(LOG).$("could not read the live view checkpoint repair marker beside a timeline its retire could not remove, writing one [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", error=").$(t).I$();
                 isMarkerLive = false;
             }
@@ -4576,7 +4576,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
         } catch (Throwable t) {
             LiveViewEvent.KEPT_TIMELINE_REPAIR_MARKER_WRITE_FAILED.error(LOG).$("could not write the live view checkpoint repair marker beside a timeline its retire could not remove [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
         }
     }
@@ -4594,12 +4594,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private void clearUpgradeRebuildPendingIfRetired(LiveViewInstance instance, boolean isTimelineKept) {
         if (isTimelineKept) {
             LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRE_FAILED.error(LOG).$("live view could not retire its older-format checkpoint timeline, the upgrade stays pending [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             return;
         }
         instance.clearCheckpointUpgradeRebuildPending();
         LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRED.info(LOG).$("live view retired its older-format checkpoint timeline, the next seal writes the supported format [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", supported=").$(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION).I$();
     }
 
@@ -4737,7 +4737,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             return preserved;
         } catch (Throwable t) {
             LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED.error(LOG).$("could not preserve live view checkpoint timeline prefix, retiring [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", floorTs=").$(floorTs)
                     .$(", error=").$(t).I$();
             retireCheckpointTimeline(instance);
@@ -4868,7 +4868,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 throw e;
             }
             LiveViewEvent.BASE_TABLE_GONE_NON_DEDUP.info(LOG).$("live view base table is gone, treating it as non-deduplicating [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", base=").$(baseToken)
                     .$(", error=").$safe(e.getFlyweightMessage()).I$();
             return false;
@@ -4933,7 +4933,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // the durable size by exactly that block and the comparison would name a
             // drift that is not one. The next seal takes it once the apply lands.
             LiveViewEvent.ROW_COUNT_CHECK_SKIPPED.debug(LOG).$("live view row count check skipped, apply outstanding [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", writerTxn=").$(tracker.getWriterTxn())
                     .$(", seqTxn=").$(tracker.getSeqTxn()).I$();
             return Numbers.LONG_NULL;
@@ -4945,7 +4945,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             durableMaxTs = durableRows > 0 ? lvReader.getMaxTimestamp() : Numbers.LONG_NULL;
         } catch (Throwable t) {
             LiveViewEvent.PRE_SEAL_ROW_COUNT_FAILED.error(LOG).$("could not measure live view rows before a checkpoint seal [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return Numbers.LONG_NULL;
         }
@@ -4963,14 +4963,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             stats.inc(SEAL_ABOVE_DURABLE_FRONTIER_DECLINE_COUNT);
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.SEAL_ABOVE_DURABLE_ROW_DECLINED.debug(LOG).$("live view checkpoint boundary above the newest durable row, seal declined [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", boundary=").$ts(driver, boundaryTs)
                     .$(", durableMaxTs=").$ts(driver, durableMaxTs).I$();
             return Numbers.LONG_NULL;
         }
         instance.recordCheckpointRowCountMismatch();
         LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED.critical(LOG).$("live view emitted row count does not match its durable output, retiring the timeline [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", rowsEmitted=").$(emittedRows)
                 .$(", rowsDurable=").$(durableRows)
                 .$(", rowsThisCycle=").$(appendedRows).I$();
@@ -5061,12 +5061,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final long unloggedFaults = instance.recordApplyStateReadFault(nowUs, APPLY_STATE_READ_FAULT_LOG_INTERVAL_US);
         if (unloggedFaults < 0) {
             LiveViewEvent.APPLY_STATE_STILL_UNREADABLE.debug(LOG).$("live view apply state is still unreadable [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return false;
         }
         LiveViewEvent.APPLY_STATE_UNREADABLE.error(LOG).$("could not read live view apply state [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", unloggedFailures=").$(unloggedFaults)
                 .$(", error=").$(t).I$();
         return true;
@@ -5102,7 +5102,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // Debug, not info: the caller re-enters per base commit while the block is
         // outstanding, and scanForLaggingViews already reports the same condition.
         LiveViewEvent.RESTART_FLOOR_RECONCILE_DEFERRED.debug(LOG).$("live view has committed but unapplied WAL, deferring restart floor reconcile [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", appliedSeqTxn=").$(appliedSeqTxn)
                 .$(", committedSeqTxn=").$(committedSeqTxn).I$();
         return false;
@@ -5156,7 +5156,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
         } catch (Throwable t) {
             LiveViewEvent.SYMBOL_ID_CHECK_FAILED.error(LOG).$("live view could not check its symbol ids against the committed symbols [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return false;
         }
@@ -5436,7 +5436,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     stats.inc(KEYED_SCAN_CHEAPER_COUNT);
                     keyedScanCheaperSegments.add(segmentStart);
                 }
-                LiveViewEvent.SEGMENT_KEYED_SCAN_PRICED.info(LOG).$("live view segment keyed scan priced [view=").$(viewName)
+                LiveViewEvent.SEGMENT_KEYED_SCAN_PRICED.info(LOG).$("live view segment keyed scan priced [view=").$safe(viewName)
                         .$(", segmentStart=").$ts(driver, segmentStart)
                         .$(", keys=").$(keyedScanKeys.size())
                         .$(", postingRows=").$(postingRows)
@@ -5456,7 +5456,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // A pricing failure is not a repair failure: the repair reads the whole segment
             // either way, and the only thing lost is the measurement.
             stats.inc(KEYED_SCAN_UNPRICED_COUNT);
-            LiveViewEvent.SEGMENT_KEYED_SCAN_PRICING_FAILED.info(LOG).$("live view segment keyed scan could not be priced [view=").$(viewName)
+            LiveViewEvent.SEGMENT_KEYED_SCAN_PRICING_FAILED.info(LOG).$("live view segment keyed scan could not be priced [view=").$safe(viewName)
                     .$(", error=").$(t).I$();
         }
     }
@@ -5706,7 +5706,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             openSegmentRepairPhases.keyCount = keyedScanKeys.size();
             openSegmentRepairPhases.keyedCostRows = keyedCostRows;
             openSegmentRepairPhases.wholeRangeRows = wholeRangeRows;
-            LiveViewEvent.OPEN_SEGMENT_KEYED_SCAN_PRICED.info(LOG).$("live view open segment keyed scan priced [view=").$(viewName)
+            LiveViewEvent.OPEN_SEGMENT_KEYED_SCAN_PRICED.info(LOG).$("live view open segment keyed scan priced [view=").$safe(viewName)
                     .$(", origin=").$(isColdHeadMiss ? "segment start" : "checkpoint")
                     .$(", replayLowTs=").$ts(driver, lowTsInclusive)
                     .$(", keys=").$(keyedScanKeys.size())
@@ -5731,7 +5731,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // A pricing failure is not a repair failure: the resume reads every row above
             // its anchor either way, which is what it did before this existed.
             recordOpenSegmentKeyedUnpriced(isColdHeadMiss);
-            LiveViewEvent.OPEN_SEGMENT_KEYED_SCAN_PRICING_FAILED.info(LOG).$("live view open segment keyed scan could not be priced [view=").$(viewName)
+            LiveViewEvent.OPEN_SEGMENT_KEYED_SCAN_PRICING_FAILED.info(LOG).$("live view open segment keyed scan could not be priced [view=").$safe(viewName)
                     .$(", error=").$(t).I$();
         }
     }
@@ -5885,7 +5885,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (outputUniqueness.isUnique()) {
             stats.inc(OUTPUT_UNIQUENESS_UNIQUE_REPAIRS);
         }
-        LiveViewEvent.REPAIR_OUTPUT_UNIQUENESS.info(LOG).$("live view repair output uniqueness [view=").$(viewName)
+        LiveViewEvent.REPAIR_OUTPUT_UNIQUENESS.info(LOG).$("live view repair output uniqueness [view=").$safe(viewName)
                 .$(", keyed=").$(isKeyedRoute)
                 .$(", rows=").$(outputUniqueness.getCheckedRows())
                 .$(", duplicateRows=").$(outputUniqueness.getDuplicateRows())
@@ -6120,7 +6120,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
         } catch (Throwable t) {
             LiveViewEvent.O3_CHANGE_SET_UNDECOMPOSABLE.info(LOG).$("live view O3 change set could not be decomposed into anchor segments [baseTable=")
-                    .$(baseToken.getTableName())
+                    .$safe(baseToken.getTableName())
                     .$(", fromSeqTxn=").$(fromSeqTxn)
                     .$(", toSeqTxn=").$(toSeqTxn)
                     .$(", error=").$(t).I$();
@@ -6521,7 +6521,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 loop.getDurableOutputMaxTs(),
                 loop.getRuntimeFrontierTs()
         )) {
-            LiveViewEvent.SEGMENT_REPAIR_DECLINED.info(LOG).$("live view segment repair declined [view=").$(viewName)
+            LiveViewEvent.SEGMENT_REPAIR_DECLINED.info(LOG).$("live view segment repair declined [view=").$safe(viewName)
                     .$(", segmentStart=").$ts(driver, segmentStart)
                     .$(", queued=").$(loop.size())
                     .$(", denial=").$(LiveViewCheckpointRepairPlan.denialReasonName(repairPlan.getDenialReason()))
@@ -6529,7 +6529,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             return SEGMENT_STEP_DECLINED;
         }
         instance.recordCheckpointRepairOutcome(repairPlan.getDisposition(), repairPlan.getDenialReason());
-        LiveViewEvent.SEGMENT_REPAIR.info(LOG).$("live view segment repair [view=").$(viewName)
+        LiveViewEvent.SEGMENT_REPAIR.info(LOG).$("live view segment repair [view=").$safe(viewName)
                 .$(", segmentStart=").$ts(driver, segmentStart)
                 .$(", queued=").$(loop.size())
                 .$(", repaired=").$(loop.getSegmentsRepaired())
@@ -6728,7 +6728,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // A version of LONG_NULL, which prints as null, is no match or no attach, and a
                 // floor of LONG_NULL, which prints empty, is START FROM BEGINNING's.
                 LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_DECLINED_ATTACHED_ROWS.info(LOG).$("live view open segment keyed replay declined, the base may hold attached rows"
-                                + " at or above its floor [view=").$(instance.getDefinition().getViewName())
+                                + " at or above its floor [view=").$safe(instance.getDefinition().getViewName())
                         .$(", outputLowTs=").$ts(driver, outputLowTs)
                         .$(", truncateVersion=").$(truncateVersion)
                         .$(", attachTruncateVersion=").$(attachTruncateVersion)
@@ -6830,7 +6830,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 stats.inc(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT);
             }
             uncountedEvent.info(LOG).$("live view ").$(routeName).$(" keyed replay declined, stored rows could not be counted [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return false;
         }
@@ -6851,7 +6851,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // segment that is every row of the table. L is logged only where it is not R.
         final LogRecord record = storedRowsEvent.info(LOG).$("live view ").$(routeName)
                 .$(" keyed replay declined, stored rows at or above its floor are not the base rows it consumed [view=")
-                .$(instance.getDefinition().getViewName());
+                .$safe(instance.getDefinition().getViewName());
         if (replayLowTs != outputLowTs) {
             record.$(", replayLowTs=").$ts(driver, replayLowTs);
         }
@@ -6959,7 +6959,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // Arming is not repairing: whatever went wrong costs the localization and
             // nothing else, and the whole-range resume below is still correct.
             LiveViewEvent.OPEN_SEGMENT_KEYED_REPLAY_ARM_FAILED.info(LOG).$("live view open segment keyed replay could not be armed [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             keyedReplay.clear();
             return false;
@@ -7148,7 +7148,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // nothing else, and the whole-segment route below is still correct.
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.SEGMENT_KEYED_REPLAY_ARM_FAILED.info(LOG).$("live view segment keyed replay could not be armed [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", segmentStart=").$ts(driver, segmentStart)
                     .$(", error=").$(t).I$();
             keyedReplay.clear();
@@ -7223,7 +7223,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 return openStoredRowCursor(instance, lowTsInclusive, highTsExclusive, false);
             }
             LiveViewEvent.KEYED_REPAIR_STORED_ROWS_UNREADABLE.info(LOG).$("live view could not open its own stored rows for a keyed repair [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return null;
         }
@@ -7256,7 +7256,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      */
     private @Nullable RecordCursor declineStoredRows(LiveViewInstance instance, String reason) {
         LiveViewEvent.SEGMENT_KEYED_REPLAY_DECLINED.info(LOG).$("live view segment keyed replay declined [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", reason=").$(reason).I$();
         return null;
     }
@@ -7384,7 +7384,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // apply before anything else.
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.SEGMENT_REPAIR_STOPPED_UNAPPLIED.info(LOG).$("live view segment repair stopped on an unapplied replacement [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", segmentStart=").$ts(driver, segmentStart)
                     .$(", queued=").$(loop.size()).I$();
             return SEGMENT_STEP_UNAPPLIED;
@@ -7407,7 +7407,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         session.getSegmentLoop().copyFrom(loop);
         final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
         LiveViewEvent.SEGMENT_LOOP_PARKED.info(LOG).$("live view segment loop parked with its repair [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", inFlightSegmentStart=").$ts(driver, loop.getInFlightSegmentStart())
                 .$(", queued=").$(loop.size())
                 .$(", repaired=").$(loop.getSegmentsRepaired()).I$();
@@ -7490,7 +7490,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long triggerTs
     ) throws SqlException {
         planO3Repair(instance, windowFactory, residualLateRowTs, residualChangeMaxTs, insertOnly, baseToken, advanceTo, reader, isPreclassified, triggerTs);
-        LiveViewEvent.O3_REPLAY.info(LOG).$("live view O3 replay [view=").$(instance.getDefinition().getViewName())
+        LiveViewEvent.O3_REPLAY.info(LOG).$("live view O3 replay [view=").$safe(instance.getDefinition().getViewName())
                 .$(", lateRowTs=").$(residualLateRowTs)
                 .$(", segmentsRepaired=").$(segmentsRepaired)
                 .$(", advanceTo=").$(advanceTo)
@@ -7584,7 +7584,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // longer exists; the watermark has not moved, so the next drain replans what is
             // left.
             LiveViewEvent.PARKED_SEGMENT_LOOP_LOST_ANCHOR_PLAN.error(LOG).$("live view lost its anchor plan under a parked segment loop [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", queued=").$(loop.size()).I$();
             return false;
         }
@@ -7719,7 +7719,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // root.
             retireCheckpointTimeline(instance);
             LiveViewEvent.O3_REPLAY_SKIPPED.critical(LOG).$("live view O3 replay skipped, snapshot capability is false [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", advanceTo=").$(advanceTo)
                     .$(", lateRowTs=").$(lateRowTs).I$();
             // Advance the watermarks so the next cycle does not re-process
@@ -7735,7 +7735,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 );
             } catch (CairoException e) {
                 LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_ON_SKIPPED_O3_REPLAY_FAILED.critical(LOG).$("could not advance live view consumed seqTxn on skipped O3 replay [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", advanceTo=").$(advanceTo)
                         .$(", error=").$safe(e.getFlyweightMessage()).I$();
                 persistState(instance);
@@ -7848,7 +7848,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // no residual left to plan. The tier rebuild in the tail still runs, which
                 // is why this falls out of the try rather than returning from inside it -
                 // the finally below owns the pinned reader.
-                LiveViewEvent.O3_REPLAY_COMPLETED_PER_SEGMENT.info(LOG).$("live view O3 replay completed per segment [view=").$(viewName)
+                LiveViewEvent.O3_REPLAY_COMPLETED_PER_SEGMENT.info(LOG).$("live view O3 replay completed per segment [view=").$safe(viewName)
                         .$(", segments=").$(segmentChangeSet.getClosedSegmentCount())
                         .$(", deferred=").$(segmentRepair == SEGMENT_REPAIR_DEFERRED)
                         .$(", advanceTo=").$(advanceTo).I$();
@@ -7988,7 +7988,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 || (isStandingInIsolated && engine.getConfiguration().isLiveViewCheckpointRepairIsolatedRuntimeEnabled());
         if (compiledFactory == null || compiledPlan == null || !isResumable) {
             LiveViewEvent.PARKED_O3_REPAIR_CANDIDATE_DISCARDED.info(LOG).$("live view runtime changed under a parked O3 repair, discarding the candidate [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", turns=").$(session.getTurns())
                     .$(", standsInPrimary=").$(isStandingInPrimary)
                     .$(", standsInIsolated=").$(isStandingInIsolated)
@@ -8262,7 +8262,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // base-rows-scanned counter the replay reports through - planning and replay
             // cost are then readable in one unit.
             instance.bumpO3ReplayScanRows(rowsBounds.getScanRows());
-            LiveViewEvent.O3_REPAIR_ROWS_BOUNDS.info(LOG).$("live view O3 repair ROWS bounds [view=").$(instance.getDefinition().getViewName())
+            LiveViewEvent.O3_REPAIR_ROWS_BOUNDS.info(LOG).$("live view O3 repair ROWS bounds [view=").$safe(instance.getDefinition().getViewName())
                     .$(", localized=").$(repairPlan.isLocalized())
                     .$(", replayLowTs=").$(repairPlan.getReplayLowTs())
                     .$(", outputLowTs=").$(repairPlan.getOutputLowTs())
@@ -8720,7 +8720,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 keyedReplay.clear();
                 isKeyed = false;
                 LiveViewEvent.OPEN_SEGMENT_ROW_DELTA_UNMEASURED.info(LOG).$("live view open segment row delta could not be measured, keyed resume declined [view=")
-                        .$(instance.getDefinition().getViewName()).$(", error=").$(t).I$();
+                        .$safe(instance.getDefinition().getViewName()).$(", error=").$(t).I$();
             }
         }
         // Keep the view's stored-row cursor available for the duplicate-output fallback.
@@ -8957,7 +8957,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // one whose lateness has outgrown its checkpoint cadence, and that is an
                 // operator's decision to make.
                 LiveViewEvent.O3_RESUME_CHAIN_DECLINED.info(LOG).$("live view O3 resume declined the checkpoint chain, truncating instead [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", boundaries=").$(repairBoundaries.size())
                         .$(", max=").$(maxChainedBoundaries)
                         .$(", anchorMaxTs=").$ts(driver, anchorMaxTs).I$();
@@ -9033,7 +9033,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             instance,
                             true
                     );
-                    LiveViewEvent.OPEN_SEGMENT_RESUMED_BY_KEY.info(LOG).$("live view open segment resumed by key [view=").$(viewName)
+                    LiveViewEvent.OPEN_SEGMENT_RESUMED_BY_KEY.info(LOG).$("live view open segment resumed by key [view=").$safe(viewName)
                             .$(", keys=").$(keyedReplay.getBaseSymbolKeys().size())
                             .$(", replayLowTs=").$ts(driver, replayLowTs)
                             .$(", anchorMaxTs=").$ts(driver, anchorMaxTs).I$();
@@ -9191,7 +9191,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             // (rebuildAfterRestoreRetriesRanOut), as a restore that keeps
                             // failing does.
                             LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_RETRYING.error(LOG).$("could not restore live view O3 resume anchor, retrying [view=")
-                                    .$(viewName)
+                                    .$safe(viewName)
                                     .$(", anchorMaxTs=").$ts(driver, anchorMaxTs)
                                     .$(", anchorCheckpointId=").$(anchorCheckpointId)
                                     .$(", keyed=").$(isKeyed)
@@ -9312,7 +9312,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 stats.inc(RESUME_CHAIN_KEY_BUDGET_DECLINE_COUNT);
                                 stats.add(RESUME_CHAIN_DISCARDED_ROOT_COUNT, discardedRoots);
                                 LiveViewEvent.O3_RESUME_CHAIN_DECLINED.info(LOG).$("live view O3 resume declined the checkpoint chain, truncating instead [view=")
-                                        .$(viewName)
+                                        .$safe(viewName)
                                         .$(", boundaries=").$(repairBoundaries.size())
                                         .$(", max=").$(maxChainedBoundaries)
                                         .$(", frozenRoots=").$(discardedRoots)
@@ -9410,7 +9410,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         isSparseFallback = true;
                         stats.inc(SPARSE_PUBLICATION_FALLBACK_COUNT);
                         LiveViewEvent.OPEN_SEGMENT_SPARSE_RESUME_ABANDONED.info(LOG).$("live view open segment resume abandoned its sparse publication [view=")
-                                .$(viewName)
+                                .$safe(viewName)
                                 .$(", replayedRows=").$(appendedRows)
                                 .$(", mergedRows=").$(keyedReplay.getMergedRows())
                                 .$(", duplicateRows=").$(outputUniqueness.getDuplicateRows())
@@ -9486,7 +9486,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         final long rowsKept =
                                 Math.max(0, durableRowsBeforeRepair - anchorRowPosition - supersededRows);
                         stats.add(SPARSE_PUBLICATION_ROWS_KEPT, rowsKept);
-                        LiveViewEvent.OPEN_SEGMENT_RESUMED_SPARSELY.info(LOG).$("live view open segment resumed sparsely [view=").$(viewName)
+                        LiveViewEvent.OPEN_SEGMENT_RESUMED_SPARSELY.info(LOG).$("live view open segment resumed sparsely [view=").$safe(viewName)
                                 .$(", replayedRows=").$(appendedRows)
                                 .$(", supersededRows=").$(supersededRows)
                                 .$(", rowsKept=").$(rowsKept)
@@ -9585,7 +9585,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             // The turn is already unwinding with a failure of its own, which
                             // this must not replace.
                             LiveViewEvent.RESUME_CAPTURE_RELEASE_FAILED.critical(LOG).$("live view resume could not release its staged capture [view=")
-                                    .$(instance.getDefinition().getViewName())
+                                    .$safe(instance.getDefinition().getViewName())
                                     .$(", error=").$(releaseFailure).I$();
                         }
                     }
@@ -9624,7 +9624,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     durableRowsAfterRepair = rows;
                 } catch (Throwable t) {
                     LiveViewEvent.O3_RESUME_ROW_COUNT_FAILED.error(LOG).$("could not measure live view rows after an O3 resume replay [view=")
-                            .$(viewName).$(", error=").$(t).I$();
+                            .$safe(viewName).$(", error=").$(t).I$();
                 }
                 // A whole-range replacement validates anchor + emitted rows. A keyed resume
                 // validates the stronger table identity directly - pre-repair durable rows
@@ -9641,7 +9641,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 }
                 if (durableRowsAfterRepair != expectedRowsAfterRepair) {
                     LiveViewEvent.RESUME_REPLACEMENT_ROW_COUNT_MISMATCH.critical(LOG).$("live view resume replacement row count does not match the repair plan [view=")
-                            .$(viewName)
+                            .$safe(viewName)
                             .$(", anchorRows=").$(anchorRowPosition)
                             .$(", rowsEmitted=").$(emittedRows)
                             .$(", insertedRowDelta=").$(insertedRowDelta)
@@ -9721,12 +9721,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 try {
                     final int transplantedKeys = transplantKeyedRepairState(instance, replayAnchorWindow);
                     LiveViewEvent.OPEN_SEGMENT_RESUME_KEYS_HANDED_BACK.info(LOG).$("live view open segment resume handed its keys back [view=")
-                            .$(viewName).$(", keys=").$(transplantedKeys).I$();
+                            .$safe(viewName).$(", keys=").$(transplantedKeys).I$();
                 } catch (Throwable t) {
                     isAdaptiveSampleValid = false;
                     markWindowStateDirty(instance);
                     LiveViewEvent.OPEN_SEGMENT_RESUME_KEY_HAND_BACK_FAILED.critical(LOG).$("live view open segment resume could not hand its keys back [view=")
-                            .$(viewName).$(", error=").$(t).I$();
+                            .$safe(viewName).$(", error=").$(t).I$();
                     throw t;
                 } finally {
                     openSegmentRepairPhases.transplantNanos += System.nanoTime() - transplantStart;
@@ -9743,7 +9743,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 );
             } catch (CairoException e) {
                 LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_O3_RESUME_FAILED.critical(LOG).$("could not advance live view consumed seqTxn after O3 resume replay [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", advanceTo=").$(committedSeqTxn)
                         .$(", error=").$safe(e.getFlyweightMessage()).I$();
                 // A failed advance leaves the consumed floor at its prior durable value, so this
@@ -9786,7 +9786,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         : "a resume that emitted no row derived the state below its frontier";
                 stats.inc(LiveViewRefreshStats.SPLICE_FRONTIER_TRUNCATE_COUNT);
                 LiveViewEvent.O3_RESUME_OUTPUT_BELOW_SPLICED_ROOTS.info(LOG).$("live view O3 resume output ended below its spliced roots, truncating at the frontier [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", frontier=").$ts(driver, durableMaxTsAfterRepair)
                         .$(", spliceHeadRootMaxTs=").$ts(driver, timelineSplice.getHeadRootMaxTimestamp())
                         .$(", rowsEmitted=").$(appendedRows).I$();
@@ -9928,7 +9928,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     }
                 } catch (Throwable t) {
                     LiveViewEvent.O3_RESUME_FRONTIER_UNREADABLE.error(LOG).$("could not read the live view frontier after an O3 resume that emitted no row [view=")
-                            .$(viewName).$(", error=").$(t).I$();
+                            .$safe(viewName).$(", error=").$(t).I$();
                 }
                 // The truncate kept the roots below R = A + 1 - a resume's R floors at START FROM
                 // only below the first row a root can sit on - root timestamps are unique, and
@@ -9941,7 +9941,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         // seqTxn: see truncateOrRetireTimelineOnO3.
                         assert frontierStateTs == frontierTs : "a resume that emitted no row derived the state below its frontier";
                         LiveViewEvent.O3_RESUME_NO_ROW_BELOW_ROOT_TRUNCATED.info(LOG).$("live view O3 resume emitted no row below a root above the frontier, truncating at the frontier [view=")
-                                .$(viewName)
+                                .$safe(viewName)
                                 .$(", frontier=").$ts(driver, frontierTs)
                                 .$(", anchorMaxTs=").$ts(driver, anchorMaxTs).I$();
                         prefixMarkerLive = truncateOrRetireTimelineOnO3(
@@ -10063,7 +10063,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // (0 on the common path); the anchor fields record which logical boundary the
             // resume rolled back to, so a wide gap or a distant anchor is diagnosable.
             LiveViewEvent.O3_RESUME_REPLAY_COMPLETED.info(LOG).$("live view O3 resume replay completed [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", advanceTo=").$(committedSeqTxn)
                     .$(", anchorCheckpointId=").$(anchorCheckpointId)
                     .$(", anchorMaxTs=").$(anchorMaxTs)
@@ -10374,7 +10374,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // one whose lateness has outgrown its checkpoint cadence, and that is an
                     // operator's decision to make.
                     LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED.info(LOG).$("live view O3 head miss declined the checkpoint splice, truncating instead [view=")
-                            .$(viewName)
+                            .$safe(viewName)
                             .$(", boundaries=").$(session.getBoundaries().size())
                             .$(", max=").$(maxRepairedBoundaries)
                             .$(", outputLowTs=").$ts(driver, emitLowTs).I$();
@@ -10454,7 +10454,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     session.setDurableRowCounts(durableRowsBeforeRepair, durableRowsBelowFloor, durableRowsReplaced);
                 } catch (Throwable t) {
                     LiveViewEvent.REPAIR_DURABLE_PREFIX_UNMEASURED.error(LOG).$("could not measure live view durable prefix for a checkpoint timeline repair [view=")
-                            .$(viewName).$(", error=").$(t).I$();
+                            .$safe(viewName).$(", error=").$(t).I$();
                     timelineCapture = Misc.free(timelineCapture);
                     session.discardDescriptor();
                     session.getBoundaries().clear();
@@ -10816,7 +10816,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 } else {
                                     stats.inc(KEYED_REPLAY_SEGMENT_COUNT);
                                 }
-                                LiveViewEvent.REPAIR_REPLAYED_BY_KEY.info(LOG).$("live view repair replayed by key [view=").$(viewName)
+                                LiveViewEvent.REPAIR_REPLAYED_BY_KEY.info(LOG).$("live view repair replayed by key [view=").$safe(viewName)
                                         .$(", origin=").$(route.isColdOpenSegment() ? "segment start" : "closed segment")
                                         .$(", keys=").$(repairKeyedReplay.getBaseSymbolKeys().size())
                                         .$(", sparseAttempt=").$(isSparseAttempt)
@@ -11090,7 +11090,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     stats.inc(HEAD_MISS_SPLICE_KEY_BUDGET_DECLINE_COUNT);
                                     stats.add(HEAD_MISS_SPLICE_DISCARDED_ROOT_COUNT, discardedRoots);
                                     LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED.info(LOG).$("live view O3 head miss declined the checkpoint splice, truncating instead [view=")
-                                            .$(viewName)
+                                            .$safe(viewName)
                                             .$(", boundaries=").$(repairBoundaries.size())
                                             .$(", frozenRoots=").$(discardedRoots)
                                             .$(", boundaryKeys=").$(chainPrice.getBoundaryKeys())
@@ -11270,7 +11270,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     materializeSparseFallback(route, repairKeyedReplay);
                                     stats.inc(SPARSE_PUBLICATION_FALLBACK_COUNT);
                                     LiveViewEvent.KEYED_REPAIR_SPARSE_PUBLICATION_ABANDONED.info(LOG).$("live view keyed repair abandoned its sparse publication [view=")
-                                            .$(viewName)
+                                            .$safe(viewName)
                                             .$(", replayedRows=").$(appendedRows)
                                             .$(", mergedRows=").$(repairKeyedReplay.getMergedRows())
                                             .$(", duplicateRows=").$(outputUniqueness.getDuplicateRows())
@@ -11336,7 +11336,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                             ? Math.max(0, durableRowsReplaced - supersededRows)
                                             : repairKeyedReplay.getMergedRows();
                                     stats.add(SPARSE_PUBLICATION_ROWS_KEPT, rowsKept);
-                                    LiveViewEvent.KEYED_REPAIR_PUBLISHED_SPARSELY.info(LOG).$("live view keyed repair published sparsely [view=").$(viewName)
+                                    LiveViewEvent.KEYED_REPAIR_PUBLISHED_SPARSELY.info(LOG).$("live view keyed repair published sparsely [view=").$safe(viewName)
                                             .$(", origin=").$(route.isColdOpenSegment() ? "segment start" : "closed segment")
                                             .$(", replayedRows=").$(appendedRows)
                                             .$(", supersededRows=").$(supersededRows)
@@ -11417,7 +11417,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         repairPublication.replacementCommitted(walWriter.getLastSeqTxn());
                     }
                     LiveViewEvent.O3_HEAD_MISS_EMPTIED_RANGE_CLEARED.info(LOG).$("live view O3 head-miss replay cleared emptied range [view=")
-                            .$(viewName)
+                            .$safe(viewName)
                             .$(", deleteLowTs=").$(deleteLowTs)
                             .$(", effectiveSeqTxn=").$(effectiveSeqTxn).I$();
                 }
@@ -11572,7 +11572,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 // The turn is already unwinding with a failure of its own,
                                 // which this must not replace.
                                 LiveViewEvent.REPAIR_CAPTURE_RELEASE_FAILED.critical(LOG).$("live view repair could not release its staged capture [view=")
-                                        .$(viewName)
+                                        .$safe(viewName)
                                         .$(", error=").$(releaseFailure).I$();
                             }
                         }
@@ -11599,7 +11599,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     suspendedRepairViews.add(instance);
                 }
                 LiveViewEvent.O3_REPAIR_YIELDED.info(LOG).$("live view O3 repair yielded on its turn budget [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", turns=").$(session.getTurns())
                         .$(", resumeFromTs=").$(resumeFromTs)
                         .$(", highTsExclusive=").$(plan.getHighTsExclusive())
@@ -11688,7 +11688,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     }
                     if (expectedRowsAfterRepair != durableRowsAfterRepair) {
                         LiveViewEvent.REPLACEMENT_ROW_COUNT_MISMATCH.critical(LOG).$("live view replacement row count does not match the repair plan [view=")
-                                .$(viewName)
+                                .$safe(viewName)
                                 .$(", rowsBefore=").$(durableRowsBeforeRepair)
                                 .$(", rowsReplaced=").$(durableRowsReplaced)
                                 .$(", rowsEmitted=").$(emittedRows)
@@ -11741,11 +11741,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     try {
                         final int transplantedKeys = transplantKeyedRepairState(instance, replayAnchorWindow);
                         LiveViewEvent.COLD_KEYED_REPAIR_KEYS_HANDED_BACK.info(LOG).$("live view cold keyed repair handed its keys back [view=")
-                                .$(viewName).$(", keys=").$(transplantedKeys).I$();
+                                .$safe(viewName).$(", keys=").$(transplantedKeys).I$();
                     } catch (Throwable t) {
                         markWindowStateDirty(instance);
                         LiveViewEvent.COLD_KEYED_REPAIR_KEY_HAND_BACK_FAILED.critical(LOG).$("live view cold keyed repair could not hand its keys back [view=")
-                                .$(viewName).$(", error=").$(t).I$();
+                                .$safe(viewName).$(", error=").$(t).I$();
                         throw t;
                     }
                 }
@@ -11769,7 +11769,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     instance.setPendingReplacementLvSeqTxn(repairPublication.getCommittedLvSeqTxn());
                     instance.setDeferredRepairPinnedSeqTxn(plan.getPinnedSeqTxn());
                     LiveViewEvent.O3_REPLACEMENT_UNAPPLIED_REPAIR_DEFERRED.critical(LOG).$("live view O3 replacement committed but did not apply, deferring repair [view=")
-                            .$(viewName)
+                            .$safe(viewName)
                             .$(", lvSeqTxn=").$(repairPublication.getCommittedLvSeqTxn())
                             .$(", advanceTo=").$(effectiveSeqTxn).I$();
                 } else {
@@ -11785,7 +11785,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         );
                     } catch (CairoException e) {
                         LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_O3_REPLAY_FAILED.critical(LOG).$("could not advance live view consumed seqTxn after O3 replay [view=")
-                                .$(viewName)
+                                .$safe(viewName)
                                 .$(", advanceTo=").$(effectiveSeqTxn)
                                 .$(", error=").$safe(e.getFlyweightMessage()).I$();
                         // A failed advance leaves the consumed floor at its prior durable value,
@@ -11871,7 +11871,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             // seal baseline names, so the seal images every key.
                             stats.inc(HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT);
                             LiveViewEvent.O3_HEAD_MISS_OUTPUT_BELOW_SPLICED_ROOTS.info(LOG).$("live view O3 head miss output ended below its spliced roots, truncating at the frontier [view=")
-                                    .$(viewName)
+                                    .$safe(viewName)
                                     .$(", frontier=").$ts(driver, durableMaxTsAfterRepair)
                                     .$(", spliceHeadRootMaxTs=").$ts(driver, headRootMaxTs)
                                     .$(", rowsEmitted=").$(appendedRows).I$();
@@ -11899,7 +11899,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         final long frontierTruncateTs = isFrontierRootRestorable ? durableMaxTsAfterRepair + 1 : durableMaxTsAfterRepair;
                         if (prefixMarkerLive && (isFrontierRootRestorable || isFrontierStateSealOwed) && truncatedHead.maxTs >= frontierTruncateTs) {
                             LiveViewEvent.O3_HEAD_MISS_NO_ROW_UNDER_ROOT_TRUNCATED.info(LOG).$("live view O3 head miss emitted no row under a root at or above its frontier, truncating at the frontier [view=")
-                                    .$(viewName)
+                                    .$safe(viewName)
                                     .$(", frontier=").$ts(driver, durableMaxTsAfterRepair)
                                     .$(", rootMaxTs=").$ts(driver, truncatedHead.maxTs)
                                     .$(", truncateFloor=").$ts(driver, frontierTruncateTs).I$();
@@ -12112,7 +12112,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             } else {
                                 stats.inc(HEAD_MISS_SPLICE_ZERO_ROW_RETIRE_COUNT);
                                 LiveViewEvent.O3_HEAD_MISS_NO_ROW_NO_ROOT_RETIRED.info(LOG).$("live view O3 head miss emitted no row and no root sits at the frontier, retiring the timeline [view=")
-                                        .$(viewName)
+                                        .$safe(viewName)
                                         .$(", frontier=").$ts(driver, durableMaxTsAfterRepair)
                                         .$(", spliceHeadRootMaxTs=").$ts(driver, timelineSplice.getHeadRootMaxTimestamp()).I$();
                                 retireCheckpointTimeline(instance);
@@ -12141,7 +12141,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             settleRepairRuntime(instance, session, windowFactory, anchorWindow, Numbers.LONG_NULL);
                         } catch (Throwable t) {
                             LiveViewEvent.REPAIR_RUNTIME_SETTLE_FAILED.critical(LOG).$("could not settle live view repair runtime [view=")
-                                    .$(viewName)
+                                    .$safe(viewName)
                                     .$(", error=").$(t).I$();
                         }
                     }
@@ -12190,7 +12190,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // table; runtimeStatePreserved says whether the primary runtime kept the state
             // it entered with rather than the state the replay produced.
             LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED.info(LOG).$("live view O3 head-miss replay completed [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", advanceTo=").$(effectiveSeqTxn)
                     .$(", applyAheadGap=").$(plan.getPinnedSeqTxn() - plan.getTriggerSeqTxn())
                     .$(", localized=").$(localized)
@@ -12353,7 +12353,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             assert floorTs <= frontierTs : "the frontier's dependency floor sits above the frontier";
             isOpenBelow = anchorPlan != null && anchorPlan.getSegmentStart(frontierTs) == Long.MIN_VALUE;
             if (floorTs >= scanLowTs) {
-                LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED.info(LOG).$("live view O3 head miss derived the frontier state [view=").$(viewName)
+                LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED.info(LOG).$("live view O3 head miss derived the frontier state [view=").$safe(viewName)
                         .$(", frontier=").$ts(driver, frontierTs)
                         .$(", floor=").$ts(driver, floorTs)
                         .$(", openBelow=").$(isOpenBelow)
@@ -12397,7 +12397,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     throw ce;
                 }
                 LiveViewEvent.ROOT_BELOW_FRONTIER_UNREADABLE.error(LOG).$("could not read the live view checkpoint root below the frontier, deriving its state from the base [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", frontier=").$ts(driver, frontierTs)
                         .$(", error=").$(t).I$();
                 isRootComplete = false;
@@ -12434,7 +12434,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         (isResume
                 ? LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED.info(LOG).$("live view O3 resume derived the frontier state [view=")
                 : LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED.info(LOG).$("live view O3 head miss derived the frontier state [view=")
-        ).$(viewName)
+        ).$safe(viewName)
                 .$(", frontier=").$ts(driver, frontierTs)
                 .$(", floor=").$ts(driver, floorTs)
                 .$(", openBelow=").$(isOpenBelow)
@@ -12598,7 +12598,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             LiveViewCheckpointTimelineStoreWriter.RepairResult timelineSplice
     ) {
         LiveViewEvent.O3_REPAIR_MARKER_KEPT.info(LOG).$("live view O3 repair kept its repair marker, no root at the frontier [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", frontier=").$ts(driver, frontierTs)
                 .$(", spliceHeadRootMaxTs=").$ts(driver, timelineSplice.getHeadRootMaxTimestamp()).I$();
     }
@@ -12644,7 +12644,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // this is defence against a future path that does raise: the check below
                 // decides either way and the caller handles an unapplied replacement.
                 LiveViewEvent.REPLACEMENT_APPLY_FAILED.critical(LOG).$("live view replacement apply failed [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", lvSeqTxn=").$(committedLvSeqTxn)
                         .$(", error=").$(t).I$();
             }
@@ -12681,7 +12681,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         instance.setPendingReplacementLvSeqTxn(Numbers.LONG_NULL);
         LiveViewEvent.DEFERRED_O3_REPLACEMENT_APPLIED.info(LOG).$("live view deferred O3 replacement applied, resuming refresh [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", lvSeqTxn=").$(pendingLvSeqTxn).I$();
         return true;
     }
@@ -12824,7 +12824,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             instance.setSeedTargetSeqTxn(Numbers.LONG_NULL);
             persistState(instance);
             LiveViewEvent.SEED_SWEEP_SKIPPED.info(LOG).$("live view seed sweep skipped, no base history to seed [view=")
-                    .$(viewName).I$();
+                    .$safe(viewName).I$();
             return null;
         }
 
@@ -13163,13 +13163,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             );
         } catch (CairoException e) {
             LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_SEED_FAILED.critical(LOG).$("could not advance live view consumed seqTxn after seed sweep [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", sweepSeqTxn=").$(sweepSeqTxn)
                     .$(", error=").$safe(e.getFlyweightMessage()).I$();
             persistState(instance);
         }
         LiveViewEvent.SEED_SWEEP_COMPLETED.info(LOG).$("live view seed sweep completed [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", seedTargetSeqTxn=").$(seedTargetSeqTxn)
                 .$(", sweepSeqTxn=").$(sweepSeqTxn)
                 .$(", lvRowsTotal=").$(instance.getLvRowsTotal()).I$();
@@ -13272,12 +13272,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (!isRootUsable) {
             if (isRootRestored && restoredSeedState.lvRowsTotal > durableRows) {
                 LiveViewEvent.SEED_CHECKPOINT_AHEAD_DISCARDED.info(LOG).$("live view discarding seed checkpoint ahead of restored on-disk output [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", checkpointLvRows=").$(restoredSeedState.lvRowsTotal)
                         .$(", onDiskLvRows=").$(durableRows).I$();
             } else if (isRootRestored) {
                 LiveViewEvent.SEED_CHECKPOINT_FOREIGN_DISCARDED.info(LOG).$("live view discarding seed checkpoint that does not describe its table [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", checkpointLvRows=").$(restoredSeedState.lvRowsTotal)
                         .$(", onDiskLvRows=").$(durableRows).I$();
             }
@@ -13385,7 +13385,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // No read here polls the circuit breaker, so nothing here is a cancellation.
             if (plan.isDegraded() || (!isTransientRestoreFailure(e) && Files.isErrnoFileDoesNotExist(e.getErrno()))) {
                 LiveViewEvent.SEED_RESUME_NEWEST_BLOCK_SEQTXN_UNREADABLE.info(LOG).$("live view seed resume cannot read the base seqTxn of the view's newest block, checking the base from its root [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", error=").$((Throwable) e).I$();
                 return -1;
             }
@@ -13445,7 +13445,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (rangeRows != plan.getRangeRows() || frontierTsRows < plan.getFrontierTsRows()) {
                 final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                 LiveViewEvent.SEED_RESUME_ROWS_PAST_ROOT_UNREADABLE.info(LOG).$("live view seed resume cannot re-read the rows its table holds past its root [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", rangeLoTs=").$ts(driver, plan.getRangeLoTs())
                         .$(", frontierTs=").$ts(driver, frontierTs)
                         .$(", viewRows=").$(plan.getRangeRows())
@@ -13488,7 +13488,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (keyRowsRead < keyTsRows && keyRowsConsumed > 0) {
                 final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                 LiveViewEvent.SEED_RESUME_ROOT_ROWS_NOT_FOUND.info(LOG).$("live view seed resume cannot find its root's rows at the root's newest timestamp [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", keyTs=").$ts(driver, keyTs)
                         .$(", rootRows=").$(keyTsRows)
                         .$(", baseRows=").$(keyRowsRead).I$();
@@ -13500,7 +13500,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (dataOffset != plan.getRootCursorOffset()) {
                 stats.inc(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT);
                 LiveViewEvent.SEED_RESUME_BASE_ROWS_MOVED.info(LOG).$("live view seed resume found the base rows below its root moved [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", rootOffset=").$(plan.getRootCursorOffset())
                         .$(", offset=").$(dataOffset).I$();
             }
@@ -13608,7 +13608,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         || (dataInfo.getMinTimestamp() <= frontierTs && dataInfo.getMaxTimestamp() >= viewLowerBoundTimestamp)) {
                     final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                     LiveViewEvent.SEED_RESUME_BASE_ROWS_CHANGED.info(LOG).$("live view seed resume met a base commit that changed rows at or below the view's newest row [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", seqTxn=").$(txn)
                             .$(", minTs=").$ts(driver, deleteLo != Numbers.LONG_NULL ? Math.min(deleteLo, dataInfo.getMinTimestamp()) : dataInfo.getMinTimestamp())
                             .$(", frontierTs=").$ts(driver, frontierTs).I$();
@@ -13622,7 +13622,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             final boolean isMissing = !isTransientRestoreFailure(e) && Files.isErrnoFileDoesNotExist(e.getErrno());
             if (isMissing || plan.isDegraded()) {
                 LiveViewEvent.SEED_RESUME_BASE_COMMITS_UNREADABLE.info(LOG).$("live view seed resume cannot read the base commits since its rows' snapshot [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", fromSeqTxn=").$(fromSeqTxn)
                         .$(", toSeqTxn=").$(toSeqTxn)
                         .$(", error=").$((Throwable) e).I$();
@@ -13659,7 +13659,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
         final long watermark = Math.min(plan.getWalkFloorSeqTxn(), pinSeqTxn);
         LiveViewEvent.SEED_RESUME_FELL_BACK_TO_REBUILD.info(LOG).$("live view seed cannot resume on the base snapshot it pinned, rebuilding from the applied base [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", cause=").$(cause)
                 .$(", pinSeqTxn=").$(pinSeqTxn)
                 .$(", watermark=").$(watermark).I$();
@@ -13808,7 +13808,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     result.getDataBytesAdded() + result.getMetadataBytesAdded()
             );
             LiveViewEvent.TIMELINE_REPAIR_PUBLISHED.info(LOG).$("live view checkpoint timeline repair published [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", generation=").$(result.getGeneration())
                     .$(", rootsVersioned=").$(result.getRootsVersioned())
                     .$(", highTsExclusive=").$(highTsExclusive)
@@ -13819,7 +13819,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } catch (Throwable t) {
             instance.recordCheckpointRepairFailure();
             LiveViewEvent.TIMELINE_REPAIR_PUBLISH_FAILED.critical(LOG).$("could not publish live view checkpoint timeline repair [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", highTsExclusive=").$(highTsExclusive)
                     .$(", suffixRowDelta=").$(suffixRowDelta)
                     .$(", error=").$(t).I$();
@@ -14072,7 +14072,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // minimum sits on the head, so that seal also takes the head's place.
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.HEAD_SEAL_SKIPPED.debug(LOG).$("live view head checkpoint boundary not above head, seal skipped [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", head=").$ts(driver, instance.getHeadCheckpointMaxTs())
                     .$(", candidate=").$ts(driver, boundaryTs).I$();
         } catch (Throwable t) {
@@ -14082,7 +14082,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // the next lifecycle reconciliation.
             final int streak = instance.recordSealFailure();
             LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED.critical(LOG).$("could not write live view head checkpoint [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", lvSeqTxn=").$(lvSeqTxn)
                     .$(", consecutiveFailures=").$(streak)
                     .$(", error=").$(t).I$();
@@ -14272,7 +14272,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             stats.inc(LiveViewRefreshStats.CLEARED_HEAD_PUBLICATION_COUNT);
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.CLEARED_HEAD_PUT_ON_NEWEST_ROOT.info(LOG).$("live view put its cleared head checkpoint on the root at its newest row [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", root=").$ts(driver, rootTs)
                     .$(", baseSeqTxn=").$(instance.getHeadCheckpointBaseSeqTxn()).I$();
         }
@@ -14338,7 +14338,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             durableMaxTs = lvReader.getMaxTimestamp();
         } catch (Throwable t) {
             LiveViewEvent.HEAD_BASE_ADVANCE_ROWS_UNREADABLE.error(LOG).$("could not read live view rows before advancing its head checkpoint base [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return true;
         }
@@ -14434,7 +14434,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } catch (Throwable t) {
             final int streak = instance.recordSealFailure();
             LiveViewEvent.HEAD_BASE_ADVANCE_FAILED.critical(LOG).$("could not advance live view head checkpoint base [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", baseSeqTxn=").$(baseSeqTxn)
                     .$(", consecutiveFailures=").$(streak)
                     .$(", error=").$(t).I$();
@@ -14906,7 +14906,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 );
             }
             LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED.info(LOG).$("reconstructed corrupt live view checkpoint roots [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", predecessorMaxTs=").$ts(driver, predecessorMaxTs)
                     .$(", corruptCeilingMaxTs=").$ts(driver, corruptCeilingMaxTs)
                     .$(", roots=").$(boundaries.size())
@@ -14929,13 +14929,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // Says nothing about the roots: the caller retries the restore, and this heal
                 // with it, under the flush-retry budget.
                 LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_RETRYING.error(LOG).$("could not reconstruct corrupt live view checkpoint roots, retrying [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", corruptCeilingMaxTs=").$ts(driver, corruptCeilingMaxTs)
                         .$(", error=").$(t).I$();
                 throw fault;
             }
             LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCT_FAILED.critical(LOG).$("could not reconstruct corrupt live view checkpoint roots [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", corruptCeilingMaxTs=").$ts(driver, corruptCeilingMaxTs)
                     .$(", error=").$(t).I$();
             return false;
@@ -15262,7 +15262,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // rather than repeat: the rebuild that follows seals a root this route
                     // can read.
                     LiveViewEvent.O3_RESUME_ANCHOR_NOT_KEYED_RESTORABLE.info(LOG).$("live view O3 resume anchor cannot be restored key by key [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", anchorMaxTs=").$ts(driver, anchorMaxTs)
                             .$(", anchorCheckpointId=").$(anchorCheckpointId).I$();
                     return Numbers.LONG_NULL;
@@ -15277,14 +15277,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 throw ce;
             }
             LiveViewEvent.O3_RESUME_ANCHOR_KEYED_RESTORE_FAILED.critical(LOG).$("could not restore live view O3 resume anchor by key [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", anchorMaxTs=").$ts(driver, anchorMaxTs)
                     .$(", anchorCheckpointId=").$(anchorCheckpointId)
                     .$(", error=").$safe(ce.getFlyweightMessage()).I$();
             return Numbers.LONG_NULL;
         } catch (Throwable t) {
             LiveViewEvent.O3_RESUME_ANCHOR_KEYED_RESTORE_FAILED.critical(LOG).$("could not restore live view O3 resume anchor by key [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", anchorMaxTs=").$ts(driver, anchorMaxTs)
                     .$(", anchorCheckpointId=").$(anchorCheckpointId)
                     .$(", error=").$(t).I$();
@@ -15346,14 +15346,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 throw ce;
             }
             LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED.critical(LOG).$("could not restore live view O3 resume anchor [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", anchorMaxTs=").$ts(driver, anchorMaxTs)
                     .$(", anchorCheckpointId=").$(anchorCheckpointId)
                     .$(", error=").$safe(ce.getFlyweightMessage()).I$();
             return Numbers.LONG_NULL;
         } catch (Throwable t) {
             LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED.critical(LOG).$("could not restore live view O3 resume anchor [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", anchorMaxTs=").$ts(driver, anchorMaxTs)
                     .$(", anchorCheckpointId=").$(anchorCheckpointId)
                     .$(", error=").$(t).I$();
@@ -15397,7 +15397,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } catch (Throwable t) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.ROOT_AT_FRONTIER_UNREADABLE.error(LOG).$("could not read the live view checkpoint root at the frontier [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", frontier=").$ts(driver, frontierTs)
                     .$(", error=").$(t).I$();
             return false;
@@ -15459,7 +15459,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // the runtime whatever the restore left in it, as it does after a root this cannot
             // read, so this declines the same way and the repair goes on in this turn.
             LiveViewEvent.FRONTIER_ROOT_RESTORE_FAILED.error(LOG).$("could not restore live view runtime to the root at the frontier, repairing the union range [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", boundary=").$ts(driver, frontierTs)
                     .$(", checkpointId=").$(timelineFrontierRoot.checkpointId)
                     .$(", error=").$((Throwable) fault).I$();
@@ -15474,7 +15474,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         instance.resetMinSeenTsSinceCheckpoint();
         windowStateDirty = false;
         LiveViewEvent.FRONTIER_ROOT_RESTORED.info(LOG).$("live view restored its runtime to the root at the frontier ahead of a segment loop [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", boundary=").$ts(driver, frontierTs)
                 .$(", checkpointId=").$(timelineFrontierRoot.checkpointId).I$();
         return true;
@@ -15708,7 +15708,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 );
                 if (restored.seedCursorOffset == Numbers.LONG_NULL) {
                     LiveViewEvent.SEED_RESUME_POINT_MISSING.info(LOG).$("live view timeline holds no seed resume point [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", generation=").$(restored.generation).I$();
                     return false;
                 }
@@ -15728,7 +15728,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
             plan.markDegradableFault();
             LiveViewEvent.SEED_CHECKPOINT_RESTORE_RETRYING.error(LOG).$("could not restore live view from seed checkpoint, retrying [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             throw t;
         }
@@ -15743,7 +15743,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      */
     private boolean handleCorruptSeedTimeline(LiveViewInstance instance, Throwable t) {
         LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED.critical(LOG).$("could not restore live view from seed checkpoint [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", error=").$(t).I$();
         retireSeedCheckpointTimeline(instance);
         return false;
@@ -15912,7 +15912,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // view's first seal, which is the writer's backstop against publishing
                 // over a layout this build does not read.
                 LiveViewEvent.OLDER_FORMAT_EMPTY_VIEW_TIMELINE_RETIRED.info(LOG).$("live view carried over from an older checkpoint format holds no output, retiring its timeline [view=")
-                        .$(instance.getDefinition().getViewName()).I$();
+                        .$safe(instance.getDefinition().getViewName()).I$();
                 retireCheckpointTimeline(instance);
                 return;
             }
@@ -15980,12 +15980,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // throw keeps the drain off the runtime until a later turn's gate restores it,
                 // or until the flush-retry budget runs out and the view takes the rebuild.
                 LiveViewEvent.TIMELINE_RESTORE_RETRYING.error(LOG).$("could not restore live view from checkpoint timeline, retrying [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", error=").$(t).I$();
                 throw fault;
             }
             LiveViewEvent.TIMELINE_RESTORE_FAILED.error(LOG).$("could not restore live view from checkpoint timeline, rebuilding derived state [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             // An error that says nothing about the timeline may not recur either: should the guard
             // refuse the rebuild, the restore is retried rather than the view stopped at once.
@@ -16136,7 +16136,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // applied base. A cancellation, a base schema change and a fault a retry
             // may get past propagate from the heal as they would from the restore.
             LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK.error(LOG).$("live view checkpoint restore fell back past corrupt roots, reconstructing [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", predecessorMaxTs=").$ts(driver, restored.maxTimestamp)
                     .$(", corruptCeilingMaxTs=").$ts(driver, restored.corruptCeilingMaxTs).I$();
             if (!reconstructCorruptCheckpointRoots(
@@ -16266,7 +16266,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         recordTimelineRestore(instance, restored, runtimeRestoreCause);
         if (runtimeRestoreCause == null) {
             LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored live view from checkpoint timeline [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", generation=").$(restored.generation)
                     .$(", checkpointId=").$(restored.checkpointId)
                     .$(", boundary=").$ts(driver, restored.maxTimestamp)
@@ -16275,7 +16275,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     .$(", replayedRows=").$(replayedRows).I$();
         } else {
             LiveViewEvent.RUNTIME_RESTORED.info(LOG).$("live view restored its runtime from the checkpoint timeline [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", cause=").$(runtimeRestoreCause)
                     .$(", generation=").$(restored.generation)
                     .$(", checkpointId=").$(restored.checkpointId)
@@ -16440,7 +16440,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             CharSequence cause
     ) {
         LiveViewEvent.RESTART_REBUILD.info(LOG).$("live view restart rebuilding from applied base [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", cause=").$(cause)
                 .$(", appliedWatermark=").$(durableBaseSeqTxn).I$();
         instance.recordCheckpointRebuildAttempt();
@@ -16507,13 +16507,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // budget takes the rebuild once more (rebuildAfterRestoreRetriesRanOut), and
                 // handleRefreshFailure invalidates the view only if that rebuild fails too.
                 LiveViewEvent.RESTART_REBUILD_RETRYING.error(LOG).$("live view restart rebuild hit a retryable fault, retrying [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", cause=").$(cause)
                         .$(", error=").$(t).I$();
                 throw fault;
             }
             LiveViewEvent.RESTART_REBUILD_FAILED.critical(LOG).$("live view restart applied-base rebuild failed [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             instance.recordCheckpointRestoreBlocked();
             instance.setPendingInvalidationReason("live view restart timeline recovery failed");
@@ -16589,7 +16589,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 if (lvReader.size() > 0 && (baseRows == 0 || lvReader.getMinTimestamp() < reader.getMinTimestamp())) {
                     final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                     final LogRecord record = LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS.advisory(LOG).$("live view upgrade rebuild restates rows the view retained [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", viewMinTs=").$ts(driver, lvReader.getMinTimestamp())
                             .$(", baseRows=").$(baseRows);
                     if (baseRows > 0) {
@@ -16688,7 +16688,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 .put("cairo.live.view.rebuild.restatement.guard.enabled=false and restart to let rebuilds follow ")
                 .put("the base table");
         LiveViewEvent.REBUILD_REFUSED.critical(LOG).$("live view rebuild from the applied base refused, it would drop rows the view retains [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", cause=").$(cause)
                 .$(", reason=").$(reason).I$();
         instance.markCheckpointRebuildBlocked(reason);
@@ -16707,7 +16707,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType())
         );
         LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING.error(LOG).$("live view restore failed and its rebuild would drop rows the view retains, retrying the restore [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", cause=").$(cause)
                 .$(", evidence=").$(evidence).I$();
         return RestoreRetryException.instance(cause);
@@ -16814,7 +16814,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 guardChecks = "history floor, base partitions and row shortfall";
             }
             LiveViewEvent.REBUILD_BASE_BACKLOG_UNREADABLE.info(LOG).$("live view could not read the rebuild's base backlog [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", fromSeqTxn=").$(fromSeqTxn)
                     .$(", toSeqTxn=").$(toSeqTxn)
                     .$(", guardChecks=").$(guardChecks)
@@ -16872,7 +16872,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             error = e.getFlyweightMessage();
         }
         LiveViewEvent.REBUILD_GUARD_SCHEMA_CHANGE_UNREADABLE.info(LOG).$("live view could not read a base schema change, the rebuild guard compares [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", structureVersion=").$(structureVersion)
                 .$(", error=").$safe(error).I$();
         return false;
@@ -17016,7 +17016,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     ) {
         instance.recordO3LostRowsRebuild();
         LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS.advisory(LOG).$("live view out-of-order repair recomputed the view over a base that lost rows the view keeps, values those rows fed may have changed [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", lostRowTs=").$ts(driver, lostRowTs)
                 .$(", baseMinTs=").$ts(driver, reader.getMinTimestamp())
                 .$(", replaceLowTs=").$ts(driver, replaceLowTs).I$();
@@ -17099,7 +17099,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private void standDownRestatementGuard(LiveViewInstance instance, int abstention) {
         restatementGuard.disarm(abstention);
         LiveViewEvent.REBUILD_UNGUARDED.info(LOG).$("live view rebuild from the applied base runs without the restatement guard [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", reason=").$(LiveViewRebuildRestatementGuard.abstentionName(abstention)).I$();
     }
 
@@ -17114,7 +17114,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private void standDownRestatementRowShortfall(LiveViewInstance instance, int abstention) {
         restatementGuard.disarmRowShortfall(abstention);
         LiveViewEvent.REBUILD_PARTIALLY_GUARDED.info(LOG).$("live view rebuild from the applied base checks only the restatement guard's history floor and base partitions [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", reason=").$(LiveViewRebuildRestatementGuard.abstentionName(abstention)).I$();
     }
 
@@ -17314,7 +17314,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // that keeps failing (a suspended table, a long back-off) comes back here
                 // on every cycle that appends rows.
                 LiveViewEvent.OWN_WAL_PENDING_SERVING_FROM_DISK.info(LOG).$("live view apply left its own WAL pending, serving the view from disk [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", appliedBefore=").$(lvAppliedBefore)
                         .$(", appliedSeqTxn=").$(lvAppliedSeqTxn).I$();
             }
@@ -17333,7 +17333,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final boolean isSlotCurrent = instance.isTierStale() || slotSeqTxn == lvAppliedBefore;
         if (!isOwnBlockAlone || !isSlotCurrent) {
             LiveViewEvent.IN_MEM_TIER_TRAILS_TABLE.info(LOG).$("live view in-mem tier trails the view's table, rebuilding it from disk [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", appliedBefore=").$(lvAppliedBefore)
                     .$(", appliedSeqTxn=").$(lvAppliedSeqTxn)
                     .$(", slotSeqTxn=").$(slotSeqTxn).I$();
@@ -17342,7 +17342,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         if (tier.getSymbolCache().hasSymbolColumns() && !isSymbolCacheInStepWithDisk(instance, tier.getSymbolCache())) {
             LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER.info(LOG).$("live view symbol ids are out of step with the committed symbols, rebuilding the in-mem tier from disk [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             rebuildInMemoryTier(instance);
             return;
         }
@@ -17429,7 +17429,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 instance.setWriterStallStartUs(engine.getConfiguration().getMicrosecondClock().getTicks());
             }
             LiveViewEvent.IN_MEM_TIER_STALLED.info(LOG).$("live view in-mem tier stalled, both slots pinned [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             // Subset mode: disk is current, the tier just trails. The slot keeps its
             // stamp, which now sits behind the table, so the fence routes reads
             // disk-only and the next subset publish rebuilds the slot rather than
@@ -17768,13 +17768,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
             if (t instanceof CairoException fault && isTransientRestoreFailure(fault)) {
                 LiveViewEvent.RUNTIME_RESTORE_RETRYING.error(LOG).$("live view could not restore its runtime from the checkpoint timeline, retrying [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", cause=").$(cause)
                         .$(", error=").$(t).I$();
                 throw fault;
             }
             LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING.error(LOG).$("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", cause=").$(cause)
                     .$(", error=").$(t).I$();
             // An error that says nothing about the timeline may not recur either: should the guard
@@ -17792,7 +17792,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long durableRows
     ) {
         LiveViewEvent.HEAL_DECLINED_GROUP_GREW.info(LOG).$("live view checkpoint heal declined, a boundary's timestamp group grew after its seal [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", boundary=").$ts(driver, boundaryMaxTs)
                 .$(", recordedRows=").$(recordedRows)
                 .$(", durableRows=").$(durableRows).I$();
@@ -17806,7 +17806,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long baseRows
     ) {
         LiveViewEvent.HEAL_DECLINED_ROWS_ON_FRONTIER.info(LOG).$("live view checkpoint heal declined, the base table does not hold the rows the view materialized on its frontier [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", frontier=").$ts(driver, frontierTs)
                 .$(", durableRows=").$(durableRows)
                 .$(", baseRows=").$(baseRows).I$();
@@ -17821,7 +17821,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long baseRows
     ) {
         LiveViewEvent.HEAL_DECLINED_ROWS.info(LOG).$("live view checkpoint heal declined, the base table does not hold the rows the view materialized [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", lowTsExclusive=").$ts(driver, lowTsExclusive)
                 .$(", highTsInclusive=").$ts(driver, highTsInclusive)
                 .$(", durableRows=").$(durableRows)
@@ -17836,7 +17836,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long baseRows
     ) {
         LiveViewEvent.HEAL_DECLINED_ROWS_ON_TIMESTAMP.info(LOG).$("live view checkpoint heal declined, the base table does not hold the rows the view materialized on a timestamp [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", timestamp=").$ts(driver, timestamp)
                 .$(", durableRows=").$(durableRows)
                 .$(", baseRows=").$(baseRows).I$();
@@ -17844,7 +17844,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
 
     private static void logRuntimeRestoreDeclined(String viewName, CharSequence cause, String reason) {
         LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING.info(LOG).$("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", cause=").$(cause)
                 .$(", reason=").$(reason).I$();
     }
@@ -17896,7 +17896,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 instance.recordRefreshSuccess();
             }
             LiveViewEvent.WINDOW_STATE_RECOMPUTED.info(LOG).$("live view recomputed window state from applied base [view=")
-                    .$(viewName).$(", cause=").$(cause).I$();
+                    .$safe(viewName).$(", cause=").$(cause).I$();
             return null;
         } catch (LiveViewApplyLagException lag) {
             // Not a failure, and nothing moved: the base has not applied every commit the view
@@ -17916,7 +17916,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             return null;
         } catch (Throwable t) {
             LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED.error(LOG).$("live view window-state recompute failed [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", cause=").$(cause)
                     .$(", error=").$(t).I$();
             return t;
@@ -18011,7 +18011,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
             rewindStrandedSymbolIds(instance, lvReader);
         } catch (Throwable t) {
-            LiveViewEvent.SYMBOL_REWIND_FAILED.error(LOG).$("live view could not rewind its symbol ids [view=").$(instance.getDefinition().getViewName())
+            LiveViewEvent.SYMBOL_REWIND_FAILED.error(LOG).$("live view could not rewind its symbol ids [view=").$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
         }
     }
@@ -18072,16 +18072,16 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             hooks.beforeSymbolRewind();
             stats.inc(SYMBOL_REWIND_ATTEMPT_COUNT);
             if (instance.getInMemoryTier().tryRewindSymbolCache(counts)) {
-                LiveViewEvent.SYMBOL_IDS_REWOUND.info(LOG).$("live view rewound symbol ids no flush committed [view=").$(viewName).I$();
+                LiveViewEvent.SYMBOL_IDS_REWOUND.info(LOG).$("live view rewound symbol ids no flush committed [view=").$safe(viewName).I$();
                 return false;
             }
             stats.inc(SYMBOL_REWIND_REFUSAL_COUNT);
             // Debug, not info: a drain that starts with an empty lead retries every turn
             // until no reader pins a slot whose horizon reaches the stranded ids.
             LiveViewEvent.SYMBOL_REWIND_DEFERRED.debug(LOG).$("live view symbol id rewind deferred, a reader pins the in-mem tier [view=")
-                    .$(viewName).I$();
+                    .$safe(viewName).I$();
         } catch (Throwable t) {
-            LiveViewEvent.SYMBOL_REWIND_FAILED.error(LOG).$("live view could not rewind its symbol ids [view=").$(viewName)
+            LiveViewEvent.SYMBOL_REWIND_FAILED.error(LOG).$("live view could not rewind its symbol ids [view=").$safe(viewName)
                     .$(", error=").$(t).I$();
         }
         return true;
@@ -18125,7 +18125,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 && !isConverging
                 && nowUs - lastRouteUs < instance.getDefinition().getFlushEveryMicros()) {
             LiveViewEvent.DRAIN_KEPT_FROM_READERS.debug(LOG).$("live view drain kept from readers, a reader pins symbol ids no flush committed [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             return false;
         }
         tier.setStrandedIdDiskRoute(nowUs, deficit);
@@ -18236,7 +18236,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // reads correct until then (the stale slot's seqTxn no longer matches disk).
             instance.setTierStale(true);
             LiveViewEvent.IN_MEM_TIER_REBUILD_SKIPPED.info(LOG).$("live view in-mem tier rebuild skipped, both slots pinned [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             return;
         }
         try {
@@ -18287,7 +18287,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // invalidation frees the snapshot with the rest of the runtime state.
             instance.resetSeedResumeAttempted();
             LiveViewEvent.MID_SEED_REFRESH_FAILURE.info(LOG).$("live view mid-seed refresh failure, sweep will resume [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             return null;
         }
         return recoverActiveWindowState(instance, "mid-drain refresh failure", true);
@@ -18847,11 +18847,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // next turn that reaches a higher timestamp seals this turn's rows too.
             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
             LiveViewEvent.SEED_SEAL_SKIPPED.debug(LOG).$("live view seed checkpoint boundary not above head, seal skipped [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", candidate=").$ts(driver, batchMaxTs).I$();
         } catch (Throwable t) {
             LiveViewEvent.SEED_CHECKPOINT_WRITE_FAILED.critical(LOG).$("could not write live view seed checkpoint [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", dataOffset=").$(dataOffset)
                     .$(", error=").$(t).I$();
         }
@@ -19198,7 +19198,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
             final long appliedBefore = tracker.getWriterTxn();
             LiveViewEvent.UNAPPLIED_WAL_APPLY_RETRYING.info(LOG).$("live view has committed but unapplied WAL, retrying apply [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", appliedSeqTxn=").$(appliedBefore)
                     .$(", committedSeqTxn=").$(tracker.getSeqTxn()).I$();
             applyLiveViewWal(token);
@@ -19220,7 +19220,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // the apply landed, and the seqTxn fence keeps reads correct (disk-only) until the
             // next refresh rebuilds the slot.
             LiveViewEvent.APPLY_RETRY_FAILED.error(LOG).$("live view apply retry failed [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return false;
         } finally {
@@ -19305,7 +19305,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // applyWal2Table suspends the table and returns rather than throwing, so this
             // guards a future path that does raise. The apply check below decides either way.
             LiveViewEvent.RESTART_WAL_APPLY_FAILED.error(LOG).$("could not apply pending live view WAL on restart [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
         }
         if (!isLiveViewWalFullyApplied(instance)) {
@@ -19321,11 +19321,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // concurrent checkpoint freeze, so applyLiveViewData does not.
                 engine.applyLiveViewData(token, appliedMaxBaseSeqTxn, blockFileWriter, path);
                 LiveViewEvent.RESTART_FLOOR_RECONCILED.info(LOG).$("reconciled live view floor to applied state on restart [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", maxBaseSeqTxn=").$(appliedMaxBaseSeqTxn).I$();
             } catch (CairoException e) {
                 LiveViewEvent.RESTART_FLOOR_RECONCILE_FAILED.critical(LOG).$("could not reconcile live view floor on restart [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", maxBaseSeqTxn=").$(appliedMaxBaseSeqTxn)
                         .$(", error=").$safe(e.getFlyweightMessage()).I$();
             }
@@ -19380,7 +19380,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // Releases an armed fault the close below never reaches.
             hooks.onBaseMetadataClose();
             LiveViewEvent.REDERIVE_BASE_METADATA_UNREADABLE.error(LOG).$("live view could not read the applied base metadata before re-deriving, proceeding [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", error=").$(e).I$();
             return false;
         }
@@ -19401,7 +19401,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final Throwable closeFailure = Misc.freeBestEffort(hooks.onBaseMetadataClose(), baseMetadata);
         if (closeFailure != null) {
             LiveViewEvent.REDERIVE_BASE_METADATA_CLOSE_FAILED.error(LOG).$("live view could not close the applied base metadata after the dependency check [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", error=").$(closeFailure).I$();
         }
         if (brokenColumn == null) {
@@ -19409,7 +19409,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         instance.setPendingInvalidationReason("base schema change to a referenced column [column=" + brokenColumn + ']');
         LiveViewEvent.REDERIVE_REFUSED_SCHEMA_CHANGE.critical(LOG).$("live view cannot re-derive from the applied base across a base schema change to a referenced column [view=")
-                .$(viewName)
+                .$safe(viewName)
                 .$(", column=").$safe(brokenColumn)
                 .$(", reason=").$safe(cause.getFlyweightMessage()).I$();
         return true;
@@ -19467,7 +19467,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             instance.freeSeedBaseReader();
             instance.resetSeedResumeAttempted();
             LiveViewEvent.MID_SEED_BASE_METADATA_CHANGED.info(LOG).$("live view base table metadata changed mid-seed, sweep will resume recompiled [view=")
-                    .$(viewName).I$();
+                    .$safe(viewName).I$();
             return null;
         }
         // The accumulators went with the factory, and the next factory use compiles one at
@@ -19553,7 +19553,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             instance.setRefreshedUpToSeqTxn(instance.getLastProcessedSeqTxn());
             instance.recordRefreshSuccess();
             LiveViewEvent.REDERIVED_AFTER_WAL_LOSS.info(LOG).$("live view re-derived from the applied base after base WAL loss [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", head=").$(baseAppliedSeqTxn)
                     .$(", reason=").$safe(cause.getFlyweightMessage()).I$();
             return true;
@@ -19582,7 +19582,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // through the sibling recovery and take the one retry the exhausted budget cannot give
             // us.
             LiveViewEvent.REDERIVE_RECOMPILING.info(LOG).$("live view re-derive found the base metadata changed, recompiling once [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", error=").$safe(drift.getFlyweightMessage()).I$();
             final Throwable recompiledError;
             try {
@@ -19593,7 +19593,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 recompiledError = recoverFromBaseMetadataDrift(instance, false);
             } catch (Throwable recoveryFailure) {
                 LiveViewEvent.REDERIVE_FAILED.error(LOG).$("live view could not re-derive from the applied base after base WAL loss [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", error=").$(recoveryFailure).I$();
                 return false;
             }
@@ -19609,7 +19609,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     return true;
                 }
                 LiveViewEvent.REDERIVE_FAILED.error(LOG).$("live view could not re-derive from the applied base after base WAL loss [view=")
-                        .$(viewName)
+                        .$safe(viewName)
                         .$(", error=").$(recompiledError).I$();
                 return false;
             }
@@ -19625,7 +19625,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // the plain path stays at 0.
             stats.inc(BASE_METADATA_DRIFT_RECOMPILE_COUNT);
             LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE.info(LOG).$("live view re-derived from the applied base after base WAL loss and a base metadata change [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     // Not baseAppliedSeqTxn: the recompiled recovery re-reads the base writer txn
                     // itself and can carry the view further, so report where the view actually landed.
                     .$(", head=").$(instance.getLastProcessedSeqTxn())
@@ -19643,7 +19643,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 return true;
             }
             LiveViewEvent.REDERIVE_FAILED.error(LOG).$("live view could not re-derive from the applied base after base WAL loss [view=")
-                    .$(viewName)
+                    .$safe(viewName)
                     .$(", error=").$(e).I$();
             return false;
         }
@@ -19656,7 +19656,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     // it drains or flushes.
     private void endCancelledRederive(LiveViewInstance instance, String viewName) {
         carryWindowStateDebt(instance);
-        LiveViewEvent.REDERIVE_CANCELLED.info(LOG).$("live view re-derive from the applied base cancelled [view=").$(viewName)
+        LiveViewEvent.REDERIVE_CANCELLED.info(LOG).$("live view re-derive from the applied base cancelled [view=").$safe(viewName)
                 .$(", dropped=").$(instance.isDropped())
                 .$(", invalid=").$(instance.isInvalid()).I$();
     }
@@ -20232,7 +20232,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     }
                     armApplyLagDeferral(instance, e);
                     LiveViewEvent.REFRESH_DEFERRED_APPLY_LAG.debug(LOG).$("live view refresh deferred, base apply lag [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", base=").$safe(e.getBaseTableName())
                             .$(", advanceTo=").$(e.getTargetSeqTxn())
                             .$(", appliedSeqTxn=").$(e.getAppliedSeqTxn()).I$();
@@ -20388,7 +20388,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // and running the mid-drain rebuild below would re-enter a scan the same
             // breaker is still tripping.
             LiveViewEvent.REFRESH_CANCELLED.info(LOG).$("live view refresh cancelled [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", dropped=").$(instance.isDropped())
                     .$(", invalid=").$(instance.isInvalid()).I$();
             return null;
@@ -20408,7 +20408,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // refuses every write but the view's own insert, and no refresh path asks it for one.
             // Mirrors MatViewRefreshJob.rethrowReadOnlyRefusal + handleErrorRetryRefresh.
             LiveViewEvent.REFRESH_REFUSED_READ_ONLY.info(LOG).$("live view refresh refused by read-only gate, retrying later [view=")
-                    .$(instance.getDefinition().getViewName()).I$();
+                    .$safe(instance.getDefinition().getViewName()).I$();
             if (windowStateDirty) {
                 markWindowStateDirty(instance);
             }
@@ -20486,7 +20486,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // past, and ended the streak as a turn that got past the fault does. Report
                     // the fault, which the recoveries do not.
                     LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED.error(LOG).$("live view refresh failed, recovery advanced the view [view=")
-                            .$(instance.getDefinition().getViewName())
+                            .$safe(instance.getDefinition().getViewName())
                             .$(", fromSeqTxn=").$(processedBeforeRecovery)
                             .$(", toSeqTxn=").$(instance.getLastProcessedSeqTxn())
                             .$(", error=").$(t).I$();
@@ -20534,7 +20534,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // mid-recovery is no more a refresh fault than one that arrived mid-drain, and charging it is
             // what that guard exists to prevent. Both recoveries left the window-state debt on the view.
             LiveViewEvent.REFRESH_CANCELLED_DURING_RECOVERY.info(LOG).$("live view refresh cancelled during recovery [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", dropped=").$(instance.isDropped())
                     .$(", invalid=").$(instance.isInvalid()).I$();
             return null;
@@ -20560,7 +20560,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // Invalidate now, carrying the tracker's own message (limit, usage, workload).
         if (t instanceof CairoException ce && isRefreshMemoryLimitBreach(ce)) {
             LiveViewEvent.REFRESH_MEMORY_LIMIT_EXCEEDED.critical(LOG).$("live view exceeded its refresh memory limit, invalidating [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", error=").$safe(ce.getFlyweightMessage()).I$();
             return Chars.toString(ce.getFlyweightMessage());
         }
@@ -20613,7 +20613,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // than the seed invalidating a view whose rows are all there. The budget starts
                 // over for the resume that follows, so the next fault there is charged from zero.
                 LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME.critical(LOG).$("live view refresh budget exhausted on its seed resume, resuming without what it cannot read [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", retryCount=").$(retryCount)
                         .$(", elapsedUs=").$(elapsedUs)
                         .$(", error=").$(t).I$();
@@ -20628,7 +20628,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // from stops it at once: it keeps its rows, and a restart runs the recovery
                 // again. Invalidating would end a view, durably, on an error that may still clear.
                 LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE.critical(LOG).$("live view refresh budget exhausted retrying a refused restore, stopping [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", retryCount=").$(retryCount)
                         .$(", elapsedUs=").$(elapsedUs).I$();
                 blockRefusedRebuild(instance, retry.getRecoveryCause());
@@ -20653,7 +20653,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     && rederiveFromAppliedBaseAfterWalLoss(instance, walMissing)) {
                 return null;
             }
-            LiveViewEvent.REFRESH_BUDGET_EXHAUSTED.critical(LOG).$("live view refresh budget exhausted, invalidating [view=").$(instance.getDefinition().getViewName())
+            LiveViewEvent.REFRESH_BUDGET_EXHAUSTED.critical(LOG).$("live view refresh budget exhausted, invalidating [view=").$safe(instance.getDefinition().getViewName())
                     .$(", retryCount=").$(retryCount)
                     .$(", elapsedUs=").$(elapsedUs)
                     .$(", error=").$(t).I$();
@@ -20684,13 +20684,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // where its durable output is and retries on its own. The elapsed time is what the
             // budget measures such a fault by.
             LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED.error(LOG).$("live view refresh failed, window state recovered, retrying [view=")
-                    .$(instance.getDefinition().getViewName())
+                    .$safe(instance.getDefinition().getViewName())
                     .$(", retryCount=").$(retryCount)
                     .$(", elapsedUs=").$(elapsedUs)
                     .$(", error=").$(t).I$();
             return null;
         }
-        LiveViewEvent.REFRESH_FAILED.critical(LOG).$("live view refresh failed [view=").$(instance.getDefinition().getViewName())
+        LiveViewEvent.REFRESH_FAILED.critical(LOG).$("live view refresh failed [view=").$safe(instance.getDefinition().getViewName())
                 .$(", retryCount=").$(retryCount)
                 .$(", error=").$(t).I$();
         return null;
@@ -20745,7 +20745,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
         LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE.critical(LOG).$("live view refresh budget exhausted retrying a failed restore, rebuilding from the applied base [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", retryCount=").$(retryCount)
                 .$(", elapsedUs=").$(elapsedUs)
                 .$(", error=").$(fault).I$();
@@ -20782,7 +20782,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      */
     private String pauseForWalSuspension(LiveViewInstance instance, Throwable refusal) {
         LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED.info(LOG).$("live view refresh paused, its WAL is suspended [view=")
-                .$(instance.getDefinition().getViewName())
+                .$safe(instance.getDefinition().getViewName())
                 .$(", error=").$(refusal).I$();
         instance.markWalSuspensionPause(engine.getConfiguration().getMicrosecondClock().getTicks());
         if (windowStateDirty) {
@@ -21074,7 +21074,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         }
                         final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                         LiveViewEvent.RESUME_ANCHOR_REANCHORED.info(LOG).$("live view resume anchor no longer covers its timestamp group, re-anchoring below it [view=")
-                                .$(instance.getDefinition().getViewName())
+                                .$safe(instance.getDefinition().getViewName())
                                 .$(", anchorMaxTs=").$ts(driver, out.maxTimestamp)
                                 .$(", anchorCheckpointId=").$(out.checkpointId)
                                 .$(", lvRowPosition=").$(lvRowPosition).I$();
@@ -21090,7 +21090,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             } catch (Throwable t) {
                 final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                 LiveViewEvent.RESUME_ANCHOR_MISSING.info(LOG).$("live view checkpoint timeline holds no resume anchor [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", ceilTs=").$ts(driver, ceilTs)
                         .$(", reason=").$(t).I$();
                 return false;
@@ -21158,7 +21158,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         if (!coversOwnTimestampGroup(coverageProbe, lvRowPosition)) {
                             final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                             LiveViewEvent.REPAIR_BOUNDARY_GROUP_UNCOVERED.info(LOG).$("live view repair boundary no longer covers its timestamp group [view=")
-                                    .$(instance.getDefinition().getViewName())
+                                    .$safe(instance.getDefinition().getViewName())
                                     .$(", boundaryMaxTs=").$ts(driver, coverageProbe.maxTimestamp)
                                     .$(", boundaryCheckpointId=").$(coverageProbe.checkpointId)
                                     .$(", lvRowPosition=").$(lvRowPosition).I$();
@@ -21172,7 +21172,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             } catch (Throwable t) {
                 final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
                 LiveViewEvent.KEYED_REPAIR_BOUNDARY_VET_FAILED.info(LOG).$("live view could not vet the boundaries a keyed repair re-versions [view=")
-                        .$(instance.getDefinition().getViewName())
+                        .$safe(instance.getDefinition().getViewName())
                         .$(", lowTsInclusive=").$ts(driver, lowTsInclusive)
                         .$(", highTsExclusive=").$ts(driver, highTsExclusive)
                         .$(", reason=").$(t).I$();

@@ -262,6 +262,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             RANGE_SUM_VARIANT, RANGE_AVG_VARIANT, RANGE_FIRST_VALUE_VARIANT,
             LAG_VARIANT, LAG_OFFSET_VARIANT
     };
+    // The quoted view names runMultiViewFuzz draws from, none of them ASCII: a 2-byte char, two 3-byte
+    // chars and a surrogate pair, 4 bytes. Every live view line the run logs, the O3 repairs, restores
+    // and purges included, writes a view's name as UTF-8. A line that wrote one byte per char would
+    // write invalid UTF-8 for the first two names, which the log under JUnit rejects with an error the
+    // refresh counts as a fault. The run takes the names in turn, so any two views hold one of those two.
+    private static final String[] MULTI_VIEW_NAMES = {"lv\u00f8", "\u4e2d\u6587", "\uD83D\uDE00"};
     // Window shapes driven over a TIMESTAMP_NS (nanosecond-precision) base by
     // runNanosBaseFuzz: the ROWS-frame aggregates, ranking OVER (), and
     // lag()/lag(,k) - every shape whose result is a function of the ROW SET,
@@ -8776,13 +8782,14 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
         final String[] viewNames = new String[viewCount];
         final String[] viewSql = new String[viewCount];
+        final int firstName = rnd.nextInt(MULTI_VIEW_NAMES.length);
         for (int v = 0; v < viewCount; v++) {
-            viewNames[v] = "lv" + v;
+            viewNames[v] = MULTI_VIEW_NAMES[(firstName + v) % MULTI_VIEW_NAMES.length] + v;
             viewSql[v] = "SELECT " + projection(variants[v], 1 + rnd.nextInt(MAX_FRAME)) + " FROM base";
         }
 
         for (int v = 0; v < viewCount; v++) {
-            execute("DROP LIVE VIEW IF EXISTS " + viewNames[v]);
+            execute("DROP LIVE VIEW IF EXISTS \"" + viewNames[v] + '"');
         }
         execute("DROP TABLE IF EXISTS base");
         execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -8839,7 +8846,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         try {
             for (int v = 0; v < viewCount; v++) {
                 final String inMem = rnd.nextBoolean() ? "IN MEMORY 60s " : "";
-                execute("CREATE LIVE VIEW " + viewNames[v] + " FLUSH EVERY 100ms " + inMem
+                execute("CREATE LIVE VIEW \"" + viewNames[v] + "\" FLUSH EVERY 100ms " + inMem
                         + startFromClause(startModes[v], boundaries[v], false) + "AS " + viewSql[v]);
                 assertPersistedStartBound(viewNames[v], boundaries[v]);
             }
@@ -8883,7 +8890,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     engine,
                     sqlExecutionContext,
                     "(" + oracleSql[v] + ") ORDER BY 1",
-                    "(" + viewNames[v] + ") ORDER BY 1",
+                    "(\"" + viewNames[v] + "\") ORDER BY 1",
                     LOG,
                     true
             );
@@ -8891,7 +8898,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
 
         for (int v = 0; v < viewCount; v++) {
-            execute("DROP LIVE VIEW " + viewNames[v]);
+            execute("DROP LIVE VIEW \"" + viewNames[v] + '"');
         }
         execute("DROP TABLE base");
     }

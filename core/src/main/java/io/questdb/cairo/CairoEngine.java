@@ -1954,9 +1954,9 @@ public class CairoEngine implements Closeable, WriterSource {
                 sparsePublicationKeyColumnIndex
         );
         if (sparsePublicationKeyColumnIndex != LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN) {
-            LiveViewEvent.SPARSE_PUBLICATION_DEDUP_KEYS.info(LOG).$("live view carries sparse publication dedup keys [view=").$(op.getViewName())
-                    .$(", timestamp=").$(metadata.getColumnName(metadata.getTimestampIndex()))
-                    .$(", key=").$(metadata.getColumnName(sparsePublicationKeyColumnIndex))
+            LiveViewEvent.SPARSE_PUBLICATION_DEDUP_KEYS.info(LOG).$("live view carries sparse publication dedup keys [view=").$safe(op.getViewName())
+                    .$(", timestamp=").$safe(metadata.getColumnName(metadata.getTimestampIndex()))
+                    .$(", key=").$safe(metadata.getColumnName(sparsePublicationKeyColumnIndex))
                     .I$();
         }
         try (
