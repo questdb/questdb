@@ -62,6 +62,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.Micros;
@@ -288,10 +289,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // Skipping the entry (rather than bailing out of the sweep) keeps `allClean`
                         // true, so `_txn`/`_meta` are still removed below - WalPurgeJob reclaims the dir,
                         // markers included, only once the table no longer looks like it exists.
+                        // The extension's definition files stay too: they say where the table's WAL goes,
+                        // which the drop has yet to reach. WalPurgeJob removes them with the directory.
                         if (CairoKeywords.isTxn(pUtf8NameZ)
                                 || CairoKeywords.isMeta(pUtf8NameZ)
                                 || CairoKeywords.isRebaseMarker(pUtf8NameZ)
-                                || matchesWalLock(tempPath)) {
+                                || matchesWalLock(tempPath)
+                                || isDefinitionFile(engine, tempPath, rootLen + 1)) {
                             continue;
                         }
 
@@ -321,6 +325,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             }
         }
         return null;
+    }
+
+    // Whether the file name that path holds from nameLo on is one of the extension's definition files
+    private static boolean isDefinitionFile(CairoEngine engine, Path path, int nameLo) {
+        final ReadOnlyObjList<String> fileNames = engine.getTableDefinitionExtension().getDefinitionFileNames();
+        for (int i = 0, n = fileNames.size(); i < n; i++) {
+            if (Utf8s.equalsAscii(fileNames.getQuick(i), path, nameLo, path.size())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean matchesWalLock(Utf8Sequence name) {
