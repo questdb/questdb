@@ -1641,6 +1641,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
      * {@code statelessBackfillFrontier} and {@code statelessBackfillBucketEnd} instead, under the definition that the
      * view's WAL applied so far, which the view graph holds: the state file is the only record such a node keeps, and
      * the one a promote loads.
+     * <p>
+     * The bucket sampler lives on the definition, see {@link MatViewDefinition#getWalApplyBucketSampler()}: the first
+     * call that meets a user backfill under a definition builds it, and later calls of any apply job reuse it. The
+     * caller holds the view's writer, so one thread at a time uses it.
      */
     private void reconstructBackfillFrontier(TableToken viewToken, WalTxnDetails txnDetails, long fromSeqTxn, long toSeqTxn) {
         statelessBackfillFrontier = Long.MIN_VALUE;
@@ -1657,7 +1661,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         }
         final int limit = def.getRefreshLimitHoursOrMonths();
         final TimestampDriver driver = def.getBaseTableTimestampDriver();
-        TimestampSampler sampler = null; // built lazily on the first user-backfill txn in the batch
+        TimestampSampler sampler = null; // read on the first user-backfill txn in the batch
         for (long s = fromSeqTxn; s <= toSeqTxn; s++) {
             if (txnDetails.getWalTxnType(s) != DATA || txnDetails.getDedupMode(s) != WAL_DEDUP_MODE_DEFAULT) {
                 continue;
@@ -1667,11 +1671,18 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 continue; // empty txn
             }
             if (sampler == null) {
-                // tz-aware grid (matches the validator + refresh) so the reconstructed bucketEnd
-                // is consistent for ALIGN TO CALENDAR TIME ZONE views.
-                sampler = MatViewBackfillValidator.createBucketSampler(def);
+                sampler = def.getWalApplyBucketSampler();
                 if (sampler == null) {
-                    return; // stored sampler params unreadable (corruption); refresh would skip too
+                    // tz-aware grid (matches the validator + refresh) so the reconstructed bucketEnd
+                    // is consistent for ALIGN TO CALENDAR TIME ZONE views.
+                    sampler = MatViewBackfillValidator.createBucketSampler(def);
+                    // MatViewDefinition refuses the sampler params that createBucketSampler() cannot read; the check
+                    // below stays as a fail-safe for builds without assertions
+                    assert sampler != null;
+                    if (sampler == null) {
+                        return; // stored sampler params unreadable (corruption); refresh would skip too
+                    }
+                    def.setWalApplyBucketSampler(sampler);
                 }
             }
             final long bucketEnd = sampler.nextTimestamp(sampler.round(maxTs));

@@ -108,6 +108,11 @@ public class MatViewDefinition implements Mutable {
     // Not persisted, parsed from samplingInterval and samplingIntervalUnit.
     // Access must be synchronized as this object is not thread-safe.
     private TimestampSampler timestampSampler;
+    // Not persisted. The bucket sampler of the view's grid that the WAL apply of the view builds on the first user
+    // backfill it applies under this definition, see ApplyWal2TableJob.reconstructBackfillFrontier(). Only that apply
+    // uses it, and it holds the view's writer, so one thread at a time; other threads build their own, since a
+    // RefreshGridSampler rewrites its iterator on every call. Setting the grid resets it.
+    private @Nullable TimestampSampler walApplyBucketSampler;
 
     public static void append(@NotNull MatViewDefinition matViewDefinition, @NotNull AppendableBlock block) {
         final int refreshTypeRaw = encodeRefreshTypeAndDeferred(matViewDefinition.refreshType, matViewDefinition.deferred);
@@ -194,6 +199,7 @@ public class MatViewDefinition implements Mutable {
         timeZone = null;
         timeZoneOffset = null;
         timestampSampler = null;
+        walApplyBucketSampler = null;
         fixedOffset = 0;
         refreshType = -1;
         deferred = false;
@@ -349,6 +355,10 @@ public class MatViewDefinition implements Mutable {
         return rules;
     }
 
+    public @Nullable TimestampSampler getWalApplyBucketSampler() {
+        return walApplyBucketSampler;
+    }
+
     public void init(
             int refreshType,
             boolean deferred,
@@ -409,6 +419,10 @@ public class MatViewDefinition implements Mutable {
 
     public void setPeriodSampler(TimestampSampler periodSampler) {
         this.periodSampler = periodSampler;
+    }
+
+    public void setWalApplyBucketSampler(@Nullable TimestampSampler walApplyBucketSampler) {
+        this.walApplyBucketSampler = walApplyBucketSampler;
     }
 
     public MatViewDefinition updateRefreshLimit(int refreshLimitHoursOrMonths) {
@@ -707,6 +721,8 @@ public class MatViewDefinition implements Mutable {
         this.timeZoneOffset = timeZoneOffset;
         this.baseTableTimestampType = timestampType;
         this.baseTableTimestampDriver = ColumnType.getTimestampDriver(baseTableTimestampType);
+        // the sampler of the grid set below is built anew on first use
+        this.walApplyBucketSampler = null;
 
         try {
             this.timestampSampler = TimestampSamplerFactory.getInstance(
