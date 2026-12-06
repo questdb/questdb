@@ -3590,6 +3590,33 @@ public class CairoEngine implements Closeable, WriterSource {
         viewStateStore = new ViewStateStoreImpl(this);
     }
 
+    /**
+     * Loads the definition and the persisted refresh state of a registered materialized view from its directory, as
+     * {@link #buildViewGraphs()} loads each view at start: for a view whose directory is put in place whole, as from a
+     * backup, while the engine runs. A view the graph already holds keeps its definition.
+     */
+    public void loadMatView(TableToken viewToken) {
+        try (
+                Path path = new Path();
+                BlockFileReader reader = new BlockFileReader(configuration);
+                WalEventReader walEventReader = new WalEventReader(configuration);
+                MemoryCMR txnMem = Vm.getCMRInstance(configuration.getBypassWalFdCache())
+        ) {
+            path.of(configuration.getDbRoot());
+            loadMatViewIntoStore(
+                    matViewStateStore,
+                    viewToken,
+                    path,
+                    path.size(),
+                    reader,
+                    walEventReader,
+                    txnMem,
+                    new MatViewStateReader(),
+                    false
+            );
+        }
+    }
+
     public String lockAll(TableToken tableToken, String lockReason, boolean ignoreInProgressCheckpoint) {
         assert lockReason != null;
         if (!ignoreInProgressCheckpoint && checkpointAgent.isInProgress()) {
@@ -5327,8 +5354,9 @@ public class CairoEngine implements Closeable, WriterSource {
 
     /**
      * Loads one mat-view's definition and persisted state into {@code target}.
-     * Shared by {@link #buildViewGraphs()} (boot, {@code forceCreateState=false}) and
-     * {@link #hydrateMatViewStateStore(MatViewStateStore)} (role promote, {@code forceCreateState=true}).
+     * Shared by {@link #buildViewGraphs()} (boot, {@code forceCreateState=false}), {@link #loadMatView(TableToken)}
+     * (one view, as at boot) and {@link #hydrateMatViewStateStore(MatViewStateStore)} (role promote,
+     * {@code forceCreateState=true}).
      * When {@code forceCreateState} is true, a view already present in the graph still has its state
      * created so a freshly built store on promote is populated; when false, only a brand-new graph
      * entry gets its state created (the boot semantics).

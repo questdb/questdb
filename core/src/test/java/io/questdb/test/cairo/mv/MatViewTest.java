@@ -77,6 +77,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
@@ -6098,6 +6099,57 @@ public class MatViewTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
+        });
+    }
+
+    @Test
+    public void testLoadMatViewFromItsFiles() throws Exception {
+        // A view whose directory is put in place whole, as from a backup, loads from its files as at a start: its
+        // definition joins the graph among the views of its base table, its refresh state is the one it persisted, and
+        // it refreshes from there.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp(
+                    "create table base_price (" +
+                            "sym varchar, price double, ts #TIMESTAMP" +
+                            ") timestamp(ts) partition by DAY WAL"
+            );
+            execute("create materialized view price_1h as (" + PRICE_1H_SQL + ") partition by DAY");
+            execute(
+                    "insert into base_price(sym, price, ts) values('gbpusd', 1.320, '2024-09-10T12:01')" +
+                            ",('jpyusd', 103.21, '2024-09-10T12:02')"
+            );
+            drainQueues();
+            final TableToken baseToken = engine.verifyTableName("base_price");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            engine.getDependentViewGraph().removeView(viewToken);
+            engine.getMatViewStateStore().removeViewState(viewToken);
+
+            engine.loadMatView(viewToken);
+            final MatViewDefinition definition = engine.getDependentViewGraph().getViewDefinition(viewToken);
+            Assert.assertNotNull(definition);
+            Assert.assertEquals(viewToken, definition.getMatViewToken());
+            Assert.assertEquals("base_price", definition.getBaseTableName());
+            Assert.assertEquals(PRICE_1H_SQL, definition.getMatViewSql());
+            final ObjList<TableToken> views = new ObjList<>();
+            engine.getDependentViewGraph().getDependentViews(baseToken, views);
+            Assert.assertEquals(1, views.size());
+            Assert.assertEquals(viewToken, views.getQuick(0));
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(state);
+            Assert.assertFalse(state.isInvalid());
+            Assert.assertEquals(1, state.getLastRefreshBaseTxn());
+
+            execute("insert into base_price(sym, price, ts) values('gbpusd', 1.321, '2024-09-10T13:02')");
+            drainQueues();
+            assertQuery("price_1h order by sym")
+                    .expectSize()
+                    .returns(replaceExpectedTimestamp(
+                            """
+                                    sym\tprice\tts
+                                    gbpusd\t1.32\t2024-09-10T12:00:00.000000Z
+                                    gbpusd\t1.321\t2024-09-10T13:00:00.000000Z
+                                    jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+                                    """));
         });
     }
 
