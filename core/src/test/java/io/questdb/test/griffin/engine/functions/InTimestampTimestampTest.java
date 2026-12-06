@@ -6273,6 +6273,95 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExprRepeatingDropAllowanceSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            try {
+                execute("""
+                        CREATE TABLE t_repeat_drops (ts TIMESTAMP, ts2 TIMESTAMP, v INT, expr STRING)
+                        TIMESTAMP(ts) PARTITION BY DAY
+                        """);
+                execute("""
+                        INSERT INTO t_repeat_drops VALUES
+                            ('2024-03-10T00:00:00.000000Z', '2024-03-10T00:00:00.000000Z', 1, '[$today..$now]T00:00:00;1s;2s;1500'),
+                            ('2024-03-10T00:01:00.000000Z', '2024-03-10T00:01:00.000000Z', 2, '$today..$nowT00:00:00;30s;1m;1440'),
+                            ('2024-03-10T06:59:58.000000Z', '2024-03-10T06:59:58.000000Z', 3, '2024-03-10T01:59:58@America/New_York;1s;2s;1500'),
+                            ('2024-03-10T07:00:00.000000Z', '2024-03-10T07:00:00.000000Z', 4, '2024-03-[10]T02:00:00@America/New_York;1s;2s;1500'),
+                            ('2024-03-11T12:00:00.000000Z', '2024-03-11T12:00:00.000000Z', 5, '[$today, 2024-03-10T01:59:58;1s;2s;1280]@America/New_York')
+                        """);
+
+                final String[][] cases = {
+                        {"2024-03-10T00:01:00.000000Z", "[$today..$now]T00:00:00;1s;2s;1500", "v\n1\n2\n", "v\n3\n4\n5\n"},
+                        {"2024-03-10T10:00:00.000000Z", "$today..$nowT00:00:00;30s;1m;1440", "v\n1\n2\n4\n", "v\n3\n5\n"},
+                        {"2024-03-10T12:00:00.000000Z", "2024-03-10T01:59:58@America/New_York;1s;2s;1500", "v\n3\n", "v\n1\n2\n4\n5\n"},
+                        {"2024-03-10T12:00:00.000000Z", "2024-03-[10]T02:00:00@America/New_York;1s;2s;1500", "v\n", "v\n1\n2\n3\n4\n5\n"},
+                        {"2024-03-11T12:00:00.000000Z", "[$today, 2024-03-10T01:59:58;1s;2s;1280]@America/New_York", "v\n3\n5\n", "v\n1\n2\n4\n"},
+                        {"2024-03-11T12:00:00.000000Z", "[$today, 2024-03-[10]T02:00:00;1s;2s;1500]@America/New_York", "v\n5\n", "v\n1\n2\n3\n4\n"}
+                };
+
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String[] c : cases) {
+                        setCurrentMicros(MicrosFormatUtils.parseTimestamp(c[0]));
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            final boolean isEmptyIn = "v\n".equals(c[2]);
+                            assertQuery("SELECT v FROM t_repeat_drops WHERE " + col + " IN '" + c[1] + "'")
+                                    .noLeakCheck()
+                                    .returns(c[2]);
+                            if ("ts2".equals(col) && isEmptyIn) {
+                                // Empty IN constant-folds ts2 NOT IN to TRUE, turning the plan into a full scan (size 5).
+                                assertQuery("SELECT v FROM t_repeat_drops WHERE " + col + " NOT IN '" + c[1] + "'")
+                                        .noLeakCheck()
+                                        .expectSize()
+                                        .returns(c[3]);
+                            } else {
+                                assertQuery("SELECT v FROM t_repeat_drops WHERE " + col + " NOT IN '" + c[1] + "'")
+                                        .noLeakCheck()
+                                        .returns(c[3]);
+                            }
+
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, c[1]);
+                            assertQuery("SELECT v FROM t_repeat_drops WHERE " + col + " IN $1")
+                                    .noLeakCheck()
+                                    .returns(c[2]);
+                            assertQuery("SELECT v FROM t_repeat_drops WHERE " + col + " NOT IN $1")
+                                    .noLeakCheck()
+                                    .returns(c[3]);
+                        }
+                    }
+
+                    // String column predicate exercises all 5 row expressions in one scan.
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-03-10T00:01:00.000000Z"));
+                    for (String col : new String[]{"ts", "ts2"}) {
+                        assertQuery("SELECT v FROM t_repeat_drops WHERE " + col + " IN expr")
+                                .noLeakCheck()
+                                .returns("v\n1\n2\n3\n");
+                        assertQuery("SELECT v FROM t_repeat_drops WHERE " + col + " NOT IN expr")
+                                .noLeakCheck()
+                                .returns("v\n4\n5\n");
+                    }
+
+                    // At 17:04:00Z, 1,025 intervals survive clipping and both literal and bind reject.
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-03-10T17:04:00.000000Z"));
+                    final String overLit = "SELECT v FROM t_repeat_drops WHERE ts IN '$today..$nowT00:00:00;30s;1m;1440'";
+                    assertExceptionNoLeakCheck(overLit, overLit.indexOf('\''), "Date range expansion produces too many intervals (max 1024)");
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "$today..$nowT00:00:00;30s;1m;1440");
+                    final String overBind = "SELECT v FROM t_repeat_drops WHERE ts IN $1";
+                    assertExceptionNoLeakCheck(overBind, overBind.indexOf("$1"), "Date range expansion produces too many intervals (max 1024)");
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testTickExprCircuitBreakerInterruptionSql() throws Exception {
         assertMemoryLeak(() -> {
             final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();

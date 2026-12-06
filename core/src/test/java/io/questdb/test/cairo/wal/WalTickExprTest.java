@@ -2107,6 +2107,160 @@ public class WalTickExprTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRepeatingDropAllowanceInWalUpdateAndAlter() throws Exception {
+        // Repeating TICK expressions whose DST-gap or $now-clip drops stay within the 12x allowance
+        // must evaluate cleanly under WAL apply instead of throwing a spurious cap error that
+        // lenient WAL UPDATE would swallow as NULL (turning NOT IN into match-all).
+        assertMemoryLeak(() -> {
+            try {
+                // 1. WAL and non-WAL UPDATE ... WHERE ts NOT IN $1 / IN $1 with $today..$now clip before 17:04 UTC.
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-03-10T10:00:00.000000Z"));
+                for (boolean isWal : new boolean[]{true, false}) {
+                    final String name = isWal ? "w_clip_not_in" : "nw_clip_not_in";
+                    execute("CREATE TABLE " + name + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : " BYPASS WAL"));
+                    execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-03-09T12:00:00.000000Z', 1), "
+                            + "('2024-03-10T00:00:10.000000Z', 1), "
+                            + "('2024-03-10T05:00:10.000000Z', 1), "
+                            + "('2024-03-10T12:00:00.000000Z', 1)");
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "[$today..$now]T00:00:00;30s;1m;1440");
+                    try {
+                        update("UPDATE " + name + " SET v = 2 WHERE ts NOT IN $1");
+                    } finally {
+                        bindVariableService.clear();
+                    }
+                    if (isWal) {
+                        drainWalQueue();
+                        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(name)));
+                    }
+                    assertQuery("SELECT ts, v FROM " + name)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-03-09T12:00:00.000000Z\t2
+                                    2024-03-10T00:00:10.000000Z\t1
+                                    2024-03-10T05:00:10.000000Z\t1
+                                    2024-03-10T12:00:00.000000Z\t2
+                                    """);
+                }
+
+                execute("CREATE TABLE w_clip_in (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO w_clip_in VALUES
+                            ('2024-03-10T00:00:10.000000Z', 1),
+                            ('2024-03-10T12:00:00.000000Z', 1)
+                        """);
+                drainWalQueue();
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "[$today..$now]T00:00:00;30s;1m;1440");
+                try {
+                    update("UPDATE w_clip_in SET v = 2 WHERE ts IN $1");
+                } finally {
+                    bindVariableService.clear();
+                }
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("w_clip_in")));
+                assertQuery("SELECT ts, v FROM w_clip_in")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tv
+                                2024-03-10T00:00:10.000000Z\t2
+                                2024-03-10T12:00:00.000000Z\t1
+                                """);
+
+                // 2. WAL UPDATE ... WHERE ts NOT IN $1 matches literal on DST-gap count=1280 and bare count=1500.
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-03-11T12:00:00.000000Z"));
+                for (String[] dstCase : new String[][]{
+                        {"w_dst_1280_bind", "[$today, 2024-03-10T01:59:58;1s;2s;1280]@America/New_York", "2\n1\n1\n"},
+                        {"w_dst_1500_bare", "2024-03-10T01:59:58@America/New_York;1s;2s;1500", "2\n1\n2\n"}
+                }) {
+                    execute("CREATE TABLE " + dstCase[0] + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + dstCase[0] + " VALUES "
+                            + "('2024-03-09T12:00:00.000000Z', 1), "
+                            + "('2024-03-10T06:59:58.000000Z', 1), "
+                            + "('2024-03-11T12:00:00.000000Z', 1)");
+                    drainWalQueue();
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, dstCase[1]);
+                    try {
+                        update("UPDATE " + dstCase[0] + " SET v = 2 WHERE ts NOT IN $1");
+                    } finally {
+                        bindVariableService.clear();
+                    }
+                    drainWalQueue();
+                    Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(dstCase[0])));
+                    assertQuery("SELECT v FROM " + dstCase[0])
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("v\n" + dstCase[2]);
+                }
+
+                // 3. WAL UPDATE ... WHERE ts NOT IN col (string column) preserves matching rows.
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-03-10T10:00:00.000000Z"));
+                execute("CREATE TABLE w_col_not_in (ts TIMESTAMP, v INT, expr STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO w_col_not_in VALUES
+                            ('2024-03-09T12:00:00.000000Z', 1, '[$today..$now]T00:00:00;30s;1m;1440'),
+                            ('2024-03-10T00:00:10.000000Z', 1, '[$today..$now]T00:00:00;30s;1m;1440'),
+                            ('2024-03-10T06:59:58.000000Z', 1, '2024-03-10T01:59:58@America/New_York;1s;2s;1500')
+                        """);
+                drainWalQueue();
+                update("UPDATE w_col_not_in SET v = 2 WHERE ts NOT IN expr");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("w_col_not_in")));
+                assertQuery("SELECT v FROM w_col_not_in")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("v\n2\n1\n1\n");
+
+                // 4. WAL ALTER TABLE ... DROP PARTITION compiled at 10:00Z (601 intervals) and committed
+                //    at 17:04Z (1,025 intervals) fails closed as WAL-recoverable without suspending.
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-03-10T10:00:00.000000Z"));
+                execute("CREATE TABLE w_alter_clip (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO w_alter_clip VALUES
+                            ('2024-03-09T12:00:00.000000Z', 1),
+                            ('2024-03-10T00:00:10.000000Z', 1)
+                        """);
+                drainWalQueue();
+                final TableToken alterToken = engine.verifyTableName("w_alter_clip");
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile(
+                            "ALTER TABLE w_alter_clip DROP PARTITION WHERE ts NOT IN '$today..$nowT00:00:00;30s;1m;1440'",
+                            sqlExecutionContext
+                    );
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-03-10T17:04:00.000000Z"));
+                    try (OperationFuture fut = cq.execute(null)) {
+                        fut.await();
+                    }
+                }
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(alterToken));
+                assertQuery("SELECT ts, v FROM w_alter_clip")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tv
+                                2024-03-09T12:00:00.000000Z\t1
+                                2024-03-10T00:00:10.000000Z\t1
+                                """);
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testRowValueDateVariablesResolveAtCommitTime() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z"));

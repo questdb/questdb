@@ -1501,9 +1501,40 @@ public final class IntervalUtils {
                 final char periodType = decodePeriodType(out, idx);
                 final int repeatCount = periodType != PeriodType.NONE ? decodePeriodCount(out, idx) : 1;
                 final long intervalLimit = repeatCount > 1 ? effectiveIntervalLimit(configuration, checks) : -1L;
-                final long maxCount = intervalLimit < 0
-                        ? -1L
-                        : (dayFilterMask != 0 ? (DROPPED_INTERVAL_LIMIT_MULTIPLIER + 1L) * intervalLimit : intervalLimit);
+                long preParsedTzOffset = Long.MIN_VALUE;
+                TimeZoneRules preParsedTzRules = null;
+                boolean canTzDrop = false;
+                if (intervalLimit >= 0
+                        && dayFilterMask == 0
+                        && tzMarkerPos >= 0
+                        && repeatCount > intervalLimit
+                        && repeatCount <= (DROPPED_INTERVAL_LIMIT_MULTIPLIER + 1L) * intervalLimit) {
+                    final DateLocale dateLocale = configuration.getDefaultDateLocale();
+                    try {
+                        final long l = Dates.parseOffset(effectiveSeq, tzLo, tzHi);
+                        if (l != Long.MIN_VALUE) {
+                            preParsedTzOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
+                        } else {
+                            preParsedTzRules = dateLocale.getZoneRules(
+                                    Numbers.decodeLowInt(dateLocale.matchZone(effectiveSeq, tzLo, tzHi)),
+                                    timestampDriver.getTZRuleResolution()
+                            );
+                        }
+                    } catch (NumericException e) {
+                        throw SqlException.$(position, "invalid timezone: ").put(effectiveSeq, tzLo, tzHi);
+                    }
+                    canTzDrop = canTimezoneDropRepeat(
+                            timestampDriver,
+                            decodeIntervalLo(out, idx),
+                            decodeIntervalHi(out, idx),
+                            decodePeriod(out, idx),
+                            periodType,
+                            repeatCount,
+                            preParsedTzOffset,
+                            preParsedTzRules
+                    );
+                }
+                final long maxCount = repeatingIntervalMaxCount(intervalLimit, dayFilterMask != 0 || canTzDrop);
                 if (intervalLimit >= 0) {
                     checkRepeatingIntervalCap(
                             timestampDriver,
@@ -1555,7 +1586,13 @@ public final class IntervalUtils {
                 // Apply timezone conversion if present (before tick calendar filter)
                 if (tzMarkerPos >= 0) {
                     final int beforeTz = (out.size() - outSize) / 2;
-                    applyTimezoneToIntervals(timestampDriver, configuration, out, outSize, effectiveSeq, tzLo, tzHi, position);
+                    if (preParsedTzOffset != Long.MIN_VALUE) {
+                        applyFixedOffsetToUtc(preParsedTzOffset, out, outSize, false);
+                    } else if (preParsedTzRules != null) {
+                        localIntervalsToUtc(preParsedTzRules, out, outSize);
+                    } else {
+                        applyTimezoneToIntervals(timestampDriver, configuration, out, outSize, effectiveSeq, tzLo, tzHi, position);
+                    }
                     if (intervalLimit >= 0) {
                         droppedIntervals += Math.max(0, beforeTz - (out.size() - outSize) / 2);
                     }
@@ -1573,8 +1610,7 @@ public final class IntervalUtils {
                 if (intervalLimit >= 0
                         && ((out.size() - outSize) / 2 > intervalLimit
                         || droppedIntervals > DROPPED_INTERVAL_LIMIT_MULTIPLIER * intervalLimit)) {
-                    throw SqlException.$(position, "Interval expansion produces too many intervals (max ")
-                            .put(intervalLimit).put(')');
+                    throw tooManyIntervalsException(position, "Interval expansion", intervalLimit);
                 }
                 return;
             } catch (SqlException | CairoException e) {
@@ -2755,8 +2791,7 @@ public final class IntervalUtils {
         final int nextStep = appendRepeatChunk(timestampDriver, out, lo, hi, period, periodType, count, 0, maxChunk);
         if (nextStep < count) {
             out.setPos(unwindPos);
-            throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
-                    .put(intervalLimit).put(')');
+            throw tooManyIntervalsException(errorPos, expansion, intervalLimit);
         }
     }
 
@@ -3351,6 +3386,7 @@ public final class IntervalUtils {
                 elementStart = elementEnd + 1;
             }
         }
+        assert !compileMergeRange.hasUncheckedDrops;
         flushedStaticCount = flushStaticIntervals(
                 irList,
                 staticIntervals,
@@ -3977,7 +4013,6 @@ public final class IntervalUtils {
         // parseTickExpr() expands the element.
         final ObjectStackPool<PendingSteps> stepsPool = tlPendingSteps.get();
         final PendingSteps elementSteps = stepsPool.next();
-        final boolean hasTimeList;
         try {
             elementSteps.isElement = true;
             elementSteps.isDayFiltered = dayFilterMask != 0 && exchangeSchedule == null;
@@ -3992,15 +4027,13 @@ public final class IntervalUtils {
                 listTzSeq = effectiveSeq;
                 listTzLo = tzMarkerPos + 1;
                 listTzHi = tzContentHi;
+                elementSteps.hasParsedTz = true;
+                elementSteps.numericTzOffset = numericTzOffset;
+                elementSteps.tzRules = tzRules;
             }
             if (isStaticOwnExtent) {
                 elementSteps.isDurationAfterCalendar = true;
                 elementSteps.isAppendedUnion = true;
-                if (tzMarkerPos >= 0) {
-                    elementSteps.hasParsedTz = true;
-                    elementSteps.numericTzOffset = numericTzOffset;
-                    elementSteps.tzRules = tzRules;
-                }
             }
             if (elemHasBrackets) {
                 StringSink expansionSink = tlCompileSink3.get();
@@ -4052,10 +4085,20 @@ public final class IntervalUtils {
                 final int repeatCount = periodType != PeriodType.NONE ? decodePeriodCount(tmp, idx) : 1;
                 if (repeatCount > 1) {
                     assert isStaticCapChecked && !isStaticOwnExtent;
-                    final long baseLimit = (long) maxIntervalsAfterMerge + mergeThreshold;
-                    final long maxCount = elementSteps.isDayFiltered
-                            ? (DROPPED_INTERVAL_LIMIT_MULTIPLIER + 1L) * maxIntervalsAfterMerge + mergeThreshold
-                            : baseLimit;
+                    final boolean canTzDrop = tzMarkerPos >= 0 && canTimezoneDropRepeat(
+                            timestampDriver,
+                            decodeIntervalLo(tmp, idx),
+                            decodeIntervalHi(tmp, idx),
+                            decodePeriod(tmp, idx),
+                            periodType,
+                            repeatCount,
+                            numericTzOffset,
+                            tzRules
+                    );
+                    final long maxCount = repeatingIntervalMaxCount(
+                            maxIntervalsAfterMerge,
+                            elementSteps.isDayFiltered || canTzDrop
+                    ) + mergeThreshold;
                     checkRepeatingIntervalCap(
                             timestampDriver,
                             tmp,
@@ -4081,8 +4124,6 @@ public final class IntervalUtils {
                             idx,
                             elementSteps,
                             staticIntervals,
-                            numericTzOffset,
-                            tzRules,
                             maxIntervalsAfterMerge,
                             mergeThreshold,
                             compileMergeRange,
@@ -4092,24 +4133,29 @@ public final class IntervalUtils {
                 }
                 applyLastEncodedInterval(timestampDriver, tmp);
                 assert tmp.size() >= 2;
-                applyPendingSteps(timestampDriver, configuration, TICK_CHECK_ALL, tmp, elementSteps, null, LIMIT_UNREAD, false, position, "Bracket expansion");
+                final MergeRange dropRange = isStaticCapChecked && !isStaticOwnExtent ? compileMergeRange : null;
+                applyPendingSteps(
+                        timestampDriver,
+                        configuration,
+                        TICK_CHECK_ALL,
+                        tmp,
+                        elementSteps,
+                        dropRange,
+                        dropRange != null ? maxIntervalsAfterMerge : LIMIT_UNREAD,
+                        false,
+                        position,
+                        "Bracket expansion"
+                );
             }
-            hasTimeList = elementSteps.hasTimeList;
         } finally {
             releaseParsedSuffix(elemSuffixPool, elemSuffix);
             stepsPool.release(elementSteps);
         }
 
-        // the intervals of the element go after those of the earlier static elements
-        final int base = staticIntervals.size();
+        // the intervals of the element go after those of the earlier static elements,
+        // already day-filtered and converted to UTC by applyPendingSteps() or expandTimeListBracket()
         for (int k = 0, n = tmp.size(); k < n; k += 2) {
             staticIntervals.add(tmp.getQuick(k), tmp.getQuick(k + 1));
-        }
-        if (!isStaticOwnExtent && !hasTimeList) {
-            // own extents and time-list slots already ran the day filter in local time and
-            // converted to UTC above; for other elements applyPendingSteps() already ran the
-            // day filter, so only the pre-parsed list timezone remains
-            CompiledTickExpression.applyTimezone(timestampDriver, numericTzOffset, tzRules, staticIntervals, base);
         }
     }
 
@@ -7157,8 +7203,6 @@ public final class IntervalUtils {
             int idx,
             PendingSteps elementSteps,
             LongList staticIntervals,
-            long numericTzOffset,
-            @Nullable TimeZoneRules tzRules,
             int maxIntervalsAfterMerge,
             int mergeThreshold,
             MergeRange compileMergeRange,
@@ -7172,9 +7216,9 @@ public final class IntervalUtils {
         final int count = decodePeriodCount(tmp, idx);
         assert periodType != PeriodType.NONE && count > mergeThreshold;
 
-        final boolean isDayFiltered = elementSteps.isDayFiltered;
+        final boolean isLocalDeferred = elementSteps.isLocalDeferred();
         final long maxDropped = DROPPED_INTERVAL_LIMIT_MULTIPLIER * maxIntervalsAfterMerge;
-        long droppedIntervals = 0;
+        long deferredDroppedIntervals = 0;
         int nextStep = 0;
         while (nextStep < count) {
             tmp.clear();
@@ -7183,24 +7227,29 @@ public final class IntervalUtils {
             final int batchSize = Math.max(mergeThreshold, Math.min(maxIntervalsAfterMerge, currentStatic));
             nextStep = appendRepeatChunk(timestampDriver, tmp, lo, hi, period, periodType, count, nextStep, batchSize);
             final int beforeSteps = tmp.size() / 2;
-            applyPendingSteps(timestampDriver, configuration, TICK_CHECK_ALL, tmp, elementSteps, null, LIMIT_UNREAD, false, position, "Bracket expansion");
-            if (isDayFiltered) {
-                droppedIntervals += Math.max(0, beforeSteps - tmp.size() / 2);
-                if (droppedIntervals > maxDropped) {
-                    throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
-                            .put(maxIntervalsAfterMerge).put(')');
+            applyPendingSteps(
+                    timestampDriver,
+                    configuration,
+                    TICK_CHECK_ALL,
+                    tmp,
+                    elementSteps,
+                    isLocalDeferred ? null : compileMergeRange,
+                    isLocalDeferred ? LIMIT_UNREAD : maxIntervalsAfterMerge,
+                    false,
+                    position,
+                    "Bracket expansion"
+            );
+            if (isLocalDeferred) {
+                deferredDroppedIntervals += Math.max(0, beforeSteps - tmp.size() / 2);
+                if (deferredDroppedIntervals > maxDropped) {
+                    throw tooManyIntervalsException(position, "Bracket expansion", maxIntervalsAfterMerge);
                 }
             }
-            final int base = staticIntervals.size();
             for (int k = 0, n = tmp.size(); k < n; k += 2) {
                 staticIntervals.add(tmp.getQuick(k), tmp.getQuick(k + 1));
             }
-            if (staticIntervals.size() > base) {
-                CompiledTickExpression.applyTimezone(timestampDriver, numericTzOffset, tzRules, staticIntervals, base);
-            }
             if (checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, true, compileMergeRange)) {
-                throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
-                        .put(maxIntervalsAfterMerge).put(')');
+                throw tooManyIntervalsException(position, "Bracket expansion", maxIntervalsAfterMerge);
             }
         }
         tmp.clear();
@@ -8247,8 +8296,7 @@ public final class IntervalUtils {
                 compileMergeRange.resetMergeWatermark();
                 return COMPILE_OWN_EXTENT_OVERFLOW;
             }
-            throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
-                    .put(maxIntervalsAfterMerge).put(')');
+            throw tooManyIntervalsException(position, "Bracket expansion", maxIntervalsAfterMerge);
         }
         if (staticIntervals.size() == 0) {
             return flushedStaticCount;
@@ -9090,9 +9138,13 @@ public final class IntervalUtils {
         final char periodType = decodePeriodType(out, idx);
         final int repeatCount = periodType != PeriodType.NONE ? decodePeriodCount(out, idx) : 1;
         final long intervalLimit = repeatCount > 1 ? effectiveIntervalLimit(configuration, checks) : -1L;
+        final boolean hasPendingTz = intervalLimit >= 0 && hasPendingTimezone(pendingSteps);
         final long maxCount = intervalLimit < 0
                 ? -1L
-                : (isDayFiltered ? (DROPPED_INTERVAL_LIMIT_MULTIPLIER + 1L) * intervalLimit : intervalLimit);
+                : repeatingIntervalMaxCount(
+                        intervalLimit,
+                        isDayFiltered || hasPendingTz || hasPendingClip(pendingSteps)
+                );
         final boolean hasOwnRepeatScope = pendingSteps != null
                 && mergeRange.ownMergeRangeDepth == 0
                 && (pendingSteps.isLocalDeferred() || pendingSteps.exchangeSchedule != null);
@@ -9107,7 +9159,7 @@ public final class IntervalUtils {
                     out,
                     hasOwnRepeatScope ? idx : mergeRange.mergeBase,
                     idx,
-                    hasPendingTimezone(pendingSteps),
+                    hasPendingTz,
                     errorPos,
                     expansion
             );
@@ -9780,6 +9832,37 @@ public final class IntervalUtils {
         return true;
     }
 
+    private static boolean canTimezoneDropRepeat(
+            TimestampDriver timestampDriver,
+            long lo,
+            long hi,
+            int period,
+            char periodType,
+            int count,
+            long numericTzOffset,
+            @Nullable TimeZoneRules tzRules
+    ) {
+        final long fixedOffset;
+        if (tzRules != null) {
+            if (!tzRules.hasFixedOffset()) {
+                return true;
+            }
+            fixedOffset = tzRules.getOffset(0);
+        } else {
+            assert numericTzOffset != Long.MIN_VALUE;
+            fixedOffset = numericTzOffset;
+        }
+        if (fixedOffset == 0 || period == 0) {
+            return false;
+        }
+        if (fixedOffset > 0) {
+            return computeRepeatSeriesBound(timestampDriver, lo, hi, period, periodType, count, true, false)
+                    < Long.MIN_VALUE + 1 + fixedOffset;
+        }
+        return computeRepeatSeriesBound(timestampDriver, lo, hi, period, periodType, count, false, false)
+                > Long.MAX_VALUE + fixedOffset;
+    }
+
     private static long effectiveIntervalLimit(CairoConfiguration configuration, int checks) {
         if ((checks & TICK_CHECK_INTERVAL_LIMIT) != 0) {
             return configuration.getSqlIntervalMaxIntervalsAfterMerge();
@@ -9792,6 +9875,15 @@ public final class IntervalUtils {
 
     private static boolean hasIntervalLimitCheck(int checks) {
         return (checks & (TICK_CHECK_INTERVAL_LIMIT | TICK_CHECK_LENIENT_INTERVAL_LIMIT)) != 0;
+    }
+
+    private static boolean hasPendingClip(@Nullable PendingSteps steps) {
+        for (PendingSteps s = steps; s != null; s = s.parent) {
+            if (s.isClipped) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasPendingTimezone(@Nullable PendingSteps steps) {
@@ -9833,6 +9925,13 @@ public final class IntervalUtils {
             }
         };
         return step == Numbers.LONG_NULL ? Long.MAX_VALUE : step;
+    }
+
+    private static long repeatingIntervalMaxCount(long intervalLimit, boolean hasDropSource) {
+        if (intervalLimit < 0) {
+            return -1L;
+        }
+        return hasDropSource ? (DROPPED_INTERVAL_LIMIT_MULTIPLIER + 1L) * intervalLimit : intervalLimit;
     }
 
     private static void resolvePendingTimezone(

@@ -21465,6 +21465,276 @@ public class TickExprTest {
     }
 
     @Test
+    public void testPeriodicRepeatDropAllowanceForDstGapsAndNowClips() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long dstSunday0001 = timestampDriver.parseFloorLiteral("2024-03-10T00:01:00.000000Z");
+        final long dstSunday1200 = timestampDriver.parseFloorLiteral("2024-03-10T12:00:00.000000Z");
+        final long dstSunday170359 = timestampDriver.parseFloorLiteral("2024-03-10T17:03:59.000000Z");
+        final long dstSunday170400 = timestampDriver.parseFloorLiteral("2024-03-10T17:04:00.000000Z");
+        final long dstMonday1200 = timestampDriver.parseFloorLiteral("2024-03-11T12:00:00.000000Z");
+        final CairoConfiguration smallRepeatCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxExpandedLeaves() {
+                return 200;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+
+        final LongList out = new LongList();
+        final LongList expected = new LongList();
+
+        // 1. Bare repeating expressions (callsite 1): DST spring-forward drops get the 12x allowance.
+        final String bareDst = "2024-03-10T01:59:58@America/New_York;1s;2s;1500";
+        final String singlePreGap = "2024-03-10T01:59:58@America/New_York;1s";
+        expected.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, singlePreGap, 0, singlePreGap.length(), 0, expected, new StringSink(), dstSunday1200);
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareDst, 0, bareDst.length(), 0, out, new StringSink(), dstSunday1200);
+        Assert.assertEquals(expected, out);
+
+        // Exact 12x dropped-interval boundary (12,288 ok vs 12,289 fails) via Pacific/Apia 24h skip.
+        final String bareApiaExact = "2011-12-30T00:00:00@Pacific/Apia;1s;2s;12288";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareApiaExact, 0, bareApiaExact.length(), 0, out, new StringSink(), dstSunday1200);
+        Assert.assertEquals(0, out.size());
+
+        final String bareApiaOver = "2011-12-30T00:00:00@Pacific/Apia;1s;2s;12289";
+        try {
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, bareApiaOver, 0, bareApiaOver.length(), 11, out, new StringSink(), dstSunday1200);
+            Assert.fail("Expected bare DST drop cap error");
+        } catch (SqlException e) {
+            Assert.assertEquals(11, e.getPosition());
+            Assert.assertTrue(e.isTickEvalLimit());
+            TestUtils.assertEquals("Interval expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+        }
+        Assert.assertEquals(0, out.size());
+
+        // Non-DST day and fixed-offset over-cap bare repeats still reject with isTickEvalLimit().
+        for (String bareNonDstOver : new String[]{
+                "2024-07-10T10:00:00@America/New_York;1s;2s;1500",
+                "2024-07-10T10:00:00@UTC;1s;2s;1500",
+                "2024-07-10T10:00:00@+02:00;1s;2s;1500",
+                "2024-07-10T10:00:00@-02:00;1s;2s;1500"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, bareNonDstOver, 0, bareNonDstOver.length(), 7, peakOut, new StringSink(), dstSunday1200);
+                Assert.fail("Expected bare non-DST cap error for " + bareNonDstOver);
+            } catch (SqlException e) {
+                Assert.assertEquals(7, e.getPosition());
+                Assert.assertTrue(bareNonDstOver, e.isTickEvalLimit());
+                TestUtils.assertEquals(bareNonDstOver, "Interval expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(0, peakOut.size());
+            if (!bareNonDstOver.contains("America/New_York")) {
+                // Fixed offsets away from timestamp bounds reject in O(1) without materializing intervals.
+                Assert.assertTrue(bareNonDstOver + " peak=" + peakOut.peak, peakOut.peak <= 32);
+            }
+        }
+
+        // Fixed offset near timestamp range boundary can drop overflowing intervals and still gets the 12x allowance.
+        if (timestampType == TestTimestampType.NANO) {
+            final String nanoMinOffsetDrop = "1677-09-21T00:13:00@+02:00;1s;2s;1500";
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, nanoMinOffsetDrop, 0, nanoMinOffsetDrop.length(), 0, out, new StringSink(), dstSunday1200);
+            Assert.assertEquals(0, out.size());
+
+            final String nanoMaxOffsetDrop = "2262-04-11T22:00:00@-02:00;1s;2s;1500";
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, nanoMaxOffsetDrop, 0, nanoMaxOffsetDrop.length(), 0, out, new StringSink(), dstSunday1200);
+            Assert.assertEquals(0, out.size());
+        }
+
+        // Overlapping and zero-period bare repeats exceeding maxCount with TZ coalesce cleanly; calendar overflow sets isTickEvalLimit().
+        final String bareOverlapTz = "2024-03-10T01:59:58@America/New_York;3s;2s;14000";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareOverlapTz, 0, bareOverlapTz.length(), 0, out, new StringSink(), dstSunday1200);
+        Assert.assertEquals(2, out.size());
+        final String bareZeroPeriodOffset = "2024-03-10T10:00:00@+02:00;1s;0s;1500";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bareZeroPeriodOffset, 0, bareZeroPeriodOffset.length(), 0, out, new StringSink(), dstSunday1200);
+        Assert.assertEquals(2, out.size());
+        final String bareCalOverTz = "2024-01-01@UTC;29d;1M;60";
+        try {
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, smallRepeatCfg, bareCalOverTz, 0, bareCalOverTz.length(), 5, out, new StringSink(), dstSunday1200);
+            Assert.fail("Expected capped calendar overflow");
+        } catch (SqlException e) {
+            Assert.assertEquals(5, e.getPosition());
+            Assert.assertTrue(e.isTickEvalLimit());
+            TestUtils.assertEquals("Interval expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+        }
+
+        // Invalid timezone under 1025..13312 repeats reports invalid timezone (consistent with #day and bracket forms).
+        assertTickExprErrorAtMonday(configuration, "2024-03-10T01:59:58@InvalidTZ;1s;2s;1500", "invalid timezone: InvalidTZ");
+
+        // 2. Bracket, time-list, and $today..$now clipped repeats (callsite 3).
+        final String bracketDstDropAll = "2024-03-[10]T02:00:00@America/New_York;1s;2s;1500";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, bracketDstDropAll, 0, bracketDstDropAll.length(), 0, out, new StringSink(), dstSunday1200);
+        Assert.assertEquals(0, out.size());
+
+        for (String onePreGapExpr : new String[]{
+                "2024-03-[10]T01:59:58@America/New_York;1s;2s;1500",
+                "2024-03-10T[01:59:58;1s;2s;1500]@America/New_York"
+        }) {
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, onePreGapExpr, 0, onePreGapExpr.length(), 0, out, new StringSink(), dstSunday1200);
+            Assert.assertEquals(onePreGapExpr, expected, out);
+        }
+
+        // $today..$now clip at 00:01:00Z produces 31 intervals (00:00:00..00:01:00) and clips the rest.
+        final String clipExpectedExpr = "[$today..$now]T00:00:00;1s;2s;31";
+        expected.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, clipExpectedExpr, 0, clipExpectedExpr.length(), 0, expected, new StringSink(), dstSunday0001);
+        Assert.assertEquals(2 * 31, expected.size());
+        for (String clippedExpr : new String[]{
+                "[$today..$now]T00:00:00;1s;2s;1500",
+                "[$today..$now]T00:00:00;1s;2s;12319",
+                "[$today..$now]T[00:00:00];1s;2s;1500",
+                "[$today..$now]T[00:00:00@UTC];1s;2s;1500"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, clippedExpr, 0, clippedExpr.length(), 0, peakOut, new StringSink(), dstSunday0001);
+            Assert.assertEquals(clippedExpr, expected, peakOut);
+            Assert.assertTrue(clippedExpr + " peak=" + peakOut.peak, peakOut.peak <= 1_024);
+        }
+
+        // 12,289 clipped drops (31 + 12,289 = 12,320) fails at the 12x drop cap.
+        final String clipOverDrops = "[$today..$now]T00:00:00;1s;2s;12320";
+        try {
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, clipOverDrops, 0, clipOverDrops.length(), 13, out, new StringSink(), dstSunday0001);
+            Assert.fail("Expected $now clip drop-cap error");
+        } catch (SqlException e) {
+            Assert.assertEquals(13, e.getPosition());
+            Assert.assertTrue(e.isTickEvalLimit());
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+        }
+
+        // Bare $today..$nowT00:00:00;30s;1m;1440: 1,024 intervals at 17:03:59Z succeed, 1,025 at 17:04:00Z fail.
+        final String daily1440 = "$today..$nowT00:00:00;30s;1m;1440";
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, daily1440, 0, daily1440.length(), 0, out, new StringSink(), dstSunday170359);
+        Assert.assertEquals(2 * 1_024, out.size());
+        try {
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, daily1440, 0, daily1440.length(), 17, out, new StringSink(), dstSunday170400);
+            Assert.fail("Expected 1,025-interval cap error at 17:04:00Z");
+        } catch (SqlException e) {
+            Assert.assertEquals(17, e.getPosition());
+            Assert.assertTrue(e.isTickEvalLimit());
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+        }
+
+        // Unclipped $today..$today and non-dropping prior day in $today-1d..$now reject in bounded memory.
+        for (String clipRejected : new String[]{
+                "[$today..$today]T00:00:00;1s;2s;1500",
+                "[$today-1d..$now]T00:00:00;1s;2s;1500"
+        }) {
+            final PeakLongList peakOut = new PeakLongList();
+            try {
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, clipRejected, 0, clipRejected.length(), 0, peakOut, new StringSink(), dstSunday0001);
+                Assert.fail("Expected date range cap error for " + clipRejected);
+            } catch (SqlException e) {
+                Assert.assertTrue(clipRejected, e.isTickEvalLimit());
+                TestUtils.assertEquals(clipRejected, "Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertEquals(0, peakOut.size());
+            Assert.assertTrue(clipRejected + " peak=" + peakOut.peak, peakOut.peak <= 4_096);
+        }
+
+        // 3. Compiled static repeating elements (callsite 2): non-bracketed, bracketed, time-list, and cumulative drops.
+        for (String[] compiledOk : new String[][]{
+                {"[$today, 2024-03-10T02:00:00;1s;2s;1500]@America/New_York", "[$today]@America/New_York"},
+                {"[$today, 2024-03-[10]T02:00:00;1s;2s;1500]@America/New_York", "[$today]@America/New_York"},
+                {"[$today, 2024-03-10T01:59:58;1s;2s;1280]@America/New_York", "[$today, 2024-03-10T01:59:58;1s]@America/New_York"},
+                {"[$today, 2024-03-[10]T01:59:58;1s;2s;1500]@America/New_York", "[$today, 2024-03-10T01:59:58;1s]@America/New_York"},
+                {"[$today, 2011-12-30T00:00:00;1s;2s;12288]@Pacific/Apia", "[$today]@Pacific/Apia"},
+                {"[$today, 2011-12-30T00:00:00;1s;2s;10000, 2011-12-30T00:00:00;1s;2s;10000]@Pacific/Apia", "[$today]@Pacific/Apia"},
+                {"[$today, 2024-03-10T[01:59:58,03:00:00]]@America/New_York", "[$today, 2024-03-10T[01:59:58,03:00:00]]@America/New_York"},
+                {"[$today, 2024-03-10T[09:00@UTC,14:00]]@America/New_York", "[$today, 2024-03-10T[09:00@UTC,14:00]]@America/New_York"}
+        }) {
+            final long evalNow = compiledOk[0].contains("1280") ? dstMonday1200 : dstSunday1200;
+            expected.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, compiledOk[1], 0, compiledOk[1].length(), 0, expected, new StringSink(), evalNow);
+            // Parse path (bind variable) and compiled IR path (literal) must both succeed and match.
+            out.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, compiledOk[0], 0, compiledOk[0].length(), 0, out, new StringSink(), evalNow);
+            Assert.assertEquals("parse " + compiledOk[0], expected, out);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, compiledOk[0], 0, compiledOk[0].length(), 0)) {
+                Assert.assertFalse(compiledOk[0], compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, evalNow);
+                Assert.assertEquals("compile " + compiledOk[0], expected, out);
+            }
+            Assert.assertTrue(compiledOk[0] + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledOk[0] + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Compiled static drop caps (single element, cumulative multi-element, non-DST over cap, and aligned baseLimit).
+        for (String compiledRejected : new String[]{
+                "[$today, 2011-12-30T00:00:00;1s;2s;12289]@Pacific/Apia",
+                "[$today, 2011-12-30T00:00:00;1s;2s;10000, 2011-12-30T06:00:00;1s;2s;10000]@Pacific/Apia",
+                "[$today, 2024-07-10T10:00:00;1s;2s;1500]@America/New_York",
+                "[$today, 2024-07-10T10:00:00;1s;2s;1280]"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, configuration, compiledRejected, 0, compiledRejected.length(), 19)) {
+                Assert.fail("Expected compiled cap error for " + compiledRejected);
+            } catch (SqlException e) {
+                Assert.assertEquals(19, e.getPosition());
+                Assert.assertTrue(compiledRejected, e.isTickEvalLimit());
+                TestUtils.assertEquals(compiledRejected, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            try {
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, compiledRejected, 0, compiledRejected.length(), 19, out, new StringSink(), dstSunday1200);
+                Assert.fail("Expected parse cap error for " + compiledRejected);
+            } catch (SqlException e) {
+                Assert.assertEquals(19, e.getPosition());
+                Assert.assertTrue(compiledRejected, e.isTickEvalLimit());
+                TestUtils.assertEquals(compiledRejected, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            }
+            Assert.assertTrue(compiledRejected + " tmpCap", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(compiledRejected + " staticCap", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Deferred-local imprecise repeat within the 12x drop cap succeeds; over-cap and unsorted cumulative drops fail.
+        final String deferredDropOk = "[$today, 2024-01;1s;7d;10]#tue";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, smallRepeatCfg, deferredDropOk, 0, deferredDropOk.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, dstSunday1200);
+            Assert.assertEquals(0, out.size());
+        }
+        for (String smallCompiledRejected : new String[]{
+                "[$today, 2011-12-30T06:00:00;1s;2s;48, 2011-12-30T00:00:00;1s]@Pacific/Apia",
+                "[$today, 2024-01;1s;7d;50]#tue"
+        }) {
+            try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(timestampDriver, smallRepeatCfg, smallCompiledRejected, 0, smallCompiledRejected.length(), 23)) {
+                Assert.fail("Expected small-cap compiled error for " + smallCompiledRejected);
+            } catch (SqlException e) {
+                Assert.assertEquals(23, e.getPosition());
+                Assert.assertTrue(smallCompiledRejected, e.isTickEvalLimit());
+                TestUtils.assertEquals(smallCompiledRejected, "Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testTickExprCircuitBreakerCancellationAndTimeout() throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
