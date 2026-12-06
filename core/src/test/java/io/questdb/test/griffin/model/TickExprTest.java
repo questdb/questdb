@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.model;
 
+import com.sun.management.ThreadMXBean;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.cairo.CairoConfiguration;
@@ -23921,6 +23922,106 @@ public class TickExprTest {
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 2000)");
             Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testSplitDurationAcrossBracketZeroAllocationAndOversizedFallback() throws Exception {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-15T12:00:00");
+        final String shortSplit = "2025-01-01T[09:00;1h]30m";
+        final String eightSlotSplit = "2025-01-01T[09:00;1h,10:00;1h,11:00;1h,12:00;1h,13:00;1h,14:00;1h,15:00;1h,16:00;1h]30m";
+        final String long200Split = "2025-01-01T[09:00;" + "1m".repeat(90) + "]30m";
+        final String repeatSplit = "2025-01-01T[09:00;1h]30m;1d;2";
+        final String paddedRepeatSplit = "2025-01-01T[09:00;1h]30m;" + "0".repeat(2_000) + "1d;2";
+        final String multiDateSplit = "2025-01-[01..02]T[09:00;1h]30m";
+        final String tzSplit = "2025-01-01T[09:00;1h@+02:00]30m";
+
+        assertSameIntervals(shortSplit, "2025-01-01T09:00;1h30m", now);
+        assertSameIntervals("2025-01-01T[09:00;1h30m]", "2025-01-01T09:00;1h30m", now);
+        assertSameIntervals("2025-01-01T[09:00];1h30m", "2025-01-01T09:00;1h30m", now);
+        assertSameIntervals(eightSlotSplit, "2025-01-01T[09:00,10:00,11:00,12:00,13:00,14:00,15:00,16:00];1h30m", now);
+        assertSameIntervals(long200Split, "2025-01-01T09:00;2h", now);
+        assertSameIntervals(repeatSplit, "2025-01-01T09:00;1h30m;1d;2", now);
+        assertSameIntervals(paddedRepeatSplit, "2025-01-01T09:00;1h30m;1d;2", now);
+        assertSameIntervals(multiDateSplit, "2025-01-[01..02]T09:00;1h30m", now);
+        assertSameIntervals(tzSplit, "2025-01-01T09:00@+02:00;1h30m", now);
+
+        // Raw trailing suffix errors (TAIL_RAW) on split-duration-across-']' keep exact messages
+        assertTickParseError("2025-01-01T[09:00;1h]30m;1x;2", now, "Unknown period: x");
+        assertTickParseError("2025-01-01T[09:00;1h]30m;1d;2;3", now, "Invalid interval format (too many semicolons)");
+        assertTickParseError("2025-01-01T[09:00;1h]30m;bad", now, "Invalid interval format: 2025-01-01T09:00;1h30m;bad");
+
+        // Oversized (> MAX_RETAINED_SCRATCH_CAPACITY = 4096) split-duration expressions stay
+        // exact, bounded in slice reads, and leak no pooled objects (with and without trailing suffix)
+        final String dur2100d = ";" + "1d".repeat(2_100);
+        final String overHead = "2025-01-[01..02]T[09:00";
+        assertSliceReadsBounded(
+                configuration,
+                overHead + dur2100d + "]1d",
+                "2025-01-[01..02]T09:00;2101d",
+                overHead.length(),
+                overHead.length() + dur2100d.length(),
+                now,
+                12
+        );
+        assertSliceReadsBounded(
+                configuration,
+                overHead + dur2100d + "]1d;1d;2",
+                "2025-01-[01..02]T09:00;2101d;1d;2",
+                overHead.length(),
+                overHead.length() + dur2100d.length(),
+                now,
+                12
+        );
+        assertTickParseError(
+                "2025-01-01T[09:00;1h]30m;" + "0".repeat(4_100) + "bad",
+                now,
+                "Invalid interval format: 2025-01-01T09:00;1h30m;"
+        );
+
+        // Zero per-call heap allocation for split-duration-across-']' within scratch capacity
+        final String[] zeroAllocExprs = {
+                shortSplit,
+                eightSlotSplit,
+                long200Split,
+                repeatSplit,
+                paddedRepeatSplit,
+                multiDateSplit,
+                tzSplit
+        };
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+            final ThreadMXBean bean = scope.getBean();
+            final long tid = Thread.currentThread().threadId();
+            for (String expr : zeroAllocExprs) {
+                for (int i = 0; i < 2_000; i++) {
+                    out.clear();
+                    sink.clear();
+                    IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+                }
+                long leastAllocated = Long.MAX_VALUE;
+                for (int round = 0; round < 5; round++) {
+                    final long before = bean.getThreadAllocatedBytes(tid);
+                    for (int i = 0; i < 10_000; i++) {
+                        out.clear();
+                        sink.clear();
+                        IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+                    }
+                    leastAllocated = Math.min(leastAllocated, bean.getThreadAllocatedBytes(tid) - before);
+                    if (leastAllocated == 0L) {
+                        break;
+                    }
+                }
+                Assert.assertTrue(
+                        "10,000 parseTickExpr calls on " + expr + " allocated at least " + leastAllocated + " bytes",
+                        leastAllocated < 1_024
+                );
+            }
         }
 
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());

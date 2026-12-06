@@ -7521,6 +7521,7 @@ public final class IntervalUtils {
             final int leafCountBeforeSlot = mergeRange.leafCount;
 
             final ParsedIntervalSuffix effectiveSuffix;
+            final int dateEnd;
             boolean clearSlotSuffixSeqAfterParse = false;
             if (!hasElemSemicolon) {
                 // Build date+time without copying trailing ';...' or suffix brackets
@@ -7528,6 +7529,7 @@ public final class IntervalUtils {
                 if (!expandSuffixBrackets) {
                     sink.put(seq, bracketEnd + 1, dateLim);
                 }
+                dateEnd = sink.length();
                 effectiveSuffix = parsedSuffix;
             } else if (bracketEnd + 1 == dateLim) {
                 assert !isDurationAfterCalendar;
@@ -7595,25 +7597,45 @@ public final class IntervalUtils {
                         effectiveSuffix = null;
                     }
                 }
+                dateEnd = sink.length();
             } else {
                 assert !isDurationAfterCalendar;
                 // Non-empty text after ']' following an in-slot ';' (e.g. T[09:00;1d1d...]1d or
-                // invalid T[09:00;1d][1..1]d): combine once in a non-pooled sink on leaf 1 and fold.
+                // invalid T[09:00;1d][1..1]d): combine once on leaf 1 and fold. Append directly
+                // into sink after dateEnd when within MAX_RETAINED_SCRATCH_CAPACITY so per-row
+                // evaluation avoids heap allocation without pinning oversized scratch buffers.
                 sink.put(seq, slot.elemStart, slot.semiPos);
+                dateEnd = sink.length();
                 if (slot.slotSuffix != null && slot.slotSuffix.isParsed) {
                     effectiveSuffix = slot.slotSuffix;
                 } else {
-                    final StringSink combinedSuffix = new StringSink();
-                    combinedSuffix.put(seq, slot.semiPos, slot.timeEnd);
-                    combinedSuffix.put(seq, bracketEnd + 1, dateLim);
+                    final int splitBaseLen = (slot.timeEnd - slot.semiPos) + (dateLim - (bracketEnd + 1));
+                    int splitTailLen = 0;
+                    if (parsedSuffix != null) {
+                        parsedSuffix.ensureTailParsed(mergeRange.circuitBreaker);
+                        splitTailLen = parsedSuffix.tailKind == ParsedIntervalSuffix.TAIL_RAW
+                                ? parsedSuffix.lim - parsedSuffix.semicolonPos
+                                : 24;
+                    }
+                    final StringSink combinedSink;
+                    final int combinedStart;
+                    if ((long) dateEnd + splitBaseLen + splitTailLen <= MAX_RETAINED_SCRATCH_CAPACITY) {
+                        combinedSink = sink;
+                        combinedStart = dateEnd;
+                    } else {
+                        combinedSink = new StringSink();
+                        combinedStart = 0;
+                    }
+                    combinedSink.put(seq, slot.semiPos, slot.timeEnd);
+                    combinedSink.put(seq, bracketEnd + 1, dateLim);
                     if (parsedSuffix != null) {
                         parsedSuffix.appendSplitTailTo(
-                                combinedSuffix,
-                                countSemicolonsOutsideBrackets(combinedSuffix, 0, combinedSuffix.length()),
+                                combinedSink,
+                                countSemicolonsOutsideBrackets(combinedSink, combinedStart, combinedSink.length()),
                                 mergeRange.circuitBreaker
                         );
                     }
-                    effectiveSuffix = slot.ensureSlotSuffix().of(combinedSuffix, 0, combinedSuffix.length());
+                    effectiveSuffix = slot.ensureSlotSuffix().of(combinedSink, combinedStart, combinedSink.length());
                     clearSlotSuffixSeqAfterParse = true;
                 }
             }
@@ -7737,7 +7759,7 @@ public final class IntervalUtils {
                     // No suffix brackets to expand - parse directly
                     try {
                         assert !(hasElemSemicolon && mergeRange.isAnyFormatDateOnly);
-                        parseExpandedInterval(timestampDriver, configuration, checks, sink, errorPos, out,
+                        parseExpandedInterval(timestampDriver, configuration, checks, sink, 0, dateEnd, errorPos, out,
                                 isDurationAfterCalendar, isDayFiltered, mergeRange, slotSteps != null ? slotSteps : pendingSteps,
                                 "Bracket expansion", effectiveSuffix);
                     } finally {

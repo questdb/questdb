@@ -24,12 +24,15 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class SqlValidationTest extends AbstractCairoTest {
@@ -625,6 +628,57 @@ public class SqlValidationTest extends AbstractCairoTest {
                         client.assertGet("/api/v1/sql/validate", expectedNotIn, notInSql);
                     }
                 });
+    }
+
+    @Test
+    public void testAlterPartitionReversedNotInOnReadOnlyPartitionOverHttp() throws Exception {
+        final long nowNoon = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+        setCurrentMicros(nowNoon);
+        try {
+            execute("CREATE TABLE t_ro_http (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_ro_http VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+            drainWalQueue();
+            final TableToken tt = engine.verifyTableName("t_ro_http");
+            try (TableWriter w = getWriter("t_ro_http")) {
+                w.getTxWriter().setPartitionReadOnly(0, true);
+                w.bumpPartitionTableVersion();
+                w.commit();
+            }
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+
+            final String bracketLit = "ALTER TABLE t_ro_http DETACH PARTITION WHERE ts NOT IN '[$tomorrow..$yesterday]T[00..01]:00'";
+            final String runtimeConst = "ALTER TABLE t_ro_http DETACH PARTITION WHERE ts NOT IN concat('[$tomorrow..$yesterday]', left(to_str(now(), 'yyyy'), 0))";
+            final String validNotIn = "ALTER TABLE t_ro_http DETACH PARTITION WHERE ts NOT IN '2024-01-02'";
+
+            getSimpleTester()
+                    .withMicrosecondClock(() -> nowNoon)
+                    .withNanosClock(() -> nowNoon * 1_000L)
+                    .run((_, _) -> {
+                        try (TestHttpClient client = new TestHttpClient()) {
+                            for (String endpoint : new String[]{"/exec", "/api/v1/sql/validate"}) {
+                                client.assertGet(
+                                        endpoint,
+                                        "{\"query\":\"" + bracketLit + "\",\"error\":\"Invalid date range: start is after end\",\"position\":" + bracketLit.indexOf('\'') + "}",
+                                        bracketLit
+                                );
+                                client.assertGet(
+                                        endpoint,
+                                        "{\"query\":\"" + runtimeConst + "\",\"error\":\"Invalid date range: start is after end\",\"position\":" + runtimeConst.indexOf("concat") + "}",
+                                        runtimeConst
+                                );
+                                client.assertGet(
+                                        endpoint,
+                                        "{\"query\":\"" + validNotIn + "\",\"error\":\"cannot detach partition, partition is read-only [table=t_ro_http, partition=2024-01-01]\",\"position\":" + validNotIn.indexOf("ts NOT IN") + "}",
+                                        validNotIn
+                                );
+                            }
+                        }
+                    });
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+        } finally {
+            setCurrentMicros(-1);
+        }
     }
 
     @Test

@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import com.sun.management.ThreadMXBean;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
@@ -6539,6 +6540,73 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             } finally {
                 bindVariableService.clear();
                 setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
+    public void testTickExprSplitDurationPerRowZeroAllocation() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final int rows = 10_000;
+            final String shortSplit = "2025-01-01T[09:00;1h]30m";
+            final String eightSlotSplit = "2025-01-01T[09:00;1h,10:00;1h,11:00;1h,12:00;1h,13:00;1h,14:00;1h,15:00;1h,16:00;1h]30m";
+            final String long200Split = "2025-01-01T[09:00;" + "1m".repeat(90) + "]30m";
+            final String repeatSplit = "2025-01-01T[09:00;1h]30m;1d;2";
+            final String multiDateSplit = "2025-01-[01..02]T[09:00;1h]30m";
+
+            execute("CREATE TABLE t_split_alloc AS ("
+                    + "SELECT "
+                    + "timestamp_sequence('2025-01-01T09:00:00.000000Z', 1_000L) ts, "
+                    + "'" + shortSplit + "'::STRING s_short, "
+                    + "'" + shortSplit + "'::VARCHAR v_short, "
+                    + "'" + eightSlotSplit + "'::STRING s_8slot, "
+                    + "'" + long200Split + "'::STRING s_200c, "
+                    + "'" + repeatSplit + "'::STRING s_repeat, "
+                    + "'" + multiDateSplit + "'::STRING s_2day "
+                    + "FROM long_sequence(" + rows + "))");
+
+            final String[] queries = {
+                    "SELECT count() FROM t_split_alloc WHERE ts IN s_short",
+                    "SELECT count() FROM t_split_alloc WHERE ts IN v_short",
+                    "SELECT count() FROM t_split_alloc WHERE ts IN s_8slot",
+                    "SELECT count() FROM t_split_alloc WHERE ts IN s_200c",
+                    "SELECT count() FROM t_split_alloc WHERE ts IN s_repeat",
+                    "SELECT count() FROM t_split_alloc WHERE ts IN s_2day"
+            };
+
+            try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                final ThreadMXBean bean = scope.getBean();
+                final long tid = Thread.currentThread().threadId();
+                for (String sql : queries) {
+                    try (RecordCursorFactory factory = select(sql)) {
+                        for (int i = 0; i < 3; i++) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(rows, cursor.getRecord().getLong(0));
+                                Assert.assertFalse(cursor.hasNext());
+                            }
+                        }
+                        long leastAllocated = Long.MAX_VALUE;
+                        for (int round = 0; round < 5; round++) {
+                            final long before = bean.getThreadAllocatedBytes(tid);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(rows, cursor.getRecord().getLong(0));
+                                Assert.assertFalse(cursor.hasNext());
+                            }
+                            leastAllocated = Math.min(leastAllocated, bean.getThreadAllocatedBytes(tid) - before);
+                            if (leastAllocated == 0L) {
+                                break;
+                            }
+                        }
+                        Assert.assertTrue(
+                                sql + " allocated at least " + leastAllocated + " bytes across " + rows + " rows",
+                                leastAllocated < 4_096
+                        );
+                    }
+                }
             }
             Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
         });

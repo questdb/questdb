@@ -27,6 +27,7 @@ package io.questdb.test.cutlass.pgwire;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.jit.JitUtil;
@@ -58,6 +59,54 @@ import java.util.Properties;
 public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static final long NOW_0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
     private static final long NOW_1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+
+    @Test
+    public void testAlterPartitionReversedNotInOnReadOnlyPartition() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            setCurrentMicros(NOW_1200);
+            try (Statement st = connection.createStatement()) {
+                st.execute("CREATE TABLE t_pg_ro (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                st.execute("INSERT INTO t_pg_ro VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+            }
+            drainWalQueue();
+            try (TableWriter w = getWriter("t_pg_ro")) {
+                w.getTxWriter().setPartitionReadOnly(0, true);
+                w.bumpPartitionTableVersion();
+                w.commit();
+            }
+
+            final String bracketLit = "ALTER TABLE t_pg_ro DETACH PARTITION WHERE ts NOT IN '[$tomorrow..$yesterday]T[00..01]:00'";
+            final String runtimeConst = "ALTER TABLE t_pg_ro DETACH PARTITION WHERE ts NOT IN concat('[$tomorrow..$yesterday]', left(to_str(now(), 'yyyy'), 0))";
+            final String validNotIn = "ALTER TABLE t_pg_ro DETACH PARTITION WHERE ts NOT IN '2024-01-02'";
+
+            final Object[][] cases = {
+                    {bracketLit, "Invalid date range: start is after end", bracketLit.indexOf('\'') + 1},
+                    {runtimeConst, "Invalid date range: start is after end", runtimeConst.indexOf("concat") + 1},
+                    {validNotIn, "cannot detach partition, partition is read-only [table=t_pg_ro, partition=2024-01-01]", validNotIn.indexOf("ts NOT IN") + 1}
+            };
+            for (Object[] c : cases) {
+                final String sql = (String) c[0];
+                final String expectedMsg = (String) c[1];
+                final int expectedPos = (Integer) c[2];
+                try (Statement st = connection.createStatement()) {
+                    st.execute(sql);
+                    Assert.fail("Simple query must fail: " + sql);
+                } catch (PSQLException e) {
+                    Assert.assertNotNull(e.getServerErrorMessage());
+                    TestUtils.assertEquals(expectedMsg, e.getServerErrorMessage().getMessage());
+                    Assert.assertEquals(expectedPos, e.getServerErrorMessage().getPosition());
+                }
+                try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                    ps.execute();
+                    Assert.fail("Prepared statement must fail: " + sql);
+                } catch (PSQLException e) {
+                    Assert.assertNotNull(e.getServerErrorMessage());
+                    TestUtils.assertEquals(expectedMsg, e.getServerErrorMessage().getMessage());
+                    Assert.assertEquals(expectedPos, e.getServerErrorMessage().getPosition());
+                }
+            }
+        });
+    }
 
     @Test
     public void testAlterPartitionDeferredBindFailsClosedAtWalApply() throws Exception {

@@ -32,8 +32,10 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -98,6 +100,172 @@ public class WalTickExprTest extends AbstractCairoTest {
             "2024-01-04T09:00:00.000000Z"
     };
     private int tableCount;
+
+    @Test
+    public void testAlterPartitionReversedNotInReportsRangeOrderOverLayoutError() throws Exception {
+        // Under TICK_EVAL_DEFER_RANGE_ORDER (WAL client compile and /api/v1/sql/validate), a
+        // reversed date-variable range emits 0 intervals, which would turn NOT IN into match-all
+        // inside rejectPartitionChange() and report a misleading read-only/delta-active partition
+        // error. Re-probing strictly when rejectPartitionChange() is about to refuse reports the
+        // range-order error instead, while keeping legitimate layout rejections and positive IN
+        // deferral intact.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z"));
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    final String suffix = tsType.toLowerCase();
+                    final String walRo = "w_d5_ro_" + suffix;
+                    final String walDeltaNat = "w_d5_dnat_" + suffix;
+                    final String walDeltaPq = "w_d5_dpq_" + suffix;
+                    final String nonWalRo = "nw_d5_ro_" + suffix;
+
+                    for (String name : new String[]{walRo, walDeltaNat, walDeltaPq}) {
+                        execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        execute("INSERT INTO " + name + " VALUES "
+                                + "('2024-01-01T12:00:00.000000Z', 1), "
+                                + "('2024-01-02T12:00:00.000000Z', 2), "
+                                + "('2024-01-03T12:00:00.000000Z', 3)");
+                        drainWalQueue();
+                    }
+                    execute("CREATE TABLE " + nonWalRo + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("INSERT INTO " + nonWalRo + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+
+                    execute("ALTER TABLE " + walRo + " CONVERT PARTITION TO PARQUET LIST '2024-01-03'");
+                    execute("ALTER TABLE " + walDeltaPq + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                    drainWalQueue();
+
+                    final long jan1 = tsType.equals("TIMESTAMP_NS")
+                            ? NanosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01")
+                            : MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01");
+                    try (TableWriter w = getWriter(walRo)) {
+                        TxWriter tx = w.getTxWriter();
+                        tx.setPartitionReadOnly(0, true);
+                        tx.setPartitionReadOnly(2, true);
+                        w.bumpPartitionTableVersion();
+                        w.commit();
+                    }
+                    try (TableWriter w = getWriter(walDeltaNat)) {
+                        w.getTxWriter().setPartitionDeltaActiveByTimestamp(jan1);
+                        w.bumpPartitionTableVersion();
+                        w.commit();
+                    }
+                    try (TableWriter w = getWriter(walDeltaPq)) {
+                        w.getTxWriter().setPartitionDeltaActiveByTimestamp(jan1);
+                        w.bumpPartitionTableVersion();
+                        w.commit();
+                    }
+                    try (TableWriter w = getWriter(nonWalRo)) {
+                        w.getTxWriter().setPartitionReadOnly(0, true);
+                        w.bumpPartitionTableVersion();
+                        w.commit();
+                    }
+
+                    final TableToken walRoToken = engine.verifyTableName(walRo);
+                    final TableToken walDeltaNatToken = engine.verifyTableName(walDeltaNat);
+                    final TableToken walDeltaPqToken = engine.verifyTableName(walDeltaPq);
+                    final long walRoSeq = engine.getTableSequencerAPI().lastTxn(walRoToken);
+                    final long walDeltaNatSeq = engine.getTableSequencerAPI().lastTxn(walDeltaNatToken);
+                    final long walDeltaPqSeq = engine.getTableSequencerAPI().lastTxn(walDeltaPqToken);
+
+                    final String[][] targets = {
+                            {walRo, "DETACH PARTITION", "cannot detach partition, partition is read-only [table=" + walRo + ", partition=2024-01-01]"},
+                            {walRo, "CONVERT PARTITION TO NATIVE", "cannot convert parquet partition to native, partition is read-only [table=" + walRo + ", partition=2024-01-03]"},
+                            {walDeltaNat, "DETACH PARTITION", "cannot detach partition, partition is delta-active [table=" + walDeltaNat + ", partition=2024-01-01]"},
+                            {walDeltaNat, "CONVERT PARTITION TO PARQUET", "cannot convert partition to parquet, partition is delta-active [table=" + walDeltaNat + ", partition=2024-01-01]"},
+                            {walDeltaPq, "CONVERT PARTITION TO NATIVE", "cannot convert parquet partition to native, partition is delta-active [table=" + walDeltaPq + ", partition=2024-01-01]"},
+                            {nonWalRo, "DETACH PARTITION", "cannot detach partition, partition is read-only [table=" + nonWalRo + ", partition=2024-01-01]"}
+                    };
+
+                    final String[][] reversedCases = {
+                            {"ts NOT IN '[$tomorrow..$yesterday]T[00..01]:00'", "'", null, null},
+                            {"ts NOT IN '[$tomorrow..$yesterday]'", "'", null, null},
+                            {"NOT (ts IN '[$tomorrow..$yesterday]T[00..01]:00')", "'", null, null},
+                            {"ts >= '2024-01-01' AND ts NOT IN '[$tomorrow..$yesterday]'", "'[$", null, null},
+                            {"ts NOT IN concat('[$tomorrow..$yesterday]', left(to_str(now(), 'yyyy'), 0))", "concat", null, null},
+                            {"ts NOT IN concat('[$tomorrow..$yesterday]', left(ts::STRING, 0))", "concat", null, null},
+                            {"ts NOT IN $1", "$1", "str", "[$tomorrow..$yesterday]"},
+                            {"ts NOT IN $1", "$1", "vc", "[$tomorrow..$yesterday]"}
+                    };
+
+                    for (boolean validationOnly : new boolean[]{false, true}) {
+                        for (String[] target : targets) {
+                            final String table = target[0];
+                            final String action = target[1];
+                            final String layoutErr = target[2];
+
+                            for (String[] c : reversedCases) {
+                                final String sql = "ALTER TABLE " + table + " " + action + " WHERE " + c[0];
+                                final int expectedPos = sql.indexOf(c[1]);
+                                bindVariableService.clear();
+                                if ("str".equals(c[2])) {
+                                    bindVariableService.setStr(0, c[3]);
+                                } else if ("vc".equals(c[2])) {
+                                    bindVariableService.setVarchar(0, new Utf8String(c[3]));
+                                }
+                                ((SqlExecutionContextImpl) sqlExecutionContext).setValidationOnly(validationOnly);
+                                try {
+                                    assertExceptionNoLeakCheck(sql, expectedPos, "Invalid date range: start is after end");
+                                    Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
+                                } finally {
+                                    ((SqlExecutionContextImpl) sqlExecutionContext).setValidationOnly(false);
+                                    bindVariableService.clear();
+                                }
+                            }
+
+                            // Legitimate predicates targeting the refused partition still report the layout error.
+                            final String validNotIn = "ALTER TABLE " + table + " " + action + " WHERE ts NOT IN '2024-01-02'";
+                            final String shortCircuitOr = "ALTER TABLE " + table + " " + action
+                                    + " WHERE ts = '2024-01-01' OR ts = '2024-01-03' OR ts NOT IN concat('[$tomorrow..$yesterday]', left(ts::STRING, 0))";
+                            ((SqlExecutionContextImpl) sqlExecutionContext).setValidationOnly(validationOnly);
+                            try {
+                                assertExceptionNoLeakCheck(validNotIn, validNotIn.indexOf("ts NOT IN"), layoutErr);
+                                assertExceptionNoLeakCheck(shortCircuitOr, shortCircuitOr.indexOf("ts ="), layoutErr);
+                                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
+                            } finally {
+                                ((SqlExecutionContextImpl) sqlExecutionContext).setValidationOnly(false);
+                            }
+                        }
+                    }
+
+                    // LIST layout checks stay unaffected, and nested tickEvaluationMode survives strict re-probe.
+                    final String listSql = "ALTER TABLE " + walRo + " DETACH PARTITION LIST '2024-01-01'";
+                    assertExceptionNoLeakCheck(listSql, listSql.indexOf('\''), "cannot detach partition, partition is read-only [table=" + walRo + ", partition=2024-01-01]");
+
+                    sqlExecutionContext.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                    try {
+                        final String nestedSql = "ALTER TABLE " + walRo + " DETACH PARTITION WHERE ts NOT IN '[$tomorrow..$yesterday]T[00..01]:00'";
+                        assertExceptionNoLeakCheck(nestedSql, nestedSql.indexOf('\''), "Invalid date range: start is after end");
+                        Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, sqlExecutionContext.getTickEvaluationMode());
+                    } finally {
+                        sqlExecutionContext.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
+                    }
+
+                    // None of the rejected statements entered WAL.
+                    Assert.assertEquals(walRoSeq, engine.getTableSequencerAPI().lastTxn(walRoToken));
+                    Assert.assertEquals(walDeltaNatSeq, engine.getTableSequencerAPI().lastTxn(walDeltaNatToken));
+                    Assert.assertEquals(walDeltaPqSeq, engine.getTableSequencerAPI().lastTxn(walDeltaPqToken));
+
+                    // Positive IN with a reversed range still defers on WAL tables and fails closed at WAL apply.
+                    execute("ALTER TABLE " + walRo + " DETACH PARTITION WHERE ts IN '[$tomorrow..$yesterday]T[00..01]:00'");
+                    execute("ALTER TABLE " + walRo + " CONVERT PARTITION TO NATIVE WHERE ts IN concat('[$tomorrow..$yesterday]', left(to_str(now(), 'yyyy'), 0))");
+                    execute("ALTER TABLE " + walDeltaNat + " CONVERT PARTITION TO PARQUET WHERE ts IN '[$tomorrow..$yesterday]T[00..01]:00'");
+                    drainWalQueue();
+                    Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(walRoToken));
+                    Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(walDeltaNatToken));
+                    assertPartitionState(walRoToken, 3, 1, 3);
+                    assertPartitionState(walDeltaNatToken, 3, 0, 3);
+                }
+            } finally {
+                bindVariableService.clear();
+                ((SqlExecutionContextImpl) sqlExecutionContext).setValidationOnly(false);
+                sqlExecutionContext.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
+                setCurrentMicros(-1);
+            }
+        });
+    }
 
     @Test
     public void testAlterPartitionWhereAt0300WalLenientAndNonWalStrict() throws Exception {

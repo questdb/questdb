@@ -1407,6 +1407,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return Character.isWhitespace(c) || c == ',' || c == '(' || c == ')';
     }
 
+    private static boolean isPartitionFilterRangeOrderDeferred(
+            TableRecordMetadata tableMetadata,
+            SqlExecutionContext executionContext
+    ) {
+        return (tableMetadata.isWalEnabled() && !executionContext.isWalApplication())
+                || executionContext.isValidationOnly();
+    }
+
     /**
      * The compile-time partition layout checks (reject*On*Partitions) only gate statements a user
      * submits. They are skipped when:
@@ -2324,8 +2332,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 final int functionPosition = lexer.getPosition();
                 try (Function function = parsePartitionFilter(tableMetadata, executionContext)) {
                     if (partitionCheckReader != null) {
-                        rejectPartitionChange(partitionCheckReader, tableToken, function, Long.MIN_VALUE,
-                                action, functionPosition);
+                        rejectPartitionChange(
+                                partitionCheckReader,
+                                tableToken,
+                                function,
+                                Long.MIN_VALUE,
+                                action,
+                                functionPosition,
+                                executionContext,
+                                isPartitionFilterRangeOrderDeferred(tableMetadata, executionContext)
+                        );
                     }
                     if (reader != null) {
                         int affected = filterPartitions(function, functionPosition, reader, alterOperationBuilder);
@@ -2427,7 +2443,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 long timestamp = PartitionBy.parsePartitionDirName(partitionName, timestampType, partitionBy, 0, hi);
                 if (partitionCheckReader != null) {
                     rejectPartitionChange(partitionCheckReader, tableToken, null, timestamp,
-                            action, lastPosition);
+                            action, lastPosition, null, false);
                 }
                 alterOperationBuilder.addPartitionToList(timestamp, lastPosition);
             } catch (CairoException e) {
@@ -7594,7 +7610,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             @Nullable Function filter,
             long listedTimestamp,
             int action,
-            int position
+            int position,
+            @Nullable SqlExecutionContext executionContext,
+            boolean isDeferredRangeOrder
     ) throws SqlException {
         final TxReader txFile = reader.getTxFile();
         final boolean isDetach = action == PartitionAction.DETACH;
@@ -7621,6 +7639,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             if (!selected) {
                 continue;
+            }
+            if (filter != null && isDeferredRangeOrder) {
+                assert executionContext != null;
+                // Re-probe strictly before reporting a layout error: a reversed date-variable
+                // range emits 0 intervals under TICK_EVAL_DEFER_RANGE_ORDER, which turns NOT IN
+                // into match-all and would otherwise report a misleading read-only/delta-active
+                // partition error instead of the range-order error.
+                final byte prevTickMode = executionContext.getTickEvaluationMode();
+                executionContext.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                try {
+                    filter.init(null, executionContext);
+                    filter.getBool(partitionFunctionRec);
+                } finally {
+                    executionContext.setTickEvaluationMode(prevTickMode);
+                }
             }
             throw SqlException.position(position)
                     .put(switch (action) {
@@ -9132,8 +9165,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // rejecting malformed, empty, invalid-timezone, and over-limit runtime constants.
             // Both non-WAL execution and WAL apply run filterPartitions() immediately and stay
             // strict so a bad predicate never turns NOT IN into match-all.
-            final byte tickMode = (tableMetadata.isWalEnabled() && !executionContext.isWalApplication())
-                    || executionContext.isValidationOnly()
+            final byte tickMode = isPartitionFilterRangeOrderDeferred(tableMetadata, executionContext)
                     ? IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER
                     : IntervalUtils.TICK_EVAL_STRICT;
             final byte prevTickMode = executionContext.getTickEvaluationMode();
