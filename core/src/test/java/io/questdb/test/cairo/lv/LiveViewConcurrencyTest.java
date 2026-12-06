@@ -35,6 +35,7 @@ import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.lv.ForwardingLiveViewStateStore;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewLifecycleState;
@@ -86,7 +87,6 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.CairoTestConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -205,9 +205,6 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // What registerBaseTableFault throws in the CREATE LIVE VIEW rollback tests, once the CREATE published the view.
     private static final String CREATE_FAILURE = "injected registerBaseTable failure";
     private static final String DATA_START = "2027-01-01T00:00:00.000000Z";
-    // What startCheckpoint logs when the frees it retries once it lets the refresh latch go fail. It swallows the
-    // failure, so the line is all that tells a failed free from one that had nothing to do.
-    private static final String FAILED_FREEZE_FREE_LINE = "could not free live view runtime state after a checkpoint freeze";
     // Filter workers for the parallel-filter tier-swap soak: the pool's size and, because
     // the two must agree for the reduce work to land on those threads, the shared-worker
     // count each reader's execution context declares.
@@ -286,8 +283,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // dropped and write nothing over the rollback's teardown, and the base-table writer goes on to lv0.
         final LiveViewStateFileFault fault = new LiveViewStateFileFault();
         assertMemoryLeak(fault, () -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 final TableToken baseToken = createRollbackFixture(true);
                 final AtomicReference<LiveViewInstance> partialRef = new AtomicReference<>();
@@ -335,9 +332,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 final LiveViewInstance sibling = engine.getLiveViewRegistry().getViewInstance("lv0");
                 Assert.assertTrue("the base-table writer must go on past the dropped view", sibling.isInvalid());
                 TestUtils.assertEquals(BASE_REASON, sibling.getInvalidationReason());
-                assertCreateRolledBackCleanly(capture, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
+                assertCreateRolledBackCleanly(events, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -542,15 +539,14 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // runtime state, or that was invalidated before a refresh allocated any. Each of two checkpoints in a row
         // publishes its freeze and leaves the view invalid with nothing in memory, and no free fails.
         assertMemoryLeak(() -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 assertCheckpointFreezeOfInvalidViewWithNothingLeftToFree(true);
                 assertCheckpointFreezeOfInvalidViewWithNothingLeftToFree(false);
-                capture.drain();
-                capture.assertNotLogged(FAILED_FREEZE_FREE_LINE);
+                events.assertNotLogged(LiveViewEvent.RUNTIME_STATE_FREE_FAILED);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -989,8 +985,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // committed. Once the freeze ends, the writer finds the view dropped and writes nothing.
         final LiveViewStateFileFault fault = new LiveViewStateFileFault();
         assertMemoryLeak(fault, () -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 final TableToken baseToken = createRollbackFixture(true);
                 final AtomicReference<LiveViewInstance> partialRef = new AtomicReference<>();
@@ -1037,9 +1033,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 final LiveViewInstance sibling = engine.getLiveViewRegistry().getViewInstance("lv0");
                 Assert.assertTrue(sibling.isInvalid());
                 TestUtils.assertEquals(BASE_REASON, sibling.getInvalidationReason());
-                assertCreateRolledBackCleanly(capture, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
+                assertCreateRolledBackCleanly(events, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -1051,8 +1047,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // lets the monitor go before the rollback waits for the latch, so the worker gets through, lets the latch go,
         // and the rollback ends: no deadlock.
         assertMemoryLeak(() -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 createRollbackFixture(false);
                 final CountDownLatch instanceRegistered = new CountDownLatch(1);
@@ -1100,9 +1096,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 final LiveViewInstance partial = partialRef.get();
                 Assert.assertTrue(partial.isDropped());
                 Assert.assertFalse(partial.isInvalid());
-                assertCreateRolledBackCleanly(capture, partial.getLiveViewToken().getDirName(), 0, null);
+                assertCreateRolledBackCleanly(events, partial.getLiveViewToken().getDirName(), 0, null);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -1766,7 +1762,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         final boolean isWriteDenied = rnd.nextBoolean();
         final int commitCount = 100 + rnd.nextInt(100);
         final int toggleCount = 50 + rnd.nextInt(100);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, String.valueOf(isWriteDenied));
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosTimestampDriver.floor(CLOCK_START));
@@ -1778,7 +1774,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final TableToken lvToken = engine.verifyTableName("lv");
             LOG.info().$("operator suspension under ingest [writeDenied=").$(isWriteDenied)
                     .$(", commits=").$(commitCount).$(", toggles=").$(toggleCount).I$();
-            capture.start();
+            events.start();
             final ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
             final ObjList<LiveViewRefreshJob> jobs = new ObjList<>();
             try {
@@ -1876,11 +1872,10 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .returns("name\tsuspended\terrorTag\terrorMessage\nlv\tfalse\t\t\n");
-                capture.drain();
-                capture.assertNotLogged("live view refresh failed");
-                capture.assertNotLogged("budget exhausted");
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             } finally {
-                capture.stop();
+                events.stop();
                 setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
                 Misc.freeObjList(jobs);
             }
@@ -2201,14 +2196,6 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         return false;
     }
 
-    // No test here asserts a refresh job line, and the soaks' readers and writers fill the log
-    // ring whenever stdout stalls. A guaranteed logger then parks every refresh worker on a
-    // ring slot until the paced writers' 30s tick deadline expires.
-    @Override
-    protected boolean isRefreshJobLoggingGuaranteed() {
-        return false;
-    }
-
     private static void appendRow(WalWriter walWriter, long ts, int symIdx, long iv, double xv) {
         appendRow(walWriter, ts, symIdx < 0 ? null : SYMBOLS[symIdx], iv, xv);
     }
@@ -2493,8 +2480,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final AtomicBoolean isFrozen = new AtomicBoolean();
             final AtomicReference<Throwable> agentError = new AtomicReference<>();
             final Thread agent = newCheckpointAgentThread(instance, isFrozen, agentError);
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 synchronized (instance) {
                     agent.start();
@@ -2510,10 +2497,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     Assert.assertNotNull(instance.getMemoryTracker());
                 }
                 joinWithoutError(agent, agentError);
-                capture.drain();
-                capture.assertNotLogged(FAILED_FREEZE_FREE_LINE);
+                events.assertNotLogged(LiveViewEvent.RUNTIME_STATE_FREE_FAILED);
             } finally {
-                capture.stop();
+                events.stop();
             }
             Assert.assertTrue("the freeze of a view that is not dropped must be published", isFrozen.get());
             Assert.assertTrue(instance.isFreezeInProgress());
@@ -2578,8 +2564,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     ) throws Exception {
         final LiveViewStateFileFault fault = new LiveViewStateFileFault();
         assertMemoryLeak(fault, () -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 final TableToken baseToken = createRollbackFixture(isBaseWriter);
                 final Thread createThread = Thread.currentThread();
@@ -2639,18 +2625,17 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     Assert.assertTrue(sibling.isInvalid());
                     TestUtils.assertEquals(reason, sibling.getInvalidationReason());
                 }
-                capture.drain();
                 final int persistFailures = failure == StateFileWriteFailure.NONE ? 0 : 1;
                 // A log record keeps a line's first 4 KiB, which a reason longer than a page overflows, so the error
                 // after such a reason never shows: count its line by the reason's first 1,000 chars.
                 final String loggedReason = reason.length() > 1_000 ? reason.substring(0, 1_000) : reason + ", error=";
                 Assert.assertEquals(
                         persistFailures,
-                        capture.countOccurrences(COULD_NOT_PERSIST_LINE + partialDirName + ", reason=" + loggedReason)
+                        events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED, COULD_NOT_PERSIST_LINE + partialDirName + ", reason=" + loggedReason)
                 );
-                assertCreateRolledBackCleanly(capture, partialDirName, persistFailures, isBaseWriter ? reason : null);
+                assertCreateRolledBackCleanly(events, partialDirName, persistFailures, isBaseWriter ? reason : null);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -2660,16 +2645,15 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // are gone, the same CREATE then succeeds in a directory of its own, and a restart loads lv seeding, next to lv0
     // invalid with siblingReason unless that is null.
     private void assertCreateRolledBackCleanly(
-            LogCapture capture,
+            LiveViewEventRecorder events,
             String partialDirName,
             int persistFailures,
             @Nullable String siblingReason
     ) throws Exception {
-        capture.drain();
-        Assert.assertEquals(persistFailures, capture.countOccurrences(COULD_NOT_PERSIST_LINE));
-        capture.assertNotLogged("could not clean up partial live view fs");
-        capture.assertNotLogged("could not roll back partially-created live view");
-        capture.assertNotLogged("could not unregister partially-created live view");
+        Assert.assertEquals(persistFailures, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED));
+        events.assertNotLogged(LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED);
+        events.assertNotLogged(LiveViewEvent.PARTIAL_CREATE_ROLLBACK_FAILED);
+        events.assertNotLogged(LiveViewEvent.PARTIAL_CREATE_UNREGISTER_FAILED);
         assertPartialViewGone(partialDirName);
         Assert.assertFalse(engine.getLiveViewRegistry().hasView("lv"));
         Assert.assertNull(engine.getTableTokenIfExists("lv"));
