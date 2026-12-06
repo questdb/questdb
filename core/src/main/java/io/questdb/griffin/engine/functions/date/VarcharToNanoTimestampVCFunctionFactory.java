@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocale;
 
@@ -56,11 +57,15 @@ public final class VarcharToNanoTimestampVCFunctionFactory extends ToTimestampVC
         }
         DateLocale defaultDateLocale = configuration.getDefaultDateLocale();
         if (arg.isConstant()) {
-            return evaluateConstant(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_NANO);
+            final Function result = evaluateConstant(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_NANO);
+            Misc.freeObjList(args);
+            return result;
         } else {
             if (VarcharDateFunctionUtils.isAsciiOnlyPattern(pattern)) {
+                Misc.free(args.getQuick(1));
                 return new VarcharToTimestampVCFunctionFactory.ToAsciiTimestampFunc(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_NANO, NAME);
             }
+            Misc.free(args.getQuick(1));
             return new VarcharToTimestampVCFunctionFactory.ToUtf8TimestampFunc(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_NANO, NAME);
         }
     }

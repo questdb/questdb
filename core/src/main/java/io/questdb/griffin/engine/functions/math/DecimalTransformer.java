@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
+import io.questdb.std.QuietCloseable;
 
 /**
  * Interface for transforming decimal values in place.
@@ -35,7 +36,16 @@ import io.questdb.std.Decimal64;
  * Implementations apply mathematical or logical transformations to decimal values
  * of varying precisions (64-bit, 128-bit, or 256-bit storage).
  */
-public interface DecimalTransformer {
+public interface DecimalTransformer extends QuietCloseable {
+
+    /**
+     * Closes the functions this transformer reads its parameters from. The function that
+     * applies the transformer calls it from its own {@link io.questdb.cairo.sql.Function#close()}.
+     */
+    @Override
+    default void close() {
+    }
+
     /**
      * Returns the name of this transformer, typically used for function naming
      * and error reporting.
