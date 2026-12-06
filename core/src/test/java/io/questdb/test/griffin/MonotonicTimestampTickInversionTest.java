@@ -84,8 +84,11 @@ import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.millitime.TimeZoneRulesMillis;
+import io.questdb.std.datetime.nanotime.Nanos;
+import io.questdb.std.datetime.nanotime.NanosFormatUtils;
 import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cutlass.http.HttpQueryTestBuilder;
@@ -4293,6 +4296,56 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
                         Assert.assertEquals(Long.MIN_VALUE + 1, floor.minOutputTimestamp());
                         Assert.assertTrue(floor.isExactForFiniteIntervals(io));
+                        assertFloorInversionMatchesEval(fn, floor, record, io, inputs, "negOrigin5d", timestampType, isComposed, 0L, day, minInput, maxInput);
+                    }
+                    // Overflowing stride (150_000d wraps stride * DAY_NANOS negative and b0 + interval positive
+                    // for negative offset; 213_504d wraps past 2^64 back to positive) and LONG_NULL effective
+                    // offset must decline inversion rather than returning bogus bucket widths.
+                    if (isNano) {
+                        for (int overflowStride : new int[]{150_000, 213_504}) {
+                            try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'd', overflowStride, -5_000_000_000_000_000_000L, timestampType)) {
+                                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                                Assert.assertFalse("stride=" + overflowStride, floor.isExactForFiniteIntervals(io));
+                                io.of(0L, day);
+                                Assert.assertEquals("stride=" + overflowStride, MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                            }
+                            for (boolean isReturnUtc : new boolean[]{false, true}) {
+                                final FunctionFactory factory = isReturnUtc
+                                        ? new TimestampFloorFromOffsetUtcFunctionFactory()
+                                        : new TimestampFloorFromOffsetFunctionFactory();
+                                final ObjList<Function> args = new ObjList<>();
+                                args.add(StrConstant.newInstance(overflowStride + "d"));
+                                args.add(buildFloorTestInput(timestampType, isComposed));
+                                args.add(TimestampConstant.newInstance(-5_000_000_000_000_000_000L, timestampType));
+                                args.add(StrConstant.newInstance("00:00"));
+                                args.add(StrConstant.newInstance("-01:00"));
+                                try (Function fn = factory.newInstance(0, args, positions(5), configuration, sqlExecutionContext)) {
+                                    final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                                    Assert.assertFalse("allConst stride=" + overflowStride, floor.isExactForFiniteIntervals(io));
+                                    io.of(0L, day);
+                                    Assert.assertEquals("allConst stride=" + overflowStride, MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                                }
+                            }
+                        }
+                        for (String tz : new String[]{"UTC", "-01:00", "+01:00", "Europe/Berlin"}) {
+                            for (boolean isReturnUtc : new boolean[]{false, true}) {
+                                final FunctionFactory factory = isReturnUtc
+                                        ? new TimestampFloorFromOffsetUtcFunctionFactory()
+                                        : new TimestampFloorFromOffsetFunctionFactory();
+                                final ObjList<Function> args = new ObjList<>();
+                                args.add(StrConstant.newInstance("1h"));
+                                args.add(buildFloorTestInput(timestampType, isComposed));
+                                args.add(TimestampConstant.newInstance(Long.MIN_VALUE + Nanos.HOUR_NANOS, timestampType));
+                                args.add(StrConstant.newInstance("-01:00"));
+                                args.add(StrConstant.newInstance(tz));
+                                try (Function fn = factory.newInstance(0, args, positions(5), configuration, sqlExecutionContext)) {
+                                    final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                                    Assert.assertFalse("longMin offset tz=" + tz, floor.isExactForFiniteIntervals(io));
+                                    io.of(0L, day);
+                                    Assert.assertEquals("longMin offset tz=" + tz, MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                                }
+                            }
+                        }
                     }
                     try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'M', 1, day, timestampType)) {
                         final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
@@ -4481,6 +4534,250 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 )) {
                     Assert.assertEquals(Long.MIN_VALUE + 1, subNonConst.minOutputTimestamp());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testTimestampFloorNegativeOffsetSignedDifferenceOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            final long clock20261206 = parseMicros("2026-12-06T12:00:00.000000Z");
+            try {
+                setCurrentMicros(clock20261206);
+
+                // 1. 3-arg and 5-arg TIMESTAMP_NS across X = Long.MAX_VALUE + '1734-01-01T00:00:00Z'
+                //    (2026-04-11T23:47:16.854775807Z). All rows in [2026-04-10, 2026-04-19T23:59:59.999999999Z]
+                //    belong to the 2026-04-10T00:00:00Z 10d bucket (106,750 days after 1734-01-01).
+                execute("CREATE TABLE t (id INT, val INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            (1,  0, '2026-04-03T12:00:00.000000000Z', '2026-04-03T12:00:00.000000000Z'),
+                            (2,  0, '2026-04-10T00:00:00.000000000Z', '2026-04-10T00:00:00.000000000Z'),
+                            (3,  0, '2026-04-10T01:00:00.000000000Z', '2026-04-10T01:00:00.000000000Z'),
+                            (4,  0, '2026-04-11T22:47:16.854775807Z', '2026-04-11T22:47:16.854775807Z'),
+                            (5,  0, '2026-04-11T22:47:16.854775808Z', '2026-04-11T22:47:16.854775808Z'),
+                            (6,  0, '2026-04-11T23:47:16.854775807Z', '2026-04-11T23:47:16.854775807Z'),
+                            (7,  0, '2026-04-11T23:47:16.854775808Z', '2026-04-11T23:47:16.854775808Z'),
+                            (8,  0, '2026-04-12T00:47:16.854775807Z', '2026-04-12T00:47:16.854775807Z'),
+                            (9,  0, '2026-04-12T00:47:16.854775808Z', '2026-04-12T00:47:16.854775808Z'),
+                            (10, 0, '2026-04-13T23:34:33.709551615Z', '2026-04-13T23:34:33.709551615Z'),
+                            (11, 0, '2026-04-13T23:34:33.709551616Z', '2026-04-13T23:34:33.709551616Z'),
+                            (12, 0, '2026-04-19T23:59:59.999999999Z', '2026-04-19T23:59:59.999999999Z'),
+                            (13, 0, '2026-04-20T00:00:00.000000000Z', '2026-04-20T00:00:00.000000000Z'),
+                            (14, 0, '2026-12-06T00:00:00.000000000Z', '2026-12-06T00:00:00.000000000Z')
+                        """);
+
+                for (String predicate : new String[]{
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-03, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-10, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '2026-04-03'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '2026-04-10'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) = '2026-04-10T00:00:00.000000000Z'::TIMESTAMP_NS",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) >= '2026-04-10T00:00:00.000000000Z'::TIMESTAMP_NS",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', '-01:00') IN '[2026-04-03, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', '-01:00') IN '[2026-04-10, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', 'Etc/GMT+1') IN '[2026-04-03, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', 'Etc/GMT+1') IN '[2026-04-10, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', 'UTC') IN '[2026-04-03, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', 'UTC') IN '[2026-04-10, $today]'",
+                        "timestamp_floor_utc('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', 'UTC') IN '[2026-04-10, $today]'"
+                }) {
+                    assertNoRowFilter(predicate);
+                    assertSameRowsAsRowFilter(predicate);
+                }
+                for (String predicate : new String[]{
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', '+01:00') IN '[2026-04-03, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', '+01:00') IN '[2026-04-10, $today]'",
+                        "timestamp_floor_utc('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', '-01:00') IN '[2026-04-10, $today]'",
+                        "timestamp_floor('10d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS, '00:00', 'Europe/Berlin') IN '[2026-04-10, $today]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                }
+
+                // Exact row assertions against the mathematically expected 10d bucket from 1734-01-01:
+                // 2026-04-03 matches no row (2026-04-03T12:00 floors to 2026-03-31; 2026-04-12 floors to 2026-04-10);
+                // 2026-12-06 is 106,990 days after 1734-01-01 (a 10d boundary), so id 14 matches $today.
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('10d', ts, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-03, $today]' ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                14
+                                """);
+                // 2026-04-10 bucket holds ids 2..12 (11 rows, spanning X without breaking), plus id 14 on $today.
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('10d', ts, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-10, $today]' ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                2
+                                3
+                                4
+                                5
+                                6
+                                7
+                                8
+                                9
+                                10
+                                11
+                                12
+                                14
+                                """);
+
+                // UPDATE must affect only the exact matching rows (ids 2..12 get 999, id 14 gets 777, ids 1 and 13 stay 0).
+                execute("UPDATE t SET val = 999 WHERE timestamp_floor('10d', ts, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-10, $today]'");
+                execute("UPDATE t SET val = 777 WHERE timestamp_floor('10d', ts, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-03, $today]'");
+                assertQuery("SELECT id, val FROM t WHERE val != 0 ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tval
+                                2\t999
+                                3\t999
+                                4\t999
+                                5\t999
+                                6\t999
+                                7\t999
+                                8\t999
+                                9\t999
+                                10\t999
+                                11\t999
+                                12\t999
+                                14\t777
+                                """);
+
+                // Overflowing stride (150_000d / 213_504d) and effectiveOffset == LONG_NULL keep the row filter
+                // and match the unpruned ts2 scan.
+                for (String predicate : new String[]{
+                        "timestamp_floor('150000d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-10, $today]'",
+                        "timestamp_floor('213504d', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-10, $today]'",
+                        "timestamp_floor('1h', {ts}, '1677-09-21T01:12:43.145224192Z'::TIMESTAMP_NS, '-01:00', 'UTC') IN '[2026-04-10, $today]'",
+                        "timestamp_floor('1h', {ts}, '1677-09-21T01:12:43.145224192Z'::TIMESTAMP_NS, '-01:00', '-01:00') IN '[2026-04-10, $today]'",
+                        "timestamp_floor('1h', {ts}, '1677-09-21T01:12:43.145224192Z'::TIMESTAMP_NS, '-01:00', 'Europe/Berlin') IN '[2026-04-10, $today]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                }
+
+                // 2. Purely relative multi-interval trigger (R11) on 2026-12-06 with 1d stride from 1734-08-28:
+                //    all 2026-12-06 rows floor to 2026-12-06T00:00:00Z (none to 23:34:33.709551616Z).
+                execute("DROP TABLE t");
+                execute("CREATE TABLE t (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2026-12-05T23:30:00.000000000Z', '2026-12-05T23:30:00.000000000Z'),
+                            (2, '2026-12-06T00:00:00.000000000Z', '2026-12-06T00:00:00.000000000Z'),
+                            (3, '2026-12-06T23:47:16.854775807Z', '2026-12-06T23:47:16.854775807Z'),
+                            (4, '2026-12-06T23:47:16.854775808Z', '2026-12-06T23:47:16.854775808Z'),
+                            (5, '2026-12-06T23:55:00.000000000Z', '2026-12-06T23:55:00.000000000Z'),
+                            (6, '2026-12-07T00:00:00.000000000Z', '2026-12-07T00:00:00.000000000Z')
+                        """);
+                assertNoRowFilter("timestamp_floor('1d', {ts}, '1734-08-28T00:00:00Z'::TIMESTAMP_NS) IN '[$yesterday, $today]T23:00;1h'");
+                assertSameRowsAsRowFilter("timestamp_floor('1d', {ts}, '1734-08-28T00:00:00Z'::TIMESTAMP_NS) IN '[$yesterday, $today]T23:00;1h'");
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('1d', ts, '1734-08-28T00:00:00Z'::TIMESTAMP_NS) IN '[$yesterday, $today]T23:00;1h' ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                """);
+                assertNoRowFilter("timestamp_floor('1d', {ts}, '1734-08-28T00:00:00Z'::TIMESTAMP_NS) IN '[$yesterday, $today]T00:00;1h'");
+                assertSameRowsAsRowFilter("timestamp_floor('1d', {ts}, '1734-08-28T00:00:00Z'::TIMESTAMP_NS) IN '[$yesterday, $today]T00:00;1h'");
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('1d', ts, '1734-08-28T00:00:00Z'::TIMESTAMP_NS) IN '[$yesterday, $today]T00:00;1h' ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                1
+                                2
+                                3
+                                4
+                                5
+                                """);
+
+                // 3. All 7 fixed-aligned units (d/h/m/s/T/U/n) spanning X = 2026-04-11T23:47:16.854775807Z.
+                final long origin1734 = NanosFormatUtils.parseNSecUTC("1734-01-01T00:00:00.000000000Z");
+                final long x = Long.MAX_VALUE + origin1734;
+                final String[] unitSpecs = {"10d", "10h", "10m", "10s", "10T", "10U", "10n", "3n", "2n"};
+                final long[] unitWidths = {
+                        10L * Nanos.DAY_NANOS,
+                        10L * Nanos.HOUR_NANOS,
+                        10L * Nanos.MINUTE_NANOS,
+                        10L * Nanos.SECOND_NANOS,
+                        10L * Nanos.MILLI_NANOS,
+                        10L * Nanos.MICRO_NANOS,
+                        10L,
+                        3L,
+                        2L
+                };
+                final StringSink tsSink = new StringSink();
+                for (int u = 0; u < unitSpecs.length; u++) {
+                    final String spec = unitSpecs[u];
+                    final long w = unitWidths[u];
+                    final char unit = spec.charAt(spec.length() - 1);
+                    final int stride = Numbers.parseInt(spec, 0, spec.length() - 1);
+                    final long bK = NanosTimestampDriver.INSTANCE.getTimestampFloorWithOffsetMethod(unit).floor(x, stride, origin1734);
+                    execute("DROP TABLE t");
+                    execute("CREATE TABLE t (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+                    final boolean xPlus1InBucket = x + 1 < bK + w;
+                    final long[] pts = xPlus1InBucket
+                            ? new long[]{bK, x, x + 1, bK + w - 1, bK + w}
+                            : new long[]{bK, x, x + 1, bK + w + 1};
+                    for (int j = 0; j < pts.length; j++) {
+                        tsSink.clear();
+                        NanosFormatUtils.appendDateTimeNSec(tsSink, pts[j]);
+                        execute("INSERT INTO t VALUES (" + (j + 1) + ", '" + tsSink + "', '" + tsSink + "')");
+                    }
+                    tsSink.clear();
+                    NanosFormatUtils.appendDateTimeNSec(tsSink, bK);
+                    final String bkNoZ = tsSink.toString().substring(0, tsSink.length() - 1);
+                    final String pred = "timestamp_floor('" + spec + "', {ts}, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[" + bkNoZ + ", $today]'";
+                    assertNoRowFilter(pred);
+                    assertSameRowsAsRowFilter(pred);
+                    final int expectedCount = xPlus1InBucket ? 4 : 2;
+                    assertQuery("SELECT count() FROM t WHERE " + pred.replace("{ts}", "ts"))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n" + expectedCount + "\n");
+                }
+
+                // 4. Widening cast ts::TIMESTAMP_NS on a TIMESTAMP (micros) table, plus direct TIMESTAMP (micros)
+                //    with an extreme negative cast origin whose crossover lands on 2026-04-11T23:47:16.854775Z.
+                execute("DROP TABLE t");
+                execute("CREATE TABLE t (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2026-04-03T12:00:00.000000Z', '2026-04-03T12:00:00.000000Z'),
+                            (2, '2026-04-10T00:00:00.000000Z', '2026-04-10T00:00:00.000000Z'),
+                            (3, '2026-04-11T23:47:16.854775Z', '2026-04-11T23:47:16.854775Z'),
+                            (4, '2026-04-11T23:47:16.854776Z', '2026-04-11T23:47:16.854776Z'),
+                            (5, '2026-04-15T00:00:00.000000Z', '2026-04-15T00:00:00.000000Z'),
+                            (6, '2026-04-20T00:00:00.000000Z', '2026-04-20T00:00:00.000000Z')
+                        """);
+                for (String predicate : new String[]{
+                        "timestamp_floor('10d', {ts}::TIMESTAMP_NS, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-03, $today]'",
+                        "timestamp_floor('10d', {ts}::TIMESTAMP_NS, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-10, $today]'",
+                        "timestamp_floor('10d', {ts}, (-9221596085617921032L)::TIMESTAMP) IN '[2026-04-03, $today]'",
+                        "timestamp_floor('10d', {ts}, (-9221596085617921032L)::TIMESTAMP) IN '[2026-04-10, $today]'"
+                }) {
+                    assertNoRowFilter(predicate);
+                    assertSameRowsAsRowFilter(predicate);
+                }
+                assertRowFilterKept("timestamp_floor('1500n', {ts}, null, '00:00', '-01:00') IN '[2026-04-10, $today]'");
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('10d', ts::TIMESTAMP_NS, '1734-01-01T00:00:00Z'::TIMESTAMP_NS) IN '[2026-04-10, $today]' ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                2
+                                3
+                                4
+                                5
+                                """);
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('10d', ts, (-9221596085617921032L)::TIMESTAMP) IN '[2026-04-10, $today]' ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                3
+                                4
+                                5
+                                6
+                                """);
+            } finally {
+                setCurrentMicros(0);
             }
         });
     }

@@ -43,6 +43,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -535,6 +536,77 @@ public class NanosTest {
                 "2021-09-06T00:00:00.000000000Z",
                 Nanos.floorDD(parseNSecUTC("2021-09-09T22:44:56.784123789Z"), 12)
         );
+    }
+
+    @Test
+    public void testFloorFixedUnitsNegativeOffsetOverflow() throws NumericException {
+        final long origin1734 = parseNSecUTC("1734-01-01T00:00:00.000000000Z");
+        final long origin1734Aug = parseNSecUTC("1734-08-28T00:00:00.000000000Z");
+        final long[] offsets = {origin1734, origin1734Aug, Long.MIN_VALUE + 1};
+        final char[] units = {'d', 'h', 'm', 's', 'T', 'U', 'n'};
+        final long[] unitNanos = {
+                Nanos.DAY_NANOS,
+                Nanos.HOUR_NANOS,
+                Nanos.MINUTE_NANOS,
+                Nanos.SECOND_NANOS,
+                Nanos.MILLI_NANOS,
+                Nanos.MICRO_NANOS,
+                1L
+        };
+        final int[] strides = {1, 3, 10};
+
+        // Concrete regression check: 2026-04-12 is 106,752 days after 1734-01-01, so 10d floor
+        // must match Micros.floorDD and land on 2026-04-10T00:00:00Z, not wrap to 2026-04-03T23:34:33.709551616Z.
+        assertNanos(
+                "2026-04-10T00:00:00.000000000Z",
+                Nanos.floorDD(parseNSecUTC("2026-04-12T00:00:00.000000000Z"), 10, origin1734)
+        );
+        assertNanos(
+                "2026-12-06T00:00:00.000000000Z",
+                Nanos.floorDD(parseNSecUTC("2026-12-06T23:55:00.000000000Z"), 1, origin1734Aug)
+        );
+
+        for (long offset : offsets) {
+            final long crossover = Long.MAX_VALUE + offset;
+            final BigInteger bigOffset = BigInteger.valueOf(offset);
+            for (int u = 0; u < units.length; u++) {
+                final char unit = units[u];
+                for (int stride : strides) {
+                    final long width = stride * unitNanos[u];
+                    final BigInteger bigWidth = BigInteger.valueOf(width);
+                    final long[] probes = {
+                            offset == Long.MIN_VALUE + 1 ? Long.MIN_VALUE + 1 : offset - 1,
+                            offset,
+                            offset + 1,
+                            crossover - 1,
+                            crossover,
+                            crossover + 1,
+                            crossover <= Long.MAX_VALUE - width ? crossover + width : Long.MAX_VALUE,
+                            Long.MAX_VALUE
+                    };
+                    for (long ts : probes) {
+                        final long expected = ts < offset
+                                ? offset
+                                : ts - BigInteger.valueOf(ts).subtract(bigOffset).mod(bigWidth).longValueExact();
+                        final long actual = switch (unit) {
+                            case 'd' -> Nanos.floorDD(ts, stride, offset);
+                            case 'h' -> Nanos.floorHH(ts, stride, offset);
+                            case 'm' -> Nanos.floorMI(ts, stride, offset);
+                            case 's' -> Nanos.floorSS(ts, stride, offset);
+                            case 'T' -> Nanos.floorMS(ts, stride, offset);
+                            case 'U' -> Nanos.floorMC(ts, stride, offset);
+                            case 'n' -> Nanos.floorNS(ts, stride, offset);
+                            default -> throw new AssertionError("unexpected unit: " + unit);
+                        };
+                        Assert.assertEquals(
+                                "unit=" + stride + unit + ", offset=" + offset + ", ts=" + ts,
+                                expected,
+                                actual
+                        );
+                    }
+                }
+            }
+        }
     }
 
     @Test

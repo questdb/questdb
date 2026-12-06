@@ -199,7 +199,9 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             long offset
     ) {
         if (!CommonUtils.isFixedAlignedUnit(unit)
-                || TimestampFloorFunctions.isSubResolutionNanoFloor(unit, timestampDriver.getTimestampType())) {
+                || TimestampFloorFunctions.isSubResolutionNanoFloor(unit, timestampDriver.getTimestampType())
+                || stride > timestampDriver.getMaxUnitValue(unit)
+                || offset == Numbers.LONG_NULL) {
             return 0;
         }
         final long b0 = floorFunc.floor(offset, stride, offset);
@@ -437,7 +439,9 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             long maxTimestamp
     ) {
         if (!CommonUtils.isFixedAlignedUnit(unit)
-                || TimestampFloorFunctions.isSubResolutionNanoFloor(unit, timestampDriver.getTimestampType())) {
+                || TimestampFloorFunctions.isSubResolutionNanoFloor(unit, timestampDriver.getTimestampType())
+                || stride > timestampDriver.getMaxUnitValue(unit)
+                || effectiveOffset == Numbers.LONG_NULL) {
             return MonotonicTimestampFunction.NONE;
         }
         final long margin = timestampDriver.fromDays(2);

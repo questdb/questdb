@@ -41,6 +41,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.math.BigInteger;
 import java.time.LocalDate;
 
 import static io.questdb.cairo.PartitionBy.getPartitionDirFormatMethod;
@@ -538,6 +539,63 @@ public class MicrosTest {
                     Assert.assertEquals(0, months % stride);
                     Assert.assertEquals(Micros.addMonths(offset, months), floor);
                     Assert.assertTrue(value < Micros.addMonths(offset, months + stride));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testFloorFixedUnitsNegativeOffsetOverflow() {
+        final long x2026 = 1_775_951_236_854_775L; // 2026-04-11T23:47:16.854775Z
+        final long[] offsets = {x2026 - Long.MAX_VALUE, Long.MIN_VALUE + 1};
+        final char[] units = {'d', 'h', 'm', 's', 'T', 'U'};
+        final long[] unitMicros = {
+                Micros.DAY_MICROS,
+                Micros.HOUR_MICROS,
+                Micros.MINUTE_MICROS,
+                Micros.SECOND_MICROS,
+                Micros.MILLI_MICROS,
+                1L
+        };
+        final int[] strides = {1, 3, 10};
+
+        for (long offset : offsets) {
+            final long crossover = Long.MAX_VALUE + offset;
+            final BigInteger bigOffset = BigInteger.valueOf(offset);
+            for (int u = 0; u < units.length; u++) {
+                final char unit = units[u];
+                for (int stride : strides) {
+                    final long width = stride * unitMicros[u];
+                    final BigInteger bigWidth = BigInteger.valueOf(width);
+                    final long[] probes = {
+                            offset == Long.MIN_VALUE + 1 ? Long.MIN_VALUE + 1 : offset - 1,
+                            offset,
+                            offset + 1,
+                            crossover - 1,
+                            crossover,
+                            crossover + 1,
+                            crossover <= Long.MAX_VALUE - width ? crossover + width : Long.MAX_VALUE,
+                            Long.MAX_VALUE
+                    };
+                    for (long ts : probes) {
+                        final long expected = ts < offset
+                                ? offset
+                                : ts - BigInteger.valueOf(ts).subtract(bigOffset).mod(bigWidth).longValueExact();
+                        final long actual = switch (unit) {
+                            case 'd' -> Micros.floorDD(ts, stride, offset);
+                            case 'h' -> Micros.floorHH(ts, stride, offset);
+                            case 'm' -> Micros.floorMI(ts, stride, offset);
+                            case 's' -> Micros.floorSS(ts, stride, offset);
+                            case 'T' -> Micros.floorMS(ts, stride, offset);
+                            case 'U' -> Micros.floorMC(ts, stride, offset);
+                            default -> throw new AssertionError("unexpected unit: " + unit);
+                        };
+                        Assert.assertEquals(
+                                "unit=" + stride + unit + ", offset=" + offset + ", ts=" + ts,
+                                expected,
+                                actual
+                        );
+                    }
                 }
             }
         }

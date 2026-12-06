@@ -174,12 +174,15 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
     // methods do for the fixed-width units. Unlike them, it involves neither a per-unit call
     // nor a multiplication.
     private long floorFixedWidth(long timestamp, long effectiveOffset) {
-        if (effectiveOffset != 0 && timestamp < effectiveOffset) {
+        if (effectiveOffset == 0) {
+            final long remainder = timestamp % bucketWidth;
+            return timestamp - (remainder < 0 ? remainder + bucketWidth : remainder);
+        }
+        if (timestamp < effectiveOffset) {
             // the floor clamps timestamps below a non-epoch origin to the origin
             return effectiveOffset;
         }
-        final long remainder = (timestamp - effectiveOffset) % bucketWidth;
-        return timestamp - (remainder < 0 ? remainder + bucketWidth : remainder);
+        return timestamp - CommonUtils.getOffsetRemainder(timestamp - effectiveOffset, bucketWidth);
     }
 
     private boolean isNearLastMiss(long timestamp) {

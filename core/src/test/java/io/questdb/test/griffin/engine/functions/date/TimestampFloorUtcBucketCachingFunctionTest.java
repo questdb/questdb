@@ -49,6 +49,8 @@ import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.nanotime.Nanos;
+import io.questdb.std.datetime.nanotime.NanosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -58,6 +60,7 @@ import org.junit.Test;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.math.BigInteger;
 
 /**
  * timestamp_floor_utc() with a constant named time zone caches the bucket of the last floored
@@ -220,6 +223,97 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
                 "1h",
                 Micros.HOUR_MICROS
         );
+    }
+
+    @Test
+    public void testPre1970OriginAcrossSignedDifferenceOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO);
+            final long fromMicros = MicrosFormatUtils.parseUTCTimestamp("1734-01-01T00:00:00.000000Z");
+            final long fromNanos = NanosFormatUtils.parseNSecUTC("1734-01-01T00:00:00.000000000Z");
+            final long crossover = Long.MAX_VALUE + fromNanos; // 2026-04-11T23:47:16.854775807Z
+            final BigInteger bigFrom = BigInteger.valueOf(fromNanos);
+
+            final String[] strides = {"10d", "1d", "1h", "1m", "1s", "1T", "1U", "10n"};
+            final long[] widths = {
+                    10 * Nanos.DAY_NANOS,
+                    Nanos.DAY_NANOS,
+                    Nanos.HOUR_NANOS,
+                    Nanos.MINUTE_NANOS,
+                    Nanos.SECOND_NANOS,
+                    Nanos.MILLI_NANOS,
+                    Nanos.MICRO_NANOS,
+                    10L
+            };
+            final FunctionFactory utcFactory = new TimestampFloorFromOffsetUtcFunctionFactory();
+            final String[] zones = {"Europe/Berlin", "America/New_York"};
+
+            for (String zone : zones) {
+                final TimeZoneRules rules = getZoneRules(driver, zone);
+                for (int s = 0; s < strides.length; s++) {
+                    final String strideStr = strides[s];
+                    final char unit = CommonUtils.getStrideUnit(strideStr, 0);
+                    final int stride = CommonUtils.getStrideMultiple(strideStr, 0);
+                    final long width = widths[s];
+                    final BigInteger bigWidth = BigInteger.valueOf(width);
+                    final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod(unit);
+
+                    // Step right across local = crossover (shifting by +/- 4h covers both zones).
+                    final long tzAtCross = CommonUtils.getFloorUtcTzOffset(rules, crossover, unit);
+                    final long utcCross = crossover - tzAtCross;
+                    final long[] timestamps = {
+                            utcCross - width,
+                            utcCross - 2,
+                            utcCross - 1,
+                            utcCross,
+                            utcCross + 1,
+                            utcCross + 2,
+                            utcCross + width - 1,
+                            utcCross + width
+                    };
+                    final long[] shuffled = shuffle(timestamps);
+                    final TimestampHolder holder = new TimestampHolder(ColumnType.TIMESTAMP_NANO);
+                    try (Function func = newFloorFunction(utcFactory, holder, strideStr, fromMicros, "00:00", zone)) {
+                        for (int pass = 0; pass < 3; pass++) {
+                            for (int i = 0; i < timestamps.length; i++) {
+                                final long ts = switch (pass) {
+                                    case 0 -> timestamps[i];
+                                    case 1 -> timestamps[timestamps.length - 1 - i];
+                                    default -> shuffled[i];
+                                };
+                                holder.value = ts;
+                                final long actual = func.getTimestamp(null);
+                                final long uncached = uncachedFloor(floor, ts, stride, unit, fromNanos, rules, true);
+                                final long tzOff = CommonUtils.getFloorUtcTzOffset(rules, ts, unit);
+                                final long local = ts + tzOff;
+                                final long exactLocal = local < fromNanos
+                                        ? fromNanos
+                                        : local - BigInteger.valueOf(local).subtract(bigFrom).mod(bigWidth).longValueExact();
+                                final long exactUtc = CommonUtils.offsetFlooredUtcResult(exactLocal, tzOff, 0, rules, unit);
+                                Assert.assertEquals("cached vs uncached [" + zone + ", " + strideStr + ", pass=" + pass + "]", uncached, actual);
+                                Assert.assertEquals("cached vs BigInteger [" + zone + ", " + strideStr + ", pass=" + pass + "]", exactUtc, actual);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // effectiveOffset == Long.MIN_VALUE (from = Long.MIN_VALUE + 1h, offset = -01:00) must disable caching cleanly.
+            final TimestampHolder holder = new TimestampHolder(ColumnType.TIMESTAMP_NANO);
+            final ObjList<Function> args = new ObjList<>();
+            args.add(StrConstant.newInstance("1h"));
+            args.add(holder);
+            args.add(TimestampConstant.newInstance(Long.MIN_VALUE + Nanos.HOUR_NANOS, ColumnType.TIMESTAMP_NANO));
+            args.add(StrConstant.newInstance("-01:00"));
+            args.add(StrConstant.newInstance("Europe/Berlin"));
+            final IntList positions = new IntList(5);
+            for (int i = 0; i < 5; i++) {
+                positions.add(0);
+            }
+            try (Function func = utcFactory.newInstance(0, args, positions, configuration, sqlExecutionContext)) {
+                Assert.assertTrue("effectiveOffset == LONG_NULL must stay uncached and thread-safe", func.isThreadSafe());
+            }
+        });
     }
 
     @Test

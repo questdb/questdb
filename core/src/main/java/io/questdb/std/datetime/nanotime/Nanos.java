@@ -291,7 +291,7 @@ public final class Nanos {
         if (nanos < offset) {
             return offset;
         }
-        return nanos - getRemainderNanos(nanos - offset, stride * HOUR_NANOS);
+        return nanos - CommonUtils.getOffsetRemainder(nanos - offset, stride * HOUR_NANOS);
     }
 
     public static long floorMC(long nanos) {
@@ -316,7 +316,7 @@ public final class Nanos {
         if (nanos < offset) {
             return offset;
         }
-        return nanos - getRemainderNanos(nanos - offset, stride * MICRO_NANOS);
+        return nanos - CommonUtils.getOffsetRemainder(nanos - offset, stride * MICRO_NANOS);
     }
 
     public static long floorMI(long nanos) {
@@ -334,7 +334,7 @@ public final class Nanos {
         if (nanos < offset) {
             return offset;
         }
-        return nanos - getRemainderNanos(nanos - offset, stride * MINUTE_NANOS);
+        return nanos - CommonUtils.getOffsetRemainder(nanos - offset, stride * MINUTE_NANOS);
     }
 
     public static long floorMM(long nanos) {
@@ -434,7 +434,7 @@ public final class Nanos {
         if (nanos < offset) {
             return offset;
         }
-        return nanos - getRemainderNanos(nanos - offset, stride * MILLI_NANOS);
+        return nanos - CommonUtils.getOffsetRemainder(nanos - offset, stride * MILLI_NANOS);
     }
 
     /**
@@ -468,7 +468,7 @@ public final class Nanos {
         if (nanos < offset) {
             return offset;
         }
-        return nanos - getRemainderNanos(nanos - offset, stride);
+        return nanos - CommonUtils.getOffsetRemainder(nanos - offset, stride);
     }
 
     /**
@@ -505,7 +505,7 @@ public final class Nanos {
         if (nanos < offset) {
             return offset;
         }
-        return nanos - getRemainderNanos(nanos - offset, stride * SECOND_NANOS);
+        return nanos - CommonUtils.getOffsetRemainder(nanos - offset, stride * SECOND_NANOS);
     }
 
     public static long floorWW(long nanos) {
@@ -1296,7 +1296,7 @@ public final class Nanos {
     }
 
     private static long getTimeNanos(long nanos, int strideDays, long offset) {
-        return getRemainderNanos(nanos - offset, strideDays * DAY_NANOS);
+        return CommonUtils.getOffsetRemainder(nanos - offset, strideDays * DAY_NANOS);
     }
 
     // Returns the bucket start in the given month of the year; a zero or negative monthOfYear refers to a month
