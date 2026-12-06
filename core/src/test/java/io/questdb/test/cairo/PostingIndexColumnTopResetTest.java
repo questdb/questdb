@@ -223,70 +223,72 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
 
             final long colNameTxn = getColumnNameTxn(token, day24, "sym_post");
             final long liveNameTxn = getPartitionNameTxn(token, day24);
-            final long nextDirTxn;
-            try (TableReader reader = engine.getReader(token)) {
-                nextDirTxn = reader.getTxn();
-            }
+            // Pin a reader on liveNameTxn so writer.commit() does not synchronously purge liveDir
+            // under NOSYNC before the test asserts that liveDir's .pk stays untouched.
+            try (TableReader pinned = engine.getReader(token)) {
+                final long nextDirTxn = pinned.getTxn();
 
-            // Pass 2: plant a hard-linked .pk and .pv in the uncommitted nextDirTxn directory,
-            // first trigger the stale-removal failure path, then allow removal to succeed.
-            final long liveSealBefore;
-            final long livePkLenBefore;
-            try (Path liveDir = partitionPath(token, day24, liveNameTxn);
-                 Path staleDir = partitionPath(token, day24, nextDirTxn)) {
-                final int liveLen = liveDir.size();
-                final int staleLen = staleDir.size();
-                liveSealBefore = PostingIndexUtils.readSealTxnFromKeyFile(
-                        faultFf,
-                        PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
-                );
-                livePkLenBefore = faultFf.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn));
-                TableUtils.createDirsOrFail(faultFf, staleDir.trimTo(staleLen), configuration.getMkDirMode());
-                assertEquals(
-                        0,
-                        faultFf.hardLink(
-                                PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn),
-                                PostingIndexUtils.keyFileName(staleDir.trimTo(staleLen), "sym_post", colNameTxn)
-                        )
-                );
-                assertEquals(
-                        0,
-                        faultFf.hardLink(
-                                PostingIndexUtils.valueFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn, liveSealBefore),
-                                PostingIndexUtils.valueFileName(staleDir.trimTo(staleLen), "sym_post", colNameTxn, liveSealBefore)
-                        )
-                );
-            }
+                // Pass 2: plant a hard-linked .pk and .pv in the uncommitted nextDirTxn directory,
+                // first trigger the stale-removal failure path, then allow removal to succeed.
+                final long liveSealBefore;
+                final long livePkLenBefore;
+                try (Path liveDir = partitionPath(token, day24, liveNameTxn);
+                     Path staleDir = partitionPath(token, day24, nextDirTxn)) {
+                    final int liveLen = liveDir.size();
+                    final int staleLen = staleDir.size();
+                    liveSealBefore = PostingIndexUtils.readSealTxnFromKeyFile(
+                            faultFf,
+                            PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
+                    );
+                    livePkLenBefore = faultFf.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn));
+                    TableUtils.createDirsOrFail(faultFf, staleDir.trimTo(staleLen), configuration.getMkDirMode());
+                    assertEquals(
+                            0,
+                            faultFf.hardLink(
+                                    PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn),
+                                    PostingIndexUtils.keyFileName(staleDir.trimTo(staleLen), "sym_post", colNameTxn)
+                            )
+                    );
+                    assertEquals(
+                            0,
+                            faultFf.hardLink(
+                                    PostingIndexUtils.valueFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn, liveSealBefore),
+                                    PostingIndexUtils.valueFileName(staleDir.trimTo(staleLen), "sym_post", colNameTxn, liveSealBefore)
+                            )
+                    );
+                }
 
-            failRemovePv.set(true);
-            try (TableWriter writer = engine.getWriter(token, "test")) {
-                writer.compactPartitionNoCommit(0);
-                fail("expected CairoException when stale posting sealed file cannot be removed");
-            } catch (CairoException expected) {
-                TestUtils.assertContains(expected.getFlyweightMessage(), "cannot remove stale index files");
-            } finally {
-                failRemovePv.set(false);
-            }
+                failRemovePv.set(true);
+                try (TableWriter writer = engine.getWriter(token, "test")) {
+                    writer.compactPartitionNoCommit(0);
+                    fail("expected CairoException when stale posting sealed file cannot be removed");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "cannot remove stale index files");
+                } finally {
+                    failRemovePv.set(false);
+                }
 
-            // Retry with removal allowed: stale dir is cleaned and live .pk remains completely untouched.
-            try (TableWriter writer = engine.getWriter(token, "test")) {
-                assertTrue(writer.compactPartitionNoCommit(0));
-                writer.commit();
-            }
+                // Retry with removal allowed: compaction removes the stale files and leaves live .pk untouched.
+                try (TableWriter writer = engine.getWriter(token, "test")) {
+                    assertTrue(writer.compactPartitionNoCommit(0));
+                    writer.commit();
+                }
 
-            try (Path liveDir = partitionPath(token, day24, liveNameTxn)) {
-                final int liveLen = liveDir.size();
-                assertEquals(
-                        liveSealBefore,
-                        PostingIndexUtils.readSealTxnFromKeyFile(
-                                faultFf,
-                                PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
-                        )
-                );
-                assertEquals(
-                        livePkLenBefore,
-                        faultFf.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn))
-                );
+                assertEquals(nextDirTxn, getPartitionNameTxn(token, day24));
+                try (Path liveDir = partitionPath(token, day24, liveNameTxn)) {
+                    final int liveLen = liveDir.size();
+                    assertEquals(
+                            liveSealBefore,
+                            PostingIndexUtils.readSealTxnFromKeyFile(
+                                    faultFf,
+                                    PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
+                            )
+                    );
+                    assertEquals(
+                            livePkLenBefore,
+                            faultFf.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn))
+                    );
+                }
             }
 
             assertQuery("SELECT ts, v, sym_bmp, sym_post FROM t WHERE sym_post = 'PF'")
