@@ -4765,6 +4765,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
         assertIntervals(intervals, parseMicros("1976-12-01T00:00:00.000000Z"), parseMicros("2026-11-30T23:59:59.999999Z"));
         Assert.assertEquals("50y span should only inspect the two endpoints", 2, countedLondon.nextDstCalls);
+        Assert.assertEquals("50y span should not call getLocalOffset", 0, countedLondon.localOffsetCalls);
 
         // 250,000-year future span also runs in O(1) getNextDST calls and emits 1 interval
         countedLondon.reset();
@@ -4775,6 +4776,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
         assertIntervals(intervals, start2026, end250k);
         Assert.assertEquals("250,000y span should only inspect the two endpoints", 2, countedLondon.nextDstCalls);
+        Assert.assertEquals("250,000y span should not call getLocalOffset", 0, countedLondon.localOffsetCalls);
 
         // Multi-interval narrow list reuses the transition-free run cache across consecutive intervals
         // and still handles intervals crossing DST and empty fall-back preimages
@@ -4789,6 +4791,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
         Assert.assertEquals(60, intervals.size());
         Assert.assertTrue("expected cached narrow lookups, got " + countedLondon.nextDstCalls, countedLondon.nextDstCalls <= 4);
+        Assert.assertEquals("cached narrow batch should not call getLocalOffset", 0, countedLondon.localOffsetCalls);
 
         // Open-lo, open-hi, and empty (lo > hi) intervals hitting the transition-free run cache
         countedLondon.reset();
@@ -4800,17 +4803,20 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
         assertIntervals(intervals, Long.MIN_VALUE, parseMicros("2024-01-12T00:00:00.000000Z"), parseMicros("2024-01-13T00:00:00.000000Z"), Long.MAX_VALUE);
         Assert.assertEquals("all 4 intervals share one transition-free run", 1, countedLondon.nextDstCalls);
+        Assert.assertEquals("cached open-end batch should not call getLocalOffset", 0, countedLondon.localOffsetCalls);
 
         // Wide finite span with BOTH endpoints in spring-forward duplicate-mapping windows -> 3 disjoint intervals
+        countedLondon.reset();
         intervals.clear();
         intervals.add(parseMicros("2024-03-31T01:30:00.000000Z"), parseMicros("2034-03-26T01:30:00.000000Z"));
-        IntervalUtils.utcIntervalsToLocal(london, intervals, 0, margin);
+        IntervalUtils.utcIntervalsToLocal(countedLondon, intervals, 0, margin);
         assertIntervals(
                 intervals,
                 parseMicros("2024-03-31T01:30:00.000000Z"), parseMicros("2024-03-31T01:59:59.999999Z"),
                 parseMicros("2024-03-31T02:30:00.000000Z"), parseMicros("2034-03-26T01:30:00.000000Z"),
                 parseMicros("2034-03-26T02:00:00.000000Z"), parseMicros("2034-03-26T02:30:00.000000Z")
         );
+        Assert.assertEquals("wide spring-forward span should not call getLocalOffset", 0, countedLondon.localOffsetCalls);
 
         // Wide finite span with BOTH endpoints inside fall-back second occurrence (no preimage at ends)
         intervals.clear();
@@ -4847,7 +4853,8 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                     intervals.add(lo, hi);
                     IntervalUtils.utcIntervalsToLocal(rules, intervals, 0, margin);
                     Assert.assertTrue("zone=" + zoneId + " emitted too many intervals: " + intervals.size() / 2, intervals.size() <= 6);
-                    // Every emitted endpoint must satisfy lo <= to_utc(end) <= hi and remain strictly separated
+                    // Every emitted endpoint must satisfy lo <= to_utc(end) <= hi, remain strictly
+                    // separated, and exclude its exterior neighbors (resLo - 1, resHi + 1)
                     for (int i = 0; i < intervals.size(); i += 2) {
                         final long resLo = intervals.getQuick(i);
                         final long resHi = intervals.getQuick(i + 1);
@@ -4856,9 +4863,61 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         final long utcHi = resHi - rules.getLocalOffset(resHi);
                         Assert.assertTrue(zoneId, utcLo >= lo && utcLo <= hi);
                         Assert.assertTrue(zoneId, utcHi >= lo && utcHi <= hi);
+                        final long prevUtc = (resLo - 1) - rules.getLocalOffset(resLo - 1);
+                        final long nextUtc = (resHi + 1) - rules.getLocalOffset(resHi + 1);
+                        Assert.assertTrue(zoneId, prevUtc < lo || prevUtc > hi);
+                        Assert.assertTrue(zoneId, nextUtc < lo || nextUtc > hi);
                         if (i > 0) {
                             Assert.assertTrue("adjacent/overlapping pieces in " + zoneId, resLo > intervals.getQuick(i - 1) + 1);
                         }
+                    }
+                }
+            }
+        }
+
+        // Cached multi-interval narrow batches across all IANA zones (micros and nanos, historical
+        // and modern): verify exact endpoint round-trip, exterior tightness, and zero getLocalOffset calls
+        final long[] narrowBatchBaseMicros = {
+                parseMicros("1995-01-10T09:00:00.000000Z"),
+                parseMicros("2024-01-10T09:00:00.000000Z"),
+                parseMicros("2024-03-30T01:00:00.000000Z"),
+                parseMicros("2024-10-26T01:00:00.000000Z")
+        };
+        final LongList input = new LongList();
+        for (int driverIdx = 0; driverIdx < 2; driverIdx++) {
+            final TimestampDriver driver = driverIdx == 0 ? MicrosTimestampDriver.INSTANCE : NanosTimestampDriver.INSTANCE;
+            final long drvMargin = driver.fromHours(48);
+            final long drvHour = driver.fromHours(1);
+            final long drvDay = driver.fromHours(24);
+            for (String zoneId : ZoneId.getAvailableZoneIds()) {
+                final TimeZoneRules rawRules = driver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, zoneId);
+                final CountingTimeZoneRules counted = new CountingTimeZoneRules(rawRules);
+                input.clear();
+                for (long baseMicros : narrowBatchBaseMicros) {
+                    final long base = driver == NanosTimestampDriver.INSTANCE ? baseMicros * 1_000L : baseMicros;
+                    for (int d = 0; d < 3; d++) {
+                        final long lo = base + d * drvDay;
+                        input.add(lo, lo + drvHour - 1);
+                    }
+                }
+                intervals.clear();
+                intervals.add(input);
+                Assert.assertTrue(zoneId, IntervalUtils.utcIntervalsToLocal(counted, intervals, 0, drvMargin));
+                Assert.assertEquals(zoneId + " should not call getLocalOffset", 0, counted.localOffsetCalls);
+                for (int i = 0; i < intervals.size(); i += 2) {
+                    final long resLo = intervals.getQuick(i);
+                    final long resHi = intervals.getQuick(i + 1);
+                    Assert.assertTrue(zoneId, resLo <= resHi);
+                    final long utcLo = resLo - rawRules.getLocalOffset(resLo);
+                    final long utcHi = resHi - rawRules.getLocalOffset(resHi);
+                    Assert.assertTrue(zoneId, containsInstant(input, utcLo));
+                    Assert.assertTrue(zoneId, containsInstant(input, utcHi));
+                    final long prevUtc = (resLo - 1) - rawRules.getLocalOffset(resLo - 1);
+                    final long nextUtc = (resHi + 1) - rawRules.getLocalOffset(resHi + 1);
+                    Assert.assertFalse(zoneId, containsInstant(input, prevUtc));
+                    Assert.assertFalse(zoneId, containsInstant(input, nextUtc));
+                    if (i > 0) {
+                        Assert.assertTrue("adjacent/overlapping pieces in " + zoneId, resLo > intervals.getQuick(i - 1) + 1);
                     }
                 }
             }
@@ -5069,6 +5128,15 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 Assert.assertEquals("interval end " + i, expected[i], intervals.getQuick(i));
             }
         }
+    }
+
+    private static boolean containsInstant(LongList intervals, long instant) {
+        for (int i = 0, n = intervals.size(); i < n; i += 2) {
+            if (instant >= intervals.getQuick(i) && instant <= intervals.getQuick(i + 1)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int countPageFrames(String sql) throws SqlException {
@@ -5439,6 +5507,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
 
     private static class CountingTimeZoneRules implements TimeZoneRules {
         private final TimeZoneRules delegate;
+        private int localOffsetCalls;
         private int nextDstCalls;
         private int offsetCalls;
 
@@ -5453,11 +5522,13 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
 
         @Override
         public long getLocalOffset(long localEpoch, int year) {
+            localOffsetCalls++;
             return delegate.getLocalOffset(localEpoch, year);
         }
 
         @Override
         public long getLocalOffset(long localEpoch) {
+            localOffsetCalls++;
             return delegate.getLocalOffset(localEpoch);
         }
 
@@ -5526,6 +5597,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         }
 
         private void reset() {
+            localOffsetCalls = 0;
             nextDstCalls = 0;
             offsetCalls = 0;
         }

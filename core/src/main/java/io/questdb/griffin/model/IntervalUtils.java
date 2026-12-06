@@ -1913,8 +1913,6 @@ public final class IntervalUtils {
                     final long pieceLo = lo != Long.MIN_VALUE ? lo + cachedOffset : Long.MIN_VALUE;
                     final long pieceHi = hi != Long.MAX_VALUE ? hi + cachedOffset : Long.MAX_VALUE;
                     if (pieceLo <= pieceHi) {
-                        assert pieceLo == Long.MIN_VALUE || tzRules.getLocalOffset(pieceLo) == cachedOffset;
-                        assert pieceHi == Long.MAX_VALUE || tzRules.getLocalOffset(pieceHi) == cachedOffset;
                         intervals.add(pieceLo, pieceHi);
                     }
                     continue;
@@ -1942,8 +1940,6 @@ public final class IntervalUtils {
                     final long pieceLo = Math.max(lo != Long.MIN_VALUE ? lo + offset : Long.MIN_VALUE, runLo);
                     final long pieceHi = Math.min(hi != Long.MAX_VALUE ? hi + offset : Long.MAX_VALUE, isLastRun ? Long.MAX_VALUE : runHi - 1);
                     if (pieceLo <= pieceHi) {
-                        assert pieceLo == Long.MIN_VALUE || tzRules.getLocalOffset(pieceLo) == offset;
-                        assert pieceHi == Long.MAX_VALUE || tzRules.getLocalOffset(pieceHi) == offset;
                         intervals.add(pieceLo, pieceHi);
                     }
                     if (isLastRun) {
@@ -10149,8 +10145,6 @@ public final class IntervalUtils {
             final long pieceLo = runLo;
             final long pieceHi = Math.min(hi + offset, isLastRun ? Long.MAX_VALUE : runHi - 1);
             if (pieceLo <= pieceHi) {
-                assert isBridgeRun || tzRules.getLocalOffset(pieceLo) == offset;
-                assert tzRules.getLocalOffset(pieceHi) == offset;
                 out.add(pieceLo, pieceHi);
             }
             if (isLastRun) {
@@ -10184,15 +10178,12 @@ public final class IntervalUtils {
             final boolean isLastRun = transition > walkHi;
             final long pieceLo = Math.max(lo + offset, runLo);
             if (isLastRun) {
-                assert tzRules.getLocalOffset(pieceLo) == offset;
                 return pieceLo;
             }
             final long nextOffset = tzRules.getOffset(transition);
             final long runHi = transition + Math.max(offset, nextOffset);
             final long pieceHi = runHi - 1;
             if (pieceLo <= pieceHi) {
-                assert tzRules.getLocalOffset(pieceLo) == offset;
-                assert tzRules.getLocalOffset(pieceHi) == offset;
                 out.add(pieceLo, pieceHi);
             }
             runLo = runHi;
