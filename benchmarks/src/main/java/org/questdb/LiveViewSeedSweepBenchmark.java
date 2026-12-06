@@ -68,7 +68,7 @@ import java.util.concurrent.TimeUnit;
  * The initial seed of a live view created over a base that already holds its rows: the sweep
  * that reads them in turns of {@code cairo.live.view.checkpoint.rows} rows, each turn picking the
  * scan up where the turn before it stopped. A WHERE that the scan pushes down to the row groups of
- * parquet partitions has it read pruned rows one by one, so a turn that skipped every row the
+ * parquet partitions had it skip pruned rows one by one, so a turn that skipped every row the
  * sweep had consumed paid for the whole swept prefix again.
  * <p>
  * Each iteration builds a fresh base of {@code rows} rows over ten days, 100 keys, half of them
@@ -76,8 +76,11 @@ import java.util.concurrent.TimeUnit;
  * PARQUET. FILTERED_TIES puts each day's rows on one timestamp instead, under
  * {@code WHERE x * 2 > 0}, which passes the same rows and which the scan cannot push down: a turn
  * that found where the turn before it stopped by running the filter again over the rows at that
- * timestamp paid for the whole tie group read so far. The measured call creates the view and
- * drives its seed to completion. The scenario reads {@code format:filter:rows:turnRows}.
+ * timestamp paid for the whole tie group read so far. PUSHDOWN_TIES puts them on one timestamp
+ * under {@code WHERE x > 0}, which the scan pushes down to the parquet row groups and prunes none
+ * of: a turn that skipped the rows at that timestamp one by one paid for the whole tie group read
+ * so far. The measured call creates the view and drives its seed to completion. The scenario
+ * reads {@code format:filter:rows:turnRows}.
  * <pre>
  * mvn -pl benchmarks -am package -o -DskipTests
  * java --enable-native-access=ALL-UNNAMED \
@@ -104,7 +107,9 @@ public class LiveViewSeedSweepBenchmark {
             "NATIVE:FILTERED:2000000:10000",
             "NATIVE:UNFILTERED:2000000:10000",
             "PARQUET:FILTERED_TIES:2000000:10000",
-            "NATIVE:FILTERED_TIES:2000000:10000"
+            "NATIVE:FILTERED_TIES:2000000:10000",
+            "PARQUET:PUSHDOWN_TIES:2000000:10000",
+            "PARQUET:PUSHDOWN_TIES:4000000:10000"
     })
     public String scenario;
     private CairoEngine engine;
@@ -141,9 +146,9 @@ public class LiveViewSeedSweepBenchmark {
     public void setUp() throws Exception {
         final String[] parts = scenario.split(":");
         final boolean isParquet = "PARQUET".equals(parts[0]);
-        final boolean isTied = "FILTERED_TIES".equals(parts[1]);
+        final boolean isTied = "FILTERED_TIES".equals(parts[1]) || "PUSHDOWN_TIES".equals(parts[1]);
         where = switch (parts[1]) {
-            case "FILTERED" -> " WHERE x > 0";
+            case "FILTERED", "PUSHDOWN_TIES" -> " WHERE x > 0";
             case "FILTERED_TIES" -> " WHERE x * 2 > 0";
             default -> "";
         };

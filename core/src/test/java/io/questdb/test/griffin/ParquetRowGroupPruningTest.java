@@ -25,21 +25,33 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MetadataCacheWriter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
-
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
-
+import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
+import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -47,7 +59,19 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.function.LongPredicate;
+
 public class ParquetRowGroupPruningTest extends AbstractCairoTest {
+    // The rows of each day createPushdownSkipTable() writes, 2024-01-01 onward. The sixth day is the one
+    // testSkipRowsUnderActivePushdownAfterTableChanges() adds.
+    private static final int[] PUSHDOWN_SKIP_DAY_ROWS = {60, 20, 50, 30, 5, 10};
+    // The days createPushdownSkipTable() writes, and those of them it converts to parquet.
+    private static final boolean[] PUSHDOWN_SKIP_DAYS_PRESENT = {true, true, true, true, true, false};
+    private static final boolean[] PUSHDOWN_SKIP_PARQUET_DAYS = {true, true, false, true, false, false};
+    private static final int PUSHDOWN_SKIP_ROW_GROUP_SIZE = 10;
+    // Its WHERE pushes down to the parquet row groups, so the page-frame scan under the filter prunes them. The scan
+    // reads the designated timestamp, as a live view's does, which an interval cursor opened on it searches.
+    private static final String PUSHDOWN_SKIP_SELECT = "SELECT val, s, ts FROM x WHERE val > 0";
     // Rows createRepeatedFloatPartialParquet() writes into the parquet partition. The value is large
     // enough that the compiled filter runs its AVX2 loop rather than handling everything in the
     // scalar tail - a tiny table leaves jit/impl/avx2.h out of the picture entirely, which is the
@@ -102,7 +126,9 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         // PARTITION-frame level, which is blind to that pruning: they would count
         // physical rows the cursor never yields. All three of PageFrameRecordCursorImpl
         // .calculateSize(), .skipRows() and .size() therefore gate on
-        // hasActivePushdownFilter().
+        // hasActivePushdownFilter(): calculateSize() walks rows, size() reports an
+        // unknown size, and skipRows() passes the page frames the pruned scan reads, by
+        // their row counts, rather than the partition frames of a skip-target walk.
         //
         // No gate is reachable through a plain SELECT: a residual filter factory
         // always wraps the pushdown-carrying page-frame factory, and the wrapper's own
@@ -178,8 +204,8 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                 counter.set(5_001);
                 try (RecordCursor cursor = pageFrameFactory.getCursor(sqlExecutionContext)) {
                     cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
-                    // Gated: the walk skips only the rows the cursor yields, leaving the
-                    // rest of the request unspent. Un-gated: the skeleton branch charges
+                    // Gated: the skip passes only the frames the pruned scan reads, leaving
+                    // the rest of the request unspent. Un-gated: the skeleton branch charges
                     // all 5001 physical rows and the counter lands on 0.
                     Assert.assertEquals(5_001 - walked, counter.get());
                     Assert.assertFalse(cursor.hasNext());
@@ -6426,10 +6452,12 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     @Test
     public void testSkipRowsWithFiniteBoundUnderActivePushdown() throws Exception {
         // Direct coverage for aa809bb54f ("Fix LIMIT under-count on pushdown-pruned skip").
-        // Under active pushdown skipRows() walks row by row, and that walk must run unclamped:
-        // hasNext() charges every row it yields against maxRowsAfterSkip, so a clamp of 0 - the
-        // value LimitRecordCursor.calculateSize() passes to size a cursor it will not read - let
-        // the first hasNext() report exhaustion, and the skip then skipped nothing.
+        // Under active pushdown skipRows() used to walk row by row, and that walk had to run
+        // unclamped: hasNext() charges every row it yields against maxRowsAfterSkip, so a clamp
+        // of 0 - the value LimitRecordCursor.calculateSize() passes to size a cursor it will not
+        // read - let the first hasNext() report exhaustion, and the skip then skipped nothing.
+        // skipRows() now passes the frames the pruned scan reads by their row counts and arms
+        // the clamp where it lands, which must still skip all 16 rows under a clamp of 0.
         //
         // The route that originally reached this state, a BYTE "IS NOT NULL" that folds to TRUE
         // while leaving pushdown active, is gone now that PushdownFilterExtractor refuses null
@@ -6451,18 +6479,10 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0");
 
             try (RecordCursorFactory factory = select("SELECT * FROM x WHERE val >= 0")) {
-                RecordCursorFactory scan = factory;
-                for (int i = 0; i < 8 && scan != null && !(scan instanceof PageFrameRecordCursorFactory); i++) {
-                    scan = scan.getBaseFactory();
-                }
-                Assert.assertTrue(
-                        "expected to reach the page-frame scan under the filter wrapper [factory="
-                                + (scan == null ? "null" : scan.getClass().getSimpleName()) + ']',
-                        scan instanceof PageFrameRecordCursorFactory
-                );
+                final RecordCursorFactory scan = pageFrameScan(factory);
                 try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
-                    // size() == -1 proves pushdown is active, which is what routes skipRows()
-                    // into the walk rather than the metadata-only fast path.
+                    // size() == -1 proves pushdown is active, which has skipRows() pass the
+                    // frames the pruned scan reads rather than those of a skip-target walk.
                     Assert.assertEquals(-1, cursor.size());
                     RecordCursor.Counter counter = new RecordCursor.Counter();
                     counter.set(16);
@@ -6474,6 +6494,386 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testSkipRowsUnderActivePushdownAfterTableChanges() throws Exception {
+        // One compiled pushdown scan, reused while the table changes under it: a new day, a parquet day converted back
+        // to native, a native day converted to parquet, and a parquet day dropped. Each change moves the frames the
+        // pruned scan reads, and every skip must still land where the scan's walk does.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            createPushdownSkipTable(false);
+            final boolean[] isDayPresent = PUSHDOWN_SKIP_DAYS_PRESENT.clone();
+            final boolean[] isParquetDay = PUSHDOWN_SKIP_PARQUET_DAYS.clone();
+            sqlExecutionContext.changePageFrameSizes(4, 16);
+            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                assertPushdownSkipsMatchModel(scan, isDayPresent, isParquetDay);
+
+                execute(insertPushdownSkipDay(5));
+                isDayPresent[5] = true;
+                assertPushdownSkipsMatchModel(scan, isDayPresent, isParquetDay);
+
+                execute("ALTER TABLE x CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+                isParquetDay[0] = false;
+                assertPushdownSkipsMatchModel(scan, isDayPresent, isParquetDay);
+
+                execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-03'");
+                isParquetDay[2] = true;
+                assertPushdownSkipsMatchModel(scan, isDayPresent, isParquetDay);
+
+                execute("ALTER TABLE x DROP PARTITION LIST '2024-01-04'");
+                isDayPresent[3] = false;
+                assertPushdownSkipsMatchModel(scan, isDayPresent, isParquetDay);
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownAtServerDefaultFrameSizes() throws Exception {
+        // The server's defaults: row groups of 100_000 rows, and page frames of 100_000 to 1_000_000 rows. A skip into
+        // the third row group of 250_000 rows at one timestamp passes the two before it by their row counts and decodes
+        // only the one it lands on.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x SELECT x, '2024-01-01T12:00:00.000000Z'::TIMESTAMP FROM long_sequence(250_000)");
+            execute("INSERT INTO x VALUES (300_000, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final LongList vals = tieVals(250_000, 300_000);
+            sqlExecutionContext.changePageFrameSizes(100_000, 1_000_000);
+            try (RecordCursorFactory factory = select("SELECT val FROM x WHERE val > 0")) {
+                assertTieSkip(pageFrameScan(factory), vals, 200_001, 1);
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownDecodesOnlyTheLandingFrame() throws Exception {
+        // 1_000 rows at one timestamp in ten row groups, all of which the pushdown of WHERE val > 0 keeps, and a native
+        // row after them. A skip passes the row groups ahead of the one it lands on by their row counts and decodes only
+        // that one, as a skip without the pushdown does.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x SELECT x, '2024-01-01T12:00:00.000000Z'::TIMESTAMP FROM long_sequence(1_000)");
+            execute("INSERT INTO x VALUES (5_000, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final LongList vals = tieVals(1_000, 5_000);
+            try (RecordCursorFactory factory = select("SELECT val FROM x WHERE val > 0")) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                for (long k : new long[]{1, 99, 100, 101, 250, 300, 950, 999}) {
+                    assertTieSkip(scan, vals, k, 1);
+                }
+                // Past the parquet rows the skip decodes nothing: it lands on the native row, or on no row.
+                assertTieSkip(scan, vals, 1_000, 0);
+                assertTieSkip(scan, vals, 1_001, 0);
+                assertTieSkip(scan, vals, 1_002, 0);
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownFromTimestampInsideKeptRowGroup() throws Exception {
+        // The scan a live view's seed turn re-opens at the timestamp it fed last: an interval cursor, whose first frame
+        // starts inside a row group the pushdown keeps - at its fifth row, the first one at 2024-01-01T00:00:14.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            createPushdownSkipTable(false);
+            // The 15th row of the table is the fifth row the scan from the top yields.
+            final ObjList<PushdownScanRow> scanRows = pushdownSkipRows(PUSHDOWN_SKIP_DAYS_PRESENT, PUSHDOWN_SKIP_PARQUET_DAYS);
+            final ObjList<PushdownScanRow> rows = new ObjList<>();
+            for (int i = 4, n = scanRows.size(); i < n; i++) {
+                rows.add(scanRows.getQuick(i));
+            }
+            final long fromTimestamp = MicrosTimestampDriver.floor("2024-01-01T00:00:14.000000Z");
+            sqlExecutionContext.changePageFrameSizes(4, 16);
+            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                assertPushdownWalk(scan, fromTimestamp, rows);
+                assertPushdownSkips(scan, fromTimestamp, rows);
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownHonoursTheRowCap() throws Exception {
+        // A skip told to read at most n rows after it decodes and yields no more than those. Row 15 of the scan is the
+        // sixth of the second row group it reads, and row 50 the fifth of the second native frame of 2024-01-03.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            createPushdownSkipTable(false);
+            final ObjList<PushdownScanRow> rows = pushdownSkipRows(PUSHDOWN_SKIP_DAYS_PRESENT, PUSHDOWN_SKIP_PARQUET_DAYS);
+            sqlExecutionContext.changePageFrameSizes(4, 16);
+            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                // Five rows are left in the row group the skip lands in.
+                for (long maxRowsAfterSkip : new long[]{0, 1, 5, 6, RecordCursor.UNBOUNDED_ROW_COUNT}) {
+                    assertPushdownSkip(scan, Numbers.LONG_NULL, rows, 15, maxRowsAfterSkip);
+                }
+                // Twelve rows are left in the native frame the skip lands in.
+                for (long maxRowsAfterSkip : new long[]{0, 1, 12, 13, RecordCursor.UNBOUNDED_ROW_COUNT}) {
+                    assertPushdownSkip(scan, Numbers.LONG_NULL, rows, 50, maxRowsAfterSkip);
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownKeepsTheFrameLayout() throws Exception {
+        // A skip and a walk on one cursor, in either order, from the top and from inside a frame: each reads the frames
+        // the other numbered, so the skip under the pushdown must number them as the walk does.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            createPushdownSkipTable(false);
+            final ObjList<PushdownScanRow> rows = pushdownSkipRows(PUSHDOWN_SKIP_DAYS_PRESENT, PUSHDOWN_SKIP_PARQUET_DAYS);
+            final int rowCount = rows.size();
+            final String allRows = pushdownRowsText(rows, 0, rowCount);
+            sqlExecutionContext.changePageFrameSizes(4, 16);
+            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                final RecordMetadata metadata = scan.getMetadata();
+                // The scan's frames end after rows 10, 20, 30, 46, 62, 78, 80, 90, 100 and 105.
+                for (int k : new int[]{0, 9, 10, 11, 30, 46, 79, 80, 104, 105}) {
+                    final String message = "[k=" + k + ']';
+                    final String tail = pushdownRowsText(rows, k, rowCount);
+                    try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertEquals(message, allRows, readPushdownRows(cursor, metadata));
+                        cursor.toTop();
+                        skipPushdownRows(cursor, k);
+                        TestUtils.assertEquals(message, tail, readPushdownRows(cursor, metadata));
+                    }
+                    try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                        skipPushdownRows(cursor, k);
+                        TestUtils.assertEquals(message, tail, readPushdownRows(cursor, metadata));
+                        cursor.toTop();
+                        TestUtils.assertEquals(message, allRows, readPushdownRows(cursor, metadata));
+                    }
+                    try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                        skipPushdownRows(cursor, k);
+                        cursor.toTop();
+                        skipPushdownRows(cursor, k);
+                        TestUtils.assertEquals(message, tail, readPushdownRows(cursor, metadata));
+                    }
+                }
+                // A skip from the top, the row it lands on, a skip from there, then the first skip again from the top.
+                for (int[] skips : new int[][]{{9, 0}, {10, 9}, {11, 35}, {45, 34}, {79, 19}}) {
+                    final int k1 = skips[0];
+                    final int k2 = skips[1];
+                    final String message = "[k1=" + k1 + ", k2=" + k2 + ']';
+                    try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                        skipPushdownRows(cursor, k1);
+                        Assert.assertTrue(message, cursor.hasNext());
+                        skipPushdownRows(cursor, k2);
+                        TestUtils.assertEquals(message, pushdownRowsText(rows, k1 + 1 + k2, rowCount), readPushdownRows(cursor, metadata));
+                        cursor.toTop();
+                        skipPushdownRows(cursor, k1);
+                        TestUtils.assertEquals(message, pushdownRowsText(rows, k1, rowCount), readPushdownRows(cursor, metadata));
+                    }
+                }
+                // A walk, then m rows from the top, and a skip from there.
+                for (int[] skips : new int[][]{{1, 9}, {10, 10}, {15, 31}, {47, 33}}) {
+                    final int m = skips[0];
+                    final int k = skips[1];
+                    final String message = "[m=" + m + ", k=" + k + ']';
+                    try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertEquals(message, allRows, readPushdownRows(cursor, metadata));
+                        cursor.toTop();
+                        for (int i = 0; i < m; i++) {
+                            Assert.assertTrue(message, cursor.hasNext());
+                        }
+                        skipPushdownRows(cursor, k);
+                        TestUtils.assertEquals(message, pushdownRowsText(rows, m + k, rowCount), readPushdownRows(cursor, metadata));
+                    }
+                }
+                // A skip, then a skip of another count from the top.
+                for (int[] skips : new int[][]{{10, 30}, {46, 11}, {80, 81}, {104, 1}}) {
+                    final String message = "[k=" + skips[0] + ", k'=" + skips[1] + ']';
+                    try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                        skipPushdownRows(cursor, skips[0]);
+                        cursor.toTop();
+                        skipPushdownRows(cursor, skips[1]);
+                        TestUtils.assertEquals(message, pushdownRowsText(rows, skips[1], rowCount), readPushdownRows(cursor, metadata));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownKeepsTheWalksDecodedFrames() throws Exception {
+        // A skip under the pushdown cuts frames where a walk of the same cursor cuts them, so it keeps the row groups the
+        // walk decoded, and it leaves no skip walk on record that would have a later skip drop them.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x SELECT x, '2024-01-01T12:00:00.000000Z'::TIMESTAMP FROM long_sequence(300)");
+            execute("INSERT INTO x VALUES (5_000, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final LongList vals = tieVals(300, 5_000);
+            try (RecordCursorFactory factory = select("SELECT val FROM x WHERE val > 0")) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                final int valIndex = scan.getMetadata().getColumnIndex("val");
+                try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                    final PageFrameMemoryPool pool = ((PageFrameRecordCursorImpl) cursor).getFrameMemoryPool();
+                    assertTieVals(cursor, valIndex, vals, 0, "walk");
+                    Assert.assertEquals(3, pool.getCachedFrameCount());
+                    cursor.toTop();
+                    skipPushdownRows(cursor, 150);
+                    Assert.assertEquals(3, pool.getCachedFrameCount());
+                    assertTieVals(cursor, valIndex, vals, 150, "first skip");
+                    cursor.toTop();
+                    skipPushdownRows(cursor, 250);
+                    Assert.assertEquals(3, pool.getCachedFrameCount());
+                    assertTieVals(cursor, valIndex, vals, 250, "second skip");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownLandsOnTheRowTheWalkYields() throws Exception {
+        assertPushdownSkipsLandOnTheWalk(false);
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownLandsOnTheRowTheWalkYieldsWal() throws Exception {
+        assertPushdownSkipsLandOnTheWalk(true);
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownOverColumnTop() throws Exception {
+        // 2024-01-02 is native, and the column s starts at its 21st row, where its page frames split. Under the pushdown
+        // the skip passes those frames by their row counts and reads s as the walk does, NULL above the top.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // Three row groups, the first of which the pushdown of WHERE val > 0 prunes.
+            execute("INSERT INTO x SELECT CASE WHEN x <= 10 THEN -x ELSE x END, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(30)");
+            execute("INSERT INTO x SELECT 100 + x, timestamp_sequence('2024-01-02', 1_000_000) FROM long_sequence(20)");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE x ADD COLUMN s STRING");
+            execute("INSERT INTO x SELECT 120 + x, timestamp_sequence('2024-01-02T00:01', 1_000_000), 's' || (120 + x) FROM long_sequence(20)");
+            execute("INSERT INTO x VALUES (9_000, '2024-01-03T00:00:00.000000Z', 's9000')");
+            sqlExecutionContext.changePageFrameSizes(4, 16);
+            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                final ObjList<PushdownScanRow> rows = walkPushdownScan(scan, val -> val <= 30);
+                // The 20 rows of the row groups of 2024-01-01 the pushdown keeps, 40 of 2024-01-02 and one of 2024-01-03.
+                Assert.assertEquals(61, rows.size());
+                Assert.assertEquals("11\tnull", rows.getQuick(0).text());
+                Assert.assertEquals("140\ts140", rows.getQuick(59).text());
+                assertPushdownSkips(scan, Numbers.LONG_NULL, rows);
+                final RecordMetadata metadata = scan.getMetadata();
+                for (int k = 0, n = rows.size(); k <= n; k++) {
+                    try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertEquals(pushdownRowsText(rows, 0, n), readPushdownRows(cursor, metadata));
+                        cursor.toTop();
+                        skipPushdownRows(cursor, k);
+                        TestUtils.assertEquals("[k=" + k + ']', pushdownRowsText(rows, k, n), readPushdownRows(cursor, metadata));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownOverCompositePartition() throws Exception {
+        // 2024-01-02 is a composite native partition, which the scan reads one piece frame at a time. Under the pushdown
+        // the skip passes those frames one by one by their row counts.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        // The settings CompositePageFrameSkipTest builds its many-piece partition with.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1K");
+        node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 1000);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_PIECE_THRESHOLD, 100_000);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val LONG, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Three row groups, the first of which the pushdown of WHERE val > 0 prunes.
+            execute("""
+                    INSERT INTO x
+                    SELECT CASE WHEN x <= 10 THEN -x ELSE x END, 's' || CASE WHEN x <= 10 THEN -x ELSE x END, timestamp_sequence('2024-01-01', 1_000_000)
+                    FROM long_sequence(30)
+                    """);
+            execute("INSERT INTO x SELECT 100 + x, 's' || (100 + x), timestamp_sequence('2024-01-02', 60_000_000) FROM long_sequence(400)");
+            // A later day, so every row written to 2024-01-02 below is out of order.
+            execute("INSERT INTO x VALUES (9_000, 's9000', '2024-01-03T00:00:00.000000Z')");
+            drainWalQueue();
+            // One back-dated row per commit, each in a gap of its own, so each splits 2024-01-02 into one more piece.
+            for (int i = 0; i < 10; i++) {
+                final int minute = 20 * i + 5;
+                final long val = 1_000 + i;
+                execute("INSERT INTO x VALUES (" + val + ", 's" + val + "', '2024-01-02T" + (minute / 60 < 10 ? "0" : "") + minute / 60
+                        + ':' + (minute % 60 < 10 ? "0" : "") + minute % 60 + ":07.000000Z')");
+                drainWalQueue();
+            }
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            try (TableReader reader = engine.getReader("x")) {
+                Assert.assertTrue("test precondition: 2024-01-02 must be composite", reader.getTxFile().isPartitionComposite(1));
+                Assert.assertTrue("test precondition: 2024-01-02 must hold several pieces", reader.getGeometry().getPieceCount(1) > 2);
+            }
+            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                final ObjList<PushdownScanRow> rows = walkPushdownScan(scan, val -> val <= 30);
+                // The 20 rows of the row groups of 2024-01-01 the pushdown keeps, 410 of 2024-01-02 and one of 2024-01-03.
+                Assert.assertEquals(431, rows.size());
+                Assert.assertEquals("11\ts11", rows.getQuick(0).text());
+                // The first back-dated row follows the filler rows of 00:00 to 00:05.
+                Assert.assertEquals("1000\ts1000", rows.getQuick(26).text());
+                assertPushdownSkips(scan, Numbers.LONG_NULL, rows);
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsUnderActivePushdownStopsOnCancellation() throws Exception {
+        // The skip reads every frame the scan reads, so it consults the circuit breaker on each as a walk does. A skip
+        // past the last row lands on no frame and decodes none, so only those consultations can stop it.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            createPushdownSkipTable(false);
+            final ObjList<PushdownScanRow> rows = pushdownSkipRows(PUSHDOWN_SKIP_DAYS_PRESENT, PUSHDOWN_SKIP_PARQUET_DAYS);
+            final SqlExecutionCircuitBreaker previousBreaker = sqlExecutionContext.getCircuitBreaker();
+            final NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
+            sqlExecutionContext.changePageFrameSizes(4, 16);
+            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                final RecordCursorFactory scan = pageFrameScan(factory);
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                    breaker.cancel();
+                    final RecordCursor.Counter counter = new RecordCursor.Counter();
+                    counter.set(rows.size());
+                    try {
+                        cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                        Assert.fail("the skip must stop on the cancelled query");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                        Assert.assertTrue(e.isCancellation());
+                    }
+                }
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previousBreaker);
+                // The scan reads every row again for a query nobody cancelled.
+                assertPushdownWalk(scan, Numbers.LONG_NULL, rows);
+            } finally {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previousBreaker);
+                breaker.close();
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
 
     @Test
     public void testLongConstantOutsideIntRangePushdownNotFalsePruned() throws Exception {
@@ -6837,5 +7237,308 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0");
         execute("ALTER TABLE x RENAME COLUMN b TO c");
         execute("ALTER TABLE x RENAME COLUMN a TO b");
+    }
+
+    // Skips k rows on a fresh cursor of the raw pushdown scan, with at most maxRowsAfterSkip rows to read after it,
+    // and checks the skip against rows, those the cursor yields in order: the counter keeps the rows the cursor ran
+    // out of, the skip decodes no parquet frame but the one it lands on, and the cursor then yields the rows from
+    // rows[k] on, up to that cap.
+    private static void assertPushdownSkip(
+            RecordCursorFactory scan,
+            long fromTimestamp,
+            ObjList<PushdownScanRow> rows,
+            long k,
+            long maxRowsAfterSkip
+    ) throws SqlException {
+        try (RecordCursor cursor = openPushdownScan(scan, fromTimestamp)) {
+            final RecordCursor.Counter counter = new RecordCursor.Counter();
+            counter.set(k);
+            cursor.skipRows(counter, maxRowsAfterSkip);
+            final String message = "[k=" + k + ", maxRowsAfterSkip=" + maxRowsAfterSkip + ']';
+            final int rowCount = rows.size();
+            Assert.assertEquals(message, Math.max(0, k - rowCount), counter.get());
+            // The parquet frame the skip lands on, if it reads a row of it.
+            final int landingFrameCount = k < rowCount && maxRowsAfterSkip != 0 && rows.getQuick((int) k).isParquet() ? 1 : 0;
+            final int decodedFrameCount = ((PageFrameRecordCursorImpl) cursor).getFrameMemoryPool().getCachedFrameCount();
+            Assert.assertTrue(
+                    message + " the skip decoded parquet frames it passed [decodedFrameCount=" + decodedFrameCount + ']',
+                    decodedFrameCount <= landingFrameCount
+            );
+            final int lo = (int) Math.min(k, rowCount);
+            final int hi = maxRowsAfterSkip == RecordCursor.UNBOUNDED_ROW_COUNT ? rowCount : (int) Math.min(rowCount, lo + maxRowsAfterSkip);
+            TestUtils.assertEquals(message, pushdownRowsText(rows, lo, hi), readPushdownRows(cursor, scan.getMetadata()));
+        }
+    }
+
+    // Checks every skip on a fresh cursor of the raw pushdown scan, from none to two rows past the end and an unbounded
+    // one, against rows, those the cursor yields in order.
+    private static void assertPushdownSkips(RecordCursorFactory scan, long fromTimestamp, ObjList<PushdownScanRow> rows) throws SqlException {
+        for (long k = 0, n = rows.size() + 2L; k <= n; k++) {
+            assertPushdownSkip(scan, fromTimestamp, rows, k, RecordCursor.UNBOUNDED_ROW_COUNT);
+        }
+        assertPushdownSkip(scan, fromTimestamp, rows, Long.MAX_VALUE, RecordCursor.UNBOUNDED_ROW_COUNT);
+    }
+
+    // Checks the walk of the raw pushdown scan of PUSHDOWN_SKIP_SELECT over the days of createPushdownSkipTable() that
+    // isDayPresent marks against the model of pushdownSkipRows(), and then every skip against the walk.
+    private static void assertPushdownSkipsMatchModel(RecordCursorFactory scan, boolean[] isDayPresent, boolean[] isParquetDay) throws SqlException {
+        final ObjList<PushdownScanRow> rows = pushdownSkipRows(isDayPresent, isParquetDay);
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        assertPushdownWalk(scan, Numbers.LONG_NULL, rows);
+        Assert.assertTrue("the pushdown must prune row groups", ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+        assertPushdownSkips(scan, Numbers.LONG_NULL, rows);
+    }
+
+    // Checks that the raw scan reports the unknown size of an active pushdown and yields rows, from fromTimestamp on.
+    private static void assertPushdownWalk(RecordCursorFactory scan, long fromTimestamp, ObjList<PushdownScanRow> rows) throws SqlException {
+        try (RecordCursor cursor = openPushdownScan(scan, fromTimestamp)) {
+            // An entity scan reports an unknown size only while its pushdown is active.
+            Assert.assertEquals(-1, cursor.size());
+            TestUtils.assertEquals(pushdownRowsText(rows, 0, rows.size()), readPushdownRows(cursor, scan.getMetadata()));
+        }
+    }
+
+    // Skips k rows on a fresh cursor of the raw pushdown scan of a table of one val per row, and checks the rows the
+    // counter keeps, the parquet frames the skip decoded and the vals the cursor yields after it against vals, those
+    // the cursor yields in order.
+    private static void assertTieSkip(RecordCursorFactory scan, LongList vals, long k, int expectedDecodedFrames) throws SqlException {
+        try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+            Assert.assertEquals(-1, cursor.size());
+            final RecordCursor.Counter counter = new RecordCursor.Counter();
+            counter.set(k);
+            cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
+            final String message = "[k=" + k + ']';
+            Assert.assertEquals(message, Math.max(0, k - vals.size()), counter.get());
+            Assert.assertEquals(
+                    message,
+                    expectedDecodedFrames,
+                    ((PageFrameRecordCursorImpl) cursor).getFrameMemoryPool().getCachedFrameCount()
+            );
+            assertTieVals(cursor, scan.getMetadata().getColumnIndex("val"), vals, (int) Math.min(k, vals.size()), message);
+        }
+    }
+
+    // Checks that the cursor yields vals from vals[lo] on, and nothing after them.
+    private static void assertTieVals(RecordCursor cursor, int valIndex, LongList vals, int lo, String message) {
+        final Record record = cursor.getRecord();
+        for (int i = lo, n = vals.size(); i < n; i++) {
+            Assert.assertTrue(message, cursor.hasNext());
+            Assert.assertEquals(message, vals.getQuick(i), record.getLong(valIndex));
+        }
+        Assert.assertFalse(message, cursor.hasNext());
+    }
+
+    // Writes days one to five of PUSHDOWN_SKIP_DAY_ROWS and converts days one, two and four to parquet, in row groups
+    // of PUSHDOWN_SKIP_ROW_GROUP_SIZE rows.
+    private static void createPushdownSkipTable(boolean isWal) throws SqlException {
+        execute("CREATE TABLE x (val LONG, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : ""));
+        for (int day = 0; day < 5; day++) {
+            execute(insertPushdownSkipDay(day));
+        }
+        if (isWal) {
+            drainWalQueue();
+        }
+        execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-04'");
+        if (isWal) {
+            drainWalQueue();
+        }
+    }
+
+    // The INSERT of the rows of a day of PUSHDOWN_SKIP_DAY_ROWS, 0 for 2024-01-01. Row r of the day sits r seconds past
+    // its midnight, and its val is the one pushdownSkipVal() gives its number among the rows of every day, with s
+    // reading 's' and the val.
+    private static String insertPushdownSkipDay(int day) {
+        int n = 1;
+        for (int d = 0; d < day; d++) {
+            n += PUSHDOWN_SKIP_DAY_ROWS[d];
+        }
+        final StringSink sink = new StringSink();
+        sink.put("INSERT INTO x VALUES ");
+        for (int r = 0, dayRows = PUSHDOWN_SKIP_DAY_ROWS[day]; r < dayRows; r++, n++) {
+            if (r > 0) {
+                sink.put(", ");
+            }
+            final long val = pushdownSkipVal(n);
+            if (val == Numbers.LONG_NULL) {
+                sink.put("(NULL, NULL");
+            } else {
+                sink.put('(').put(val).put(", 's").put(val).put('\'');
+            }
+            sink.put(", '2024-01-0").put(day + 1).put("T00:00:").put(r < 10 ? "0" : "").put(r).put(".000000Z')");
+        }
+        return sink.toString();
+    }
+
+    private static RecordCursor openPushdownScan(RecordCursorFactory scan, long fromTimestamp) throws SqlException {
+        return fromTimestamp == Numbers.LONG_NULL
+                ? scan.getCursor(sqlExecutionContext)
+                : ((PageFrameRecordCursorFactory) scan).getCursorFromTimestamp(sqlExecutionContext, fromTimestamp);
+    }
+
+    // The page-frame scan under the filter of a query whose WHERE pushes down to parquet row groups. The live view
+    // refresh job drives this raw scan: its own filter is null while the pushdown prunes it.
+    private static RecordCursorFactory pageFrameScan(RecordCursorFactory factory) {
+        RecordCursorFactory scan = factory;
+        for (int i = 0; i < 8 && scan != null && !(scan instanceof PageFrameRecordCursorFactory); i++) {
+            scan = scan.getBaseFactory();
+        }
+        Assert.assertTrue(
+                "expected to reach the page-frame scan under the filter wrapper [factory="
+                        + (scan == null ? "null" : scan.getClass().getSimpleName()) + ']',
+                scan instanceof PageFrameRecordCursorFactory
+        );
+        return scan;
+    }
+
+    private static String pushdownRowsText(ObjList<PushdownScanRow> rows, int lo, int hi) {
+        final StringSink sink = new StringSink();
+        for (int i = lo; i < hi; i++) {
+            sink.put(rows.getQuick(i).text()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    // The rows the raw scan of PUSHDOWN_SKIP_SELECT yields over the days of createPushdownSkipTable() that isDayPresent
+    // marks, in timestamp order: every row of a native day, and the rows of each row group of a parquet day that holds
+    // a positive val, the row groups the pushdown of WHERE val > 0 keeps. Day two stays parquet, so no NULL val
+    // reaches the scan.
+    private static ObjList<PushdownScanRow> pushdownSkipRows(boolean[] isDayPresent, boolean[] isParquetDay) {
+        final ObjList<PushdownScanRow> rows = new ObjList<>();
+        int firstN = 1;
+        for (int day = 0; day < PUSHDOWN_SKIP_DAY_ROWS.length; day++) {
+            final int dayRows = PUSHDOWN_SKIP_DAY_ROWS[day];
+            for (int groupLo = 0; isDayPresent[day] && groupLo < dayRows; groupLo += PUSHDOWN_SKIP_ROW_GROUP_SIZE) {
+                final int groupHi = Math.min(dayRows, groupLo + PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+                // NULL is Long.MIN_VALUE, which is not positive either.
+                boolean isKept = !isParquetDay[day];
+                for (int r = groupLo; r < groupHi && !isKept; r++) {
+                    isKept = pushdownSkipVal(firstN + r) > 0;
+                }
+                for (int r = groupLo; r < groupHi && isKept; r++) {
+                    final long val = pushdownSkipVal(firstN + r);
+                    rows.add(new PushdownScanRow(val + "\ts" + val, isParquetDay[day]));
+                }
+            }
+            firstN += dayRows;
+        }
+        return rows;
+    }
+
+    // The val of the n-th row, counted from 1, of the days of PUSHDOWN_SKIP_DAY_ROWS; Numbers.LONG_NULL for NULL. On
+    // 2024-01-01, row groups of only negative vals alternate with ones that mix both signs, starting with a negative one.
+    // 2024-01-02 holds only negative vals and NULLs, and the first row group of 2024-01-04 only negative vals. A
+    // mixed run is negative on every third row.
+    private static long pushdownSkipVal(int n) {
+        if (n <= 60) {
+            return (n - 1) / PUSHDOWN_SKIP_ROW_GROUP_SIZE % 2 == 0 ? -n : mixedPushdownSkipVal(n);
+        }
+        if (n <= 80) {
+            return n % 4 == 0 ? Numbers.LONG_NULL : -n;
+        }
+        if (n <= 130) {
+            return mixedPushdownSkipVal(n);
+        }
+        if (n <= 160) {
+            return n <= 140 ? -n : mixedPushdownSkipVal(n);
+        }
+        return n;
+    }
+
+    private static long mixedPushdownSkipVal(int n) {
+        return n % 3 == 0 ? -n : n;
+    }
+
+    // The rows the cursor yields from where it stands, as val and s on a line each.
+    private static String readPushdownRows(RecordCursor cursor, RecordMetadata metadata) {
+        final int valIndex = metadata.getColumnIndex("val");
+        final int sIndex = metadata.getColumnIndex("s");
+        final StringSink sink = new StringSink();
+        final Record record = cursor.getRecord();
+        while (cursor.hasNext()) {
+            CursorPrinter.printColumn(record, metadata, valIndex, sink, false, false, "null");
+            sink.put('\t');
+            CursorPrinter.printColumn(record, metadata, sIndex, sink, false, false, "null");
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static ObjList<PushdownScanRow> reversePushdownRows(ObjList<PushdownScanRow> rows) {
+        final ObjList<PushdownScanRow> reversed = new ObjList<>(rows.size());
+        for (int i = rows.size() - 1; i > -1; i--) {
+            reversed.add(rows.getQuick(i));
+        }
+        return reversed;
+    }
+
+    // Skips k rows the cursor still has from where it stands.
+    private static void skipPushdownRows(RecordCursor cursor, long k) {
+        final RecordCursor.Counter counter = new RecordCursor.Counter();
+        counter.set(k);
+        cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
+        Assert.assertEquals("[k=" + k + ']', 0, counter.get());
+    }
+
+    // The vals 1 to tieRows, then nativeVal: the rows of a parquet day of tieRows rows at one timestamp, all of which
+    // WHERE val > 0 passes, and the one row of the native day after it.
+    private static LongList tieVals(int tieRows, long nativeVal) {
+        final LongList vals = new LongList(tieRows + 1);
+        for (int val = 1; val <= tieRows; val++) {
+            vals.add(val);
+        }
+        vals.add(nativeVal);
+        return vals;
+    }
+
+    // The rows the walk of the raw pushdown scan yields, each in a parquet frame when isParquetVal accepts its val.
+    private static ObjList<PushdownScanRow> walkPushdownScan(RecordCursorFactory scan, LongPredicate isParquetVal) throws SqlException {
+        final ObjList<PushdownScanRow> rows = new ObjList<>();
+        final RecordMetadata metadata = scan.getMetadata();
+        final int valIndex = metadata.getColumnIndex("val");
+        final StringSink sink = new StringSink();
+        try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+            Assert.assertEquals(-1, cursor.size());
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                sink.clear();
+                CursorPrinter.printColumn(record, metadata, valIndex, sink, false, false, "null");
+                sink.put('\t');
+                CursorPrinter.printColumn(record, metadata, metadata.getColumnIndex("s"), sink, false, false, "null");
+                rows.add(new PushdownScanRow(sink.toString(), isParquetVal.test(record.getLong(valIndex))));
+            }
+        }
+        return rows;
+    }
+
+    private void assertPushdownSkipsLandOnTheWalk(boolean isWal) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, PUSHDOWN_SKIP_ROW_GROUP_SIZE);
+        assertMemoryLeak(() -> {
+            createPushdownSkipTable(isWal);
+            final ObjList<PushdownScanRow> rows = pushdownSkipRows(PUSHDOWN_SKIP_DAYS_PRESENT, PUSHDOWN_SKIP_PARQUET_DAYS);
+            // 30 rows of 2024-01-01, 50 of 2024-01-03, 20 of 2024-01-04 and 5 of 2024-01-05, of the 165 rows of the table.
+            Assert.assertEquals(105, rows.size());
+            sqlExecutionContext.changePageFrameSizes(4, 16);
+            try {
+                try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                    final RecordCursorFactory scan = pageFrameScan(factory);
+                    assertPushdownWalk(scan, Numbers.LONG_NULL, rows);
+                    Assert.assertTrue("the pushdown must prune row groups", ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+                    assertPushdownSkips(scan, Numbers.LONG_NULL, rows);
+                }
+                // The backward scan yields the same rows in reverse.
+                try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT + " ORDER BY ts DESC")) {
+                    final RecordCursorFactory scan = pageFrameScan(factory);
+                    final ObjList<PushdownScanRow> reversedRows = reversePushdownRows(rows);
+                    assertPushdownWalk(scan, Numbers.LONG_NULL, reversedRows);
+                    assertPushdownSkips(scan, Numbers.LONG_NULL, reversedRows);
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    // A row the raw pushdown scan yields, as val and s, and whether it sits in a parquet frame.
+    private record PushdownScanRow(String text, boolean isParquet) {
     }
 }

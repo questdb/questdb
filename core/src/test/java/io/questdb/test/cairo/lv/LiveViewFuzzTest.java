@@ -471,6 +471,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SPARSE_DEPARTURE_KEEP = 1;
     private static final int SPARSE_DEPARTURE_SHAPES = 3;
     private static final int SPARSE_DEPARTURE_TRUNCATE = 0;
+    // Salt the draw of a runSeedResumeFuzz run's page frame sizes apart from the run's sequence, so the run draws what
+    // it drew before the draw existed.
+    private static final long SEED_RESUME_PAGE_FRAME_SALT0 = 0xA54FF53A510E527FL;
+    private static final long SEED_RESUME_PAGE_FRAME_SALT1 = 0x9B05688C1F83D9ABL;
     // Salt the draw of a runSeedResumeFuzz run's parquet row group size apart from the run's sequence, so the run
     // draws what it drew before the draw existed.
     private static final long SEED_RESUME_ROW_GROUP_SALT0 = 0x2127599BF4325C37L;
@@ -481,6 +485,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE = 1;
     private static final int SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED = 10;
     private static final int SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT = 11;
+    private static final int SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_PAST_PAGE_FRAME = 13;
     private static final String[] SEED_RESUME_SHAPE_NAMES = {
             "a removal declined over rows the resume's root does not cover",
             "a restart declined after a removal and a commit that ties the newest row before CREATE",
@@ -494,7 +499,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a sweep turn that skipped more than the one row it fed last where it re-opened the base",
             "a filtered sweep turn that ran the filter again over the rows it skipped, to count them",
             "a filtered sweep turn that skipped rows the filter rejected by their count, without the filter",
-            "a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned"
+            "a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned",
+            "a filtered sweep turn whose skip by count passed a whole page frame of a scan the pushdown prunes"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
@@ -513,7 +519,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // a restart declined after a removal and a commit that ties the newest row before CREATE
             {2911813235356583669L, 8821627418422129891L},
             // a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned
-            {-9215457530176785074L, -2411719764940844883L}
+            {-9215457530176785074L, -2411719764940844883L},
+            // a filtered sweep turn whose skip by count passed whole native and parquet page frames under the pushdown
+            {-6724512268421525018L, 8746944171092503090L}
     };
     private static final int SEED_RESUME_SHAPE_SHIFTED = 8;
     private static final int SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS = 9;
@@ -1578,10 +1586,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // A seeding view restarted mid-sweep, again and again, over a base that changes between the restarts: rows
         // committed above every row, and either rows back-dated below the rows the sweep read, or removals of days
         // the view's checkpoint root covers together with parquet conversions of days into row groups of a few rows,
-        // under an optional filter whose pushdown prunes some of them. Each restart resumes on a fresh pin of the
-        // base, and must find its place there by content, re-read the rows it holds past its root, and rebuild the
-        // view when a back-dated row reached the rows it read. The view equals its SELECT over a shadow of every
-        // insert. The questdb.fuzz.lv.seed.resume.runs property sets the number of runs, 4 by default.
+        // under an optional filter whose pushdown prunes some of them, over page frames of a few rows. Each restart
+        // resumes on a fresh pin of the base, and must find its place there by content, re-read the rows it holds past
+        // its root, and rebuild the view when a back-dated row reached the rows it read. The view equals its SELECT
+        // over a shadow of every insert. The questdb.fuzz.lv.seed.resume.runs property sets the number of runs, 4 by
+        // default.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
@@ -1597,8 +1606,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // parquet conversion, restart a filtered one, whose resume also counts its root's rows past a row group the
         // pushdown pruned, resume on a base that lost rows below the root, rebuild the view from the base, and
         // re-open the base in a turn at a timestamp where the sweep fed or the filter rejected more rows than the
-        // one it fed last, under a filter both running it again over those rows and skipping them by count. And the
-        // removal and restart the generator declines. A generator change that stops producing a shape fails here.
+        // one it fed last, under a filter both running it again over those rows and skipping them by count, past a
+        // whole page frame of a scan the pushdown prunes too. And the removal and restart the generator declines. A
+        // generator change that stops producing a shape fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
             for (int s = 0; s < SEED_RESUME_SHAPE_SEEDS.length; s++) {
@@ -2567,6 +2577,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return new Rnd(rnd.getSeed0() ^ SEED_MARKER_SALT0, rnd.getSeed1() ^ SEED_MARKER_SALT1);
     }
 
+    // The sequence a run of runSeedResumeFuzz draws its page frame sizes from, drawn from the run's without advancing
+    // it.
+    private static Rnd seedResumePageFrameRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ SEED_RESUME_PAGE_FRAME_SALT0, rnd.getSeed1() ^ SEED_RESUME_PAGE_FRAME_SALT1);
+    }
+
     // The sequence a run of runSeedResumeFuzz draws its parquet row group size from, drawn from the run's without
     // advancing it.
     private static Rnd seedResumeRowGroupRnd(Rnd rnd) {
@@ -2805,6 +2821,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return committed;
     }
 
+    private static boolean hasParquetPartition(String tableName) {
+        try (TableReader reader = engine.getReader(tableName)) {
+            return reader.hasParquetPartitions();
+        }
+    }
+
     // Whether any of the rows before CREATE falls on the day starting at dayTs.
     private static boolean hasRowsOnDay(long[] tsv, int preCount, long dayTs) {
         for (int k = 0; k < preCount; k++) {
@@ -2876,14 +2898,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // One refresh pass of runSeedResumeFuzz. A filtered seeding view whose sweep counted more base rows at its last
     // fed timestamp than the rows it fed there, so rows the filter rejected among them, has its next turn skip them
     // by that count. The pass records that shape when its one turn did: it skipped exactly those rows, and ran the
-    // filter over none of them again. A filtered view's resume from a root counts the base rows at the root's newest
-    // timestamp through the root's last row on the scan the filter's pushdown prunes, and its turn skips them by that
-    // count. The pass records the restart whose count passed a pruned row group: its turn skipped fewer rows than the
-    // base holds there.
+    // filter over none of them again. It also records the turn that skipped them past a whole page frame of a scan
+    // the filter's pushdown prunes, isPushdownScan telling whether the view's plan pushes the filter down: a frame
+    // starting at the timestamp holds a row group's rows at most, or a page frame's. A filtered view's resume from a
+    // root counts the base rows at the root's newest timestamp through the root's last row on the scan the filter's
+    // pushdown prunes, and its turn skips them by that count. The pass records the restart whose count passed a
+    // pruned row group: its turn skipped fewer rows than the base holds there.
     private static void runSeedResumeFuzzPass(
             LiveViewRefreshJob job,
             LiveViewInstance instance,
             boolean withWhere,
+            boolean isPushdownScan,
             IntHashSet shapes
     ) throws SqlException {
         final LiveViewSeedResumePlan resumePlan = instance.getSeedResumePlan();
@@ -2906,6 +2931,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore == lastFedTsBaseRows
                 && stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) == refilteredBefore) {
             shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT);
+            if (isPushdownScan && lastFedTsBaseRows > Math.max(
+                    configuration.getPartitionEncoderParquetRowGroupSize(),
+                    configuration.getSqlPageFrameMaxRows()
+            )) {
+                shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_PAST_PAGE_FRAME);
+            }
         }
         if (isPositionOwed
                 && instance.isSeedResumeAttempted()
@@ -9783,6 +9814,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // Row groups of a few rows, so the pushdown of WHERE i > 0 prunes row groups inside the ties of a converted
         // day, and with them rows a resume counts at its root's newest timestamp.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4 + seedResumeRowGroupRnd(rnd).nextInt(4));
+        // Page frames of one to five rows, mostly fewer than a row group holds, so a native day splits into several
+        // under the pushdown too, and a turn's skip by count past a tie of a few rows passes whole ones.
+        final Rnd pageFrameRnd = seedResumePageFrameRnd(rnd);
+        final int pageFrameMinRows = 1 + pageFrameRnd.nextInt(3);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, pageFrameMinRows);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, pageFrameMinRows + pageFrameRnd.nextInt(3));
         final int rowCount = 60 + rnd.nextInt(140);
         final int symCount = 1 + rnd.nextInt(SYMBOLS.length);
         final int variant = FIXED_WIDTH_VARIANTS[rnd.nextInt(FIXED_WIDTH_VARIANTS.length)];
@@ -9830,6 +9867,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
         // The days a conversion may still take, oldest first: every day but the newest one of the rows before CREATE.
         long nextConvertibleDay = tsv[0] - tsv[0] % Micros.DAY_MICROS;
+        // Whether the view's plan pushes WHERE i > 0 down to parquet row groups: the refresh job compiles it on the
+        // view's first pass after CREATE or a restart, and pushes the filter down when the base holds a parquet
+        // partition then.
+        boolean isPushdownScan = false;
         LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
         try {
             for (int step = 0; step < 400; step++) {
@@ -9843,7 +9884,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 switch (rnd.nextInt(6)) {
                     case 0, 1 -> {
                         for (int turn = 0, turns = 1 + rnd.nextInt(3); turn < turns; turn++) {
-                            runSeedResumeFuzzPass(job, instance, withWhere, shapes);
+                            if (instance.getCompiledPlan() == null) {
+                                isPushdownScan = withWhere && hasParquetPartition("base");
+                            }
+                            runSeedResumeFuzzPass(job, instance, withWhere, isPushdownScan, shapes);
                         }
                     }
                     case 2 -> {

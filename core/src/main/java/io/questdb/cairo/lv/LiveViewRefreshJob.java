@@ -12975,7 +12975,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // the turn has yet to feed. Skipping every row the sweep consumed from the bound
                 // instead costs each turn the whole swept prefix again: a WHERE pushed down to a
                 // parquet partition's row groups prunes rows from the scan, and the skip then
-                // walks it row by row.
+                // passes every page frame the scan reads up to the turn's first row.
                 try (RecordCursor pageCursor = pageFrameFactory.getCursorFromTimestamp(
                         executionContext,
                         lastFedTs != Numbers.LONG_NULL ? lastFedTs : viewLowerBoundTimestamp
@@ -12999,8 +12999,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         // The skip runs below the filter and the anchor dispatch, which would
                         // otherwise reset the partitions the rows open again. It skips the base
                         // rows the sweep consumed at lastFedTs by their count, the rows the filter
-                        // rejected among them included, which takes the frames' metadata alone
-                        // unless a parquet pushdown filter prunes the scan. A sweep that does not
+                        // rejected among them included, which takes the frames' metadata alone,
+                        // also on a scan a parquet pushdown filter prunes. A sweep that does not
                         // know that count finds the rows it fed there through the filter instead:
                         // they are the first ones there the filter passes, and the base rows the
                         // filter reads on the way are the count, which the turns after this one

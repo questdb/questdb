@@ -217,8 +217,8 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     @Test
     public void testFilteredSeedOverParquetSkipsOnlyTheRowsAtTheLastFedTimestamp() throws Exception {
         // The case that read the whole swept prefix again on every turn: the pushdown of the WHERE
-        // prunes day one's row group, so a skip of the rows the sweep consumed walks the scan row
-        // by row from the view's lower bound.
+        // prunes day one's row group, and a skip of the rows the sweep consumed walked the pruned
+        // scan row by row from the view's lower bound.
         assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(true, true);
     }
 
@@ -256,21 +256,20 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testFilteredSeedTieGroupInMultiFrameNativePartitionNextToParquet() throws Exception {
+        // The case below with page frames of 16 to 64 rows: the 500 rows at one timestamp span eight native frames,
+        // and the turns' skips pass whole ones under the pushdown.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 16);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 64);
+        assertFilteredSeedTieGroupInNativePartitionNextToParquet();
+    }
+
+    @Test
     public void testFilteredSeedTieGroupInNativePartitionNextToParquet() throws Exception {
         // 2026-01-01 is a parquet partition of 20 rows WHERE x > 0 rejects, one row group its pushdown prunes, and
         // 2026-01-02 a native one holding 500 rows at one timestamp. The pushdown stays on over the native
-        // partition, where the turns' skips walk the rows they skip without running the filter.
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
-        assertMemoryLeak(() -> {
-            createTieBase();
-            insertTieRows("2026-01-01T06:00:00.000000Z", 1, 20, "-{n}");
-            insertTieRows("2026-01-02T12:00:00.000000Z", 21, 500, ONE_IN_THREE_POSITIVE);
-            insertTieRows("2026-01-03T12:00:00.000000Z", 521, 10, "{n}");
-            drainWalQueue();
-            execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
-            drainWalQueue();
-            assertTieSeedMatchesModel(" WHERE x > 0", x -> Math.abs(x) > 20, x -> x > 0, " WHERE x > 0");
-        });
+        // partition, where the turns' skips pass the frames they skip by their row counts, without the filter.
+        assertFilteredSeedTieGroupInNativePartitionNextToParquet();
     }
 
     @Test
@@ -281,8 +280,8 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     @Test
     public void testFilteredSeedTieGroupInParquetUnderPushdown() throws Exception {
         // 1_000 rows at one timestamp in a parquet partition under WHERE x > 0, which the scan pushes down to the
-        // partition's row groups and prunes none of: the turns' skips walk the rows they skip without running
-        // the filter.
+        // partition's row groups and prunes none of: the turns' skips pass the frames they skip by their row
+        // counts, without the filter.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
             createTieBase();
@@ -315,6 +314,27 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
             drainWalQueue();
             assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x % 3 == 0, " WHERE x % 3 = 0");
+        });
+    }
+
+    @Test
+    public void testFilteredSeedTieGroupStartingInsideKeptParquetRowGroup() throws Exception {
+        // 50 rows at 06:00 share the first row group, which the pushdown keeps, with tie rows 1 to 50. A turn re-opens
+        // the scan at the tie's timestamp, so its first frame starts at the row group's 51st row, and its skip passes
+        // that frame and the row groups the pushdown keeps after it by their row counts.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBaseWithPrunedRowGroups(50, false);
+            // The scan yields every row whose x is above 1_000 by its absolute value: those at 06:00 and on 2026-01-02.
+            // Tie row n, whose x is n by its absolute value, sits at row n + 49 of 2026-01-01, in row group
+            // (n + 49) / 100, which the pushdown keeps when it is even.
+            assertTieSeedMatchesModel(
+                    " WHERE x > 0",
+                    x -> Math.abs(x) > 1_000 || (Math.abs(x) + 49) / 100 % 2 == 0,
+                    x -> x > 0,
+                    " WHERE x > 0"
+            );
         });
     }
 
@@ -474,6 +494,22 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
                 assertNoRefreshFaults("lv");
             }
             assertTieViewEquals(TIE_SELECT + " WHERE x > 0");
+        });
+    }
+
+    // 2026-01-01 is a parquet partition of 20 rows WHERE x > 0 rejects, one row group its pushdown prunes, 2026-01-02 a
+    // native one holding 500 rows at one timestamp, and 2026-01-03 one of ten rows at another.
+    private void assertFilteredSeedTieGroupInNativePartitionNextToParquet() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBase();
+            insertTieRows("2026-01-01T06:00:00.000000Z", 1, 20, "-{n}");
+            insertTieRows("2026-01-02T12:00:00.000000Z", 21, 500, ONE_IN_THREE_POSITIVE);
+            insertTieRows("2026-01-03T12:00:00.000000Z", 521, 10, "{n}");
+            drainWalQueue();
+            execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+            drainWalQueue();
+            assertTieSeedMatchesModel(" WHERE x > 0", x -> Math.abs(x) > 20, x -> x > 0, " WHERE x > 0");
         });
     }
 
