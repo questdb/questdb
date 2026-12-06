@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.GeoIntFunction;
 import io.questdb.griffin.engine.functions.GeoLongFunction;
 import io.questdb.griffin.engine.functions.GeoShortFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
@@ -63,12 +64,16 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
         final int type = ColumnType.getGeoHashTypeWithBits(bits);
         switch (ColumnType.tagOf(type)) {
             case ColumnType.GEOBYTE:
+                Misc.freeObjList(args);
                 return new RndByteFunction(type);
             case ColumnType.GEOSHORT:
+                Misc.freeObjList(args);
                 return new RndShortFunction(type);
             case ColumnType.GEOINT:
+                Misc.freeObjList(args);
                 return new RndGeoIntFunction(type);
             default:
+                Misc.freeObjList(args);
                 return new RndLongFunction(type);
         }
     }

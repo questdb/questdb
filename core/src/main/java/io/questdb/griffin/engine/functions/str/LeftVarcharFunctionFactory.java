@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
@@ -62,8 +63,10 @@ public class LeftVarcharFunctionFactory implements FunctionFactory {
         if (countFunc.isConstant()) {
             int count = countFunc.getInt(null);
             if (count != Numbers.INT_NULL) {
+                Misc.free(countFunc);
                 return new ConstCountFunc(varcharFunc, count);
             } else {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
         }
