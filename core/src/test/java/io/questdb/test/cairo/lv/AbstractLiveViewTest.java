@@ -150,6 +150,11 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     protected static final int SEED_COMPLETION_PASSES = 2000;
     // How long a test waits for a thread it started to reach a point or to finish; only a broken run waits it out.
     protected static final long THREAD_JOIN_MILLIS = 60_000;
+    // The view of the tie-group cases, over the base createTieBase makes.
+    protected static final String TIE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
+            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
+    // The timestamp most tie-group cases put their rows at.
+    protected static final String TIE_TS = "2026-01-01T12:00:00.000000Z";
     // Hosted Windows CI agents run these suites about 15-20x slower than Linux/mac (measured
     // against build 280635: LiveViewConcurrencyTest 205s vs 9.5s, LiveViewCheckpointKeyedScanTest
     // 235s vs 15s). The soak tests are pure redundancy: each extra row only deepens race exposure,
@@ -164,6 +169,8 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     protected static final int TIER_READ_RECOMPUTE = 1;
     protected static final int TIER_READ_SKIPPED = 0;
     protected static final int TIER_READ_TABLE_ONLY = 2;
+    // The designated timestamp's type of the base createTieBase made, which insertTieRows casts to.
+    private String tieTimestampType = "TIMESTAMP";
 
 
     /**
@@ -1206,6 +1213,14 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
         }
     }
 
+    // Removes the filter installSeedFilter installs, which would otherwise answer test_latched_counter() in the
+    // next test of the JVM. A hook of its own name, like the two below, so a subclass overriding tearDown()
+    // without calling super cannot skip it.
+    @After
+    public void clearSeedFilter() {
+        TestLatchedCounterFunctionFactory.reset(null);
+    }
+
     // A stalled stdout backs the async log ring up, and a full ring drops every record that
     // does not wait for a slot. Hosted CI agents stall it for seconds at a time, which dropped
     // the refresh job lines tests assert through LogCapture. A guaranteed logger waits instead.
@@ -1540,6 +1555,21 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * The view's rows against {@code oracleSelect}'s, both sorted by timestamp and x, which the tie-group cases keep
+     * unique.
+     */
+    protected static void assertTieViewEquals(String oracleSelect) throws Exception {
+        TestUtils.assertSqlCursors(
+                engine,
+                sqlExecutionContext,
+                "(" + oracleSelect + ") ORDER BY 1, 3",
+                "(lv) ORDER BY 1, 3",
+                LOG,
+                true
+        );
+    }
+
+    /**
      * Runs the named seeding view's turns, one refresh pass each, until its seed completes, adding the rows
      * each turn fed to {@code fedRowsPerTurn}, which it returns.
      */
@@ -1556,6 +1586,7 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     /**
      * Has {@code test_latched_counter()} pass the rows of the named view's base whose x column {@code isPassing}
      * accepts. Call it before the view's CREATE, whose filter takes the callback it finds.
+     * {@link #clearSeedFilter} removes it after the test.
      */
     protected static LiveViewSeedSweepModel.FilterCallback installSeedFilter(String viewName, LongPredicate isPassing) {
         final LiveViewSeedSweepModel.FilterCallback callback = new LiveViewSeedSweepModel.FilterCallback(engine, viewName, isPassing);
@@ -1595,6 +1626,14 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
         ) {
             return LiveViewSeedSweepModel.of(cursor, isYielded, isPassing, turnRows);
         }
+    }
+
+    /**
+     * A base for the tie-group cases, which {@link #insertTieRows} fills.
+     */
+    protected void createTieBase(String timestampType, String symbolType) throws Exception {
+        tieTimestampType = timestampType;
+        execute("CREATE TABLE base (ts " + timestampType + ", sym " + symbolType + ", x LONG, tag VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
     }
 
     /**
@@ -1665,6 +1704,18 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
             }
         }
         Assert.fail("the repair on '" + viewName + "' never parked on its turn budget");
+    }
+
+    /**
+     * Inserts {@code count} rows at {@code ts} into {@code table}, numbered on from {@code firstN}: x is
+     * {@code xOfN} with {@code {n}} standing for the row's number, sym is 'a' where the number divides by three and
+     * 'b' or 'c' otherwise, and tag is 'tag_' and its last digit.
+     */
+    protected void insertTieRows(String table, String ts, long firstN, long count, String xOfN) throws Exception {
+        final String n = "(x + " + (firstN - 1) + ")";
+        execute("INSERT INTO " + table + " SELECT '" + ts + "'::" + tieTimestampType
+                + ", CASE " + n + " % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END, "
+                + xOfN.replace("{n}", n) + ", 'tag_' || (" + n + " % 10) FROM long_sequence(" + count + ")");
     }
 
     /**

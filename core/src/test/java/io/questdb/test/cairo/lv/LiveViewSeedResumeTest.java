@@ -109,18 +109,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             ('2026-01-03T00:00:40.000000Z', 'b', 10),
             ('2026-01-03T00:00:50.000000Z', 'a', 11),
             ('2026-01-03T00:01:00.000000Z', 'b', 12)""";
-    // The view of the tie-group cases, over the base createTieBase makes.
-    private static final String TIE_SELECT = "SELECT " + PROJECTION + " FROM base";
-    // The timestamp most tie-group cases put their rows at.
-    private static final String TIE_TS = "2026-01-01T12:00:00.000000Z";
     private final SeedResumeFault fault = new SeedResumeFault();
-    // The designated timestamp's type of the base createTieBase made, which insertTieRows casts to.
-    private String tieTimestampType = "TIMESTAMP";
-
-    @After
-    public void clearFilterCallback() {
-        TestLatchedCounterFunctionFactory.reset(null);
-    }
 
     @Before
     public void pinClock() {
@@ -2263,35 +2252,8 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
         return model;
     }
 
-    // The view's rows against oracleSelect's, both sorted by timestamp and x, which the tie-group cases keep unique.
-    private void assertTieViewEquals(String oracleSelect) throws Exception {
-        TestUtils.assertSqlCursors(
-                engine,
-                sqlExecutionContext,
-                "(" + oracleSelect + ") ORDER BY 1, 3",
-                "(lv) ORDER BY 1, 3",
-                LOG,
-                true
-        );
-    }
-
     private void createLiveView(String select) throws Exception {
         execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + select);
-    }
-
-    // A base for the tie-group cases, which insertTieRows fills.
-    private void createTieBase(String timestampType, String symbolType) throws Exception {
-        tieTimestampType = timestampType;
-        execute("CREATE TABLE base (ts " + timestampType + ", sym " + symbolType + ", x LONG, tag VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
-    }
-
-    // Inserts count rows at ts into table, numbered on from firstN: x is xOfN with {n} standing for the row's number,
-    // sym is 'a' where the number divides by three and 'b' or 'c' otherwise, and tag is 'tag_' and its last digit.
-    private void insertTieRows(String table, String ts, long firstN, long count, String xOfN) throws Exception {
-        final String n = "(x + " + (firstN - 1) + ")";
-        execute("INSERT INTO " + table + " SELECT '" + ts + "'::" + tieTimestampType
-                + ", CASE " + n + " % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END, "
-                + xOfN.replace("{n}", n) + ", 'tag_' || (" + n + " % 10) FROM long_sequence(" + count + ")");
     }
 
     private void createView(String rows, String where) throws Exception {

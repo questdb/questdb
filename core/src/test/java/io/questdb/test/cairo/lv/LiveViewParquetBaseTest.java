@@ -36,7 +36,6 @@ import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.std.LongList;
 import io.questdb.test.tools.TestUtils;
-import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -83,16 +82,6 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     };
     private static final String SEED_TURN_SELECT = "SELECT ts, sym, i, sum(i) OVER (PARTITION BY sym ORDER BY ts "
             + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
-
-    private static final String TIE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
-            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
-    // The timestamp of the tie groups the tie-group cases write on 2026-01-01.
-    private static final String TIE_TS = "2026-01-01T12:00:00.000000Z";
-
-    @After
-    public void clearFilterCallback() {
-        TestLatchedCounterFunctionFactory.reset(null);
-    }
 
     @Before
     public void pinClockBelowTestData() {
@@ -289,9 +278,9 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         // counts, without the filter.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
-            createTieBase();
-            insertTieRows(TIE_TS, 1, 1_000, ONE_IN_THREE_POSITIVE);
-            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", TIE_TS, 1, 1_000, ONE_IN_THREE_POSITIVE);
+            insertTieRows("base", "2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
             drainWalQueue();
             execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
             drainWalQueue();
@@ -312,9 +301,9 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
             installSeedFilter("lv", x -> x % 3 == 0);
-            createTieBase();
-            insertTieRows(TIE_TS, 1, 1_000, "{n}");
-            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("base", "2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
             drainWalQueue();
             execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
             drainWalQueue();
@@ -411,9 +400,9 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         // one.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
-            createTieBase();
-            insertTieRows(TIE_TS, 1, 1_000, "{n}");
-            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("base", "2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
             drainWalQueue();
             assertTieSeedMatchesModel("", x -> true, x -> true, "");
         });
@@ -427,9 +416,9 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
-            createTieBase();
-            insertTieRows(TIE_TS, 1, 1_000, "{n}");
-            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("base", "2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
             drainWalQueue();
             execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
             drainWalQueue();
@@ -441,48 +430,6 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     // over the layout createTieBaseWithPrunedRowGroups(0, false) writes: the even ones of 100 rows each.
     private static boolean isInUnprunedRowGroup(long x) {
         return (Math.abs(x) - 1) / 100 % 2 == 0;
-    }
-
-    // The view's rows against oracleSelect's, both sorted by timestamp and x, which the tie-group cases keep unique.
-    private static void assertTieViewEquals(String oracleSelect) throws Exception {
-        TestUtils.assertSqlCursors(
-                engine,
-                sqlExecutionContext,
-                "(" + oracleSelect + ") ORDER BY 1, 3",
-                "(lv) ORDER BY 1, 3",
-                LOG,
-                true
-        );
-    }
-
-    private static void createTieBase() throws Exception {
-        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-    }
-
-    // 1_000 rows at TIE_TS behind leadingRowCount rows at 06:00 in a parquet partition of row groups of 100 rows, and
-    // ten rows on 2026-01-02 in a native one. Every other row group holds only negative x, which the pushdown of
-    // WHERE x > 0 prunes, the first one too when isFirstRowGroupPruned, and the others a positive x on every third
-    // row at TIE_TS.
-    private static void createTieBaseWithPrunedRowGroups(int leadingRowCount, boolean isFirstRowGroupPruned) throws Exception {
-        createTieBase();
-        if (leadingRowCount > 0) {
-            // Numbered past the other rows, so x stays unique in the table.
-            insertTieRows("2026-01-01T06:00:00.000000Z", 1_011, leadingRowCount, "-{n}");
-        }
-        insertTieRows(TIE_TS, 1, 1_000, "CASE WHEN ({n} + " + leadingRowCount + " - 1) / 100 % 2 = "
-                + (isFirstRowGroupPruned ? 1 : 0) + " AND {n} % 3 = 0 THEN {n} ELSE -{n} END");
-        insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
-        drainWalQueue();
-        execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
-        drainWalQueue();
-    }
-
-    // Inserts count rows at ts, numbered on from firstN: x is xOfN with {n} standing for the row's number, and sym
-    // is 'a', 'b' or 'c' by the number modulo 3.
-    private static void insertTieRows(String ts, long firstN, long count, String xOfN) throws Exception {
-        final String n = "(x + " + (firstN - 1) + ")";
-        execute("INSERT INTO base SELECT '" + ts + "'::TIMESTAMP, CASE " + n + " % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END, "
-                + xOfN.replace("{n}", n) + " FROM long_sequence(" + count + ")");
     }
 
     private static long expectedSeedTurnFedRows(boolean isFiltered) {
@@ -570,10 +517,10 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     private void assertFilteredSeedTieGroupInNativePartitionNextToParquet() throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
-            createTieBase();
-            insertTieRows("2026-01-01T06:00:00.000000Z", 1, 20, "-{n}");
-            insertTieRows("2026-01-02T12:00:00.000000Z", 21, 500, ONE_IN_THREE_POSITIVE);
-            insertTieRows("2026-01-03T12:00:00.000000Z", 521, 10, "{n}");
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", "2026-01-01T06:00:00.000000Z", 1, 20, "-{n}");
+            insertTieRows("base", "2026-01-02T12:00:00.000000Z", 21, 500, ONE_IN_THREE_POSITIVE);
+            insertTieRows("base", "2026-01-03T12:00:00.000000Z", 521, 10, "{n}");
             drainWalQueue();
             execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
             drainWalQueue();
@@ -587,9 +534,9 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
             installSeedFilter("lv", x -> x % 3 == 0);
-            createTieBase();
-            insertTieRows(TIE_TS, 1, 1_000, "{n}");
-            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("base", "2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
             drainWalQueue();
             if (isParquet) {
                 execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
@@ -630,9 +577,9 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     private void assertSeedSkipCostPassesASkipByCountAndFailsAWalk(boolean isParquet) throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         assertMemoryLeak(() -> {
-            createTieBase();
-            insertTieRows(TIE_TS, 1, 1_000, "{n}");
-            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("base", "2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
             drainWalQueue();
             if (isParquet) {
                 execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
@@ -826,6 +773,24 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             execute("DROP LIVE VIEW lv");
             execute("DROP TABLE base");
         });
+    }
+
+    // 1_000 rows at TIE_TS behind leadingRowCount rows at 06:00 in a parquet partition of row groups of 100 rows, and
+    // ten rows on 2026-01-02 in a native one. Every other row group holds only negative x, which the pushdown of
+    // WHERE x > 0 prunes, the first one too when isFirstRowGroupPruned, and the others a positive x on every third
+    // row at TIE_TS.
+    private void createTieBaseWithPrunedRowGroups(int leadingRowCount, boolean isFirstRowGroupPruned) throws Exception {
+        createTieBase("TIMESTAMP", "SYMBOL");
+        if (leadingRowCount > 0) {
+            // Numbered past the other rows, so x stays unique in the table.
+            insertTieRows("base", "2026-01-01T06:00:00.000000Z", 1_011, leadingRowCount, "-{n}");
+        }
+        insertTieRows("base", TIE_TS, 1, 1_000, "CASE WHEN ({n} + " + leadingRowCount + " - 1) / 100 % 2 = "
+                + (isFirstRowGroupPruned ? 1 : 0) + " AND {n} % 3 = 0 THEN {n} ELSE -{n} END");
+        insertTieRows("base", "2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+        drainWalQueue();
+        execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+        drainWalQueue();
     }
 
     private record SeedTurnRow(int day, int second, String sym, long i) {

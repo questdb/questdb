@@ -37,7 +37,6 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.Micros;
-import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -59,8 +58,6 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
             2026-04-01T00:00:04.000000Z\t4\t4
             2026-04-01T00:00:05.000000Z\t5\t5
             """;
-    private static final String TIE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
-            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
     private static final String VIEW_ROWS_BEFORE_RESTART = """
             ts\tx\trn
             2026-04-01T00:00:01.000000Z\t1\t1
@@ -210,7 +207,7 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
                     final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
                     Assert.assertNotNull(instance);
                     final long lastFedTs = instance.getSeedLastFedTs();
-                    Assert.assertEquals(ts("2026-01-01T12:00:00.000000Z"), lastFedTs);
+                    Assert.assertEquals(ts(TIE_TS), lastFedTs);
                     Assert.assertEquals(dataOffset, instance.getSeedDataOffset());
                     Assert.assertEquals(turns * 10, instance.getSeedLastFedTsRows());
                     Assert.assertEquals(lastFedTsBaseRows, instance.getSeedLastFedTsBaseRows());
@@ -250,7 +247,6 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            TestLatchedCounterFunctionFactory.reset(null);
             setCurrentMicros(-1);
         }
     }
@@ -289,22 +285,14 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
                     Assert.assertEquals(30, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
                     Assert.assertTrue("the turns after the fault skipped by count", seedSkipCost.getSkipCount() > countedSkipsBeforeRecovery);
                     seedSkipCost.assertSkipsReadNoRow();
-                    execute("INSERT INTO base VALUES ('2026-01-02T00:00:00.000000Z', 'a', 3_000)");
+                    execute("INSERT INTO base (ts, sym, x) VALUES ('2026-01-02T00:00:00.000000Z', 'a', 3_000)");
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
                     Assert.assertEquals(101, instance.getLvRowsTotal());
                 }
-                TestUtils.assertSqlCursors(
-                        engine,
-                        sqlExecutionContext,
-                        "(" + TIE_SELECT + " WHERE x % 3 = 0) ORDER BY 1, 3",
-                        "(lv) ORDER BY 1, 3",
-                        LOG,
-                        true
-                );
+                assertTieViewEquals(TIE_SELECT + " WHERE x % 3 = 0");
             });
         } finally {
-            TestLatchedCounterFunctionFactory.reset(null);
             setCurrentMicros(-1);
         }
     }
@@ -385,9 +373,8 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
         setCurrentMicros(0);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         final LiveViewSeedSweepModel.FilterCallback filter = installSeedFilter("lv", x -> x % 3 == 0);
-        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-        execute("INSERT INTO base SELECT '2026-01-01T12:00:00.000000Z'::TIMESTAMP, "
-                + "CASE x % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END, x FROM long_sequence(300)");
+        createTieBase("TIMESTAMP", "SYMBOL");
+        insertTieRows("base", TIE_TS, 1, 300, "{n}");
         drainWalQueue();
         execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + " WHERE test_latched_counter()");
         return filter;
