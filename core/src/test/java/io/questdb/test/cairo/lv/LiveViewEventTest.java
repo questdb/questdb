@@ -99,9 +99,35 @@ public class LiveViewEventTest {
     }
 
     @Test
+    public void testEventTextHoldsTheLowByteOfEachCharPassedToDollar() throws Exception {
+        // The log writes the low byte of each char $(CharSequence) gets, and the event's text holds
+        // the same bytes: U+00F8 -> F8, U+4E2D -> 2D, U+6587 -> 87, then the ']' of I$(). F8 and 87 are
+        // no UTF-8 on their own, so the line is at DEBUG, which the writer does not take: the logger
+        // writes nothing, and JUnit's log paranoia does not refuse the line. The listener copies the
+        // bytes, which do not decode, and whether the text calls itself ASCII.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestLog log = new TestLog(LogLevel.INFO)) {
+                final ObjList<String> deliveries = new ObjList<>();
+                LiveViewEvent.setListener((event, level, message) -> {
+                    final StringBuilder delivery = new StringBuilder();
+                    delivery.append(event).append(' ').append(level).append(" isAscii=").append(message.isAscii()).append(':');
+                    for (int i = 0, n = message.size(); i < n; i++) {
+                        delivery.append(' ').append(String.format("%02X", message.byteAt(i) & 0xFF));
+                    }
+                    deliveries.add(delivery.toString());
+                });
+                LiveViewEvent.SEGMENTS_SWEPT.debug(log.log).$("v").$("\u00f8\u4e2d\u6587").I$();
+                Assert.assertEquals("[SEGMENTS_SWEPT " + LogLevel.DEBUG + " isAscii=false: 76 F8 2D 87 5D]", deliveries.toString());
+                Assert.assertNull("the logger wrote no line", log.takeLineOrNull());
+            }
+        });
+    }
+
+    @Test
     public void testEventTextIsTheLogLinesMessage() throws Exception {
-        // Every LogRecord method the event's record forwards, once: the event's text is the line the
-        // logger wrote, without its timestamp, level and logger prefix.
+        // Every LogRecord method the event's record forwards, once, and $(CharSequence) with an empty
+        // sequence and with chars that are not ASCII: the event's text is the line the logger wrote,
+        // without its timestamp, level and logger prefix.
         TestUtils.assertMemoryLeak(() -> {
             try (
                     DirectUtf8Sink direct = new DirectUtf8Sink(16);
@@ -111,6 +137,7 @@ public class LiveViewEventTest {
                 LiveViewEvent.setListener(listener);
                 final LogRecord record = LiveViewEvent.TIMELINE_RESTORED.info(log.log);
                 record.$("ascii [view=").$((CharSequence) null)
+                        .$(", empty=").$("").$(", notAscii=").$("\u0436 \u4e2d \uD83D\uDE00")
                         .$(", utf8=").$(new Utf8String("\u00e9\u20ac\uD83D\uDE00")).$(", nullUtf8=").$((Utf8Sequence) null)
                         .$(", direct=").$((DirectUtf8Sequence) direct)
                         .$(", int=").$(Integer.MIN_VALUE).$(", double=").$(-0.5).$(", long=").$(Long.MAX_VALUE)
@@ -135,6 +162,9 @@ public class LiveViewEventTest {
                 record.I$();
                 Assert.assertEquals(1, received.size());
                 final String line = log.takeLine();
+                // $(CharSequence) writes the low byte of each char: U+0436 -> '6', U+4E2D -> '-', and
+                // the surrogate pair of U+1F600, U+D83D U+DE00 -> '=' NUL.
+                TestUtils.assertContains(line, "ascii [view=null, empty=, notAscii=6 - =\u0000, utf8=");
                 final String prefix = " " + LOGGER_NAME + " ";
                 final int messageStart = line.indexOf(prefix) + prefix.length();
                 Assert.assertEquals(

@@ -80,10 +80,20 @@ final class LiveViewEventLogRecord implements LogRecord {
         }
     }
 
+    // The log writes the low byte of each char (HeapLogRecordUtf8Sink.putAscii()), which is the char
+    // itself only for ASCII. The text takes the same bytes, so a name a site passes to $ instead of
+    // $safe shows in the event as the log writes it; putAny() keeps isAscii() true to those bytes,
+    // where putAscii() would not.
     @Override
     public LogRecord $(@Nullable CharSequence sequence) {
         delegate.$(sequence);
-        putNullable(sequence);
+        if (sequence == null) {
+            text.putAscii("null");
+        } else {
+            for (int i = 0, n = sequence.length(); i < n; i++) {
+                text.putAny((byte) sequence.charAt(i));
+            }
+        }
         return this;
     }
 
