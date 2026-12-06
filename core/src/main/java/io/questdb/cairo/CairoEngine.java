@@ -2829,10 +2829,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     /**
      * Fences a replacement of a table's directory in place, under its token, off the jobs that delete files of tables
-     * by name. Such a job holds the read lock while it runs, and keeps nothing of a table, such as its scoreboard, past
-     * the run: a file it deletes is one of the files it inspected. The caller that replaces a table's directory holds
-     * the write lock while it swaps the files and lets go of what the engine holds of the old ones. Both only try the
-     * lock: the job skips its run, and the caller tries the replacement again later.
+     * by name. Such a job holds the read lock while it runs, or while it runs a task, and keeps nothing of a table, such
+     * as its scoreboard, past it: a file it deletes is one of the files it inspected. The caller that replaces a table's
+     * directory holds the write lock while it swaps the files and lets go of what the engine holds of the old ones. Both
+     * only try the lock: the job leaves its run or task for later, and the caller tries the replacement again later.
      */
     public ReadWriteLock getTableDirReplaceLock() {
         return tableDirReplaceLock;

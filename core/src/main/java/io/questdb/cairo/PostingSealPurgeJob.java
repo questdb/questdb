@@ -503,6 +503,44 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         return useful;
     }
 
+    private boolean purgeOnce() {
+        // Throttle iterations after consecutive-error overflow: skip until
+        // the backoff window elapses, then allow ONE attempt. If that
+        // attempt is clean, the trailing reset below brings errorCount back
+        // to zero. If it errors again, the next retry slot is pushed out
+        // by another window. The job is never permanently closed.
+        if (errorCount >= MAX_ERRORS) {
+            long now = clock.getTicks();
+            if (now < nextErrorRetryAtMicros) {
+                return false;
+            }
+            nextErrorRetryAtMicros = now + ERROR_BACKOFF_MICROS;
+        }
+        int before = errorCount;
+        boolean queueUseful = false;
+        boolean retryUseful = false;
+        try {
+            queueUseful = processInQueue();
+            retryUseful = processRetryQueue();
+        } catch (Throwable th) {
+            LOG.error().$("posting seal purge: job loop failed [err=").$(th).I$();
+            errorCount++;
+        }
+        if (errorCount == before) {
+            errorCount = 0;
+            nextErrorRetryAtMicros = 0L;
+        } else if (errorCount >= MAX_ERRORS && before < MAX_ERRORS) {
+            // First time crossing the threshold — log once and arm the
+            // throttle. We do NOT close() the job: the orphan-scan would
+            // never see those rows again, and a transient I/O glitch must
+            // not permanently disable cleanup.
+            LOG.critical().$("posting seal purge: error count crossed threshold, throttling retries [maxErrors=").$(MAX_ERRORS)
+                    .$(", backoffMicros=").$(ERROR_BACKOFF_MICROS).$(']').$();
+            nextErrorRetryAtMicros = clock.getTicks() + ERROR_BACKOFF_MICROS;
+        }
+        return queueUseful || retryUseful;
+    }
+
     private void recoverOpenTasks(CairoEngine engine) {
         RecordCursorFactory factory;
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -635,41 +673,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             return false;
         }
         try {
-            // Throttle iterations after consecutive-error overflow: skip until
-            // the backoff window elapses, then allow ONE attempt. If that
-            // attempt is clean, the trailing reset below brings errorCount back
-            // to zero. If it errors again, the next retry slot is pushed out
-            // by another window. The job is never permanently closed.
-            if (errorCount >= MAX_ERRORS) {
-                long now = clock.getTicks();
-                if (now < nextErrorRetryAtMicros) {
-                    return false;
-                }
-                nextErrorRetryAtMicros = now + ERROR_BACKOFF_MICROS;
-            }
-            int before = errorCount;
-            boolean queueUseful = false;
-            boolean retryUseful = false;
-            try {
-                queueUseful = processInQueue();
-                retryUseful = processRetryQueue();
-            } catch (Throwable th) {
-                LOG.error().$("posting seal purge: job loop failed [err=").$(th).I$();
-                errorCount++;
-            }
-            if (errorCount == before) {
-                errorCount = 0;
-                nextErrorRetryAtMicros = 0L;
-            } else if (errorCount >= MAX_ERRORS && before < MAX_ERRORS) {
-                // First time crossing the threshold — log once and arm the
-                // throttle. We do NOT close() the job: the orphan-scan would
-                // never see those rows again, and a transient I/O glitch must
-                // not permanently disable cleanup.
-                LOG.critical().$("posting seal purge: error count crossed threshold, throttling retries [maxErrors=").$(MAX_ERRORS)
-                        .$(", backoffMicros=").$(ERROR_BACKOFF_MICROS).$(']').$();
-                nextErrorRetryAtMicros = clock.getTicks() + ERROR_BACKOFF_MICROS;
-            }
-            return queueUseful || retryUseful;
+            return purgeOnce();
         } finally {
             operator.releaseTxnScoreboard();
             tableDirReplaceLock.unlock();
