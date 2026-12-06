@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
@@ -1038,6 +1039,67 @@ public class TableNameRegistryTest extends AbstractCairoTest {
             Assert.assertEquals(tt1, engine.verifyTableName("tab1"));
             Assert.assertEquals(tt2, engine.verifyTableName("tab2_ࠄ"));
             Assert.assertEquals(tt3, engine.verifyTableName("tab3_ࠄ"));
+        });
+    }
+
+    @Test
+    public void testTableTokenByTableId() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            final TableToken walToken = createTableWal("tab1");
+            createTableNonWal("tab2");
+            final TableToken nonWalToken = engine.verifyTableName("tab2");
+            Assert.assertEquals(walToken, engine.getTableTokenByTableId(walToken.getTableId()));
+            Assert.assertEquals(nonWalToken, engine.getTableTokenByTableId(nonWalToken.getTableId()));
+
+            execute("rename table tab1 to tab3");
+            final TableToken renamedToken = engine.verifyTableName("tab3");
+            Assert.assertSame(renamedToken, engine.getTableTokenByTableId(walToken.getTableId()));
+
+            simulateEngineRestart();
+            Assert.assertEquals(renamedToken, engine.getTableTokenByTableId(walToken.getTableId()));
+            Assert.assertEquals(nonWalToken, engine.getTableTokenByTableId(nonWalToken.getTableId()));
+            try (TableNameRegistryRO ro = new TableNameRegistryRO(
+                    engine,
+                    new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString())
+            )) {
+                ro.reload();
+                Assert.assertEquals(renamedToken, ro.getTableTokenByTableId(walToken.getTableId()));
+                Assert.assertEquals(nonWalToken, ro.getTableTokenByTableId(nonWalToken.getTableId()));
+            }
+
+            execute("alter table tab3 suspend wal");
+            execute("alter table tab3 rebase wal");
+            final TableToken rebasedToken = engine.verifyTableName("tab3");
+            Assert.assertNotEquals(walToken.getTableId(), rebasedToken.getTableId());
+            Assert.assertNull(engine.getTableTokenByTableId(walToken.getTableId()));
+            Assert.assertSame(rebasedToken, engine.getTableTokenByTableId(rebasedToken.getTableId()));
+
+            execute("drop table tab3");
+            execute("drop table tab2");
+            Assert.assertNull(engine.getTableTokenByTableId(rebasedToken.getTableId()));
+            Assert.assertNull(engine.getTableTokenByTableId(nonWalToken.getTableId()));
+
+            simulateEngineRestart();
+            Assert.assertNull(engine.getTableTokenByTableId(rebasedToken.getTableId()));
+        });
+    }
+
+    @Test
+    public void testTableTokenByTableIdSharedByTwoTables() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableNameRegistry registry = engine.getTableNameRegistry();
+            final TableToken token1 = registry.lockTableName("v1", "v1~", 1_000, true, false, false);
+            registry.registerName(token1);
+            final TableToken token2 = registry.lockTableName("v2", "v2~", 1_000, true, false, false);
+            registry.registerName(token2);
+            Assert.assertSame(token1, engine.getTableTokenByTableId(1_000));
+
+            Assert.assertTrue(registry.dropTable(token1));
+            Assert.assertSame(token2, engine.getTableTokenByTableId(1_000));
+
+            Assert.assertTrue(registry.dropTable(token2));
+            Assert.assertNull(engine.getTableTokenByTableId(1_000));
         });
     }
 

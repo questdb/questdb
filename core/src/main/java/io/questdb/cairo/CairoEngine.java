@@ -2920,6 +2920,13 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableNameRegistry.getTableTokenByDirName(dirName);
     }
 
+    /**
+     * The token of a live table with this table id, or null. See {@link TableNameRegistry#getTableTokenByTableId(int)}.
+     */
+    public @Nullable TableToken getTableTokenByTableId(int tableId) {
+        return tableNameRegistry.getTableTokenByTableId(tableId);
+    }
+
     public int getTableTokenCount(boolean includeDropped) {
         return tableNameRegistry.getTableTokenCount(includeDropped);
     }

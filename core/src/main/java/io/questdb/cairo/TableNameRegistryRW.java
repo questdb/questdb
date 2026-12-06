@@ -26,10 +26,12 @@ package io.questdb.cairo;
 
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 public class TableNameRegistryRW extends AbstractTableNameRegistry {
+    private volatile boolean hasSharedTableIds;
 
     public TableNameRegistryRW(CairoEngine engine, TableFlagResolver tableFlagResolver) {
         super(engine, tableFlagResolver);
@@ -40,6 +42,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         }
         this.tableNameToTableTokenMap = new ConcurrentHashMap<>(false);
         this.dirNameToTableTokenMap = new ConcurrentHashMap<>();
+        this.tableIdToTableTokenMap = new ConcurrentIntHashMap<>();
     }
 
     @Override
@@ -63,6 +66,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             } else {
                 dirNameToTableTokenMap.remove(token.getDirName(), reverseMapItem);
             }
+            unindexTableId(token);
             // evict while this method holds the name: once it releases the name below, a new
             // table can take the same directory name
             engine.getTableDiskSizeCache().evict(token);
@@ -105,6 +109,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
     @Override
     public void purgeToken(TableToken token) {
         dirNameToTableTokenMap.remove(token.getDirName());
+        unindexTableId(token);
         // WalPurgeJob also purges tables that only the sequencer reports dropped
         engine.getTableDiskSizeCache().evict(token);
     }
@@ -127,6 +132,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             nameStore.logAddTable(tableToken);
         }
         dirNameToTableTokenMap.put(tableToken.getDirName(), ReverseTableMapItem.of(tableToken));
+        indexTableId(tableToken);
 
         // Finish the name registration, table is queryable from this moment.
         boolean stillLocked = tableNameToTableTokenMap.replace(tableName, LOCKED_TOKEN, tableToken);
@@ -169,6 +175,8 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             // Reverse map: old dir marked dropped so the purge job reclaims it; new dir is live.
             dirNameToTableTokenMap.put(oldToken.getDirName(), ReverseTableMapItem.ofDropped(oldToken));
             dirNameToTableTokenMap.put(newDirName, ReverseTableMapItem.of(newToken));
+            unindexTableId(oldToken);
+            indexTableId(newToken);
 
             // Publish: from here the name resolves to the new dir and the table is queryable.
             published = tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, newToken);
@@ -212,6 +220,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             nameStore.lock();
         }
         final boolean isConsistent = nameStore.reload(tableNameToTableTokenMap, dirNameToTableTokenMap, convertedTables);
+        hasSharedTableIds = indexTableIds(dirNameToTableTokenMap, tableIdToTableTokenMap);
         engine.getTableDiskSizeCache().evictDroppedTables();
         return isConsistent;
     }
@@ -249,6 +258,13 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         tableNameToTableTokenMap.remove(tableToken.getTableName(), LOCKED_TOKEN);
     }
 
+    private void indexTableId(TableToken token) {
+        final TableToken indexedToken = tableIdToTableTokenMap.putIfAbsent(token.getTableId(), token);
+        if (indexedToken != null && !indexedToken.getDirName().equals(token.getDirName())) {
+            hasSharedTableIds = true;
+        }
+    }
+
     private boolean renameToNew(TableToken oldToken, TableToken newToken) {
         // Mark the old name as about to be released, do not release the new name in
         // the map before it is logged in name store file.
@@ -259,6 +275,10 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
 
             // Update the reverse map.
             dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
+            final TableToken indexedToken = tableIdToTableTokenMap.get(newToken.getTableId());
+            if (indexedToken != null && indexedToken.getDirName().equals(newToken.getDirName())) {
+                tableIdToTableTokenMap.replace(newToken.getTableId(), indexedToken, newToken);
+            }
 
             // Release the new name in the map.
             boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
@@ -272,5 +292,22 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             return true;
         }
         return false;
+    }
+
+    private void unindexTableId(TableToken token) {
+        final int tableId = token.getTableId();
+        final TableToken indexedToken = tableIdToTableTokenMap.get(tableId);
+        if (indexedToken != null
+                && indexedToken.getDirName().equals(token.getDirName())
+                && tableIdToTableTokenMap.remove(tableId, indexedToken)
+                && hasSharedTableIds) {
+            // another live table can share the id only on a damaged node, it takes the index entry
+            for (ReverseTableMapItem item : dirNameToTableTokenMap.values()) {
+                if (!item.isDropped() && item.getToken().getTableId() == tableId) {
+                    tableIdToTableTokenMap.putIfAbsent(tableId, item.getToken());
+                    break;
+                }
+            }
+        }
     }
 }

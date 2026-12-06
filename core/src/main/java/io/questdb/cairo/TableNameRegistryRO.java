@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import org.jetbrains.annotations.Nullable;
@@ -35,6 +36,8 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
     private ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap1 = new ConcurrentHashMap<>();
     private ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap2 = new ConcurrentHashMap<>();
     private volatile long lastReloadTimestampMs = 0;
+    private ConcurrentIntHashMap<TableToken> tableIdToTableTokenMap1 = new ConcurrentIntHashMap<>();
+    private ConcurrentIntHashMap<TableToken> tableIdToTableTokenMap2 = new ConcurrentIntHashMap<>();
     private ConcurrentHashMap<TableToken> tableNameToTableTokenMap1 = new ConcurrentHashMap<>(false);
     private ConcurrentHashMap<TableToken> tableNameToTableTokenMap2 = new ConcurrentHashMap<>(false);
 
@@ -43,7 +46,7 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
         this.clockMs = engine.getConfiguration().getMillisecondClock();
         long timeout = engine.getConfiguration().getTableRegistryAutoReloadFrequency();
         this.autoReloadTimeout = timeout > 0 ? timeout : Long.MAX_VALUE;
-        setNameMaps(tableNameToTableTokenMap1, dirNameToTableTokenMap1);
+        setNameMaps(tableNameToTableTokenMap1, dirNameToTableTokenMap1, tableIdToTableTokenMap1);
     }
 
     @Override
@@ -96,9 +99,10 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
         tableNameToTableTokenMap2.clear();
         dirNameToTableTokenMap2.clear();
         boolean consistent = nameStore.reload(tableNameToTableTokenMap2, dirNameToTableTokenMap2, convertedTables);
+        indexTableIds(dirNameToTableTokenMap2, tableIdToTableTokenMap2);
 
         // Swap the maps
-        setNameMaps(tableNameToTableTokenMap2, dirNameToTableTokenMap2);
+        setNameMaps(tableNameToTableTokenMap2, dirNameToTableTokenMap2, tableIdToTableTokenMap2);
 
         ConcurrentHashMap<TableToken> tmp = tableNameToTableTokenMap2;
         tableNameToTableTokenMap2 = tableNameToTableTokenMap1;
@@ -107,6 +111,10 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
         ConcurrentHashMap<ReverseTableMapItem> tmp2 = dirNameToTableTokenMap2;
         dirNameToTableTokenMap2 = dirNameToTableTokenMap1;
         dirNameToTableTokenMap1 = tmp2;
+
+        ConcurrentIntHashMap<TableToken> tmp3 = tableIdToTableTokenMap2;
+        tableIdToTableTokenMap2 = tableIdToTableTokenMap1;
+        tableIdToTableTokenMap1 = tmp3;
 
         // a reload is the only way a dropped table leaves a read-only instance
         engine.getTableDiskSizeCache().evictDroppedTables();
