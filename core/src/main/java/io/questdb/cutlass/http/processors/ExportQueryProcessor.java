@@ -905,7 +905,8 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         } catch (SqlException | CairoException e) {
                             sendException(response, e.getPosition(), e.getFlyweightMessage(), state);
                             break OUT;
-                        } catch (PeerIsSlowToReadException | PeerDisconnectedException | NoSpaceLeftInResponseBufferException e) {
+                        } catch (PeerIsSlowToReadException | PeerDisconnectedException |
+                                 NoSpaceLeftInResponseBufferException e) {
                             throw e;
                         } catch (Throwable e) {
                             sendException(response, 0, e.getMessage(), state);
