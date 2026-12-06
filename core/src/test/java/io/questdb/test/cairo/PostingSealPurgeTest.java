@@ -34,6 +34,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PostingSealPurgeJob;
 import io.questdb.cairo.PostingSealPurgeOperator;
 import io.questdb.cairo.SymbolMapWriter;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -74,6 +75,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
 
 import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
@@ -289,6 +291,43 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPurgeChecksReadersOfScoreboardTakenAfterItsRun() throws Exception {
+        // A replacement of the table's directory removes the table's scoreboard from the pool between two runs of the
+        // job: the readers of the new files take another one, which the job must check.
+        assertMemoryLeak(() -> {
+            if (configuration.disableColumnPurgeJob()) {
+                return;
+            }
+            TableToken tok = createPostingTable("ps_purge_scoreboard_replaced");
+            FilesFacade ff = configuration.getFilesFacade();
+
+            try (Path partitionPath = partitionPathFor(tok);
+                 PostingSealPurgeJob job = new PostingSealPurgeJob(engine)) {
+                publishPurgeTask(tok, "c_before", writeAndSeal(partitionPath, "c_before"), 10L);
+                runPurgeJob(job);
+                engine.getTxnScoreboardPool().remove(tok);
+
+                String col = "c_after";
+                long sealTxn = writeAndSeal(partitionPath, col);
+                LPSZ pv = PostingIndexUtils.valueFileName(partitionPath, col, COLUMN_NAME_TXN_NONE, sealTxn);
+                try (TxnScoreboard scoreboard = engine.getTxnScoreboard(tok)) {
+                    assertTrue(scoreboard.acquireTxn(0, 5L, 5L));
+                    try {
+                        publishPurgeTask(tok, col, sealTxn, 10L);
+                        runPurgeJob(job, 3);
+                        assertTrue(".pv must stay while a reader of the new scoreboard holds a txn in range", ff.exists(pv));
+                    } finally {
+                        scoreboard.releaseTxn(0, 5L);
+                    }
+                }
+
+                runPurgeJob(job, 3);
+                assertFalse(".pv must be purged once the range clears", ff.exists(pv));
+            }
+        });
+    }
+
     // testPostLiveOrphanDeletedInline relied on the v1
     // logOrphanSealedFiles directory scan that ran on writer-open. v2
     // routes orphan cleanup through the chain: any abandoned chain entry
@@ -476,6 +515,58 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPurgeSkipsTaskEndingPastCommittedTxn() throws Exception {
+        // The writer publishes a task once the txn its reader window ends at commits. A task that ends past the
+        // committed txn came from the files a replacement of the table's directory swapped out: checking its window
+        // would raise the scoreboard's max txn past the committed txn, and no reader would open.
+        // Under the adaptive commit mode, the epoch pin of the table's save point can keep the purge off its window.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            if (configuration.disableColumnPurgeJob()) {
+                return;
+            }
+            execute("CREATE TABLE ps_purge_past_txn (ts TIMESTAMP, c INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO ps_purge_past_txn VALUES (0, 1)");
+            drainWalQueue();
+            TableToken tok = engine.verifyTableName("ps_purge_past_txn");
+            final long partitionNameTxn;
+            try (TableReader reader = engine.getReader(tok)) {
+                assertEquals(1, reader.getTxn());
+                partitionNameTxn = reader.getTxFile().getPartitionNameTxnByPartitionTimestamp(0);
+            }
+            // the reader leaves the pool, and no reader holds a txn of the window
+            engine.releaseInactive();
+            FilesFacade ff = configuration.getFilesFacade();
+
+            try (Path partitionPath = new Path();
+                 PostingSealPurgeJob job = new PostingSealPurgeJob(engine)) {
+                partitionPath.of(configuration.getDbRoot()).concat(tok.getDirName());
+                TableUtils.setPathForNativePartition(partitionPath, ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY, 0, partitionNameTxn);
+                String col = "c_past_txn";
+                long sealTxn = writeAndSeal(partitionPath, col);
+                LPSZ pv = PostingIndexUtils.valueFileName(partitionPath, col, COLUMN_NAME_TXN_NONE, sealTxn);
+
+                publishDayPartitionPurgeTask(tok, col, sealTxn, partitionNameTxn, 2L);
+                runPurgeJob(job);
+                assertTrue(".pv of a task past the committed txn must stay", ff.exists(pv));
+                spinLockTimeout = 100;
+                assertQuery("SELECT * FROM ps_purge_past_txn")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tc
+                                1970-01-01T00:00:00.000000Z\t1
+                                """);
+
+                publishDayPartitionPurgeTask(tok, col, sealTxn, partitionNameTxn, 1L);
+                runPurgeJob(job);
+                assertFalse(".pv must be purged by a task up to the committed txn", ff.exists(pv));
+            }
+        });
+    }
+
+    @Test
     public void testPurgeSurvivesKeyFileShrinkAtHeadEntry() throws Exception {
         // The first commit after TRUNCATE TABLE on a non-partitioned table shrinks the .pk in place
         // (PostingIndexWriter.truncate() -> initKeyMemory), and the purge job holds no lock against the writer.
@@ -489,6 +580,37 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
         // As testPurgeSurvivesKeyFileShrinkAtHeadEntry, once the check has read the head entry and fills its window
         // with the entries below it
         assertPurgeSurvivesKeyFileShrink(VisibilityCheckFf.AT_WINDOW_READ);
+    }
+
+    @Test
+    public void testPurgeWaitsForTableDirReplace() throws Exception {
+        assertMemoryLeak(() -> {
+            if (configuration.disableColumnPurgeJob()) {
+                return;
+            }
+            TableToken tok = createPostingTable("ps_purge_dir_replace");
+            FilesFacade ff = configuration.getFilesFacade();
+
+            try (Path partitionPath = partitionPathFor(tok);
+                 PostingSealPurgeJob job = new PostingSealPurgeJob(engine)) {
+                String col = "c_dir_replace";
+                long sealTxn = writeAndSeal(partitionPath, col);
+                LPSZ pv = PostingIndexUtils.valueFileName(partitionPath, col, COLUMN_NAME_TXN_NONE, sealTxn);
+
+                publishPurgeTask(tok, col, sealTxn, 1L);
+                final Lock replaceLock = engine.getTableDirReplaceLock().writeLock();
+                assertTrue(replaceLock.tryLock());
+                try {
+                    runPurgeJob(job, 3);
+                    assertTrue(".pv must stay while a table's directory is replaced", ff.exists(pv));
+                } finally {
+                    replaceLock.unlock();
+                }
+
+                runPurgeJob(job);
+                assertFalse(".pv must be purged once the replacement is done", ff.exists(pv));
+            }
+        });
     }
 
     @Test
@@ -1293,6 +1415,31 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
             queue.get(cursor).of(
                     tok, colName, postingColumnNameTxn, sealTxn,
                     0L, -1L, PartitionBy.NONE, ColumnType.TIMESTAMP_MICRO,
+                    0L, toTableTxn
+            );
+        } finally {
+            pubSeq.done(cursor);
+        }
+    }
+
+    private static void publishDayPartitionPurgeTask(
+            TableToken tok,
+            String colName,
+            long sealTxn,
+            long partitionNameTxn,
+            long toTableTxn
+    ) {
+        MessageBus bus = engine.getMessageBus();
+        MPSequence pubSeq = bus.getPostingSealPurgePubSeq();
+        long cursor;
+        while ((cursor = pubSeq.next()) == -2) {
+            Os.pause();
+        }
+        assertTrue("purge queue must accept the task", cursor >= 0);
+        try {
+            bus.getPostingSealPurgeQueue().get(cursor).of(
+                    tok, colName, COLUMN_NAME_TXN_NONE, sealTxn,
+                    0L, partitionNameTxn, PartitionBy.DAY, ColumnType.TIMESTAMP_MICRO,
                     0L, toTableTxn
             );
         } finally {

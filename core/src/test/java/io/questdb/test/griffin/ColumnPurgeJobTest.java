@@ -93,6 +93,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongFunction;
 import java.util.function.ObjIntConsumer;
@@ -1709,6 +1710,41 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
 
                         assertFilesExist(partitions, path, "up_part_o3_many", "." + i, false);
                     }
+                }
+                Assert.assertEquals(0, purgeJob.getOutstandingPurgeTasks());
+            }
+        });
+    }
+
+    @Test
+    public void testPurgeWaitsForTableDirReplace() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ColumnPurgeJob purgeJob = createPurgeJob()) {
+                execute("create table up as" +
+                        " (select timestamp_sequence(0, 1000000)::" + timestampType.getTypeName() + " ts," +
+                        " x," +
+                        " rnd_str('a', 'b', 'c', 'd') str," +
+                        " rnd_symbol('A', 'B', 'C', 'D') sym1," +
+                        " rnd_symbol('1', '2', '3', '4') sym2" +
+                        " from long_sequence(5)), index(sym2)" +
+                        " timestamp(ts)");
+
+                try (TableReader rdr = getReader("up")) {
+                    update("UPDATE up SET x = 100, str='abcd', sym2='EE'");
+                    rdr.openPartition(0);
+                }
+
+                try (Path path = new Path()) {
+                    final Lock replaceLock = engine.getTableDirReplaceLock().writeLock();
+                    Assert.assertTrue(replaceLock.tryLock());
+                    try {
+                        runPurgeJob(purgeJob);
+                        assertFilesExist(path, "up", "default", "", true);
+                    } finally {
+                        replaceLock.unlock();
+                    }
+                    runPurgeJob(purgeJob);
+                    assertFilesExist(path, "up", "default", "", false);
                 }
                 Assert.assertEquals(0, purgeJob.getOutstandingPurgeTasks());
             }

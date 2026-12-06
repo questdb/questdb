@@ -55,6 +55,7 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 import java.util.PriorityQueue;
+import java.util.concurrent.locks.Lock;
 
 public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
     private static final int COLUMN_NAME_COLUMN = 2;
@@ -710,8 +711,8 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
         if (inErrorCount >= MAX_ERRORS) {
             return false;
         }
-        // A directory replacement holds the lock while it swaps the table's files, see tryLockColumnPurgeJob().
-        if (!engine.tryLockColumnPurgeJob()) {
+        final Lock tableDirReplaceLock = engine.getTableDirReplaceLock().readLock();
+        if (!tableDirReplaceLock.tryLock()) {
             return false;
         }
         try {
@@ -737,7 +738,7 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
             }
             return false;
         } finally {
-            engine.unlockColumnPurgeJob();
+            tableDirReplaceLock.unlock();
         }
     }
 

@@ -202,6 +202,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
 import java.util.function.LongConsumer;
 
 import static io.questdb.griffin.CompiledQuery.*;
@@ -303,7 +305,6 @@ public class CairoEngine implements Closeable, WriterSource {
     private final AtomicLong asyncCommandCorrelationId = new AtomicLong();
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
     private final DatabaseCheckpointAgent checkpointAgent;
-    private final SimpleWaitingLock columnPurgeJobLock = new SimpleWaitingLock();
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
     private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>();
@@ -338,6 +339,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final SequencerMetadataPool sequencerMetadataPool;
     private final SymbolMapCachePool symbolMapCachePool;
     private final TableDefinitionExtension tableDefinitionExtension;
+    private final ReadWriteLock tableDirReplaceLock = new StampedLock().asReadWriteLock();
     private final TableDiskSizeCache tableDiskSizeCache = new TableDiskSizeCache(this);
     private final TableFlagResolver tableFlagResolver;
     private final IDGenerator tableIdGenerator;
@@ -2825,6 +2827,17 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableDefinitionExtension;
     }
 
+    /**
+     * Fences a replacement of a table's directory in place, under its token, off the jobs that delete files of tables
+     * by name. Such a job holds the read lock while it runs, and keeps nothing of a table, such as its scoreboard, past
+     * the run: a file it deletes is one of the files it inspected. The caller that replaces a table's directory holds
+     * the write lock while it swaps the files and lets go of what the engine holds of the old ones. Both only try the
+     * lock: the job skips its run, and the caller tries the replacement again later.
+     */
+    public ReadWriteLock getTableDirReplaceLock() {
+        return tableDirReplaceLock;
+    }
+
     public TableDiskSizeCache getTableDiskSizeCache() {
         return tableDiskSizeCache;
     }
@@ -4240,15 +4253,6 @@ public class CairoEngine implements Closeable, WriterSource {
         checkpointAgent.checkpointCreate(circuitBreaker, true, false);
     }
 
-    /**
-     * Keeps the column purge job from running until {@link #unlockColumnPurgeJob()}: it purges nothing meanwhile, and
-     * no purge is in flight. False while the job runs. The caller that replaces a table's directory holds it, so that
-     * a purge queued for the old files never removes a file of the new ones.
-     */
-    public boolean tryLockColumnPurgeJob() {
-        return columnPurgeJobLock.tryLock();
-    }
-
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {
         boolean isLocked = tryLockWalPurgeJob0(timeout, timeUnit);
         if (isLocked) {
@@ -4266,10 +4270,6 @@ public class CairoEngine implements Closeable, WriterSource {
         verifyTableToken(tableToken);
         unlockTableUnsafe(tableToken, writer, newTable);
         LOG.info().$("unlocked [table=").$(tableToken).$("]").$();
-    }
-
-    public void unlockColumnPurgeJob() {
-        columnPurgeJobLock.unlock();
     }
 
     public void unlockReaders(TableToken tableToken) {
