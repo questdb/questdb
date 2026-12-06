@@ -359,6 +359,18 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            assert !isCalendarUnit(period);
+            return MonotonicTimestampFunction.probeDstTickInversion(
+                    this,
+                    intervals,
+                    scratch,
+                    timeZoneRules.hasFixedOffset() ? 0L : timestampDriver.fromHours(2),
+                    0L
+            );
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val("dateadd('").val(period).val("',").val(stride).val(',').val(timestampFunc).val(',').val(tzFunc).val(')');
         }

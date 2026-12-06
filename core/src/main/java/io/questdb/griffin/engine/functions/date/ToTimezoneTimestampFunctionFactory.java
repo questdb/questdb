@@ -192,6 +192,17 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
                     shiftInputCeiling(getType())
             );
         }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            return MonotonicTimestampFunction.probeDstTickInversion(
+                    this,
+                    intervals,
+                    scratch,
+                    tzRules.hasFixedOffset() ? 0L : timestampDriver.fromHours(2),
+                    timestampDriver.fromHours(24)
+            );
+        }
     }
 
     private static class Func extends TimestampFunction implements BinaryFunction {

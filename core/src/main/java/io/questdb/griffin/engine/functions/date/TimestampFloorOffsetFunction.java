@@ -32,6 +32,7 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Interval;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 
 public final class TimestampFloorOffsetFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
@@ -170,6 +171,30 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
             return isUnderflowing ? Long.MIN_VALUE + 1 : floor.floor(inFloor, stride, 0);
         }
         return Long.MIN_VALUE + 1;
+    }
+
+    @Override
+    public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+        assert intervals.size() == 2;
+        final long lo = intervals.getQuick(0);
+        final long hi = intervals.getQuick(1);
+        final long flooredLo = bucketWidth > 1 && lo != Numbers.LONG_NULL && (offset == 0 || lo > offset)
+                ? floor.floor(lo, stride, offset)
+                : lo;
+        final long flooredHi = bucketWidth > 1 && (offset == 0 || hi >= offset)
+                ? floor.floor(hi, stride, offset)
+                : hi;
+        return TimestampFloorFunctions.probeStrideFloorTickInversion(
+                this,
+                intervals,
+                scratch,
+                timestampDriver,
+                bucketWidth,
+                offset,
+                flooredLo,
+                flooredHi,
+                0L
+        );
     }
 
     @Override

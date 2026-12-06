@@ -1964,6 +1964,14 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         client.assertGetContains("/exec", "\"dataset\":[[0]]", params);
                         clockMicros.set(saturday);
                         client.assertGetContains("/exec", "\"dataset\":[[1]]", params);
+
+                        // Outer timestamp_floor('y', ...) compiled before a year boundary must probe the next
+                        // bucket so SelectCache reuse on Jan 1 returns the 2261 row instead of overflowing.
+                        params.put("query", "SELECT v FROM t_ns WHERE timestamp_floor('y', ts - 7_444_742_400_000_000_000L) IN '[$today-2d, $today]'");
+                        clockMicros.set(parseMicros("2025-12-31T23:59:59.000000Z"));
+                        client.assertGetContains("/exec", "\"dataset\":[]", params);
+                        clockMicros.set(parseMicros("2026-01-01T00:00:00.000000Z"));
+                        client.assertGetContains("/exec", "\"dataset\":[[3]]", params);
                     }
                 });
     }
@@ -2005,6 +2013,140 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 assertHeldFactoryAcrossClocks("dateadd('d', -106750000, {ts})::timestamp_ns IN '$todayT00:00:00.000000100;100n'", true, friday, new long[]{friday, saturday});
                 execute("INSERT INTO t VALUES ('2026-04-10T12:00:00.000000Z', '2026-04-10T12:00:00.000000Z', 1)");
                 assertHeldFactoryAcrossClocks("dateadd('d', -1, {ts})::timestamp_ns IN '$todayT00:00:00.000000100;100n'", false, friday, new long[]{friday, saturday});
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testBucketAndDstBoundaryProbeWideningKeepsRowFilterOnOverflow() throws Exception {
+        // Compile-time probing widens across immediate bucket boundaries, origins, and DST
+        // transitions so cached factories retain a residual filter whenever crossing the next
+        // boundary overflows an outer or inner layer, while benign shifts stay filter-free.
+        final long dec31 = parseMicros("2025-12-31T23:59:59.000000Z");
+        final long jan01 = parseMicros("2026-01-01T00:00:00.000000Z");
+        final long jan03 = parseMicros("2026-01-03T12:00:00.000000Z");
+        final long jul15 = parseMicros("2025-07-15T12:00:00.000000Z");
+        final long londonSfBefore = parseMicros("2024-03-31T00:59:59.000000Z");
+        final long londonSfGap = parseMicros("2024-03-31T01:30:00.000000Z");
+        final long londonSfAfter = parseMicros("2024-03-31T01:00:00.000000Z");
+        final long londonSf0200 = parseMicros("2024-03-31T02:00:00.000000Z");
+        final long londonFbBefore = parseMicros("2024-10-27T00:59:59.000000Z");
+        final long londonFbAfter = parseMicros("2024-10-27T01:00:00.000000Z");
+        final long londonFbNoon = parseMicros("2024-10-27T12:00:00.000000Z");
+        final long londonFbMon = parseMicros("2024-10-28T12:00:00.000000Z");
+        final long apiaSkip = parseMicros("2011-12-30T12:00:00.000000Z");
+        final long apiaAfter = parseMicros("2011-12-31T12:00:00.000000Z");
+
+        assertMemoryLeak(() -> {
+            try {
+                setCurrentMicros(dec31);
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute(
+                        """
+                                INSERT INTO t VALUES
+                                ('2011-12-31T12:00:00.000000000Z', '2011-12-31T12:00:00.000000000Z', 1),
+                                ('2024-03-31T02:00:00.000000000Z', '2024-03-31T02:00:00.000000000Z', 2),
+                                ('2024-10-28T01:35:00.000000000Z', '2024-10-28T01:35:00.000000000Z', 3),
+                                ('2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z', 4),
+                                ('2261-12-01T00:00:00.000000000Z', '2261-12-01T00:00:00.000000000Z', 5)
+                                """
+                );
+
+                // Year and day single-unit floors: empty probe, non-empty probe, dateadd, and bare leaf
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts} - 7_444_742_400_000_000_000L) IN '[$today-2d, $today]'", true, dec31, new long[]{dec31, jan01, jan03});
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts} - 7_444_742_400_000_000_000L) IN '$today'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts} - 7_444_742_400_000_000_000L) IN '[$today-365d..$today]'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', dateadd('d', -86_166, {ts})) IN '[$today-2d, $today]'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('d', {ts} - 7_456_103_236_854_775_807L) IN '$now'", true, dec31, new long[]{dec31, jan01});
+                // 2025-12-31 + 85832d = 2260-12-31 (next bucket 2261 fits), while 2026-12-31 + 85832d = 2261-12-31 (next bucket 2262 overflows)
+                final long dec31_2026 = parseMicros("2026-12-31T23:59:59.000000Z");
+                final long jan01_2027 = parseMicros("2027-01-01T00:00:00.000000Z");
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts}) IN '[$today+85830d, $today+85832d]'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts}) IN '[$today+85830d, $today+85832d]'", true, dec31_2026, new long[]{dec31_2026, jan01_2027});
+                // Single-unit floor underflow near 1677 (calendar clamp to LONG_NULL and fixed-unit wrap) and overflow near 2262
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts}) IN '$today'", true, parseMicros("1677-09-22T00:00:00.000000Z"), new long[]{parseMicros("1677-09-22T00:00:00.000000Z")});
+                assertHeldFactoryAcrossClocks("timestamp_floor('d', {ts}) IN '$now'", true, parseMicros("1677-09-21T12:00:00.000000Z"), new long[]{parseMicros("1677-09-21T12:00:00.000000Z")});
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts}) IN '$today'", true, parseMicros("2262-01-01T00:00:00.000000Z"), new long[]{parseMicros("2262-01-01T00:00:00.000000Z")});
+
+                // Stride floor: 2d boundary overflow, 1n identity stride, power-of-2 floor landing on LONG_NULL, wrap near 1677, and near-limit guards
+                final long twoDayShift = Long.MAX_VALUE - (parseMicros("2026-01-02T00:00:00.000000Z") * 1_000L);
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts} - " + twoDayShift + "L) IN '$now'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1n', {ts}) IN '$today'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts}) IN '$today'", true, parseMicros("1677-09-22T00:00:00.000000Z"), new long[]{parseMicros("1677-09-22T00:00:00.000000Z")});
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts}) IN '$now'", true, parseMicros("1677-09-21T12:00:00.000000Z"), new long[]{parseMicros("1677-09-21T12:00:00.000000Z")});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1073741824n', {ts}) IN '$now'", true, parseMicros("1677-09-21T00:12:44.000000Z"), new long[]{parseMicros("1677-09-21T00:12:44.000000Z")});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1n', timestamp_floor('1073741824n', {ts}), '1677-09-21T00:12:44.000000Z') IN '$now'", true, parseMicros("1677-09-21T00:12:44.000000Z"), new long[]{parseMicros("1677-09-21T00:12:44.000000Z")});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1n', timestamp_floor('2d', {ts}), '1677-09-21T12:00:00.000000Z') IN '$now'", true, parseMicros("1677-09-21T12:00:00.000000Z"), new long[]{parseMicros("1677-09-21T12:00:00.000000Z")});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1h', timestamp_floor('2d', {ts}), '2026-01-01T00:00:00.000000Z') IN '$today'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts}) IN '$now'", true, parseMicros("2262-04-11T00:00:00.000000Z"), new long[]{parseMicros("2262-04-11T00:00:00.000000Z")});
+                // Huge bare stride stays filter-free far from boundary, but retains filter within 366d
+                assertHeldFactoryAcrossClocks("timestamp_floor('100000d', {ts}) IN '$today'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('100000d', {ts}) IN '$today'", true, parseMicros("2243-06-01T00:00:00.000000Z"), new long[]{parseMicros("2243-06-01T00:00:00.000000Z")});
+
+                // Offset floor: 10d and 1n before/at origin, zero origin, bare far origin, open-lower propagation
+                final long originShift = Long.MAX_VALUE - (parseMicros("2026-01-05T00:00:00.000000Z") * 1_000L);
+                final long oneNsOriginShift = Long.MAX_VALUE - (parseMicros("2025-12-31T23:59:59.500000Z") * 1_000L);
+                assertHeldFactoryAcrossClocks("timestamp_floor('10d', {ts} - " + originShift + "L, '2026-01-01T00:00:00.000000Z') IN '$now'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1n', {ts} - " + oneNsOriginShift + "L, '2026-01-01T00:00:00.000000Z') IN '$now'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1n', {ts}, '2026-01-01T00:00:00.000000Z') IN '$now'", false, jan01, new long[]{jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts}, null) IN '$today'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1d', {ts}, '2100-01-01T00:00:00.000000Z') IN '$today'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1d', timestamp_floor('1h', {ts}, '2026-01-01T00:00:00.000000Z')) IN '$today'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1h', timestamp_floor('1d', {ts}, '2026-01-01T00:00:00.000000Z'), '2026-01-01T00:00:00.000000Z') IN '$today'", false, dec31, new long[]{dec31, jan01});
+
+                // Fixed-TZ and named-TZ offset floors (AllConstFunc, AllConstTzFunc, AllConstDstGapAwareFunc)
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts} - " + twoDayShift + "L, null, '00:00', '+02:00') IN '$now'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1n', {ts}, null, '00:00', '+02:00') IN '$now'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts}, '2026-01-01T00:00:00.000000Z', '00:00', '-02:00') IN '$now'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts}, '2026-01-01T00:00:00.000000Z', '00:00', '-02:00') IN '$now'", false, jan03, new long[]{jan03});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1h', timestamp_floor('2d', {ts}, null, '00:00', '-02:00'), '2026-01-01T00:00:00.000000Z') IN '$now'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_floor('2d', {ts} - " + twoDayShift + "L, null, '00:00', 'Europe/London') IN '$now'", true, dec31, new long[]{dec31, jan01});
+                final long londonGapShift = Long.MAX_VALUE - (parseMicros("2024-03-31T01:45:00.000000Z") * 1_000L);
+                assertHeldFactoryAcrossClocks("timestamp_floor('15m', {ts} - " + londonGapShift + "L, null, '00:00', 'Europe/London') IN '$todayT01:30'", true, londonSfGap, new long[]{londonSfGap, londonSf0200});
+                assertHeldFactoryAcrossClocks("timestamp_floor('15m', {ts}, null, '00:00', 'Europe/London') IN '$todayT01:30'", false, londonSfGap, new long[]{londonSfGap, londonSf0200});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1d', {ts} - 7_456_103_236_854_775_807L, null, '00:00', 'Europe/London') IN '$now'", true, dec31, new long[]{dec31, jan01});
+
+                // timestamp_ceil: downward -1d jump in lo across midnight and top-bucket overflow
+                final long ceilShift = (parseMicros("2025-12-31T12:00:00.000000Z") * 1_000L) - (Long.MIN_VALUE + 1L);
+                assertHeldFactoryAcrossClocks("timestamp_ceil('d', {ts} + " + ceilShift + "L) IN '$now'", true, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("timestamp_ceil('d', {ts}) IN '$now'", true, parseMicros("2262-04-11T23:00:00.000000Z"), new long[]{parseMicros("2262-04-11T23:00:00.000000Z")});
+
+                // to_timezone, to_utc, dateadd(..., tz): non-empty +1h DST jumps, gaps, fixed named zone, and 24h date-line skip
+                final long sfJumpShift = Long.MAX_VALUE - (parseMicros("2024-03-31T01:30:00.000000Z") * 1_000L);
+                final long fbJumpShift = Long.MAX_VALUE - (parseMicros("2024-10-27T00:30:00.000000Z") * 1_000L);
+                final long fbGapShift = Long.MAX_VALUE - (parseMicros("2024-10-27T02:00:00.000000Z") * 1_000L);
+                assertHeldFactoryAcrossClocks("to_utc({ts} - " + sfJumpShift + "L, 'Europe/London') IN '$now'", true, londonSfBefore, new long[]{londonSfBefore, londonSfAfter});
+                assertHeldFactoryAcrossClocks("to_utc({ts} - " + fbGapShift + "L, 'Europe/London') IN '$todayT01:30;15m'", true, londonFbNoon, new long[]{londonFbNoon, londonFbMon});
+                assertHeldFactoryAcrossClocks("to_timezone({ts} - " + fbJumpShift + "L, 'Europe/London') IN '$now'", true, londonFbBefore, new long[]{londonFbBefore, londonFbAfter});
+                assertHeldFactoryAcrossClocks("to_timezone({ts} - " + londonGapShift + "L, 'Europe/London') IN '$now'", true, londonSfGap, new long[]{londonSfGap, londonSf0200});
+
+                // Fixed-offset named zones (hasFixedOffset() == true -> dstLookahead == 0)
+                assertHeldFactoryAcrossClocks("to_timezone({ts}, 'Etc/UTC') IN '$now'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("to_utc({ts}, 'Etc/UTC') IN '$now'", false, dec31, new long[]{dec31, jan01});
+                assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}, 'Etc/UTC') IN '$now'", false, dec31, new long[]{dec31, jan01});
+
+                // Pacific/Apia 24h date-line skip (2011-12-30): empties even after +2h DST lookahead
+                assertHeldFactoryAcrossClocks("to_timezone({ts}, 'Pacific/Apia') IN '$now'", false, apiaSkip, new long[]{apiaSkip, apiaAfter});
+                assertHeldFactoryAcrossClocks("to_timezone({ts} - " + (Long.MAX_VALUE - (parseMicros("2011-12-31T00:00:00.000000Z") * 1_000L)) + "L, 'Pacific/Apia') IN '$now'", true, apiaSkip, new long[]{apiaSkip, apiaAfter});
+                assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}, 'Pacific/Apia') IN '$now'", false, apiaSkip, new long[]{apiaSkip, apiaAfter});
+                assertHeldFactoryAcrossClocks("dateadd('d', 122_000, {ts}, 'Pacific/Apia') IN '$now'", true, apiaSkip, new long[]{apiaSkip, apiaAfter});
+                assertHeldFactoryAcrossClocks("dateadd('d', -92_000, {ts}, 'Pacific/Apia') IN '$now'", true, apiaSkip, new long[]{apiaSkip, apiaAfter});
+                // Pacific/Apia 1892-07-04 24h backward repeat: dateadd returns empty after +2h lookahead and retains row filter
+                final long apia1892 = parseMicros("1892-07-04T12:00:00.000000Z");
+                assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}, 'Pacific/Apia') IN '$now'", true, apia1892, new long[]{apia1892});
+                // dstLookahead near Long.MAX_VALUE and narrowing ::timestamp overflow near Long.MAX_VALUE/1000 return false cleanly
+                assertHeldFactoryAcrossClocks("to_timezone({ts}, 'Europe/London') IN '$now'", true, parseMicros("2262-04-11T23:00:00.000000Z"), new long[]{parseMicros("2262-04-11T23:00:00.000000Z")});
+                assertHeldFactoryAcrossClocks("{ts}::timestamp IN '$now'", true, parseMicros("2262-04-11T23:47:16.854775Z"), new long[]{parseMicros("2262-04-11T23:47:16.854775Z")});
+
+                // Default microsecond TIMESTAMP table (empty and populated) compiled mid-year and reused on Jan 1 and Jan 3
+                execute("DROP TABLE t");
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts} - 9_221_593_407_217_921_032L) IN '[$today-2d, $today]'", true, jul15, new long[]{jul15, jan01, jan03});
+                execute("INSERT INTO t VALUES ('2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z', 1)");
+                assertHeldFactoryAcrossClocks("timestamp_floor('y', {ts} - 9_221_593_407_217_921_032L) IN '[$today-2d, $today]'", true, jul15, new long[]{jul15, jan01, jan03});
+                assertHeldFactoryAcrossClocks("timestamp_floor('1d', {ts}, '2026-01-01T00:00:00.000000Z')::timestamp_ns IN '$todayT00:00:00.000000100;100n'", false, dec31, new long[]{dec31, jan01});
             } finally {
                 setCurrentMicros(-1);
             }

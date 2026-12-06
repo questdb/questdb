@@ -3688,24 +3688,11 @@ public final class WhereClauseParser implements Mutable {
         assert intervals.size() == 2;
         Function f = head;
         while (f instanceof MonotonicTimestampFunction m) {
-            final long prevLo = intervals.getQuick(0);
-            final long prevHi = intervals.getQuick(intervals.size() - 1);
-            if (m.invertTimestampIntervals(intervals, 0, intervalScratch) != MonotonicTimestampFunction.EXACT) {
+            if (!m.probeTickInversionExact(intervals, intervalScratch)) {
                 return false;
             }
-            final Function arg = m.getTimestampArg();
-            if (intervals.size() == 0 && arg instanceof MonotonicTimestampFunction) {
-                // This layer returned EXACT (so it did not overflow), but mapped the probe
-                // interval to the empty set (e.g. a DST spring-forward gap in to_timezone(),
-                // a sub-bucket interval in timestamp_floor()/timestamp_ceil(), a sub-microsecond
-                // interval in ::timestamp_ns, or hi < origin in an offset floor). Carry the
-                // bounding span into arg's timestamp domain so inner layers are still probed
-                // instead of short-circuiting as EXACT.
-                final int outType = f.getType();
-                final TimestampDriver argDriver = ColumnType.getTimestampDriver(arg.getType());
-                intervals.add(argDriver.from(prevLo, outType), argDriver.from(prevHi, outType));
-            }
-            f = arg;
+            assert intervals.size() == 2;
+            f = m.getTimestampArg();
         }
         return true;
     }

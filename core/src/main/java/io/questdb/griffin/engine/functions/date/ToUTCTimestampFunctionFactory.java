@@ -191,6 +191,17 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory {
                     shiftInputCeiling(getType())
             );
         }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            return MonotonicTimestampFunction.probeDstTickInversion(
+                    this,
+                    intervals,
+                    scratch,
+                    tzRules.hasFixedOffset() ? 0L : timestampDriver.fromHours(2),
+                    timestampDriver.fromHours(48)
+            );
+        }
     }
 
     private static class Func extends TimestampFunction implements BinaryFunction {

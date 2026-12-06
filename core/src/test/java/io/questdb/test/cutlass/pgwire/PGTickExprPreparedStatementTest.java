@@ -1169,6 +1169,34 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
         }
     }
 
+    @Test
+    public void testPreparedSelectFloorBucketBoundaryOverflow() throws Exception {
+        // Reusing a PGWire named prepared statement across a timestamp_floor('y', ...) bucket
+        // boundary must return the matching row on the first post-boundary execution instead of
+        // throwing TICK interval out of range.
+        final long dec31 = MicrosFormatUtils.parseTimestamp("2025-12-31T23:59:59.000000Z");
+        final long jan01 = MicrosFormatUtils.parseTimestamp("2026-01-01T00:00:00.000000Z");
+        final String sql = "SELECT v FROM t_pg_floor_ns WHERE timestamp_floor('y', ts - 7_444_742_400_000_000_000L) IN '[$today-2d, $today]'";
+
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            currentMicros = dec31;
+            try (Statement st = connection.createStatement()) {
+                st.execute("CREATE TABLE t_pg_floor_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY YEAR");
+                st.execute("INSERT INTO t_pg_floor_ns VALUES ('2261-12-01T00:00:00.000000000Z', 42)");
+            }
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.unwrap(org.postgresql.PGStatement.class).setPrepareThreshold(1);
+                // First two calls prepare and cache the server-side named statement on Dec 31.
+                assertRows(ps, "v[INTEGER]\n");
+                assertRows(ps, "v[INTEGER]\n");
+
+                // Crossing into Jan 1 reuses the cached factory and must succeed on the first call.
+                currentMicros = jan01;
+                assertRows(ps, "v[INTEGER]\n42\n");
+            }
+        });
+    }
+
     private static void assertFails(PreparedStatement statement, String error, int position) throws SQLException {
         try (ResultSet ignore = statement.executeQuery()) {
             Assert.fail("the query should fail");

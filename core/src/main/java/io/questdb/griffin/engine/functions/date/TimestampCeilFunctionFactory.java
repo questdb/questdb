@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -199,6 +200,21 @@ public class TimestampCeilFunctionFactory implements FunctionFactory {
             hi = prod - 1;
             io.of(lo, hi);
             return EXACT;
+        }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            assert intervals.size() == 2 && fixedSize > 1;
+            final long hi = intervals.getQuick(1);
+            assert hi != Long.MAX_VALUE;
+            final long q = Math.floorDiv(hi, fixedSize) + 1;
+            if (mulOverflows(q, fixedSize)) {
+                return false;
+            }
+            final long nextHi = q * fixedSize;
+            assert nextHi > hi && nextHi != Long.MAX_VALUE;
+            intervals.setQuick(1, nextHi);
+            return MonotonicTimestampFunction.super.probeTickInversionExact(intervals, scratch);
         }
 
         @Override

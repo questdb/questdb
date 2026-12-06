@@ -100,6 +100,19 @@ public interface MonotonicTimestampFunction {
     }
 
     /**
+     * Collapses a non-empty ascending list of intervals in place to its bounding envelope
+     * {@code [firstLo, lastHi]} so compile-time probing stays O(1) across chained layers.
+     */
+    static void collapseToEnvelope(LongList intervals) {
+        assert intervals.size() >= 2 && (intervals.size() & 1) == 0;
+        if (intervals.size() > 2) {
+            final long hi = intervals.getQuick(intervals.size() - 1);
+            intervals.setPos(2);
+            intervals.setQuick(1, hi);
+        }
+    }
+
+    /**
      * Returns whether an end of the intervals from {@code startIndex} on, other than an open one
      * ({@link Long#MIN_VALUE} in a lower slot, {@link Long#MAX_VALUE} in an upper slot), lies
      * within {@code margin} of either end of the long range, where shifting it by a zone offset of
@@ -262,6 +275,53 @@ public interface MonotonicTimestampFunction {
     static boolean isIntervalEndNearLongLimits(long lo, long hi, long minSafe, long maxSafe) {
         return (lo != Long.MIN_VALUE && (lo < minSafe || lo > maxSafe))
                 || (hi != Long.MAX_VALUE && (hi < minSafe || hi > maxSafe));
+    }
+
+    /**
+     * Probes a timezone-aware function across both an immediate DST transition jump
+     * ({@code dstLookahead}) and a DST gap that empties {@code intervals} at compile time.
+     */
+    static boolean probeDstTickInversion(
+            MonotonicTimestampFunction self,
+            LongList intervals,
+            Interval scratch,
+            long dstLookahead,
+            long emptyGapMargin
+    ) {
+        assert intervals.size() == 2;
+        final long prevLo = intervals.getQuick(0);
+        final long prevHi = intervals.getQuick(1);
+        assert prevHi != Long.MAX_VALUE;
+        if (dstLookahead > 0) {
+            if (prevHi >= Long.MAX_VALUE - dstLookahead) {
+                return false;
+            }
+            intervals.setQuick(1, prevHi + dstLookahead);
+        }
+        if (self.invertTimestampIntervals(intervals, 0, scratch) != EXACT) {
+            return false;
+        }
+        if (intervals.size() == 0) {
+            if (emptyGapMargin == 0) {
+                return false;
+            }
+            refillWidenedProbe(intervals, prevLo, prevHi, emptyGapMargin);
+            return true;
+        }
+        collapseToEnvelope(intervals);
+        return true;
+    }
+
+    /**
+     * Refills an empty {@code intervals} list with {@code [prevLo - margin, prevHi + margin]}.
+     * Callers only reach an empty DST gap on finite bounds and verify both ends stay strictly
+     * inside {@code (Long.MIN_VALUE + margin, Long.MAX_VALUE - margin)} via
+     * {@link #hasEndNearLongLimits}.
+     */
+    static void refillWidenedProbe(LongList intervals, long prevLo, long prevHi, long margin) {
+        assert intervals.size() == 0 && prevLo != Numbers.LONG_NULL && prevHi != Long.MAX_VALUE;
+        assert prevLo > Long.MIN_VALUE + margin && prevHi < Long.MAX_VALUE - margin;
+        intervals.add(prevLo - margin, prevHi + margin);
     }
 
     /**
@@ -510,6 +570,24 @@ public interface MonotonicTimestampFunction {
      */
     default long minOutputTimestamp() {
         return Long.MIN_VALUE + 1;
+    }
+
+    /**
+     * Probes whether this function inverts the single probe envelope {@code [lo, hi]} in
+     * {@code intervals} (including any immediate bucket-boundary or DST-transition expansion)
+     * {@link #EXACT}ly, replacing {@code intervals} with a non-empty bounding interval in
+     * {@link #getTimestampArg()}'s domain for probing inner layers. Callers verify
+     * {@link #isExactForFiniteIntervals(Interval)} and pass a finite upper bound
+     * ({@code hi != Long.MAX_VALUE}).
+     */
+    default boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+        assert intervals.size() == 2;
+        if (invertTimestampIntervals(intervals, 0, scratch) != EXACT) {
+            return false;
+        }
+        assert intervals.size() >= 2;
+        collapseToEnvelope(intervals);
+        return true;
     }
 
     /**

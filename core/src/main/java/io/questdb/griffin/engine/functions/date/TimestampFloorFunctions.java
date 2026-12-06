@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.Interval;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.microtime.Micros;
@@ -131,6 +132,65 @@ final class TimestampFloorFunctions {
         };
         return width > 0 ? stride > 0 && stride <= Long.MAX_VALUE / width
                 : stride > 0 && (unit == 'M' || unit == 'y');
+    }
+
+    static boolean probeStrideFloorTickInversion(
+            MonotonicTimestampFunction self,
+            LongList intervals,
+            Interval scratch,
+            TimestampDriver driver,
+            long bucketWidth,
+            long offset,
+            long flooredLo,
+            long flooredHi,
+            long emptyGapMargin
+    ) {
+        assert intervals.size() == 2 && bucketWidth > 0;
+        long lo = intervals.getQuick(0);
+        long hi = intervals.getQuick(1);
+        assert hi != Long.MAX_VALUE;
+        if (bucketWidth > 1 || (offset != 0 && hi < offset)) {
+            if (bucketWidth > 1 && lo != Numbers.LONG_NULL && (offset == 0 || lo > offset)) {
+                if (flooredLo == Numbers.LONG_NULL || flooredLo > lo) {
+                    return false;
+                }
+                lo = flooredLo;
+            }
+            final long nextB;
+            if (offset != 0 && hi < offset) {
+                nextB = offset;
+            } else {
+                if (flooredHi == Numbers.LONG_NULL || flooredHi > hi || flooredHi >= Long.MAX_VALUE - bucketWidth) {
+                    return false;
+                }
+                nextB = flooredHi + bucketWidth;
+                assert nextB > hi;
+            }
+            final long lookahead = driver.fromDays(366);
+            final boolean isWithinLookahead = nextB <= Long.MIN_VALUE + lookahead || hi >= nextB - lookahead;
+            if (self.getTimestampArg() instanceof MonotonicTimestampFunction || isWithinLookahead) {
+                assert nextB != Long.MAX_VALUE;
+                hi = nextB;
+            }
+            intervals.setQuick(0, lo);
+            intervals.setQuick(1, hi);
+        }
+        final long probeLo = intervals.getQuick(0);
+        final long probeHi = intervals.getQuick(1);
+        if (self.invertTimestampIntervals(intervals, 0, scratch) != MonotonicTimestampFunction.EXACT) {
+            return false;
+        }
+        if (intervals.size() == 0) {
+            if (emptyGapMargin > 0) {
+                MonotonicTimestampFunction.refillWidenedProbe(intervals, probeLo, probeHi, emptyGapMargin);
+                return true;
+            }
+            assert !(self.getTimestampArg() instanceof MonotonicTimestampFunction);
+            intervals.add(probeLo, probeHi);
+            return true;
+        }
+        MonotonicTimestampFunction.collapseToEnvelope(intervals);
+        return true;
     }
 
     static class TimestampFloorFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
@@ -248,6 +308,29 @@ final class TimestampFloorFunctions {
                 return 0L;
             }
             return isUnderflowing ? Long.MIN_VALUE + 1 : floor.floor(inFloor);
+        }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            assert intervals.size() == 2 && ceil != null;
+            long lo = intervals.getQuick(0);
+            long hi = intervals.getQuick(1);
+            assert hi != Long.MAX_VALUE;
+            if (lo != Numbers.LONG_NULL) {
+                final long flooredLo = floor.floor(lo);
+                if (flooredLo == Numbers.LONG_NULL || flooredLo > lo) {
+                    return false;
+                }
+                lo = flooredLo;
+            }
+            final long nextHi = ceil.ceil(hi);
+            if (nextHi < hi) {
+                return false;
+            }
+            assert nextHi != Long.MAX_VALUE;
+            intervals.setQuick(0, lo);
+            intervals.setQuick(1, nextHi);
+            return MonotonicTimestampFunction.super.probeTickInversionExact(intervals, scratch);
         }
 
         @Override
@@ -398,6 +481,26 @@ final class TimestampFloorFunctions {
                 return 0L;
             }
             return isUnderflowing ? Long.MIN_VALUE + 1 : floor.floor(inFloor, stride);
+        }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            assert intervals.size() == 2 && bucketWidth > 1;
+            final long lo = intervals.getQuick(0);
+            final long hi = intervals.getQuick(1);
+            final long flooredLo = lo != Numbers.LONG_NULL ? floor.floor(lo, stride) : lo;
+            final long flooredHi = floor.floor(hi, stride);
+            return probeStrideFloorTickInversion(
+                    this,
+                    intervals,
+                    scratch,
+                    timestampDriver,
+                    bucketWidth,
+                    0L,
+                    flooredLo,
+                    flooredHi,
+                    0L
+            );
         }
 
         @Override

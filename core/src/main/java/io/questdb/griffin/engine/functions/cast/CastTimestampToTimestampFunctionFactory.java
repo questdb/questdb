@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -170,6 +171,26 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
             // Micro-to-nano widening throws on overflow rather than wrapping negative, and
             // nano-to-micro narrowing preserves sign, so non-negative inputs stay non-negative.
             return shiftInputFloor() >= 0 ? 0L : Long.MIN_VALUE + 1;
+        }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            assert intervals.size() == 2;
+            final long prevLo = intervals.getQuick(0);
+            final long prevHi = intervals.getQuick(1);
+            assert prevHi != Long.MAX_VALUE;
+            final int soundness = invertTimestampIntervals(intervals, 0, scratch);
+            assert soundness == EXACT;
+            if (intervals.size() == 0) {
+                assert ColumnType.isTimestampNano(getType()) && ColumnType.isTimestampMicro(leftTimestampType);
+                assert prevLo != Numbers.LONG_NULL;
+                final long lo = Math.floorDiv(prevLo, NANOS_PER_MICRO);
+                final long hi = Math.floorDiv(prevHi, NANOS_PER_MICRO) + 1;
+                intervals.add(lo, hi);
+                return true;
+            }
+            MonotonicTimestampFunction.collapseToEnvelope(intervals);
+            return true;
         }
     }
 }

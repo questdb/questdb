@@ -504,6 +504,35 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         return !returnUtc && effectiveOffset == 0 && invertBucketWidth > 0;
     }
 
+    private static boolean probeFloorNamedTz(
+            MonotonicTimestampFunction self,
+            LongList intervals,
+            Interval scratch,
+            TimestampDriver timestampDriver,
+            TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
+            int stride,
+            long invertBucketWidth,
+            long effectiveOffset,
+            boolean returnUtc
+    ) {
+        assert intervals.size() == 2 && isFloorNamedTzExact(invertBucketWidth, effectiveOffset, returnUtc);
+        final long lo = intervals.getQuick(0);
+        final long hi = intervals.getQuick(1);
+        final long flooredLo = invertBucketWidth > 1 && lo != Numbers.LONG_NULL ? floorFunc.floor(lo, stride, 0) : lo;
+        final long flooredHi = invertBucketWidth > 1 ? floorFunc.floor(hi, stride, 0) : hi;
+        return TimestampFloorFunctions.probeStrideFloorTickInversion(
+                self,
+                intervals,
+                scratch,
+                timestampDriver,
+                invertBucketWidth,
+                0L,
+                flooredLo,
+                flooredHi,
+                timestampDriver.fromHours(48)
+        );
+    }
+
     private static long adjustSpringForwardGap(
             TimestampDriver timestampDriver,
             TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
@@ -1028,6 +1057,11 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         }
 
         @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            return probeFloorNamedTz(this, intervals, scratch, timestampDriver, floorFunc, stride, invertBucketWidth, effectiveOffset, returnUtc);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(name).val("('");
             sink.val(stride);
@@ -1176,6 +1210,30 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         }
 
         @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            assert intervals.size() == 2 && !returnUtc && invertBucketWidth > 0;
+            final long lo = intervals.getQuick(0);
+            final long hi = intervals.getQuick(1);
+            final long flooredLo = invertBucketWidth > 1 && lo != Numbers.LONG_NULL && (effectiveOffset == 0 || lo > effectiveOffset)
+                    ? floorFunc.floor(lo, stride, effectiveOffset)
+                    : lo;
+            final long flooredHi = invertBucketWidth > 1 && (effectiveOffset == 0 || hi >= effectiveOffset)
+                    ? floorFunc.floor(hi, stride, effectiveOffset)
+                    : hi;
+            return TimestampFloorFunctions.probeStrideFloorTickInversion(
+                    this,
+                    intervals,
+                    scratch,
+                    timestampDriver,
+                    invertBucketWidth,
+                    effectiveOffset,
+                    flooredLo,
+                    flooredHi,
+                    0L
+            );
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(name).val("('");
             sink.val(stride);
@@ -1313,6 +1371,11 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             return returnUtc && effectiveOffset == 0 && CommonUtils.isSubDayUnit(unit)
                     && tsFunc.getType() == getType()
                     && TimestampFloorFunctions.preservesOrder(unit, stride, getType(), tzRules.getStandardOffset());
+        }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            return probeFloorNamedTz(this, intervals, scratch, timestampDriver, floorFunc, stride, invertBucketWidth, effectiveOffset, returnUtc);
         }
 
         @Override
