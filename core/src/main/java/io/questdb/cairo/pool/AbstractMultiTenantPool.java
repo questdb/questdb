@@ -729,6 +729,27 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 .put(", index=").put(index).put(']');
     }
 
+    /**
+     * Takes back a tenant that {@link #returnToPool} has just put in the pool, for the caller to close it. Fails when
+     * another thread took the tenant meanwhile, to use it or to close it.
+     */
+    protected boolean takeBack(T tenant) {
+        final Entry<T> e = tenant.getEntry();
+        final int index = tenant.getIndex();
+        final long thread = Thread.currentThread().threadId();
+        if (e == null || !Unsafe.cas(e.allocations, index, UNALLOCATED, thread)) {
+            return false;
+        }
+        final boolean isTaken = e.getTenant(index) == tenant;
+        if (isTaken) {
+            notifyListener(thread, tenant.getTableToken(), PoolListener.EV_OUT_OF_POOL_CLOSE, e.index, index);
+            tenant.goodbye();
+            e.assignTenant(index, null);
+        }
+        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+        return isTaken;
+    }
+
     public static final class Entry<T> {
         private final long[] allocations;
         private final int index;

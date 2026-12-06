@@ -3458,6 +3458,16 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Whether the WAL writer pool keeps an idle writer of the table: a writer the pool does not keep closes when it
+     * goes back, and releases its WAL id. The base engine keeps every one; Enterprise keeps none on a replica of a
+     * table it follows, whose WAL ids the primary hands out. An edition that stops keeping them changes what this
+     * returns first, then releases the idle writers, see {@link #releaseIdleWalWriters()}.
+     */
+    public boolean isIdleWalWriterKept(TableToken tableToken) {
+        return true;
+    }
+
+    /**
      * Whether a {@code DROP TABLE} of the table of this name drops only this node's copy, which a read-only node
      * then accepts: {@link io.questdb.griffin.ReadOnlyStatementGate} lets it through, and the edition's drop path
      * takes it. Only consulted while {@link #isReadOnlyMode()} is true. The base engine has no such table;
@@ -3962,6 +3972,13 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public int releaseCrashOrphanedWalWriters() {
         return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
+    }
+
+    /**
+     * Closes the WAL writers idle in the pool, and leaves those in use. See {@link #isIdleWalWriterKept(TableToken)}.
+     */
+    public void releaseIdleWalWriters() {
+        walWriterPool.releaseIdle();
     }
 
     public boolean releaseInactive() {

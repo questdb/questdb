@@ -73,6 +73,14 @@ public abstract class AbstractPool implements Closeable {
         return releaseAll(Long.MAX_VALUE);
     }
 
+    /**
+     * Closes every tenant that is not in use, as {@link #releaseInactive()} closes those idle for longer than the
+     * TTL. A tenant in use stays, unlike with {@link #releaseAll()}, which detaches it as the pool closes.
+     */
+    public boolean releaseIdle() {
+        return releaseAll(Long.MAX_VALUE - 1);
+    }
+
     public boolean releaseInactive() {
         return releaseAll(clock.getTicks() - inactiveTtlUs);
     }
