@@ -53,7 +53,6 @@ import io.questdb.std.str.DirectUtf16Sink;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
-import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractOomSweepTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -63,7 +62,6 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
     @Test
     public void testBookmarkResetAcrossRequestResetAndPoolReuse() throws Exception {
         assertMemoryLeak(() -> {
-            final RecordingSocketFactory socketFactory = new RecordingSocketFactory();
             final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration) {
                 @Override
                 public int getSendBufferSize() {
@@ -75,7 +73,7 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
                     return false;
                 }
             };
-            try (HttpConnectionContext context = new HttpConnectionContext(httpConfig, socketFactory)) {
+            try (HttpConnectionContext context = new HttpConnectionContext(httpConfig, PlainSocketFactory.INSTANCE)) {
                 context.init();
                 final HttpChunkedResponse response = context.getChunkedResponse();
                 final HttpRawSocket raw = context.getRawResponseSocket();
@@ -107,7 +105,7 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
     @Test
     public void testBookmarkResetOnStatusSendHeaderAndSendChunk() throws Exception {
         assertMemoryLeak(() -> {
-            final RecordingSocketFactory socketFactory = new RecordingSocketFactory();
+            final StallingSocketFactory socketFactory = new StallingSocketFactory();
             final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration) {
                 @Override
                 public int getSendBufferSize() {
@@ -630,8 +628,7 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
         }
     }
 
-    private static class RecordingSocketFactory implements SocketFactory {
-        final Utf8StringSink sent = new Utf8StringSink();
+    private static class StallingSocketFactory implements SocketFactory {
         boolean stallNextSend;
 
         @Override
@@ -643,7 +640,6 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
                         stallNextSend = false;
                         return 0;
                     }
-                    sent.putNonAscii(addr, addr + len);
                     return len;
                 }
             };

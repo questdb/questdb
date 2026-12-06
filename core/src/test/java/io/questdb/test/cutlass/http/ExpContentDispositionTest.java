@@ -24,15 +24,8 @@
 
 package io.questdb.test.cutlass.http;
 
-import io.questdb.FactoryProvider;
-import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.client.HttpClient;
-import io.questdb.cutlass.http.processors.JsonQueryProcessorConfiguration;
-import io.questdb.std.FilesFacade;
 import io.questdb.std.Rnd;
-import io.questdb.std.datetime.NanosecondClock;
-import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
@@ -152,20 +145,37 @@ public class ExpContentDispositionTest extends AbstractTest {
         // Send buffer 384 with Keep-Alive (34 bytes) and CSV Content-Type (39 bytes):
         // fixed overhead is 9 + 8 + 21 + 39 + 28 + 39 + 34 = 178 bytes, plus 50 bytes of
         // Content-Disposition wrapper (".csv"), leaving 156 escaped bytes for the filename.
-        getSimpleTester().withSendBufferSize(384).run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
-            final String exactFit = "a".repeat(156);
-            executor.execute(csvRequest(exactFit), csvResponse(exactFit + ".csv"));
-            executor.execute(csvRequest("a".repeat(157)), FILE_NAME_TOO_LONG_RESPONSE);
+        getSimpleTester().withSendBufferSize(384).run((_, _) -> {
+            new SendAndReceiveRequestBuilder().executeMany(executor -> {
+                final String exactFit = "a".repeat(156);
+                executor.execute(csvRequest(exactFit), csvResponse(exactFit + ".csv"));
+                executor.execute(csvRequest("a".repeat(157)), FILE_NAME_TOO_LONG_RESPONSE);
 
-            // Escaping a quote adds one byte: 154 + 2 == 156 fits, 155 + 2 == 157 overflows.
-            final String exactEscapedFit = "a".repeat(154) + "%22";
-            executor.execute(csvRequest(exactEscapedFit), csvResponse("a".repeat(154) + "\\\".csv"));
-            executor.execute(csvRequest("a".repeat(155) + "%22"), FILE_NAME_TOO_LONG_RESPONSE);
+                // Escaping a quote adds one byte: 154 + 2 == 156 fits, 155 + 2 == 157 overflows.
+                final String exactEscapedFit = "a".repeat(154) + "%22";
+                executor.execute(csvRequest(exactEscapedFit), csvResponse("a".repeat(154) + "\\\".csv"));
+                executor.execute(csvRequest("a".repeat(155) + "%22"), FILE_NAME_TOO_LONG_RESPONSE);
 
-            // Parquet adds 1 byte for Content-Type and 4 bytes for ".parquet", leaving 151 bytes.
-            executor.execute(parquetRequest("a".repeat(152)), FILE_NAME_TOO_LONG_RESPONSE);
-            executor.execute(parquetRequest("a".repeat(150) + "%5C"), FILE_NAME_TOO_LONG_RESPONSE);
-        }));
+                // Parquet adds 7 bytes for Content-Type (30 vs 23) and 4 bytes for ".parquet", leaving 145 bytes.
+                executor.execute(parquetRequest("a".repeat(146)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("a".repeat(144) + "%5C"), FILE_NAME_TOO_LONG_RESPONSE);
+            });
+            try (TestHttpClient client = new TestHttpClient()) {
+                final String exactParquet = "a".repeat(145);
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet,
+                        false,
+                        "attachment; filename=\"" + exactParquet + ".parquet\""
+                );
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        "a".repeat(143) + "\\",
+                        false,
+                        "attachment; filename=\"" + "a".repeat(143) + "\\\\.parquet\""
+                );
+            }
+        });
 
         // Connection: close adds 19 bytes ("Connection: close\r\n"), leaving 137 bytes for CSV.
         getSimpleTester().withSendBufferSize(384).run((_, _) -> {
@@ -216,84 +226,21 @@ public class ExpContentDispositionTest extends AbstractTest {
                 .withSendBufferSize(384)
                 .run((_, _) -> {
                     try (TestHttpClient client = new TestHttpClient()) {
-                        assertStatus(client.getHttpClient(), "a".repeat(132), false, false, true, "200");
-                        assertStatus(client.getHttpClient(), "a".repeat(133), false, false, true, "400");
+                        assertGzipCsvStatus(client.getHttpClient(), "a".repeat(132), "200");
+                        assertGzipCsvStatus(client.getHttpClient(), "a".repeat(133), "400");
                     }
                 });
 
-        // Server keep-alive disabled sets connectionCloseHeader (+19 bytes) and null Keep-Alive (-34 bytes),
-        // leaving 156 - 19 + 34 = 171 bytes for CSV.
-        final HttpServerConfigurationBuilder noKeepAliveConfig = new HttpServerConfigurationBuilder() {
-            @Override
-            public DefaultHttpServerConfiguration build(CairoConfiguration cairoConfiguration) {
-                final DefaultHttpServerConfiguration base = super.build(cairoConfiguration);
-                final JsonQueryProcessorConfiguration baseJson = base.getJsonQueryProcessorConfiguration();
-                final JsonQueryProcessorConfiguration noKeepAliveJson = new JsonQueryProcessorConfiguration() {
-                    @Override
-                    public int getConnectionCheckFrequency() {
-                        return baseJson.getConnectionCheckFrequency();
-                    }
-
-                    @Override
-                    public long getExportTimeout() {
-                        return baseJson.getExportTimeout();
-                    }
-
-                    @Override
-                    public FactoryProvider getFactoryProvider() {
-                        return baseJson.getFactoryProvider();
-                    }
-
-                    @Override
-                    public FilesFacade getFilesFacade() {
-                        return baseJson.getFilesFacade();
-                    }
-
-                    @Override
-                    public CharSequence getKeepAliveHeader() {
-                        return null;
-                    }
-
-                    @Override
-                    public long getMaxQueryResponseRowLimit() {
-                        return baseJson.getMaxQueryResponseRowLimit();
-                    }
-
-                    @Override
-                    public MillisecondClock getMillisecondClock() {
-                        return baseJson.getMillisecondClock();
-                    }
-
-                    @Override
-                    public NanosecondClock getNanosecondClock() {
-                        return baseJson.getNanosecondClock();
-                    }
-                };
-                return new DefaultHttpServerConfiguration(cairoConfiguration, base.getHttpContextConfiguration()) {
-                    @Override
-                    public int getBindPort() {
-                        return base.getBindPort();
-                    }
-
-                    @Override
-                    public JsonQueryProcessorConfiguration getJsonQueryProcessorConfiguration() {
-                        return noKeepAliveJson;
-                    }
-
-                    @Override
-                    public int getSendBufferSize() {
-                        return base.getSendBufferSize();
-                    }
-
-                    @Override
-                    public int getWorkerCount() {
-                        return base.getWorkerCount();
-                    }
-                };
-            }
-        }.withServerKeepAlive(false);
+        // Disabling server keep-alive adds Connection: close (+19 bytes), and clearing the JSON
+        // Keep-Alive header omits Keep-Alive (-34 bytes), leaving 156 - 19 + 34 = 171 bytes for CSV.
+        // PropServerConfiguration keeps Keep-Alive when http.server.keep.alive=false and clears it
+        // only when http.keep-alive.timeout or http.keep-alive.max is <= 0.
         getSimpleTester()
-                .withHttpServerConfigBuilder(noKeepAliveConfig)
+                .withHttpServerConfigBuilder(
+                        new HttpServerConfigurationBuilder()
+                                .withServerKeepAlive(false)
+                                .withJsonKeepAliveHeader(null)
+                )
                 .withSendBufferSize(384)
                 .run((_, _) -> {
                     final String exactFit = "a".repeat(171);
@@ -581,6 +528,19 @@ public class ExpContentDispositionTest extends AbstractTest {
         }));
     }
 
+    private static void assertGzipCsvStatus(HttpClient client, String fileName, String expectedStatus) {
+        final HttpClient.Request request = client.newRequest("localhost", 9001);
+        request.GET().url("/exp")
+                .query("query", "select 1 x")
+                .query("filename", fileName)
+                .header("Accept-Encoding", "gzip");
+        try (HttpClient.ResponseHeaders response = request.send()) {
+            response.await();
+            TestUtils.assertEquals(expectedStatus, response.getStatusCode());
+            response.getResponse().discard();
+        }
+    }
+
     private static void assertParquetContentDisposition(
             HttpClient client,
             String fileName,
@@ -599,34 +559,6 @@ public class ExpContentDispositionTest extends AbstractTest {
             response.await();
             TestUtils.assertEquals("200", response.getStatusCode());
             TestUtils.assertEquals(expectedContentDisposition, response.getHeader(HEADER_CONTENT_DISPOSITION));
-            response.getResponse().discard();
-        }
-    }
-
-    private static void assertStatus(
-            HttpClient client,
-            String fileName,
-            boolean isParquet,
-            boolean isNoDelay,
-            boolean isGzip,
-            String expectedStatus
-    ) {
-        final HttpClient.Request request = client.newRequest("localhost", 9001);
-        request.GET().url("/exp")
-                .query("query", "select 1 x")
-                .query("filename", fileName);
-        if (isParquet) {
-            request.query("fmt", "parquet");
-        }
-        if (isNoDelay) {
-            request.query("rmode", "nodelay");
-        }
-        if (isGzip) {
-            request.header("Accept-Encoding", "gzip");
-        }
-        try (HttpClient.ResponseHeaders response = request.send()) {
-            response.await();
-            TestUtils.assertEquals(expectedStatus, response.getStatusCode());
             response.getResponse().discard();
         }
     }

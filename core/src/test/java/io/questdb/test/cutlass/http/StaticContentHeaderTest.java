@@ -24,10 +24,6 @@
 
 package io.questdb.test.cutlass.http;
 
-import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
-import io.questdb.cutlass.http.MimeTypesCache;
-import io.questdb.cutlass.http.processors.StaticContentProcessorConfiguration;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Utf8SequenceObjHashMap;
@@ -100,68 +96,74 @@ public class StaticContentHeaderTest extends AbstractTest {
             }
         };
 
-        testerWithStaticConfig(virtualFiles, new Utf8SequenceObjHashMap<>()).run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
-            // Control characters in an attachment filename must be rejected before opening the file.
-            for (int c : new int[]{0x00, 0x01, 0x09, 0x1F, 0x7F}) {
-                final String ctlName = "bad" + (char) c + ".txt";
-                executor.execute(
-                        "GET /" + ctlName + "?attachment=true HTTP/1.1\r\n" + RequestHeaders,
-                        BAD_REQUEST_RESPONSE
-                );
-                executor.execute(
-                        "GET /" + ctlName + "?attachment=true HTTP/1.1\r\nRange: bytes=0-4\r\n" + RequestHeaders,
-                        BAD_REQUEST_RESPONSE
-                );
-            }
-            Assert.assertEquals("rejected attachment requests must not open files", 0, openCount.get());
+        getSimpleTester()
+                .withHttpServerConfigBuilder(
+                        new HttpServerConfigurationBuilder()
+                                .withStaticContentFilesFacade(virtualFiles)
+                                .withStaticContentRedirectMap(new Utf8SequenceObjHashMap<>())
+                )
+                .run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
+                    // Control characters in an attachment filename must be rejected before opening the file.
+                    for (int c : new int[]{0x00, 0x01, 0x09, 0x1F, 0x7F}) {
+                        final String ctlName = "bad" + (char) c + ".txt";
+                        executor.execute(
+                                "GET /" + ctlName + "?attachment=true HTTP/1.1\r\n" + RequestHeaders,
+                                BAD_REQUEST_RESPONSE
+                        );
+                        executor.execute(
+                                "GET /" + ctlName + "?attachment=true HTTP/1.1\r\nRange: bytes=0-4\r\n" + RequestHeaders,
+                                BAD_REQUEST_RESPONSE
+                        );
+                    }
+                    Assert.assertEquals("rejected attachment requests must not open files", 0, openCount.get());
 
-            // Non-attachment requests omit Content-Disposition and serve the file directly.
-            executor.execute(
-                    "GET /plain.txt HTTP/1.1\r\n" + RequestHeaders,
-                    """
-                            HTTP/1.1 200 OK\r
-                            Server: questDB/1.0\r
-                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
-                            Content-Length: 11\r
-                            Content-Type: text/plain\r
-                            ETag: "123456"\r
-                            \r
-                            hello world"""
-            );
+                    // Non-attachment requests omit Content-Disposition and serve the file directly.
+                    executor.execute(
+                            "GET /plain.txt HTTP/1.1\r\n" + RequestHeaders,
+                            """
+                                    HTTP/1.1 200 OK\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Content-Length: 11\r
+                                    Content-Type: text/plain\r
+                                    ETag: "123456"\r
+                                    \r
+                                    hello world"""
+                    );
 
-            // Quotes and (on POSIX, where '\' is not a path separator) backslashes are RFC 9110 escaped.
-            final String rawName = Files.SEPARATOR == '/' ? "a\"b\\c.txt" : "a\"b.txt";
-            final String escapedName = Files.SEPARATOR == '/' ? "a\\\"b\\\\c.txt" : "a\\\"b.txt";
+                    // Quotes and (on POSIX, where '\' is not a path separator) backslashes are RFC 9110 escaped.
+                    final String rawName = Files.SEPARATOR == '/' ? "a\"b\\c.txt" : "a\"b.txt";
+                    final String escapedName = Files.SEPARATOR == '/' ? "a\\\"b\\\\c.txt" : "a\\\"b.txt";
 
-            executor.execute(
-                    "GET /" + rawName + "?attachment=true HTTP/1.1\r\n" + RequestHeaders,
-                    """
-                            HTTP/1.1 200 OK\r
-                            Server: questDB/1.0\r
-                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
-                            Content-Length: 11\r
-                            Content-Type: text/plain\r
-                            Content-Disposition: attachment; filename="%s"\r
-                            ETag: "123456"\r
-                            \r
-                            hello world""".formatted(escapedName)
-            );
-            executor.execute(
-                    "GET /" + rawName + "?attachment=true HTTP/1.1\r\nRange: bytes=0-4\r\n" + RequestHeaders,
-                    """
-                            HTTP/1.1 206 Partial content\r
-                            Server: questDB/1.0\r
-                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
-                            Content-Length: 5\r
-                            Content-Type: text/plain\r
-                            Content-Disposition: attachment; filename="%s"\r
-                            Accept-Ranges: bytes\r
-                            Content-Range: bytes 0-4/11\r
-                            ETag: "123456"\r
-                            \r
-                            hello""".formatted(escapedName)
-            );
-        }));
+                    executor.execute(
+                            "GET /" + rawName + "?attachment=true HTTP/1.1\r\n" + RequestHeaders,
+                            """
+                                    HTTP/1.1 200 OK\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Content-Length: 11\r
+                                    Content-Type: text/plain\r
+                                    Content-Disposition: attachment; filename="%s"\r
+                                    ETag: "123456"\r
+                                    \r
+                                    hello world""".formatted(escapedName)
+                    );
+                    executor.execute(
+                            "GET /" + rawName + "?attachment=true HTTP/1.1\r\nRange: bytes=0-4\r\n" + RequestHeaders,
+                            """
+                                    HTTP/1.1 206 Partial content\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Content-Length: 5\r
+                                    Content-Type: text/plain\r
+                                    Content-Disposition: attachment; filename="%s"\r
+                                    Accept-Ranges: bytes\r
+                                    Content-Range: bytes 0-4/11\r
+                                    ETag: "123456"\r
+                                    \r
+                                    hello""".formatted(escapedName)
+                    );
+                }));
     }
 
     @Test
@@ -169,111 +171,46 @@ public class StaticContentHeaderTest extends AbstractTest {
         final Utf8SequenceObjHashMap<Utf8Sequence> redirects = new Utf8SequenceObjHashMap<>();
         redirects.put(new Utf8String("/"), new Utf8String("/index.html"));
 
-        testerWithStaticConfig(TestFilesFacadeImpl.INSTANCE, redirects).run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
-            // Every non-CRLF RFC 5234 CTL in the raw query string must be rejected rather than echoed into Location.
-            for (int c = 0; c < 0x80; c = c == 0x1F ? 0x7F : c + 1) {
-                if (c == '\r' || c == '\n') {
-                    continue;
-                }
-                executor.execute(
-                        "GET /?k=a" + (char) c + "b HTTP/1.1\r\n" + RequestHeaders,
-                        BAD_REQUEST_RESPONSE
-                );
-            }
+        getSimpleTester()
+                .withHttpServerConfigBuilder(
+                        new HttpServerConfigurationBuilder()
+                                .withStaticContentRedirectMap(redirects)
+                )
+                .run((_, _) -> new SendAndReceiveRequestBuilder().executeMany(executor -> {
+                    // Every non-CRLF RFC 5234 CTL in the raw query string must be rejected rather than echoed into Location.
+                    for (int c = 0; c < 0x80; c = c == 0x1F ? 0x7F : c + 1) {
+                        if (c == '\r' || c == '\n') {
+                            continue;
+                        }
+                        executor.execute(
+                                "GET /?k=a" + (char) c + "b HTTP/1.1\r\n" + RequestHeaders,
+                                BAD_REQUEST_RESPONSE
+                        );
+                    }
 
-            // Normal redirects with and without query strings continue to work on the same connection.
-            executor.execute(
-                    "GET /?a=1&b=2 HTTP/1.1\r\n" + RequestHeaders,
-                    """
-                            HTTP/1.1 301 Moved Permanently\r
-                            Server: questDB/1.0\r
-                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
-                            Content-Length: 0\r
-                            Location: /index.html?a=1&b=2\r
-                            \r
+                    // Normal redirects with and without query strings continue to work on the same connection.
+                    executor.execute(
+                            "GET /?a=1&b=2 HTTP/1.1\r\n" + RequestHeaders,
                             """
-            );
-            executor.execute(
-                    "GET / HTTP/1.1\r\n" + RequestHeaders,
-                    """
-                            HTTP/1.1 301 Moved Permanently\r
-                            Server: questDB/1.0\r
-                            Date: Thu, 1 Jan 1970 00:00:00 GMT\r
-                            Content-Length: 0\r
-                            Location: /index.html\r
-                            \r
+                                    HTTP/1.1 301 Moved Permanently\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Content-Length: 0\r
+                                    Location: /index.html?a=1&b=2\r
+                                    \r
+                                    """
+                    );
+                    executor.execute(
+                            "GET / HTTP/1.1\r\n" + RequestHeaders,
                             """
-            );
-        }));
-    }
-
-    private static HttpQueryTestBuilder testerWithStaticConfig(
-            FilesFacade ff,
-            Utf8SequenceObjHashMap<Utf8Sequence> redirects
-    ) {
-        final HttpServerConfigurationBuilder configBuilder = new HttpServerConfigurationBuilder() {
-            @Override
-            public DefaultHttpServerConfiguration build(CairoConfiguration cairoConfiguration) {
-                final DefaultHttpServerConfiguration base = super.build(cairoConfiguration);
-                final StaticContentProcessorConfiguration baseStatic = base.getStaticContentProcessorConfiguration();
-                final StaticContentProcessorConfiguration wrappedStatic = new StaticContentProcessorConfiguration() {
-                    @Override
-                    public FilesFacade getFilesFacade() {
-                        return ff;
-                    }
-
-                    @Override
-                    public String getKeepAliveHeader() {
-                        return baseStatic.getKeepAliveHeader();
-                    }
-
-                    @Override
-                    public MimeTypesCache getMimeTypesCache() {
-                        return baseStatic.getMimeTypesCache();
-                    }
-
-                    @Override
-                    public CharSequence getPublicDirectory() {
-                        return baseStatic.getPublicDirectory();
-                    }
-
-                    @Override
-                    public Utf8SequenceObjHashMap<Utf8Sequence> getRedirectMap() {
-                        return redirects;
-                    }
-
-                    @Override
-                    public byte getRequiredAuthType() {
-                        return baseStatic.getRequiredAuthType();
-                    }
-                };
-                return new DefaultHttpServerConfiguration(cairoConfiguration, base.getHttpContextConfiguration()) {
-                    @Override
-                    public int getBindPort() {
-                        return base.getBindPort();
-                    }
-
-                    @Override
-                    public int getSendBufferSize() {
-                        return base.getSendBufferSize();
-                    }
-
-                    @Override
-                    public StaticContentProcessorConfiguration getStaticContentProcessorConfiguration() {
-                        return wrappedStatic;
-                    }
-
-                    @Override
-                    public int getWorkerCount() {
-                        return base.getWorkerCount();
-                    }
-                };
-            }
-        };
-        return new HttpQueryTestBuilder()
-                .withTempFolder(root)
-                .withWorkerCount(1)
-                .withHttpServerConfigBuilder(configBuilder)
-                .withTelemetry(false);
+                                    HTTP/1.1 301 Moved Permanently\r
+                                    Server: questDB/1.0\r
+                                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                                    Content-Length: 0\r
+                                    Location: /index.html\r
+                                    \r
+                                    """
+                    );
+                }));
     }
 }
