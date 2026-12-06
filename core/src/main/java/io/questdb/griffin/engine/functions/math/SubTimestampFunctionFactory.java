@@ -113,12 +113,31 @@ public class SubTimestampFunctionFactory implements FunctionFactory {
                 return NONE;
             }
             // g(ts) = ts - k, so the constant shift is -k
-            return MonotonicTimestampFunction.invertConstantShift(io, -k, shiftInputCeiling(getType()));
+            return MonotonicTimestampFunction.invertConstantShift(
+                    io,
+                    -k,
+                    shiftInputFloor(),
+                    shiftInputCeiling(getType()),
+                    hasOpenLowerCastUnderflow(),
+                    hasOpenUpperCastOverflow()
+            );
         }
 
         @Override
         public boolean isOperator() {
             return true;
+        }
+
+        @Override
+        public long minOutputTimestamp() {
+            if (!right.isConstant()) {
+                return Long.MIN_VALUE + 1;
+            }
+            final long k = right.getLong(null);
+            if (k == Numbers.LONG_NULL) {
+                return Long.MIN_VALUE + 1;
+            }
+            return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), -k, shiftInputCeiling(getType()));
         }
     }
 }

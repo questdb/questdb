@@ -56,14 +56,21 @@ import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
+import io.questdb.griffin.engine.join.AsyncWindowJoinAtom;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionAtom;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.SCSequence;
@@ -82,6 +89,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -281,6 +289,250 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     @Test
     public void testDeferredSymbolInFilter2TwoPools() throws Exception {
         withDoublePool((_, _, sqlExecutionContext) -> testDeferredSymbolInFilter0(sqlExecutionContext));
+    }
+
+    @Test
+    public void testDelegatingContextCompileProbeWithPool() throws Exception {
+        withPool((_, compiler, context) -> {
+            final int savedJitMode = context.getJitMode();
+            final long now0300 = Micros.toMicros(2024, 1, 2, 3, 0);
+            final long now1200 = Micros.toMicros(2024, 1, 2, 12, 0);
+            try {
+                execute(
+                        compiler,
+                        """
+                                CREATE TABLE t AS (
+                                    SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 3_600_000_000L) ts,
+                                           CASE WHEN x % 2 = 1 THEN 'a' ELSE 'b' END::SYMBOL s,
+                                           x::INT v
+                                    FROM long_sequence(24)
+                                ) TIMESTAMP(ts) PARTITION BY DAY
+                                """,
+                        context
+                );
+                execute(
+                        compiler,
+                        "CREATE TABLE t_wal (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        context
+                );
+                execute(
+                        compiler,
+                        """
+                                INSERT INTO t_wal VALUES
+                                    ('2024-01-01T10:00:00.000000Z', 1),
+                                    ('2024-01-02T10:00:00.000000Z', 2),
+                                    ('2024-01-03T10:00:00.000000Z', 3)
+                                """,
+                        context
+                );
+                drainWalQueue();
+
+                // 1. JIT filter compile probe (SqlCodeGenerator)
+                context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                setCurrentMicros(now0300);
+                currentMicros = now1200;
+                final String jitSql = "SELECT count() FROM t WHERE ts IN '$today + 570m..$now' AND s = 'a'";
+                try (RecordCursorFactory factory = compiler.compile(jitSql, context).getRecordCursorFactory()) {
+                    Assert.assertFalse(context.isCompileProbe());
+                    context.initNow();
+                    planSink.of(factory, context);
+                    TestUtils.assertContains(planSink.getSink(), JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter");
+                    assertFactory(factory)
+                            .withContext(context)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n2\n");
+                    setCurrentMicros(now0300);
+                    try (RecordCursor ignored = factory.getCursor(context)) {
+                        Assert.fail("expected strict execution failure at 03:00 for: " + jitSql);
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date range: start is after end");
+                    }
+                }
+
+                // 2. Multi-key ORDER BY ... LIMIT compile probe (SqlOptimiser)
+                setCurrentMicros(now0300);
+                currentMicros = now1200;
+                final String limitSql = "SELECT ts, v FROM t ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN 3 ELSE 1 END";
+                try (RecordCursorFactory factory = compiler.compile(limitSql, context).getRecordCursorFactory()) {
+                    Assert.assertFalse(context.isCompileProbe());
+                    context.initNow();
+                    assertFactory(factory)
+                            .withContext(context)
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-01-02T23:00:00.000000Z\t24
+                                    2024-01-02T22:00:00.000000Z\t23
+                                    2024-01-02T21:00:00.000000Z\t22
+                                    """);
+                    setCurrentMicros(now0300);
+                    try (RecordCursor ignored = factory.getCursor(context)) {
+                        Assert.fail("expected strict execution failure at 03:00 for: " + limitSql);
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date range: start is after end");
+                    }
+                }
+
+                // 3. WAL ALTER TABLE ... DROP PARTITION WHERE compile probe (SqlCompilerImpl)
+                setCurrentMicros(now0300);
+                execute(compiler, "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'", context);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                Assert.assertFalse(context.isCompileProbe());
+                execute(compiler, "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN '$today + 570m..$now'", context);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                Assert.assertFalse(context.isCompileProbe());
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t_wal")));
+                assertQuery("SELECT count() FROM t_wal")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n3\n");
+
+                // Direct delegation, nested probe preservation, and reset() propagation
+                Assert.assertFalse(context.isCompileProbe());
+                context.setCompileProbe(true);
+                Assert.assertTrue(context.isCompileProbe());
+                Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                setCurrentMicros(now0300);
+                currentMicros = now1200;
+                try (RecordCursorFactory ignored = compiler.compile(limitSql, context).getRecordCursorFactory()) {
+                    Assert.assertTrue(context.isCompileProbe());
+                    Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                }
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, sqlExecutionContext.getTickEvaluationMode());
+                setCurrentMicros(now0300);
+                compiler.compile("ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'", context);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, sqlExecutionContext.getTickEvaluationMode());
+                context.reset();
+                Assert.assertFalse(context.isCompileProbe());
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
+                context.setCompileProbe(true);
+                context.setCompileProbe(false);
+                Assert.assertFalse(context.isCompileProbe());
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER);
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
+            } finally {
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
+                context.setCompileProbe(false);
+                context.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testDelegatingContextWorkerCloneDeferralWithPool() throws Exception {
+        withPool((_, compiler, context) -> {
+            final int savedJitMode = context.getJitMode();
+            final long now = Micros.toMicros(2025, 1, 20, 12, 0);
+            try {
+                setCurrentMicros(now);
+                execute(
+                        compiler,
+                        """
+                                CREATE TABLE t AS (
+                                    SELECT x,
+                                           CASE WHEN x % 2 = 0 THEN 'aa' ELSE 'bb' END s,
+                                           timestamp_sequence('2025-01-20T08:30:00.000000Z', 600_000_000L) ts2,
+                                           timestamp_sequence('2025-01-20T08:30:00.000000Z', 600_000_000L) ts
+                                    FROM long_sequence(20)
+                                ) TIMESTAMP(ts) PARTITION BY DAY
+                                """,
+                        context
+                );
+                final String[][] cases = {
+                        {
+                                "SELECT x FROM t WHERE s ~ 'a.*' AND ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                                "x\n4\n6\n8\n",
+                                "false"
+                        },
+                        {
+                                "SELECT sum(x) FROM t WHERE s ~ 'a.*' AND ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                                "sum\n18\n",
+                                "true"
+                        },
+                        {
+                                "SELECT x FROM t WHERE ts2 IN '[$today-1000d..$today]T09:00;1h'",
+                                "x\n4\n5\n6\n7\n8\n9\n",
+                                "false"
+                        },
+                        {
+                                "SELECT x FROM t WHERE s ~ 'b.*' AND x = (SELECT max(x) FROM t WHERE ts IN '[$today-1000d..$today]T09:00;1h')",
+                                "x\n9\n",
+                                "false"
+                        }
+                };
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    context.setJitMode(mode);
+                    for (String[] tc : cases) {
+                        final String sql = tc[0];
+                        final String expected = tc[1];
+                        final boolean isAggregate = Boolean.parseBoolean(tc[2]);
+                        final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            Assert.assertFalse(context.isCompilingWorkerClone());
+                            Assert.assertEquals(
+                                    "compile validate() count for " + sql + " [jitMode=" + mode + ']',
+                                    1,
+                                    CompiledTickExpression.getValidateCallCountForTesting() - valBefore
+                            );
+                            final long expectedOpenEvals = factory.usesCompiledFilter() ? 2 : 1;
+                            final long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                    // drain
+                                }
+                            }
+                            Assert.assertEquals(
+                                    "cursor open evaluate() count for " + sql + " [jitMode=" + mode + ']',
+                                    expectedOpenEvals,
+                                    CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore
+                            );
+                            if (isAggregate) {
+                                assertFactory(factory)
+                                        .withContext(context)
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .returns(expected);
+                            } else {
+                                assertFactory(factory)
+                                        .withContext(context)
+                                        .returns(expected);
+                            }
+                        }
+                    }
+                }
+
+                // Direct delegation and reset() propagation
+                Assert.assertFalse(context.isCompilingWorkerClone());
+                context.setCompilingWorkerClone(true);
+                Assert.assertTrue(context.isCompilingWorkerClone());
+                Assert.assertTrue(sqlExecutionContext.isCompilingWorkerClone());
+                context.reset();
+                Assert.assertFalse(context.isCompilingWorkerClone());
+                Assert.assertFalse(sqlExecutionContext.isCompilingWorkerClone());
+                context.setCompilingWorkerClone(true);
+                context.setCompilingWorkerClone(false);
+                Assert.assertFalse(context.isCompilingWorkerClone());
+                Assert.assertFalse(sqlExecutionContext.isCompilingWorkerClone());
+            } finally {
+                context.setCompilingWorkerClone(false);
+                context.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     @Test
@@ -572,6 +824,274 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                         a\tb\tk
                         37.62501709498378\tBB\t1970-01-22T23:46:40.000000Z
                         """);
+    }
+
+    @Test
+    public void testJitLeanFilterJoinsWithWorkers() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        // Reuses compiled parallel WINDOW JOIN (fast and standard) and HORIZON JOIN projection
+        // factories across 72 hourly frames with 4 workers over Europe/London's fall-back day so
+        // the owner thread refreshes the lean selector slot before workers reduce frames.
+        withPool(
+                (_, compiler, context) -> {
+                    try {
+                        execute(
+                                compiler,
+                                """
+                                        CREATE TABLE x AS (
+                                            SELECT
+                                                x::INT k,
+                                                CASE WHEN x % 2 = 1 THEN 'a' ELSE 'b' END::SYMBOL s,
+                                                (x % 2)::INT grp,
+                                                timestamp_sequence('2024-10-26'::TIMESTAMP, 30_000_000) tm,
+                                                timestamp_sequence('2024-10-26'::TIMESTAMP, 30_000_000) ts
+                                            FROM long_sequence(8_640)
+                                        ) TIMESTAMP(ts) PARTITION BY HOUR
+                                        """,
+                                context
+                        );
+                        execute(
+                                compiler,
+                                "CREATE TABLE p (s SYMBOL, grp INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                                context
+                        );
+                        execute(
+                                compiler,
+                                """
+                                        INSERT INTO p VALUES
+                                        ('a', 1, 10.0, '2024-10-25T00:00:00.000000Z'),
+                                        ('b', 0, 20.0, '2024-10-25T00:00:00.000000Z')
+                                        """,
+                                context
+                        );
+
+                        final String fastWindowJoinQuery = """
+                                SELECT t.k, sum(p.v) sv
+                                FROM x t
+                                WINDOW JOIN p ON (t.s = p.s)
+                                RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING
+                                WHERE t.tm IN '$todayT01:30@Europe/London'
+                                """;
+                        final String standardWindowJoinQuery = """
+                                SELECT t.k, sum(p.v) sv
+                                FROM x t
+                                WINDOW JOIN p ON (t.grp = p.grp)
+                                RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING
+                                WHERE t.tm IN '$todayT01:30@Europe/London'
+                                """;
+                        final String horizonProjectionQuery = """
+                                SELECT t.k, h.offset, p.v
+                                FROM x t
+                                HORIZON JOIN p ON (t.s = p.s)
+                                LIST (0s) AS h
+                                WHERE t.tm IN '$todayT01:30@Europe/London'
+                                """;
+
+                        final long[] nows = {
+                                Micros.toMicros(2024, 10, 26, 12, 0),
+                                Micros.toMicros(2024, 10, 27, 12, 0),
+                                Micros.toMicros(2024, 10, 28, 12, 0)
+                        };
+                        final boolean[] isLeanExpected = {true, false, true};
+                        final String[] windowExpected = {
+                                "k\tsv\n61\t10.0\n62\t20.0\n",
+                                "k\tsv\n2941\t10.0\n2942\t20.0\n3061\t10.0\n3062\t20.0\n",
+                                "k\tsv\n5941\t10.0\n5942\t20.0\n"
+                        };
+                        final String[] horizonExpected = {
+                                "k\toffset\tv\n61\t0\t10.0\n62\t0\t20.0\n",
+                                "k\toffset\tv\n2941\t0\t10.0\n2942\t0\t20.0\n3061\t0\t10.0\n3062\t0\t20.0\n",
+                                "k\toffset\tv\n5941\t0\t10.0\n5942\t0\t20.0\n"
+                        };
+
+                        // Verify 4-worker parallel plans.
+                        setCurrentMicros(nows[0]);
+                        assertQuery(fastWindowJoinQuery)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .withPlanContaining("Async Window Fast Join workers: 4")
+                                .returns(windowExpected[0]);
+                        assertQuery(standardWindowJoinQuery)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .withPlanContaining("Async Window Join workers: 4")
+                                .returns(windowExpected[0]);
+                        assertQuery(horizonProjectionQuery)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .withPlanContaining("Async JIT Horizon Join Projection workers: 4")
+                                .returns(horizonExpected[0]);
+
+                        // Reuse each compiled factory across lean -> full -> lean and full -> lean -> full.
+                        final int[][] schedules = {{0, 1, 2}, {1, 2, 1}};
+                        for (int[] order : schedules) {
+                            setCurrentMicros(nows[order[0]]);
+                            try (
+                                    RecordCursorFactory fastFactory = CairoEngine.select(compiler, fastWindowJoinQuery, context);
+                                    RecordCursorFactory standardFactory = CairoEngine.select(compiler, standardWindowJoinQuery, context);
+                                    RecordCursorFactory horizonFactory = CairoEngine.select(compiler, horizonProjectionQuery, context)
+                            ) {
+                                final AsyncWindowJoinFastRecordCursorFactory fastJoin =
+                                        findFactory(fastFactory, AsyncWindowJoinFastRecordCursorFactory.class);
+                                final AsyncWindowJoinRecordCursorFactory standardJoin =
+                                        findFactory(standardFactory, AsyncWindowJoinRecordCursorFactory.class);
+                                final AsyncHorizonJoinProjectionRecordCursorFactory horizonJoin =
+                                        findFactory(horizonFactory, AsyncHorizonJoinProjectionRecordCursorFactory.class);
+                                final AsyncWindowJoinAtom fastAtom = fastJoin.getAtom();
+                                final AsyncWindowJoinAtom standardAtom = standardJoin.getAtom();
+                                final AsyncHorizonJoinProjectionAtom horizonAtom = (AsyncHorizonJoinProjectionAtom) horizonJoin.getAtom();
+                                Assert.assertNotNull(fastAtom.getCompiledMasterFilter());
+                                Assert.assertNotNull(standardAtom.getCompiledMasterFilter());
+                                Assert.assertTrue(horizonFactory.usesCompiledFilter());
+                                Assert.assertNotNull(horizonAtom.getCompiledFilter());
+
+                                for (int idx : order) {
+                                    setCurrentMicros(nows[idx]);
+
+                                    assertFactory(fastFactory)
+                                            .withContext(context)
+                                            .noRandomAccess()
+                                            .returns(windowExpected[idx]);
+                                    assertLeanSelected(
+                                            fastAtom.getCompiledMasterFilter(),
+                                            fastAtom.getBindVarMemory().getAddress(),
+                                            fastAtom.getBindVarFunctions().size(),
+                                            nows[idx],
+                                            isLeanExpected[idx]
+                                    );
+
+                                    assertFactory(standardFactory)
+                                            .withContext(context)
+                                            .noRandomAccess()
+                                            .returns(windowExpected[idx]);
+                                    assertLeanSelected(
+                                            standardAtom.getCompiledMasterFilter(),
+                                            standardAtom.getBindVarMemory().getAddress(),
+                                            standardAtom.getBindVarFunctions().size(),
+                                            nows[idx],
+                                            isLeanExpected[idx]
+                                    );
+
+                                    assertFactory(horizonFactory)
+                                            .withContext(context)
+                                            .noRandomAccess()
+                                            .returns(horizonExpected[idx]);
+                                    assertLeanSelected(
+                                            horizonAtom.getCompiledFilter(),
+                                            horizonAtom.getBindVarMemory().getAddress(),
+                                            horizonAtom.getBindVarFunctions().size(),
+                                            nows[idx],
+                                            isLeanExpected[idx]
+                                    );
+                                }
+                            }
+                        }
+                    } finally {
+                        setCurrentMicros(-1);
+                    }
+                }
+        );
+    }
+
+    @Test
+    public void testJitLeanFilterWithWorkers() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        // The cursor fills the last bind variable slot before it publishes the frames, and the
+        // workers run the lean filter, with one range check, or the full one, with three, by it.
+        // London repeats 01:00 to 02:00 on 2024-10-27, which splits the slot at 01:30 in two, so the
+        // full filter runs on that day, and the lean one on the days around it. One row a second from
+        // 2024-10-26, with k = 1 at midnight, makes 60 rows of each occurrence of the slot.
+        withPool(
+                (_, compiler, sqlExecutionContext) -> {
+                    execute(
+                            compiler,
+                            "CREATE TABLE x AS (SELECT x k, timestamp_sequence('2024-10-26'::TIMESTAMP, 1_000_000) tm, " +
+                                    "timestamp_sequence('2024-10-26'::TIMESTAMP, 1_000_000) ts FROM long_sequence(259_200)) " +
+                                    "TIMESTAMP(ts) PARTITION BY HOUR",
+                            sqlExecutionContext
+                    );
+                    final String filter = " FROM x WHERE tm IN '$todayT01:30@Europe/London'";
+                    final String groupByQuery = "SELECT count(), sum(k)" + filter;
+                    final String countQuery = "SELECT count()" + filter;
+                    final String limitQuery = "SELECT k" + filter + " LIMIT 2";
+                    // 00:30Z on 2024-10-26, 00:30Z and 01:30Z on 2024-10-27, and 01:30Z on 2024-10-28
+                    final long[] nows = {
+                            Micros.toMicros(2024, 10, 26, 12, 0),
+                            Micros.toMicros(2024, 10, 27, 12, 0),
+                            Micros.toMicros(2024, 10, 28, 12, 0)
+                    };
+                    final boolean[] isLeanExpected = {true, false, true};
+                    final long[] counts = {60, 120, 60};
+                    final long[] sums = {109_830, 10_803_660, 10_693_830};
+                    final String[] firstRows = {
+                            "k\n1801\n1802\n",
+                            "k\n88201\n88202\n",
+                            "k\n178201\n178202\n"
+                    };
+                    for (int i = 0; i < nows.length; i++) {
+                        setCurrentMicros(nows[i]);
+                        assertQuery(groupByQuery)
+                                .withContext(sqlExecutionContext)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanContaining("Async JIT Group By workers: 4")
+                                .returns("count\tsum\n" + counts[i] + "\t" + sums[i] + "\n");
+                        assertQuery(countQuery)
+                                .withContext(sqlExecutionContext)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanContaining("Count", "Async JIT Filter workers: 4")
+                                .returns("count\n" + counts[i] + "\n");
+                        assertQuery(limitQuery)
+                                .withContext(sqlExecutionContext)
+                                .noLeakCheck()
+                                .withPlanContaining("Async JIT Filter workers: 4")
+                                .returns(firstRows[i]);
+                    }
+
+                    // Reuse each compiled factory across lean -> full -> lean clocks with workers
+                    // so the test checks that the cursor flips the lean selector slot before
+                    // publishing frames.
+                    setCurrentMicros(nows[0]);
+                    try (
+                            RecordCursorFactory groupByFactory = CairoEngine.select(compiler, groupByQuery, sqlExecutionContext);
+                            RecordCursorFactory countFactory = CairoEngine.select(compiler, countQuery, sqlExecutionContext);
+                            RecordCursorFactory limitFactory = CairoEngine.select(compiler, limitQuery, sqlExecutionContext)
+                    ) {
+                        Assert.assertTrue(groupByFactory.usesCompiledFilter());
+                        final RecordCursorFactory countJitFactory = findCompiledFilterFactory(countFactory);
+                        final RecordCursorFactory limitJitFactory = findCompiledFilterFactory(limitFactory);
+                        Assert.assertTrue(containsFactory(countFactory, AsyncJitFilteredRecordCursorFactory.class));
+                        Assert.assertTrue(containsFactory(limitFactory, AsyncJitFilteredRecordCursorFactory.class));
+
+                        for (int i = 0; i < nows.length; i++) {
+                            setCurrentMicros(nows[i]);
+                            assertFactory(groupByFactory)
+                                    .withContext(sqlExecutionContext)
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("count\tsum\n" + counts[i] + "\t" + sums[i] + "\n");
+
+                            assertFactory(countFactory)
+                                    .withContext(sqlExecutionContext)
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("count\n" + counts[i] + "\n");
+                            assertLeanSelected(countJitFactory, nows[i], isLeanExpected[i]);
+
+                            assertFactory(limitFactory)
+                                    .withContext(sqlExecutionContext)
+                                    .returns(firstRows[i]);
+                            assertLeanSelected(limitJitFactory, nows[i], isLeanExpected[i]);
+                        }
+                    }
+                }
+        );
     }
 
     @Test
@@ -1211,6 +1731,30 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertLeanSelected(
+            CompiledFilter compiledFilter,
+            long varsAddress,
+            int varsSize,
+            long micros,
+            boolean isLeanExpected
+    ) {
+        Assert.assertEquals(
+                "lean at " + Micros.toString(micros),
+                isLeanExpected,
+                compiledFilter.isLeanSelected(varsAddress, varsSize)
+        );
+    }
+
+    private static void assertLeanSelected(RecordCursorFactory jitFactory, long micros, boolean isLeanExpected) {
+        assertLeanSelected(
+                jitFactory.getCompiledFilter(),
+                jitFactory.getBindVarMemory().getAddress(),
+                jitFactory.getBindVarFunctions().size(),
+                micros,
+                isLeanExpected
+        );
+    }
+
     private static boolean containsFactory(RecordCursorFactory factory, Class<?> factoryClass) {
         while (factory != null) {
             if (factoryClass.isInstance(factory)) {
@@ -1219,6 +1763,27 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             factory = factory.getBaseFactory();
         }
         return false;
+    }
+
+    private static RecordCursorFactory findCompiledFilterFactory(RecordCursorFactory factory) {
+        while (factory != null) {
+            if (factory.getCompiledFilter() != null) {
+                return factory;
+            }
+            factory = factory.getBaseFactory();
+        }
+        Assert.fail("expected a factory with a compiled JIT filter");
+        return null;
+    }
+
+    private static <T extends RecordCursorFactory> T findFactory(RecordCursorFactory factory, Class<T> factoryClass) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (factoryClass.isInstance(f)) {
+                return factoryClass.cast(f);
+            }
+        }
+        Assert.fail("expected " + factoryClass.getSimpleName() + " in factory tree");
+        return null;
     }
 
     private static Class<?> getClass(SqlExecutionCircuitBreaker circuitBreaker) {
@@ -1768,6 +2333,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public byte getTickEvaluationMode() {
+            return sqlExecutionContext.getTickEvaluationMode();
+        }
+
+        @Override
         public WindowContext getWindowContext() {
             return sqlExecutionContext.getWindowContext();
         }
@@ -1785,6 +2355,16 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         @Override
         public boolean isCacheHit() {
             return sqlExecutionContext.isCacheHit();
+        }
+
+        @Override
+        public boolean isCompileProbe() {
+            return sqlExecutionContext.isCompileProbe();
+        }
+
+        @Override
+        public boolean isCompilingWorkerClone() {
+            return sqlExecutionContext.isCompilingWorkerClone();
         }
 
         @Override
@@ -1924,6 +2504,16 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public void setCompileProbe(boolean value) {
+            sqlExecutionContext.setCompileProbe(value);
+        }
+
+        @Override
+        public void setCompilingWorkerClone(boolean value) {
+            sqlExecutionContext.setCompilingWorkerClone(value);
+        }
+
+        @Override
         public void setExpiryReadFilterEnabled(boolean enabled) {
             sqlExecutionContext.setExpiryReadFilterEnabled(enabled);
         }
@@ -1996,6 +2586,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         @Override
         public void setStreamGroupByEnabled(boolean isEnabled) {
             sqlExecutionContext.setStreamGroupByEnabled(isEnabled);
+        }
+
+        @Override
+        public void setTickEvaluationMode(byte mode) {
+            sqlExecutionContext.setTickEvaluationMode(mode);
         }
 
         @Override

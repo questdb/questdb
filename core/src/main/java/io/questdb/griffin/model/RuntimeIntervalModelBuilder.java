@@ -29,7 +29,9 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
@@ -40,6 +42,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 import java.time.temporal.ChronoUnit;
 
@@ -65,6 +68,11 @@ import java.time.temporal.ChronoUnit;
  * functions need a position for error reporting.
  */
 public class RuntimeIntervalModelBuilder implements Mutable {
+    // Across a 400-year Gregorian cycle, equal calendar strides differ in elapsed days by at most
+    // 3 days for 'y' and 4 days for 'M'. A positive calendar shift that wraps past Long.MAX_VALUE
+    // can therefore land up to 4 days above Long.MIN_VALUE + stride without lo - stride clamping to
+    // Long.MIN_VALUE; declining within 5 days of Long.MIN_VALUE prevents dropping wrapped rows.
+    private static final int MAX_CALENDAR_WRAP_SLACK_DAYS = 5;
     // The widest day-of-month clamp: Jan 31, 30 and 29 all fold onto Feb 28, so a shifted upper
     // bound can hide at most three days of timestamps that still satisfy the predicate. 'y' clamps
     // only Feb 29 onto Feb 28 and needs a single day, so this covers both non-injective units.
@@ -89,11 +97,15 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     private CairoConfiguration configuration;
     private boolean intervalApplied = false;
     private boolean isBetweenBoundaryFunctionConsumed;
+    private boolean isLiveViewCompile;
+    private boolean isNonDeterministicAllowed = true;
     // Set by applyOffset when shifting a boundary wraps past the end of the timestamp range in
     // the direction the open sentinels cannot absorb. Read and reset per source interval by the
     // shift loop, which declines the whole pushdown when it sees it.
     private boolean isOffsetOutOfRange;
     private boolean isOwnershipTransferred;
+    // whether a date variable expression is validated as it compiles, see CompiledTickExpression.validate()
+    private boolean isTickExprValidated;
     private int partitionBy;
     private TimestampDriver timestampDriver;
 
@@ -221,26 +233,49 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    public void intersectIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
+    /**
+     * Intersects the model with the intervals of a tick expression.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void intersectIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        intersectIntervals(seq, lo, lim, position, isExpiryPolicy, null);
+    }
+
+    /**
+     * Intersects the model with the intervals of a tick expression, validating date-variable
+     * expressions against the clock of {@code executionContext}.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void intersectIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
         if (isEmptySet()) {
+            rejectDisallowedDateVariable(seq, lo, lim, position, isExpiryPolicy, executionContext);
             return;
         }
 
         // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
         // so that cached queries always use the current time.
-        // compileTickExpr() validates the expression at compile time and returns
-        // a CompiledTickExpression that re-evaluates on each query execution.
+        // compileTickExpr() returns a CompiledTickExpression that re-evaluates on each query
+        // execution, after checking the parts of the expression that do not depend on "now".
         if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                    timestampDriver, configuration, seq, lo, lim, position);
-            intersectCompiledTickExpr(compiled);
+            intersectCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             return;
         }
 
         final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
+            parseStaticTickExpr(seq, lo, lim, position, executionContext);
             if (dynamicRangeList.size() == 0) {
                 staticIntervals.add(parsedIntervals);
                 if (intervalApplied) {
@@ -273,22 +308,17 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
-    public void intersectRuntimeIntervals(Function intervalFunction, int functionPosition) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(intervalFunction);
-            return;
-        }
-
-        try {
-            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.INTERSECT_INTERVALS, staticIntervals);
-            addDynamicFunction(intervalFunction, functionPosition, isCursor);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
-        }
+    /**
+     * Intersects the intervals of the value of a function into the model as the query runs.
+     *
+     * @param isExpiryPolicy whether the function belongs to an EXPIRE ROWS policy of a table, see
+     *                       {@link io.questdb.griffin.engine.functions.ExpiryPolicyFunction}: a value of
+     *                       the policy that does not parse acts as null, see
+     *                       {@link RuntimeIntervalModel}. Window EXPIRE ROWS self-subqueries reach this
+     *                       method through positive {@code ts IN <expr>} filters.
+     */
+    public void intersectRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
+        addRuntimeIntervals(intervalFunction, functionPosition, isExpiryPolicy, IntervalOperation.INTERSECT_INTERVALS);
     }
 
     public void intersectRuntimeTimestamp(Function function, int functionPosition) {
@@ -445,9 +475,34 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     public void of(int timestampType, int partitionBy, CairoConfiguration configuration) {
+        of(timestampType, partitionBy, configuration, false, true, false);
+    }
+
+    /**
+     * @param isTickExprValidated whether to validate a tick expression with a date variable as it
+     *                            compiles, see {@link CompiledTickExpression#validate}: true for the
+     *                            SQL that a user runs, false for the SQL that the engine runs on its
+     *                            own, which the user's statement already validated, and which must
+     *                            not fail on a "now" that has moved on since
+     */
+    public void of(int timestampType, int partitionBy, CairoConfiguration configuration, boolean isTickExprValidated) {
+        of(timestampType, partitionBy, configuration, isTickExprValidated, true, false);
+    }
+
+    public void of(
+            int timestampType,
+            int partitionBy,
+            CairoConfiguration configuration,
+            boolean isTickExprValidated,
+            boolean isNonDeterministicAllowed,
+            boolean isLiveViewCompile
+    ) {
         this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
         this.partitionBy = partitionBy;
         this.configuration = configuration;
+        this.isTickExprValidated = isTickExprValidated;
+        this.isNonDeterministicAllowed = isNonDeterministicAllowed;
+        this.isLiveViewCompile = isLiveViewCompile;
     }
 
     public void setBetweenBoundary(long timestamp) {
@@ -598,24 +653,47 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         intervalApplied = true;
     }
 
-    public void subtractIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
+    /**
+     * Subtracts the intervals of a tick expression from the model.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void subtractIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        subtractIntervals(seq, lo, lim, position, isExpiryPolicy, null);
+    }
+
+    /**
+     * Subtracts the intervals of a tick expression from the model, validating date-variable
+     * expressions against the clock of {@code executionContext}.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void subtractIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
         if (isEmptySet()) {
+            rejectDisallowedDateVariable(seq, lo, lim, position, isExpiryPolicy, executionContext);
             return;
         }
 
         // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
         // so that cached queries always use the current time.
         if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                    timestampDriver, configuration, seq, lo, lim, position);
-            subtractCompiledTickExpr(compiled);
+            subtractCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             return;
         }
 
         final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
+            parseStaticTickExpr(seq, lo, lim, position, executionContext);
             if (dynamicRangeList.size() == 0) {
                 staticIntervals.add(parsedIntervals);
                 IntervalUtils.invert(staticIntervals, size);
@@ -637,29 +715,23 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
-    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(intervalFunction);
-            return;
-        }
-
-        try {
-            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
-            addDynamicFunction(intervalFunction, functionPosition, isCursor);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
-        }
+    /**
+     * Subtracts the intervals of the value of a function from the model as the query runs.
+     *
+     * @param isExpiryPolicy whether the function belongs to an EXPIRE ROWS policy of a table, see
+     *                       {@link io.questdb.griffin.engine.functions.ExpiryPolicyFunction}: a value of
+     *                       the policy that does not parse acts as null, see
+     *                       {@link RuntimeIntervalModel}.
+     */
+    public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition, boolean isExpiryPolicy) {
+        addRuntimeIntervals(intervalFunction, functionPosition, isExpiryPolicy, IntervalOperation.SUBTRACT_INTERVALS);
     }
 
+    /**
+     * Unions [lo, hi] into the model. The union of the empty set with an interval is that interval,
+     * so an empty model does not stop a union the way it stops an intersection.
+     */
     public void union(long lo, long hi) {
-        if (isEmptySet()) {
-            return;
-        }
-
         if (dynamicRangeList.size() == 0) {
             staticIntervals.add(lo, hi);
             if (intervalApplied) {
@@ -673,17 +745,37 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         intervalApplied = true;
     }
 
-    public void unionIntervals(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        if (isEmptySet()) {
-            return;
-        }
+    /**
+     * Unions the intervals of a tick expression into the model. An empty model does not stop the
+     * union, see {@link #union(long, long)}.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void unionIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        unionIntervals(seq, lo, lim, position, isExpiryPolicy, null);
+    }
 
+    /**
+     * Unions the intervals of a tick expression into the model, validating date-variable
+     * expressions against the clock of {@code executionContext}. An empty model does not stop the
+     * union, see {@link #union(long, long)}.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void unionIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
         // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
         // so that cached queries always use the current time.
         if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                    timestampDriver, configuration, seq, lo, lim, position);
-            unionCompiledTickExpr(compiled);
+            unionCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             return;
         }
 
@@ -691,7 +783,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
+            parseStaticTickExpr(seq, lo, lim, position, executionContext);
             if (dynamicRangeList.size() == 0) {
                 staticIntervals.add(parsedIntervals);
                 if (intervalApplied) {
@@ -706,13 +798,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
+    /**
+     * Unions a runtime timestamp into the model. An empty model does not stop the union, see
+     * {@link #union(long, long)}.
+     */
     public void unionRuntimeTimestamp(Function function, int functionPosition) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(function);
-            return;
-        }
-
         try {
             final boolean isCursor = function.getType() == ColumnType.CURSOR;
             reserveEncodedIntervals(1, isCursor ? 1 : 0);
@@ -807,6 +897,36 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
+    private void addRuntimeIntervals(
+            Function intervalFunction,
+            int functionPosition,
+            boolean isExpiryPolicy,
+            short operation
+    ) {
+        if (isEmptySet()) {
+            // the model is already an empty set, but this builder owns the incoming function
+            Misc.free(intervalFunction);
+            return;
+        }
+
+        try {
+            final boolean isCursor = intervalFunction.getType() == ColumnType.CURSOR;
+            reserveEncodedIntervals(1, isCursor ? 1 : 0);
+            // the lo of the entry carries the position of the function, for its parse errors, and the
+            // hi whether the function belongs to an EXPIRE ROWS policy
+            IntervalUtils.encodeInterval(functionPosition, isExpiryPolicy ? 1L : 0L, operation, staticIntervals);
+            addDynamicFunction(intervalFunction, functionPosition, isCursor);
+            intervalApplied = true;
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
+        }
+    }
+
+    /**
+     * Appends the static intervals in {@code parsedIntervals} as one set that the evaluator
+     * intersects with the preceding result at once. Encoding the intervals one by one, the first
+     * with INTERSECT and the rest with UNION, would intersect only the first of them.
+     */
     private void appendStaticIntervalsIntersection() {
         final int intervalCount = parsedIntervals.size() / 2;
         reserveEncodedIntervals(intervalCount, 0);
@@ -824,6 +944,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
+    /**
+     * Appends the static intervals in {@code parsedIntervals} as UNION leaves. A union does not
+     * depend on how its operands group.
+     */
     private void appendStaticIntervalsUnion() {
         final int intervalCount = parsedIntervals.size() / 2;
         reserveEncodedIntervals(intervalCount, 0);
@@ -870,19 +994,54 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return base;
         }
         final long result = addMethod.add(base, offset);
-        // A positive offset that lowers the value has overflowed; a negative one that raises it has
-        // underflowed.
-        if (offset > 0 && result < base) {
-            // The boundary wrapped past the end of the range, whichever side it guards.
+        if (MonotonicTimestampFunction.calendarAddOutOfRange(addMethod, base, result, offset)) {
             isOffsetOutOfRange = true;
-            return Long.MAX_VALUE;
-        }
-        if (offset < 0 && result > base) {
-            // The boundary wrapped below the start of the range, whichever side it guards.
-            isOffsetOutOfRange = true;
-            return Numbers.LONG_NULL;
+            return offset > 0 ? Long.MAX_VALUE : Numbers.LONG_NULL;
         }
         return result;
+    }
+
+    private CompiledTickExpression compileAndValidateTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver,
+                configuration,
+                seq,
+                lo,
+                lim,
+                position,
+                executionContext != null ? executionContext.getCircuitBreaker() : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
+        compiled.setExpiryPolicy(isExpiryPolicy);
+        if (isTickExprValidated) {
+            try {
+                compiled.validate(executionContext);
+            } catch (Throwable th) {
+                Misc.free(compiled);
+                throw th;
+            }
+        }
+        return compiled;
+    }
+
+    private CompiledTickExpression compileTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!isExpiryPolicy && !isNonDeterministicAllowed) {
+            throw rejectNonDeterministicTickExpr(seq, lo, lim, position, executionContext);
+        }
+        return compileAndValidateTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext);
     }
 
     private Throwable freeAndClearBestEffort() {
@@ -982,8 +1141,55 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      * preceding expression in one step, so the result does not depend on the order of the AND or
      * OR operands.
      */
-    private void parseStaticTickExpr(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        IntervalUtils.parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, parsedIntervals, sink);
+    private void parseStaticTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        IntervalUtils.parseTickExpr(
+                timestampDriver,
+                configuration,
+                seq,
+                lo,
+                lim,
+                position,
+                parsedIntervals,
+                sink,
+                timestampDriver.getTicks(),
+                IntervalUtils.TICK_CHECK_ALL,
+                executionContext != null ? executionContext.getCircuitBreaker() : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
+    }
+
+    private void rejectDisallowedDateVariable(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
+            throw rejectNonDeterministicTickExpr(seq, lo, lim, position, executionContext);
+        }
+    }
+
+    private SqlException rejectNonDeterministicTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        Misc.free(compileAndValidateTickExpr(seq, lo, lim, position, false, executionContext));
+        final String dateVar = DateExpressionEvaluator.firstDateVariableName(seq, lo, lim);
+        return SqlException.nonDeterministicColumn(
+                position,
+                dateVar != null ? dateVar : "$now",
+                isLiveViewCompile ? "live view" : "materialized view"
+        );
     }
 
     /**
@@ -1021,10 +1227,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     private void unionCompiledTickExpr(CompiledTickExpression expr) {
-        if (isEmptySet()) {
-            Misc.free(expr);
-            return;
-        }
+        // an empty model does not stop a union, see union(long, long)
         try {
             reserveEncodedIntervals(1, 0);
             IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.UNION, staticIntervals);
@@ -1054,6 +1257,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      * @param offset       the offset value to apply, i.e. the NEGATED {@code dateadd} stride
      * @param isInjective  false for the calendar units ('M', 'y'), whose day-of-month clamp folds
      *                     several source timestamps onto one shifted value
+     * @param minTimestamp the floor on the forward shift's input, the counterpart of
+     *                     {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunction#shiftInputFloor
+     *                     shiftInputFloor}: {@code 0} when this shift sits directly on the column,
+     *                     or the shifted lower bound accumulated by outer {@code and_offset} layers
      * @param maxTimestamp the ceiling on the forward shift's input, the counterpart of
      *                     {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunction#shiftInputCeiling
      *                     shiftInputCeiling}: the driver's designated-timestamp ceiling when this
@@ -1067,6 +1274,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             TimestampDriver.TimestampAddMethod addMethod,
             int offset,
             boolean isInjective,
+            long minTimestamp,
             long maxTimestamp
     ) throws SqlException {
         if (other == null || isEmptySet() || addMethod == null || !other.intervalApplied) {
@@ -1162,7 +1370,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                     // the bound. Leaving the sentinel open there returned every row for
                     // "t > bound"; leaving the lower one open returned none for "t < bound".
                     shiftedInterval.of(srcLo, srcHi);
-                    if (MonotonicTimestampFunction.invertConstantShift(shiftedInterval, shift, maxTimestamp) == MonotonicTimestampFunction.NONE) {
+                    if (MonotonicTimestampFunction.invertConstantShift(shiftedInterval, shift, minTimestamp, maxTimestamp) == MonotonicTimestampFunction.NONE) {
                         // Decline the whole pushdown: the caller frees the temp model and rebuilds the
                         // dateadd as a residual row filter, which re-checks each row with the same
                         // wrapping arithmetic the projection uses. Nothing has been merged into this
@@ -1176,19 +1384,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                     hi = shiftedInterval.getHi();
                     // The inverse maps each OPEN sentinel onto the exact domain endpoint it shifts
                     // to. Restore the marker whenever the finite bound it produced excludes no
-                    // STORABLE timestamp - a designated timestamp lives in [0, maxTimestamp] - so
+                    // STORABLE timestamp - a designated timestamp lives in [minTimestamp, maxTimestamp] - so
                     // the scan keeps its open end, the plan keeps reading MIN/MAX, and the "spans
                     // the whole range" shortcut below stays reachable.
-                    //
-                    // The lower end always qualifies: a negative shift lands it on
-                    // Long.MIN_VALUE + |shift|, which is still negative, and a non-negative shift
-                    // leaves the sentinel alone. The upper end qualifies only when the shift cannot
-                    // carry a storable timestamp past Long.MAX_VALUE - shift, i.e. when that bound
-                    // already sits at or above the ceiling. On TIMESTAMP_NS the ceiling IS
-                    // Long.MAX_VALUE, so it never does - and there the finite bound is load-bearing,
-                    // because the timestamps above it wrap to the bottom of the range instead of
-                    // staying above the source bound.
-                    if (srcLo == Numbers.LONG_NULL) {
+                    if (srcLo == Numbers.LONG_NULL && lo <= minTimestamp) {
                         lo = Numbers.LONG_NULL;
                     }
                     if (srcHi == Long.MAX_VALUE && hi >= maxTimestamp) {
@@ -1197,13 +1396,17 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                 } else {
                     // A calendar shift is not a constant, so it cannot be measured against the
                     // ceiling; the shared guard tests the shape of the bounds instead.
-                    if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, srcLo, srcHi)) {
+                    if (MonotonicTimestampFunction.calendarShiftWrapsIntoRange(stride, srcLo, srcHi, minTimestamp)) {
                         return false;
                     }
                     isOffsetOutOfRange = false;
                     lo = applyOffset(srcLo, addMethod, offset);
                     hi = applyOffset(srcHi, addMethod, offset);
                     if (isOffsetOutOfRange) {
+                        return false;
+                    }
+                    if (stride > 0 && srcHi != Long.MAX_VALUE
+                            && lo < Long.MIN_VALUE + timestampDriver.from(MAX_CALENDAR_WRAP_SLACK_DAYS, ChronoUnit.DAYS)) {
                         return false;
                     }
                 }

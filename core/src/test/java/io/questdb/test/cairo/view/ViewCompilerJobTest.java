@@ -49,6 +49,7 @@ import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.LogCapture;
@@ -368,6 +369,34 @@ public class ViewCompilerJobTest extends AbstractViewTest {
             } finally {
                 capture.stop();
             }
+        });
+    }
+
+    @Test
+    public void testCompilePivotViewWithDateVariableUsesClock() throws Exception {
+        // ViewCompilerJob and COMPILE VIEW execute PIVOT IN sub-queries under
+        // ViewCompilerExecutionContext. Initializing "now" before compiling ensures date-variable
+        // TICK filters resolve against the clock rather than epoch 0 (1970-01-01).
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z"));
+            execute("CREATE TABLE tp (ts TIMESTAMP, k SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO tp VALUES
+                    ('1970-01-01T01:00:00.000000Z', 'epoch_key', 1),
+                    ('2024-01-02T01:00:00.000000Z', 'today_key', 2)
+                    """);
+            drainWalQueue();
+            createView(
+                    "vp_tick",
+                    "SELECT * FROM tp PIVOT (sum(x) FOR k IN (SELECT DISTINCT k FROM tp WHERE ts IN '$today' ORDER BY k))"
+            );
+            assertViewState("vp_tick");
+            assertViewColumns("vp_tick", "today_key:LONG");
+
+            execute("COMPILE VIEW vp_tick");
+            drainViewQueue();
+            assertViewState("vp_tick");
+            assertViewColumns("vp_tick", "today_key:LONG");
         });
     }
 

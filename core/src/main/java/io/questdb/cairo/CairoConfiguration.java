@@ -1160,6 +1160,11 @@ public interface CairoConfiguration {
     int getSqlIntervalMaxBracketDepth();
 
     /**
+     * Maximum number of expanded leaves processed while parsing or evaluating a TICK interval expression.
+     */
+    int getSqlIntervalMaxExpandedLeaves();
+
+    /**
      * Maximum number of intervals allowed after bracket expansion and merging.
      * This limit prevents memory exhaustion from large non-adjacent interval sets.
      */

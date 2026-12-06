@@ -139,15 +139,58 @@ public class SqlExceptionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickEvalLimitFlagDoesNotChangeSqlError() {
+        final SqlException exception = SqlException.$(17, "Date range expansion produces too many intervals (max 1024)").setTickEvalLimit(true);
+        Assert.assertTrue(exception.isTickEvalLimit());
+        Assert.assertFalse(exception.isWalRecoverable());
+        Assert.assertFalse(exception.isTableBusy());
+        Assert.assertFalse(exception.isTableLocked());
+        Assert.assertEquals(0, exception.getErrorCode());
+        Assert.assertEquals(17, exception.getPosition());
+        TestUtils.assertEquals("[17] Date range expansion produces too many intervals (max 1024)", exception.getMessage());
+        TestUtils.assertEquals("[17]: Date range expansion produces too many intervals (max 1024)", exception);
+
+        exception.setTickEvalLimit(false);
+        Assert.assertFalse(exception.isTickEvalLimit());
+    }
+
+    @Test
+    public void testTickEvalLimitFlagIsNotInferredFromMessage() {
+        // Matching error text alone must not classify a fresh exception as a TICK limit error.
+        final SqlException other = SqlException.$(23, "Date range expansion produces too many intervals (max 1024)");
+        Assert.assertFalse(other.isTickEvalLimit());
+        Assert.assertEquals(23, other.getPosition());
+    }
+
+    @Test
+    public void testTickEvalLimitFlagResetsOnFlyweightReuse() throws Exception {
+        // -ea makes position() allocate fresh exceptions. Load just SqlException without assertions
+        // to verify that its production flyweight clears the flag before the next throw.
+        final Class<?> exceptionClass = TestUtils.loadSqlExceptionWithAssertionsDisabled();
+        Assert.assertFalse(exceptionClass.desiredAssertionStatus());
+        final Method position = exceptionClass.getMethod("position", int.class);
+        final Method isTickEvalLimit = exceptionClass.getMethod("isTickEvalLimit");
+        final Object limited = position.invoke(null, 17);
+        exceptionClass.getMethod("setTickEvalLimit", boolean.class).invoke(limited, true);
+        Assert.assertEquals(true, isTickEvalLimit.invoke(limited));
+
+        final Object other = position.invoke(null, 23);
+        Assert.assertSame(limited, other);
+        Assert.assertEquals(false, isTickEvalLimit.invoke(other));
+    }
+
+    @Test
     public void testTimeoutResetsOnFlyweightReuse() {
         final SqlTimeoutException first = SqlTimeoutException.timeout("first timeout");
         first.setPosition(5);
         first.setTableBusy(true);
+        first.setTickEvalLimit(true);
 
         final SqlTimeoutException second = SqlTimeoutException.timeout("second timeout");
         Assert.assertSame(first, second);
         TestUtils.assertEquals("[0] second timeout", second.getMessage());
         Assert.assertFalse(second.isTableBusy());
+        Assert.assertFalse(second.isTickEvalLimit());
     }
 
     @Test

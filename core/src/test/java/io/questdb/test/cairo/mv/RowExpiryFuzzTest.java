@@ -32,6 +32,7 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -41,7 +42,9 @@ import java.util.Random;
  * Property-based fuzz test for the relative/window EXPIRE ROWS retention modes on passthrough materialized
  * views. For each (seed, mode) it inserts random rows (random key, value with NULLs, unique timestamps
  * spanning many partitions, shuffled insert order to exercise O3), creates a passthrough view with the
- * policy, and asserts two invariants against an INDEPENDENT in-Java oracle:
+ * policy, and asserts two invariants against an INDEPENDENT in-Java oracle. One scalar mode compares the
+ * designated timestamp with a tick expression in a STRING column, which holds the day of the row, another
+ * day, a value that does not parse, '' or NULL, at random:
  * <ol>
  *     <li>the read filter shows EXACTLY the rows the oracle keeps (by id); and</li>
  *     <li>after a physical cleanup sweep the visible set is UNCHANGED — cleanup never deletes a kept row.</li>
@@ -83,6 +86,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         final double[] v = new double[ROWS];
         final boolean[] vNull = new boolean[ROWS];
         final long[] ts = new long[ROWS];
+        final String[] s = new String[ROWS];
         for (int i = 0; i < ROWS; i++) {
             id[i] = i;
             k[i] = "K" + rng.nextInt(NUM_KEYS);
@@ -90,9 +94,19 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
             vNull[i] = mode != Mode.TOP_N && rng.nextInt(10) == 0;
             v[i] = rng.nextInt(6); // small range -> ties at the group max/min
             ts[i] = BASE_TS + (long) i * STEP;
+            if (mode == Mode.SCALAR_TICK_WHEN) {
+                // only this mode draws a value, so the other modes keep the rows of their seeds
+                s[i] = switch (rng.nextInt(5)) {
+                    case 0 -> dayOf(ts[i]);
+                    case 1 -> "1970-01-01";
+                    case 2 -> "not a tick";
+                    case 3 -> "";
+                    default -> null;
+                };
+            }
         }
 
-        execute("create table " + base + " (id int, k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
+        execute("create table " + base + " (id int, k symbol, v double, ts timestamp, s string) timestamp(ts) partition by day wal");
         final List<Integer> order = new ArrayList<>();
         for (int i = 0; i < ROWS; i++) {
             order.add(i);
@@ -106,14 +120,15 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
             }
             ins.append('(').append(id[i]).append(",'").append(k[i]).append("',")
                     .append(vNull[i] ? "null" : Double.toString(v[i]))
-                    .append(",cast(").append(ts[i]).append(" as timestamp))");
+                    .append(",cast(").append(ts[i]).append(" as timestamp),")
+                    .append(s[i] == null ? "null" : "'" + s[i] + "'").append(')');
         }
         execute(ins.toString());
         drainWalAndMatViewQueues();
         execute("create materialized view " + view + " as (select * from " + base + ") " + mode.clause);
         drainWalAndMatViewQueues();
 
-        final String expected = expectedIds(mode, id, k, v, vNull, ts);
+        final String expected = expectedIds(mode, id, k, v, vNull, ts, s);
         final String msg = "seed=" + seed + " mode=" + mode;
         assertQuery("select id from " + view + " order by id").sizeMayVary().noLeakCheck().returns(expected);
 
@@ -135,9 +150,16 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
     }
 
     /**
+     * The UTC day of a timestamp in microseconds, as a tick expression that holds exactly that day.
+     */
+    private static String dayOf(long tsMicros) {
+        return LocalDate.ofEpochDay(Math.floorDiv(tsMicros, 86_400_000_000L)).toString();
+    }
+
+    /**
      * Independent oracle: the ids the policy keeps, sorted, formatted as an {@code assertSql} block.
      */
-    private static String expectedIds(Mode mode, int[] id, String[] k, double[] v, boolean[] vNull, long[] ts) {
+    private static String expectedIds(Mode mode, int[] id, String[] k, double[] v, boolean[] vNull, long[] ts, String[] s) {
         // INDEPENDENT formulation for the keep-max/min/window modes: compute each group's extreme in a
         // SEPARATE precomputation pass (a plain max/min reduction over the non-null values per group), then
         // keep a row iff (value IS NULL OR value == extreme). This deliberately does NOT reuse the SUT's
@@ -171,7 +193,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
                     keep = e != null && v[i] == e;
                 }
             } else {
-                keep = keeps(mode, i, k, v, vNull, ts);
+                keep = keeps(mode, i, k, v, vNull, ts, s);
             }
             if (keep) {
                 kept.add(id[i]);
@@ -208,7 +230,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         return m;
     }
 
-    private static boolean keeps(Mode mode, int i, String[] k, double[] v, boolean[] vNull, long[] ts) {
+    private static boolean keeps(Mode mode, int i, String[] k, double[] v, boolean[] vNull, long[] ts, String[] s) {
         switch (mode) {
             case KEEP_LATEST:
                 // keep the row with the max ts per key (timestamps are unique).
@@ -235,6 +257,11 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
                 // scalar value predicate: a row expires when v < 3; NULL is kept (v < 3 is UNKNOWN). This is
                 // the one keep-set NOT shared with the read filter (cleanup uses buildRowExpiryKeepFilter).
                 return vNull[i] || v[i] >= 3;
+            case SCALAR_TICK_WHEN:
+                // a row expires when the day in s holds its timestamp. A read applies the policy on the
+                // engine's behalf, so a value that does not parse acts as NULL there, as '' does, and IN
+                // does not hold for NULL: those rows stay.
+                return !dayOf(ts[i]).equals(s[i]);
             default:
                 throw new IllegalStateException();
         }
@@ -247,7 +274,8 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         KEEP_MIN("expire rows keep lowest on v partition by k"),
         TOP_N("expire rows keep 2 highest on v partition by k"),
         WINDOW_WHEN("expire rows when v < max(v) over (partition by k)"),
-        SCALAR_WHEN("expire rows when v < 3");
+        SCALAR_WHEN("expire rows when v < 3"),
+        SCALAR_TICK_WHEN("expire rows when ts in s");
 
         final String clause;
 

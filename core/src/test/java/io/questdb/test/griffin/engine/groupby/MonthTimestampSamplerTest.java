@@ -61,6 +61,191 @@ public class MonthTimestampSamplerTest {
     }
 
     @Test
+    public void testMinYearAndExtremeStrideClamping() throws Exception {
+        // Min-year bucket starts, multi-wrap strides, >292y stride differences, previousTimestamp() underflow,
+        // and nextTimestamp() upper overflow must clamp instead of wrapping.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long oneHour = driver.fromHours(1);
+        final boolean isMicro = timestampType == TestTimestampType.MICRO;
+
+        final TimestampSampler m1 = driver.getTimestampSampler(1, 'M', 0);
+        m1.setOffset(0);
+        final TimestampSampler m6 = driver.getTimestampSampler(6, 'M', 0);
+        m6.setOffset(0);
+        final TimestampSampler m7 = driver.getTimestampSampler(7, 'M', 0);
+        m7.setOffset(0);
+
+        if (isMicro) {
+            final long usMinDec25 = Long.MIN_VALUE + 4L * Micros.DAY_MICROS;
+            final long usNextJan01 = Micros.toMicros(-290_307, 1, 1);
+            final long usNextFeb01 = Micros.toMicros(-290_307, 2, 1);
+            final long usNextJul01 = Micros.toMicros(-290_307, 7, 1);
+            final long usMaxJan01 = Micros.toMicros(294_247, 1, 1);
+
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(Long.MIN_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(Long.MIN_VALUE + 1));
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(usMinDec25));
+            Assert.assertEquals(usNextJan01, m1.nextTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(usNextFeb01, m1.nextTimestamp(Long.MIN_VALUE, 2));
+            Assert.assertEquals(Long.MIN_VALUE, m1.previousTimestamp(usNextJan01));
+            Assert.assertEquals(Long.MIN_VALUE, m1.previousTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.nextTimestamp(Long.MIN_VALUE, -1));
+            Assert.assertEquals(Long.MIN_VALUE, m1.nextTimestamp(Long.MIN_VALUE, 0));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(Long.MIN_VALUE, Long.MAX_VALUE));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(usMaxJan01));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(Long.MAX_VALUE));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(usNextJan01, Long.MAX_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.nextTimestamp(usNextJan01, Long.MIN_VALUE));
+
+            Assert.assertEquals(Long.MIN_VALUE, m6.round(usMinDec25));
+            Assert.assertEquals(usNextJan01, m6.nextTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(usNextJul01, m6.nextTimestamp(Long.MIN_VALUE, 2));
+            Assert.assertEquals(Long.MIN_VALUE, m6.previousTimestamp(usNextJan01));
+            Assert.assertEquals(Long.MAX_VALUE, m6.nextTimestamp(0L, Long.MAX_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m6.nextTimestamp(0L, Long.MIN_VALUE));
+
+            // Non-year-aligned stride hitting earlier-year bucketMonth <= 0.
+            Assert.assertEquals(Long.MIN_VALUE, m7.round(usMinDec25));
+            final long m7Next = m7.nextTimestamp(Long.MIN_VALUE);
+            Assert.assertTrue(m7Next > Long.MIN_VALUE);
+            Assert.assertEquals(Long.MIN_VALUE, m7.round(m7Next - 1));
+            Assert.assertEquals(m7Next, m7.round(m7Next));
+            Assert.assertEquals(Long.MIN_VALUE, m7.previousTimestamp(m7Next));
+
+            // Mid-month start in -290308-12: Dec 25 is representable, Dec 24 clamps, nextTimestamp snaps to Dec 25.
+            final long usMinDec25Midnight = Micros.toMicros(-290_308, 12, 25);
+            m1.setStart(Micros.toMicros(2020, 1, 25));
+            Assert.assertEquals(usMinDec25Midnight, m1.round(usMinDec25Midnight));
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(usMinDec25Midnight - 1));
+            Assert.assertEquals(usMinDec25Midnight, m1.nextTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.previousTimestamp(usMinDec25Midnight));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(Micros.toMicros(294_246, 12, 25)));
+            // MAX_YEAR representable candidate: value before candidate steps back, value at/after keeps candidate.
+            m1.setStart(Micros.toMicros(2020, 1, 9));
+            Assert.assertEquals(Micros.toMicros(294_246, 12, 9), m1.round(Micros.toMicros(294_247, 1, 5)));
+            Assert.assertEquals(Micros.toMicros(294_247, 1, 9), m1.round(Long.MAX_VALUE));
+
+            // Negative offset near Long.MAX_VALUE must not wrap timestamp - dayMod.
+            m1.setOffset(-oneHour);
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(Long.MAX_VALUE));
+            Assert.assertEquals(Micros.toMicros(294_246, 12, 1) - oneHour, m1.previousTimestamp(Long.MAX_VALUE));
+            Assert.assertEquals(usNextJan01 - oneHour, m1.nextTimestamp(Long.MIN_VALUE));
+
+            // Huge strides (multi-wrap and Integer.MAX_VALUE) clamp and snap back to 1970.
+            for (int stride : new int[]{3_600_000, 7_200_000, Integer.MAX_VALUE}) {
+                final TimestampSampler s = driver.getTimestampSampler(stride, 'M', 0);
+                s.setOffset(oneHour);
+                Assert.assertEquals(Long.MIN_VALUE, s.round(0L));
+                Assert.assertEquals(oneHour, s.nextTimestamp(Long.MIN_VALUE));
+                Assert.assertEquals(Long.MIN_VALUE, s.previousTimestamp(oneHour));
+                Assert.assertEquals(Long.MAX_VALUE, s.nextTimestamp(Long.MIN_VALUE, 2));
+            }
+
+            // Large stride where value - bucketStart > Long.MAX_VALUE must not overflow subtraction.
+            final TimestampSampler us3600k = driver.getTimestampSampler(3_600_000, 'M', 0);
+            final long usNeg200k = Micros.toMicros(-200_000, 1, 1);
+            final long usPos100k = Micros.toMicros(100_000, 1, 1);
+            us3600k.setStart(usNeg200k);
+            Assert.assertEquals(usNeg200k, us3600k.round(usPos100k - 1));
+        } else {
+            final long ns1677Sep25 = driver.parseFloorLiteral("1677-09-25T00:00:00.000000000Z");
+            final long ns1677Oct01 = driver.parseFloorLiteral("1677-10-01T00:00:00.000000000Z");
+            final long ns1677Nov01 = driver.parseFloorLiteral("1677-11-01T00:00:00.000000000Z");
+            final long ns1678Jan01 = driver.parseFloorLiteral("1678-01-01T00:00:00.000000000Z");
+            final long ns1678Jul01 = driver.parseFloorLiteral("1678-07-01T00:00:00.000000000Z");
+            final long ns2262Apr01 = driver.parseFloorLiteral("2262-04-01T00:00:00.000000000Z");
+
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(Long.MIN_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(Long.MIN_VALUE + 1));
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(ns1677Sep25));
+            Assert.assertEquals(ns1677Oct01, m1.round(ns1677Oct01));
+            Assert.assertEquals(ns1677Oct01, m1.nextTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(ns1677Nov01, m1.nextTimestamp(Long.MIN_VALUE, 2));
+            Assert.assertEquals(Long.MIN_VALUE, m1.previousTimestamp(ns1677Oct01));
+            Assert.assertEquals(Long.MIN_VALUE, m1.previousTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.nextTimestamp(Long.MIN_VALUE, -1));
+            Assert.assertEquals(Long.MIN_VALUE, m1.nextTimestamp(Long.MIN_VALUE, 0));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(Long.MIN_VALUE, Long.MAX_VALUE));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(ns2262Apr01));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(Long.MAX_VALUE));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(ns1677Oct01, Long.MAX_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.nextTimestamp(ns1677Oct01, Long.MIN_VALUE));
+
+            // 6M on 1677-10-01 clamps 1677-07-01 to Long.MIN_VALUE and snaps nextTimestamp to 1678-01-01 (Jan/Jul grid).
+            Assert.assertEquals(Long.MIN_VALUE, m6.round(ns1677Oct01));
+            Assert.assertEquals(ns1678Jan01, m6.nextTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(ns1678Jul01, m6.nextTimestamp(Long.MIN_VALUE, 2));
+            Assert.assertEquals(Long.MIN_VALUE, m6.round(ns1678Jan01 - 1));
+            Assert.assertEquals(ns1678Jan01, m6.round(ns1678Jan01));
+            Assert.assertEquals(Long.MIN_VALUE, m6.previousTimestamp(ns1678Jan01));
+            Assert.assertEquals(Long.MAX_VALUE, m6.nextTimestamp(0L, Long.MAX_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m6.nextTimestamp(0L, Long.MIN_VALUE));
+
+            // Multi-month stride in 1677 whose earlier same-year bucketMonth is representable (1677-09-25).
+            final TimestampSampler m2 = driver.getTimestampSampler(2, 'M', 0);
+            m2.setStart(ns1677Sep25);
+            Assert.assertEquals(ns1677Sep25, m2.round(driver.parseFloorLiteral("1677-10-15T00:00:00.000000000Z")));
+
+            // Non-year-aligned stride (7M) hitting earlier-year bucketMonth <= 0.
+            Assert.assertEquals(Long.MIN_VALUE, m7.round(ns1677Sep25));
+            final long m7Next = m7.nextTimestamp(Long.MIN_VALUE);
+            Assert.assertTrue(m7Next > Long.MIN_VALUE);
+            Assert.assertEquals(Long.MIN_VALUE, m7.round(m7Next - 1));
+            Assert.assertEquals(m7Next, m7.round(m7Next));
+            Assert.assertEquals(Long.MIN_VALUE, m7.previousTimestamp(m7Next));
+
+            // Mid-month anchor on day 25: 1677-10-15 steps back 1 month into valid 1677-09-25, 1677-09-24 clamps.
+            m1.setStart(driver.parseFloorLiteral("2020-01-25T00:00:00.000000000Z"));
+            Assert.assertEquals(ns1677Sep25, m1.round(driver.parseFloorLiteral("1677-10-15T00:00:00.000000000Z")));
+            Assert.assertEquals(Long.MIN_VALUE, m1.round(ns1677Sep25 - 1));
+            Assert.assertEquals(ns1677Sep25, m1.nextTimestamp(Long.MIN_VALUE));
+            Assert.assertEquals(Long.MIN_VALUE, m1.previousTimestamp(ns1677Sep25));
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(driver.parseFloorLiteral("2262-03-25T00:00:00.000000000Z")));
+            // MAX_YEAR representable candidate: value before candidate steps back, value at/after keeps candidate.
+            m1.setStart(driver.parseFloorLiteral("2020-01-11T00:00:00.000000000Z"));
+            Assert.assertEquals(
+                    driver.parseFloorLiteral("2262-03-11T00:00:00.000000000Z"),
+                    m1.round(driver.parseFloorLiteral("2262-04-05T00:00:00.000000000Z"))
+            );
+            Assert.assertEquals(
+                    driver.parseFloorLiteral("2262-04-11T00:00:00.000000000Z"),
+                    m1.round(Long.MAX_VALUE)
+            );
+
+            // Negative offset near Long.MAX_VALUE must not wrap timestamp - dayMod.
+            m1.setOffset(-oneHour);
+            Assert.assertEquals(Long.MAX_VALUE, m1.nextTimestamp(Long.MAX_VALUE));
+            Assert.assertEquals(
+                    driver.parseFloorLiteral("2262-02-28T23:00:00.000000000Z"),
+                    m1.previousTimestamp(Long.MAX_VALUE)
+            );
+            Assert.assertEquals(ns1677Oct01 - oneHour, m1.nextTimestamp(Long.MIN_VALUE));
+
+            // Strides >= 293y in months (3600M, 7200M multi-wrap, Integer.MAX_VALUE) clamp and snap back to 1970.
+            for (int stride : new int[]{3_600, 7_200, Integer.MAX_VALUE}) {
+                final TimestampSampler s = driver.getTimestampSampler(stride, 'M', 0);
+                s.setOffset(oneHour);
+                Assert.assertEquals(Long.MIN_VALUE, s.round(0L));
+                Assert.assertEquals(oneHour, s.nextTimestamp(Long.MIN_VALUE));
+                Assert.assertEquals(Long.MIN_VALUE, s.previousTimestamp(oneHour));
+                Assert.assertEquals(Long.MAX_VALUE, s.nextTimestamp(Long.MIN_VALUE, 2));
+
+                s.setOffset(0);
+                Assert.assertEquals(Long.MIN_VALUE, s.round(-5L * oneHour));
+                Assert.assertEquals(0L, s.nextTimestamp(Long.MIN_VALUE));
+                Assert.assertEquals(Long.MIN_VALUE, s.previousTimestamp(0L));
+            }
+
+            // Large stride where value - bucketStart > Long.MAX_VALUE must not overflow subtraction.
+            final TimestampSampler ns3612 = driver.getTimestampSampler(3_612, 'M', 0);
+            final long ns1900 = driver.parseFloorLiteral("1900-01-01T00:00:00.000000000Z");
+            final long ns2200 = driver.parseFloorLiteral("2200-01-01T00:00:00.000000000Z");
+            ns3612.setStart(ns1900);
+            Assert.assertEquals(ns1900, ns3612.round(ns2200));
+        }
+    }
+
+    @Test
     public void testNegativeOffset() throws Exception {
         // GitHub issue #7760. A negative offset places each bucket start before its calendar month, on the last
         // day of the previous month. nextTimestamp() returned the bucket start itself, and round() floored a value

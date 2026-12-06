@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.functions.date;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
@@ -84,7 +83,7 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         long width = 0;
         if (isBucketCached) {
             final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
-            width = computeFixedBucketWidth(timestampDriver, floor, unit, stride, effectiveOffset);
+            width = AbstractTimestampFloorFromOffsetFunctionFactory.computeFloorBucketWidth(timestampDriver, floor, unit, stride, effectiveOffset);
         }
         this.nearMissDistance = width / 8;
         // The near-miss distance of a bucket narrower than 8 units is zero, so no two misses
@@ -150,26 +149,6 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         // floor to the same result. A transition within the bucket splits it into two ranges.
         cacheBucket(isNearLastMiss, timestamp, Math.max(lo, tzSegmentLo), Math.min(lo + bucketWidth, tzSegmentHi), result);
         return result;
-    }
-
-    /**
-     * Returns the width of the floor's buckets when all of them have the same width and
-     * {@code add()} steps from one bucket boundary to the next one, zero otherwise. Calendar
-     * units and nanosecond strides on a microsecond column yield zero.
-     */
-    private static long computeFixedBucketWidth(
-            TimestampDriver timestampDriver,
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
-            char unit,
-            int stride,
-            long offset
-    ) {
-        // the micro driver floors nanosecond strides in a nanosecond domain, so its buckets
-        // repeat at a fixed micro width only for some strides
-        if (unit == 'n' && !ColumnType.isTimestampNano(timestampDriver.getTimestampType())) {
-            return 0;
-        }
-        return AbstractTimestampFloorFromOffsetFunctionFactory.computeFloorBucketWidth(timestampDriver, floor, unit, stride, offset);
     }
 
     private void cacheBucket(boolean isNearLastMiss, long timestamp, long lo, long hi, long result) {

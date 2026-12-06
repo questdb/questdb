@@ -70,6 +70,10 @@ public class ParanoiaState {
     // CI run can switch it on (surefire argLine) to attribute a NATIVE_PATH_THREAD_LOCAL leak
     // to the allocating thread and call site without a code change.
     public static final boolean THREAD_LOCAL_PATH_PARANOIA_MODE = Boolean.getBoolean("questdb.path.paranoia");
+    // Gates test-only tick expression call/merge counters and expensive (O(N), hot-loop)
+    // invariant assertions in IntervalUtils and CompiledTickExpression. An assert cannot gate
+    // them because the server runs with -ea, so they run only inside JUnit/Surefire.
+    public static final boolean TICK_EXPR_PARANOIA_MODE;
     // Set to true to enable stricter boundary checks on Vm memories implementations.
     public static final boolean VM_PARANOIA_MODE = false;
     // Set to true to enable stricter File Descriptor double close checks, trace closed usages.
@@ -89,6 +93,7 @@ public class ParanoiaState {
     static {
         final boolean isInsideJUnitTest = isInsideJUnitTest();
         FRAME_RELEASE_PARANOIA_MODE = isInsideJUnitTest;
+        TICK_EXPR_PARANOIA_MODE = isInsideJUnitTest;
         LOG_PARANOIA_MODE = isInsideJUnitTest ? LOG_PARANOIA_MODE_BASIC : LOG_PARANOIA_MODE_NONE;
     }
 }

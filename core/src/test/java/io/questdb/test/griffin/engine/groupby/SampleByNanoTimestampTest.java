@@ -5872,6 +5872,171 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByCalendarMinYearAndLargeStride() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, v DOUBLE)");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                        ('1677-10-01T00:00:00.000000000Z', 10.0),
+                        ('1679-01-01T00:00:00.000000000Z', 20.0),
+                        ('1679-06-01T00:00:00.000000000Z', 30.0)
+                    """);
+
+            final String sub = "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t_ns ORDER BY ts) TIMESTAMP(ts) SAMPLE BY ";
+            assertSampleByCursorDst(
+                    sub + "1y FILL(NULL)",
+                    "fill: null\n",
+                    """
+                            ts\tc\ts
+                            \t1\t10.0
+                            1678-01-01T00:00:00.000000000Z\tnull\tnull
+                            1679-01-01T00:00:00.000000000Z\t2\t50.0
+                            """
+            );
+            assertSampleByCursorDst(
+                    sub + "1y FILL(PREV)",
+                    "fill: prev\n",
+                    """
+                            ts\tc\ts
+                            \t1\t10.0
+                            1678-01-01T00:00:00.000000000Z\t1\t10.0
+                            1679-01-01T00:00:00.000000000Z\t2\t50.0
+                            """
+            );
+            assertSampleByCursorDst(
+                    sub + "1y FILL(0, 0)",
+                    "fill: value\n",
+                    """
+                            ts\tc\ts
+                            \t1\t10.0
+                            1678-01-01T00:00:00.000000000Z\t0\t0.0
+                            1679-01-01T00:00:00.000000000Z\t2\t50.0
+                            """
+            );
+            assertSampleByCursorDst(
+                    sub + "1y TO '1680-01-01'",
+                    "fill: none\n",
+                    """
+                            ts\tc\ts
+                            \t1\t10.0
+                            1679-01-01T00:00:00.000000000Z\t2\t50.0
+                            """
+            );
+            assertSampleByCursorDst(
+                    sub + "6M FILL(NULL)",
+                    "fill: null\n",
+                    """
+                            ts\tc\ts
+                            \t1\t10.0
+                            1678-01-01T00:00:00.000000000Z\tnull\tnull
+                            1678-07-01T00:00:00.000000000Z\tnull\tnull
+                            1679-01-01T00:00:00.000000000Z\t2\t50.0
+                            """
+            );
+
+            // FILL(LINEAR) on 1677 + two rows in the next bucket (no gap: exercises exact grid snap without false order error).
+            execute("CREATE TABLE t_ns_adj (ts TIMESTAMP_NS, v DOUBLE)");
+            execute("""
+                    INSERT INTO t_ns_adj VALUES
+                        ('1677-10-01T00:00:00.000000000Z', 10.0),
+                        ('1678-01-01T00:00:00.000000000Z', 20.0),
+                        ('1678-06-01T00:00:00.000000000Z', 30.0)
+                    """);
+            final String expectedAdj = """
+                    ts\tc\ts
+                    \t1\t10.0
+                    1678-01-01T00:00:00.000000000Z\t2\t50.0
+                    """;
+            assertQuery("SELECT ts, count() c, sum(v) s FROM t_ns_adj TIMESTAMP(ts) SAMPLE BY 1y FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .returns(expectedAdj);
+            assertQuery("SELECT ts, count() c, sum(v) s FROM t_ns_adj TIMESTAMP(ts) SAMPLE BY 6M FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .returns(expectedAdj);
+
+            // Month 1M in 1677-09-21..30 (bucket start 1677-09-01 precedes Long.MIN_VALUE).
+            execute("CREATE TABLE t_ns_sep (ts TIMESTAMP_NS, v DOUBLE)");
+            execute("""
+                    INSERT INTO t_ns_sep VALUES
+                        ('1677-09-25T00:00:00.000000000Z', 10.0),
+                        ('1677-10-01T00:00:00.000000000Z', 20.0),
+                        ('1677-10-15T00:00:00.000000000Z', 30.0)
+                    """);
+            final String expectedSep = """
+                    ts\tc\ts
+                    \t1\t10.0
+                    1677-10-01T00:00:00.000000000Z\t2\t50.0
+                    """;
+            assertSampleByCursorDst(
+                    "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t_ns_sep ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 1M FILL(NULL)",
+                    "fill: null\n",
+                    expectedSep
+            );
+            assertQuery("SELECT ts, count() c, sum(v) s FROM t_ns_sep TIMESTAMP(ts) SAMPLE BY 1M FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .returns(expectedSep);
+
+            // Standard post-1970 designated TIMESTAMP_NS with 1970-01-01 + >= 293y stride and offset or western TZ.
+            execute("CREATE TABLE t_post1970 (ts TIMESTAMP_NS, v DOUBLE) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO t_post1970 VALUES
+                        ('1970-01-01T00:00:00.000000000Z', 10.0),
+                        ('2020-01-01T00:00:00.000000000Z', 20.0),
+                        ('2021-01-01T00:00:00.000000000Z', 30.0)
+                    """);
+            final String expectedPost1970Off = """
+                    ts\tc\ts
+                    \t1\t10.0
+                    1970-01-01T01:00:00.000000000Z\t2\t50.0
+                    """;
+            for (String stride : new String[]{"293y", "300y", "600y", "3600M", "7200M"}) {
+                assertQuery("SELECT ts, count() c, sum(v) s FROM t_post1970 SAMPLE BY " + stride
+                        + " FILL(LINEAR) ALIGN TO CALENDAR WITH OFFSET '01:00'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlanContaining("Sample By\n", "fill: linear\n")
+                        .returns(expectedPost1970Off);
+                assertSampleByCursorDst(
+                        "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t_post1970) TIMESTAMP(ts) SAMPLE BY " + stride
+                                + " FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '01:00'",
+                        "fill: null\n",
+                        expectedPost1970Off
+                );
+            }
+            assertSampleByCursorDst(
+                    "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t_post1970) TIMESTAMP(ts) SAMPLE BY 300y"
+                            + " FILL(NULL) ALIGN TO CALENDAR TIME ZONE '-05:00'",
+                    "fill: null\n",
+                    """
+                            ts\tc\ts
+                            1677-09-21T05:12:43.145224192Z\t1\t10.0
+                            1970-01-01T05:00:00.000000000Z\t2\t50.0
+                            """
+            );
+            assertSampleByCursorDst(
+                    "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t_post1970) TIMESTAMP(ts) SAMPLE BY 300y"
+                            + " FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'America/New_York'",
+                    "fill: null\n",
+                    """
+                            ts\tc\ts
+                            1677-09-21T05:12:43.145224192Z\t1\t10.0
+                            1970-01-01T05:00:00.000000000Z\t2\t50.0
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testSampleByNegativeTimestampOnBucketBoundary() throws Exception {
         // A timestamp before 1970 exactly on a bucket boundary of a grid with an offset used to round one bucket
         // down. See SampleByTest.testSampleByNegativeTimestampOnBucketBoundary().

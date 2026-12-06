@@ -24,12 +24,14 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -44,6 +46,7 @@ import io.questdb.griffin.WhereClauseParser;
 import io.questdb.griffin.engine.functions.IntervalFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntrinsicModel;
 import io.questdb.griffin.model.QueryModel;
@@ -57,6 +60,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
@@ -2144,6 +2148,130 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExpiryPolicyMonotonicTickKeepsResidualFilter() throws Exception {
+        // An EXPIRE ROWS policy with a monotonic g(ts) IN '<date-var>' predicate must keep its
+        // residual filter even when the compile-time clock inverts cleanly. Reusing the same
+        // RuntimeIntrinsicIntervalModel after the clock crosses into an uninvertible boundary
+        // then falls back to [MIN, MAX] instead of throwing with an internal position, while the
+        // reader's own predicate still drops the filter and fails closed on overflow.
+        final long t1 = MicrosFormatUtils.parseTimestamp("2026-04-09T12:00:00.000000Z");
+        final long t2 = MicrosFormatUtils.parseTimestamp("2026-04-10T12:00:00.000000Z");
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String tsExpr = isNano ? "timestamp" : "timestamp::timestamp_ns";
+        final String[][] cases = {
+                {
+                        "to_timezone(" + tsExpr + ", 'Europe/London') IN '$today + 236y'",
+                        replaceTimestampSuffix("[{lo=2262-04-08T23:00:00.000000Z, hi=2262-04-09T22:59:59.999999Z}]")
+                },
+                {
+                        "dateadd('d', -86198, " + tsExpr + ") IN '$today'",
+                        replaceTimestampSuffix("[{lo=2262-04-10T00:00:00.000000Z, hi=2262-04-10T23:59:59.999999Z}]")
+                }
+        };
+        final LongList fullRange = new LongList();
+        fullRange.add(Long.MIN_VALUE, Long.MAX_VALUE);
+        final String unconstrained = GriffinParserTestUtils.intervalToString(driver, fullRange);
+        try {
+            for (String[] c : cases) {
+                final String expr = c[0];
+                final String expectedT1 = c[1];
+
+                setCurrentMicros(t1);
+                final IntrinsicModel policyModel = expiryPolicyModelOf(expr);
+                Assert.assertTrue(expr, policyModel.hasIntervalFilters());
+                Assert.assertNotNull(expr, policyModel.filter);
+                try (RuntimeIntrinsicIntervalModel sm = policyModel.buildIntervalModel()) {
+                    TestUtils.assertEquals(
+                            expr,
+                            expectedT1,
+                            GriffinParserTestUtils.intervalToString(driver, sm.calculateIntervals(sqlExecutionContext))
+                    );
+                    setCurrentMicros(t2);
+                    TestUtils.assertEquals(
+                            expr,
+                            unconstrained,
+                            GriffinParserTestUtils.intervalToString(driver, sm.calculateIntervals(sqlExecutionContext))
+                    );
+                }
+
+                // A reader's own predicate still drops the residual filter at T1 and fails closed at T2.
+                setCurrentMicros(t1);
+                final IntrinsicModel readerModel = modelOf(expr);
+                Assert.assertTrue(expr, readerModel.hasIntervalFilters());
+                Assert.assertNull(expr, readerModel.filter);
+                try (RuntimeIntrinsicIntervalModel sm = readerModel.buildIntervalModel()) {
+                    TestUtils.assertEquals(
+                            expr,
+                            expectedT1,
+                            GriffinParserTestUtils.intervalToString(driver, sm.calculateIntervals(sqlExecutionContext))
+                    );
+                    setCurrentMicros(t2);
+                    try {
+                        sm.calculateIntervals(sqlExecutionContext);
+                        Assert.fail("reader monotonic TICK should fail closed on overflow: " + expr);
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(expr, "TICK interval is out of range of the timestamp function", e.getFlyweightMessage());
+                        Assert.assertEquals(expr, expr.indexOf("'$"), e.getPosition());
+                    }
+                }
+            }
+        } finally {
+            setCurrentMicros(-1);
+        }
+    }
+
+    @Test
+    public void testExpiryPolicyTickRangeBeforeItStarts() throws Exception {
+        // A read evaluates the EXPIRE ROWS policy of a table, whose nodes SqlParser marks, without the
+        // range order check, see ExpressionNode.isExpiryPolicy: at 03:00, the range from 09:30 to "now"
+        // starts after it ends and holds no instant. The same expression fails when a reader writes it.
+        // Each case reaches another place where WhereClauseParser compiles a TICK expression.
+        setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
+        try {
+            final TimestampDriver driver = timestampType.getDriver();
+            final long now = sqlExecutionContext.getNow(timestampType.getTimestampType());
+            final LongList intervals = new LongList();
+            // an intersection with no instant
+            final String nothing = GriffinParserTestUtils.intervalToString(driver, intervals);
+            // a subtraction of no instant
+            intervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            final String everything = GriffinParserTestUtils.intervalToString(driver, intervals);
+            // 2024-01-01, the day before "now"
+            intervals.clear();
+            intervals.add(driver.startOfDay(now, -1), driver.startOfDay(now, 0) - 1);
+            final String yesterday = GriffinParserTestUtils.intervalToString(driver, intervals);
+            // the condition, its intervals as a policy, and where the reader's condition fails
+            final String[][] cases = {
+                    // analyzeInInterval(), a literal
+                    {"timestamp IN '$today + 570m..$now'", nothing, "'"},
+                    {"timestamp NOT IN '$today + 570m..$now'", everything, "'"},
+                    // analyzeInInterval(), a constant function
+                    {"timestamp IN concat('$today + 570m', '..$now')", nothing, "concat"},
+                    {"timestamp NOT IN concat('$today + 570m', '..$now')", everything, "concat"},
+                    // analyzeNotEquals0()
+                    {"timestamp != '$today + 570m..$now'", everything, "'"},
+                    // extractOrTimestampIntervals()
+                    {"timestamp IN '$today + 570m..$now' OR timestamp IN '$yesterday'", yesterday, "'"},
+                    // analyzeMonotonicTimestampInInterval()
+                    {"dateadd('h', 1, timestamp) IN '$today + 570m..$now'", nothing, "'$"}
+            };
+            for (String[] c : cases) {
+                TestUtils.assertEquals(c[0], c[1], intervalToString(expiryPolicyModelOf(c[0])));
+                try {
+                    intervalToString(modelOf(c[0]));
+                    Assert.fail("the reader's condition should fail: " + c[0]);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(c[0], "Invalid date range: start is after end", e.getFlyweightMessage());
+                    Assert.assertEquals(c[0], c[0].indexOf(c[2]), e.getPosition());
+                }
+            }
+        } finally {
+            setCurrentMicros(-1);
+        }
+    }
+
+    @Test
     public void testFilterAndInterval() throws Exception {
         IntrinsicModel m = runWhereCompareToModelTest("bid > 100 and timestamp between '2014-01-01T12:30:00.000Z' and '2014-01-02T12:30:00.000Z'",
                 "[{lo=2014-01-01T12:30:00.000000Z, hi=2014-01-02T12:30:00.000000Z}]");
@@ -3290,6 +3418,76 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAndOffsetReentrySavesAndRestoresInputFloor() throws Exception {
+        final RecordMetadata m = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? metadata : metadataNanos;
+        final TableReader r = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? reader : readerNanos;
+        final boolean[] hasReentered = {false};
+        final FunctionParser reentrantParser = new FunctionParser(configuration, engine.getFunctionFactoryCache()) {
+            @Override
+            public Function parseFunction(
+                    ExpressionNode node,
+                    RecordMetadata meta,
+                    SqlExecutionContext execCtx
+            ) throws SqlException {
+                if (Chars.equals("reentry_bound", node.token)) {
+                    hasReentered[0] = true;
+                    // Re-enter the same WhereClauseParser while the outer and_offset('y', 1) holds
+                    // a negative andOffsetInputFloor. saveStateInto/clearTransientState must isolate
+                    // this inner call with floor 0 so the inner negative-shift and_offset succeeds,
+                    // and restoreStateFrom must restore the outer state on exit.
+                    final QueryModel innerModel = QueryModel.FACTORY.newInstance();
+                    try (SqlCompiler innerCompiler = engine.getSqlCompiler()) {
+                        final IntrinsicModel inner = e.extract(
+                                column -> column,
+                                innerCompiler.testParseExpression("and_offset(timestamp >= '1969-12-31T00:00:00.000000Z', 'h', 8)", innerModel),
+                                m,
+                                null,
+                                m.getTimestampIndex(),
+                                functionParser,
+                                m,
+                                execCtx,
+                                false,
+                                r,
+                                false,
+                                expressionNodePool
+                        );
+                        Assert.assertTrue(inner.hasIntervalFilters());
+                        TestUtils.assertEquals(
+                                replaceTimestampSuffix("[{lo=1969-12-31T08:00:00.000000Z, hi=294247-01-10T04:00:54.775807Z}]"),
+                                intervalToString(inner)
+                        );
+                    }
+                    return TimestampConstant.newInstance(0L, timestampType.getTimestampType());
+                }
+                return super.parseFunction(node, meta, execCtx);
+            }
+        };
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final IntrinsicModel outer = e.extract(
+                    column -> column,
+                    compiler.testParseExpression("and_offset(timestamp >= reentry_bound(), 'y', 1)", queryModel),
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    reentrantParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(hasReentered[0]);
+            Assert.assertTrue(outer.hasIntervalFilters());
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=1971-01-01T00:00:00.000000Z, hi=294247-01-10T04:00:54.775807Z}]"),
+                    intervalToString(outer)
+            );
+        }
+    }
+
+    @Test
     public void testBareTokenlessSubQueryPredicateKeptAsFilter() throws Exception {
         // a sub-query used directly as a boolean predicate has a null token;
         // it is not an intrinsic and must survive extraction as a regular filter
@@ -3925,8 +4123,8 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         assertFilter(modelOf("timestamp != null"), "null timestamp !=");
         assertInterval(modelOf("timestamp in (null)"), "[{lo=, hi=}]");
         assertInterval(modelOf("timestamp in (null, null)"), "[{lo=, hi=}]");
-        assertInterval(modelOf("timestamp not in (null)"), "[{lo=-290308-01-01T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
-        assertInterval(modelOf("timestamp not in (null, null)"), "[{lo=-290308-01-01T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
+        assertInterval(modelOf("timestamp not in (null)"), "[{lo=-290308-12-21T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
+        assertInterval(modelOf("timestamp not in (null, null)"), "[{lo=-290308-12-21T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
         assertFilter(modelOf("timestamp >= null"), "null timestamp >=");
         assertFilter(modelOf("timestamp > null"), "null timestamp >");
         assertFilter(modelOf("timestamp <= null"), "null timestamp <=");
@@ -4015,6 +4213,52 @@ public class WhereClauseParserTest extends AbstractCairoTest {
             Assert.assertArrayEquals(new Throwable[]{closeFailure}, e.getSuppressed());
         }
         Assert.assertEquals(1, function.closeCount);
+    }
+
+    @Test
+    public void testTimestampInOrAllEmpty() throws Exception {
+        // 2024-01-06 is Saturday, 2024-01-07 and 2024-09-01 are Sundays, and 2024-01-08 is Monday.
+        // Every disjunct expanding to empty marks the model FALSE.
+        IntrinsicModel m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-07#workday'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertTrue(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.FALSE, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals("[]", intervalToString(m));
+
+        m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-07#workday' OR timestamp IN '2024-09-01#workday'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertTrue(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.FALSE, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals("[]", intervalToString(m));
+
+        // A later non-empty disjunct restores the saved intrinsic value (UNDEFINED).
+        m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-08#workday'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertFalse(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.UNDEFINED, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals(
+                replaceTimestampSuffix("[{lo=2024-01-08T00:00:00.000000Z, hi=2024-01-08T23:59:59.999999Z}]"),
+                intervalToString(m)
+        );
+
+        // A non-empty OR preserves FALSE when a prior conjunct already marked the model FALSE.
+        m = modelOf("(timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-08#workday') AND ts < ts");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertFalse(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.FALSE, m.intrinsicValue);
+
+        // A dynamic disjunct that is empty at compile time leaves the interval set non-empty so
+        // the compiled plan re-evaluates against the clock.
+        setCurrentMicros(MicrosTimestampDriver.floor("2024-01-08T01:00:00.000000Z"));
+        m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '$today#weekend'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertFalse(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.UNDEFINED, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals("[]", intervalToString(m));
     }
 
     @Test
@@ -4688,16 +4932,14 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         // An INT expression is a valid timestamp bound: the predicate reads the wrapped INT value
         // exactly as if it had been written as an INT literal, so abs(1) prunes to the same
         // interval as the literal 1. See griffin/CLAUDE.md on INT widening.
-        // intervalToString() hands back a shared sink that the next call clears, so materialize
-        // the literal's interval before extracting the function's one.
-        String expected = intervalToString(modelOf("timestamp > 1")).toString();
+        String expected = intervalToString(modelOf("timestamp > 1"));
         Assert.assertNotEquals("", expected);
         TestUtils.assertEquals(expected, intervalToString(modelOf("timestamp > abs(1)")));
     }
 
     @Test
     public void testIntConstFunctionDateLess() throws SqlException {
-        String expected = intervalToString(modelOf("timestamp <= 1")).toString();
+        String expected = intervalToString(modelOf("timestamp <= 1"));
         TestUtils.assertEquals(replaceTimestampSuffix("[{lo=, hi=1970-01-01T00:00:00.000001Z}]"), expected);
         TestUtils.assertEquals(expected, intervalToString(modelOf("timestamp <= abs(1)")));
     }
@@ -4752,7 +4994,7 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         TestUtils.assertEquals(replaceTimestampSuffix(expected.toString()), intervalToString(m));
     }
 
-    private CharSequence intervalToString(IntrinsicModel model) throws SqlException {
+    private String intervalToString(IntrinsicModel model) throws SqlException {
         if (!model.hasIntervalFilters()) {
             return "";
         }
@@ -4786,6 +5028,44 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         }
         b.put(']');
         return b;
+    }
+
+    private static void markExpiryPolicy(ExpressionNode node) {
+        if (node != null) {
+            node.isExpiryPolicy = true;
+            markExpiryPolicy(node.lhs);
+            markExpiryPolicy(node.rhs);
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                markExpiryPolicy(node.args.getQuick(i));
+            }
+        }
+    }
+
+    /**
+     * Extracts the model of the condition with its nodes marked as SqlParser marks the nodes of an
+     * EXPIRE ROWS policy.
+     */
+    private IntrinsicModel expiryPolicyModelOf(CharSequence seq) throws SqlException {
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final RecordMetadata m = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? metadata : metadataNanos;
+            final ExpressionNode node = compiler.testParseExpression(seq, queryModel);
+            markExpiryPolicy(node);
+            return e.extract(
+                    column -> column,
+                    node,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? reader : readerNanos,
+                    false,
+                    expressionNodePool
+            );
+        }
     }
 
     private IntrinsicModel modelOf(CharSequence seq) throws SqlException {
@@ -4905,7 +5185,7 @@ public class WhereClauseParserTest extends AbstractCairoTest {
                 .replaceAll("294247-01-09T04:00:54.775807Z", "2262-04-10T23:47:16.854775807Z")
                 .replaceAll("294247-01-10T02:00:54.775807Z", "2262-04-11T21:47:16.854775807Z")
                 .replaceAll("294247-01-10T03:00:54.775807Z", "2262-04-11T22:47:16.854775807Z")
-                .replaceAll("-290308-01-01T19:59:05.224193Z", "1677-01-01T00:12:43.145224193Z")
+                .replaceAll("-290308-12-21T19:59:05.224193Z", "1677-09-21T00:12:43.145224193Z")
                 : expected;
     }
 

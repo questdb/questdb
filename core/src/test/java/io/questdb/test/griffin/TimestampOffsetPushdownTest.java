@@ -188,6 +188,126 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCalendarOffsetWrapAndUnderflowDeclinePushdown() throws Exception {
+        // Sub-query calendar dateadd() predicates pushed down via and_offset must decline when a
+        // full-cycle calendar stride wraps storable timestamps into a static single-interval or
+        // multi-interval TICK or BETWEEN range, or when shifting a finite interval bound clamps to
+        // LONG_NULL or wraps past Long.MAX_VALUE.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_us (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_us VALUES
+                        (1, '2023-06-30T12:00:00.000000Z', '2023-06-30T12:00:00.000000Z'),
+                        (2, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
+                    """);
+            final String row1 = """
+                    id
+                    1
+                    """;
+            for (String[] c : new String[][]{
+                    {"dateadd('y', 584_555, {col})", "d IN '2024-06-12'"},
+                    {"dateadd('y', 584_555, {col})", "d BETWEEN '2024-06-12' AND '2024-06-13'"},
+                    {"dateadd('y', 584_555, {col})", "d IN '[2024-06-12, 2024-06-14]'"},
+                    {"dateadd('M', 7_014_660, {col})", "d IN '2024-06-12'"}
+            }) {
+                final String sql = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts") + " d, id FROM t_us) WHERE " + c[1];
+                final String control = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts2") + " d, id FROM t_us) WHERE " + c[1];
+                assertSqlCursors(control, sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Frame forward scan on: t_us", "filter:")
+                        .returns(row1);
+            }
+            assertQuery("SELECT id FROM (SELECT dateadd('y', 1, ts) d, id FROM t_us) WHERE d IN '2024-06-30'")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: t_us", "filter:")
+                    .returns(row1);
+
+            execute("CREATE TABLE t_ns (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                        (1, '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (2, '2261-12-31T23:59:59.999999999Z', '2261-12-31T23:59:59.999999999Z')
+                    """);
+            final String row2 = """
+                    id
+                    2
+                    """;
+            final String rows12 = """
+                    id
+                    1
+                    2
+                    """;
+            for (String[] c : new String[][]{
+                    {"dateadd('y', 347, {col})", "d IN '2024-06-12'", row2},
+                    {"dateadd('y', 585, {col})", "d IN '2024-06-12'", row1},
+                    {"dateadd('M', 4_164, {col})", "d IN '2024-06-12'", row2},
+                    {"dateadd('y', 10, {col})", "d BETWEEN '1680-01-01' AND '2035-01-01'", rows12},
+                    {"dateadd('y', 10, {col})", "d >= '1680-01-01'", rows12},
+                    {"dateadd('y', -10, {col})", "d BETWEEN '2000-01-01' AND '2260-01-01'", rows12}
+            }) {
+                final String sql = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts") + " d, id FROM t_ns) WHERE " + c[1];
+                final String control = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts2") + " d, id FROM t_ns) WHERE " + c[1];
+                assertSqlCursors(control, sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Frame forward scan on: t_ns", "filter:")
+                        .returns(c[2]);
+            }
+            assertQuery("SELECT id FROM (SELECT dateadd('y', 1, ts) d, id FROM t_ns) WHERE d IN '2025-01-01'")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: t_ns", "filter:")
+                    .returns(row1);
+        });
+    }
+
+    @Test
+    public void testZeroOriginFloorBottomUnderflowSubqueryPushdown() throws Exception {
+        // Sub-query dateadd() pushed down through and_offset into a zero-origin timestamp_floor
+        // predicate must retain bottom-bucket underflow-wrapped rows on =, BETWEEN, and dynamic
+        // IN '$today', and reject them on open-lower <= predicates.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2006-12-21T12:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE tn (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+                execute("""
+                        INSERT INTO tn VALUES
+                            (1, '2025-01-01T00:00:00.000000000Z', '2025-01-01T00:00:00.000000000Z'),
+                            (2, '2261-12-31T00:00:00.000000000Z', '2261-12-31T00:00:00.000000000Z');""");
+                final String row2 = """
+                        id
+                        2
+                        """;
+                for (String where : new String[]{
+                        "timestamp_floor('100000d', s) = '2006-12-21T23:34:33.709551616Z'::TIMESTAMP_NS",
+                        "timestamp_floor('100000d', s) BETWEEN '2006-12-21' AND '2006-12-22'",
+                        "timestamp_floor('100000d', s) IN '$today'"
+                }) {
+                    final String sql = "SELECT id FROM (SELECT dateadd('d', 150, ts) s, id FROM tn) WHERE " + where;
+                    final String control = "SELECT id FROM (SELECT dateadd('d', 150, ts2) s, id FROM tn) WHERE " + where;
+                    assertSqlCursors(control, sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .withPlanContaining("filter:")
+                            .returns(row2);
+                }
+
+                final String openLower = "SELECT id FROM (SELECT dateadd('d', 150, ts) s, id FROM tn) WHERE timestamp_floor('100000d', s) <= '2000-01-01'";
+                final String openLowerControl = "SELECT id FROM (SELECT dateadd('d', 150, ts2) s, id FROM tn) WHERE timestamp_floor('100000d', s) <= '2000-01-01'";
+                assertSqlCursors(openLowerControl, openLower);
+                assertQuery(openLower)
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                1
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testCastWrappedDynamicBoundOffsetPredicateRemainsAsFilter() throws Exception {
         // isStaticTimestampPredicate() treats a cast as transparent so that a static bound like
         // null::timestamp still pushes down (see testNullBoundOffsetPushdownReturnsEmpty). That
@@ -2125,6 +2245,479 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             ts\tprice
                             2022-01-01T01:30:00.000000Z\t150.0
                             2022-01-01T02:30:00.000000Z\t200.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testMonotonicInnerExprNegativeUnderflowWraparound() throws Exception {
+        // When SqlOptimiser pushes a non-literal timestamp expression (e.g. shifted_ts - K)
+        // inside and_offset(...), the inner MonotonicTimestampFunction used to compile against the
+        // bare column leaf and ignore the outer shift's negative floor. That hid 64-bit underflow
+        // wraparound and consumed a bogus interval that silently dropped matching rows.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ns VALUES ('1970-01-01T00:00:00.000000000Z')");
+            execute("CREATE TABLE t_ns_wal (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_ns_wal VALUES ('1970-01-01T00:00:00.000000000Z')");
+            drainWalQueue();
+            execute("CREATE TABLE t_ns_plain (ts TIMESTAMP_NS)");
+            execute("INSERT INTO t_ns_plain VALUES ('1970-01-01T00:00:00.000000000Z')");
+
+            final String expectedNs = """
+                    shifted_ts
+                    1805-09-23T00:00:00.000000000Z
+                    """;
+
+            // Oracle: non-designated table evaluates without pushdown.
+            // dateadd('d', -60_000, 0) = -5_184_000_000_000_000_000L; subtracting 5e18 wraps to
+            // +8_262_744_073_709_551_616L (2231-11-02...), which is >= 1906-08-16 (-2e18).
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('d', -60_000, ts) AS shifted_ts FROM t_ns_plain)
+                    WHERE shifted_ts - 5_000_000_000_000_000_000L >= '1906-08-16T20:26:40.000000000Z'
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedNs);
+
+            // Designated non-WAL and WAL tables must agree (>=, strict >, and reversed RHS <=).
+            for (String table : new String[]{"t_ns", "t_ns_wal"}) {
+                assertQuery("SELECT * FROM (SELECT dateadd('d', -60_000, ts) AS shifted_ts FROM " + table + ") " +
+                        "WHERE shifted_ts - 5_000_000_000_000_000_000L >= '1906-08-16T20:26:40.000000000Z'")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanContaining("Frame forward scan on: " + table, "filter:")
+                        .returns(expectedNs);
+
+                assertQuery("SELECT * FROM (SELECT dateadd('d', -60_000, ts) AS shifted_ts FROM " + table + ") " +
+                        "WHERE shifted_ts - 5_000_000_000_000_000_000L > '1906-08-16T20:26:40.000000000Z'")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanContaining("Frame forward scan on: " + table, "filter:")
+                        .returns(expectedNs);
+
+                assertQuery("SELECT * FROM (SELECT dateadd('d', -60_000, ts) AS shifted_ts FROM " + table + ") " +
+                        "WHERE '1906-08-16T20:26:40.000000000Z' <= shifted_ts - 5_000_000_000_000_000_000L")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanContaining("Frame forward scan on: " + table, "filter:")
+                        .returns(expectedNs);
+            }
+
+            // Nested subqueries (nested and_offset) where neither shift alone underflows, but
+            // their sum with -5e18 wraps past Long.MIN_VALUE.
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT dateadd('d', -30_000, t1) AS shifted_ts
+                        FROM (SELECT dateadd('d', -30_000, ts) AS t1 FROM t_ns)
+                    ) WHERE shifted_ts - 5_000_000_000_000_000_000L >= '1906-08-16T20:26:40.000000000Z'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Frame forward scan on: t_ns", "filter:")
+                    .returns(expectedNs);
+
+            // Micros negative underflow with fixed unit ('d') and calendar unit ('y').
+            execute("CREATE TABLE t_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('1970-01-01T00:00:00.000000Z')");
+            execute("CREATE TABLE t_us_plain (ts TIMESTAMP)");
+            execute("INSERT INTO t_us_plain VALUES ('1970-01-01T00:00:00.000000Z')");
+
+            final String expectedUsFixed = """
+                    shifted_ts
+                    -148615-02-11T00:00:00.000000Z
+                    """;
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('d', -55_000_000, ts) AS shifted_ts FROM t_us_plain)
+                    WHERE shifted_ts - 4_500_000_000_000_000_000L >= (-1_000_000_000_000_000_000L)::TIMESTAMP
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedUsFixed);
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('d', -55_000_000, ts) AS shifted_ts FROM t_us)
+                    WHERE shifted_ts - 4_500_000_000_000_000_000L >= (-1_000_000_000_000_000_000L)::TIMESTAMP
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Frame forward scan on: t_us", "filter:")
+                    .returns(expectedUsFixed);
+
+            final String expectedUsCal = """
+                    shifted_ts
+                    -148030-01-01T00:00:00.000000Z
+                    """;
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('y', -150_000, ts) AS shifted_ts FROM t_us_plain)
+                    WHERE shifted_ts - 4_500_000_000_000_000_000L >= (-1_000_000_000_000_000_000L)::TIMESTAMP
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedUsCal);
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('y', -150_000, ts) AS shifted_ts FROM t_us)
+                    WHERE shifted_ts - 4_500_000_000_000_000_000L >= (-1_000_000_000_000_000_000L)::TIMESTAMP
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Frame forward scan on: t_us", "filter:")
+                    .returns(expectedUsCal);
+
+            // Hand-written and_offset wrapping to_timezone() underflow near Long.MIN_VALUE.
+            // dateadd('d', -106_751_991, 0) sits 14.4s above Long.MIN_VALUE; America/New_York
+            // (-5h) wraps it past Long.MIN_VALUE to near Long.MAX_VALUE (>= 1969-12-31).
+            assertQuery("""
+                    SELECT ts FROM t_us_plain
+                    WHERE to_timezone(dateadd('d', -106_751_991, ts), 'America/New_York') >= '1969-12-31T00:00:00.000000Z'
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            ts
+                            1970-01-01T00:00:00.000000Z
+                            """);
+            assertQuery("""
+                    SELECT ts FROM t_us
+                    WHERE and_offset(to_timezone(ts, 'America/New_York') >= '1969-12-31T00:00:00.000000Z', 'd', 106_751_991)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t_us", "filter:")
+                    .returns("""
+                            ts
+                            1970-01-01T00:00:00.000000Z
+                            """);
+
+            // Hand-written compound AND inside and_offset exercises the isInsideAndOffset
+            // backstops in analyzeMonotonicTimestamp() and analyzeMonotonicTimestampInInterval().
+            assertQuery("""
+                    SELECT ts FROM t_ns
+                    WHERE and_offset(
+                        ts >= '1800-01-01T00:00:00.000000000Z'
+                        AND ts - 5_000_000_000_000_000_000L >= '1906-08-16T20:26:40.000000000Z',
+                        'd',
+                        60_000
+                    )
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts
+                            1970-01-01T00:00:00.000000000Z
+                            """);
+            assertQuery("""
+                    SELECT ts FROM t_ns
+                    WHERE and_offset(
+                        ts >= '1800-01-01T00:00:00.000000000Z'
+                        AND ts - 1_000_000_000L IN '1805',
+                        'd',
+                        60_000
+                    )
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts
+                            1970-01-01T00:00:00.000000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testMonotonicInnerExprPositiveOverflowWraparound() throws Exception {
+        // Symmetric positive overflow on TIMESTAMP (micros): the inner AddLongFunc compiled
+        // against the bare column used getMaxDesignatedTimestamp() (year 9999) instead of seeing
+        // the outer +55_000_000d shift, missing the Long.MAX_VALUE wraparound and dropping rows.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('1970-01-01T00:00:00.000000Z')");
+            execute("CREATE TABLE t_us_wal (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_us_wal VALUES ('1970-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            execute("CREATE TABLE t_us_plain (ts TIMESTAMP)");
+            execute("INSERT INTO t_us_plain VALUES ('1970-01-01T00:00:00.000000Z')");
+
+            final String expectedUs = """
+                    shifted_ts
+                    152554-11-20T00:00:00.000000Z
+                    """;
+
+            // Oracle: dateadd('d', 55_000_000, 0) = +4_752_000_000_000_000_000L; adding 4.5e18
+            // wraps past Long.MAX_VALUE to -9_194_744_073_709_551_616L, which is <= 4500-01-01.
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('d', 55_000_000, ts) AS shifted_ts FROM t_us_plain)
+                    WHERE shifted_ts + 4_500_000_000_000_000_000L <= '4500-01-01'
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedUs);
+
+            for (String table : new String[]{"t_us", "t_us_wal"}) {
+                assertQuery("SELECT * FROM (SELECT dateadd('d', 55_000_000, ts) AS shifted_ts FROM " + table + ") " +
+                        "WHERE shifted_ts + 4_500_000_000_000_000_000L <= '4500-01-01'")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanContaining("Frame forward scan on: " + table, "filter:")
+                        .returns(expectedUs);
+
+                assertQuery("SELECT * FROM (SELECT dateadd('d', 55_000_000, ts) AS shifted_ts FROM " + table + ") " +
+                        "WHERE shifted_ts + 4_500_000_000_000_000_000L < '4500-01-01'")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanContaining("Frame forward scan on: " + table, "filter:")
+                        .returns(expectedUs);
+
+                assertQuery("SELECT * FROM (SELECT dateadd('d', 55_000_000, ts) AS shifted_ts FROM " + table + ") " +
+                        "WHERE '4500-01-01' >= shifted_ts + 4_500_000_000_000_000_000L")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanContaining("Frame forward scan on: " + table, "filter:")
+                        .returns(expectedUs);
+            }
+
+            // Nested subqueries (nested and_offset) whose combined positive shifts wrap.
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT dateadd('d', 27_500_000, t1) AS shifted_ts
+                        FROM (SELECT dateadd('d', 27_500_000, ts) AS t1 FROM t_us)
+                    ) WHERE shifted_ts + 4_500_000_000_000_000_000L <= '4500-01-01'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Frame forward scan on: t_us", "filter:")
+                    .returns(expectedUs);
+        });
+    }
+
+    @Test
+    public void testMonotonicInnerExprSafePruningAndMalformedNestedAndOffset() throws Exception {
+        // Safe non-wrapping inner expressions keep interval pruning after delegating through the
+        // rebuilt dateadd(...) chain, identity casts keep multi-value IN pushdown, and malformed
+        // nested hand-written and_offset wrappers still fail with "unknown function name".
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-01-01T01:00:00.000000Z', 1),
+                        ('2022-01-01T02:00:00.000000Z', 2),
+                        ('2022-01-02T02:00:00.000000Z', 3)
+                    """);
+
+            // >= on shifted_ts - 1s prunes cleanly without a residual filter.
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('h', -1, ts) AS shifted_ts, v FROM t)
+                    WHERE shifted_ts - 1_000_000L >= '2022-01-01T00:59:59.000000Z'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            shifted_ts\tv
+                            2022-01-01T01:00:00.000000Z\t2
+                            2022-01-02T01:00:00.000000Z\t3
+                            """);
+
+            // = on shifted_ts - 1s prunes cleanly without a residual filter.
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('h', -1, ts) AS shifted_ts, v FROM t)
+                    WHERE shifted_ts - 1_000_000L = '2022-01-01T00:59:59.000000Z'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            shifted_ts\tv
+                            2022-01-01T01:00:00.000000Z\t2
+                            """);
+
+            // BETWEEN on shifted_ts - 1s prunes cleanly without a residual filter.
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('h', -1, ts) AS shifted_ts, v FROM t)
+                    WHERE shifted_ts - 1_000_000L BETWEEN '2022-01-01T00:59:58.000000Z' AND '2022-01-01T01:00:00.000000Z'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            shifted_ts\tv
+                            2022-01-01T01:00:00.000000Z\t2
+                            """);
+
+            // 2-arg quoted IN (TICK interval) and unquoted IN (point) on shifted_ts - 1s prune cleanly.
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('h', -1, ts) AS shifted_ts, v FROM t)
+                    WHERE shifted_ts - 1_000_000L IN '2022-01-01'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            shifted_ts\tv
+                            2022-01-01T01:00:00.000000Z\t2
+                            """);
+
+            // 2022-01-01T00:59:59.000000Z in micros is 1_640_998_799_000_000L.
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('h', -1, ts) AS shifted_ts, v FROM t)
+                    WHERE shifted_ts - 1_000_000L IN 1_640_998_799_000_000L
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            shifted_ts\tv
+                            2022-01-01T01:00:00.000000Z\t2
+                            """);
+
+            // 3-arg IN over an identity cast stays on the bare-column and_offset path and unions intervals.
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('h', -1, ts) AS shifted_ts, v FROM t)
+                    WHERE shifted_ts::TIMESTAMP IN ('2022-01-01T01:00:00.000000Z', '2022-01-02T01:00:00.000000Z')
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            shifted_ts\tv
+                            2022-01-01T01:00:00.000000Z\t2
+                            2022-01-02T01:00:00.000000Z\t3
+                            """);
+
+            // Bare-column predicates inside nested and_offset and 2-arg IN stay on the and_offset fast path.
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT dateadd('h', -1, t1) AS t2, v
+                        FROM (SELECT dateadd('h', -1, ts) AS t1, v FROM t)
+                    ) WHERE t2 >= '2022-01-01T00:00:00.000000Z'::TIMESTAMP
+                    """)
+                    .noLeakCheck()
+                    .timestamp("t2")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            t2\tv
+                            2022-01-01T00:00:00.000000Z\t2
+                            2022-01-02T00:00:00.000000Z\t3
+                            """);
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('h', -1, ts) AS shifted_ts, v FROM t)
+                    WHERE shifted_ts IN '2022-01-01'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            shifted_ts\tv
+                            2022-01-01T00:00:00.000000Z\t1
+                            2022-01-01T01:00:00.000000Z\t2
+                            """);
+
+            // 2-arg IN with non-constant RHS stays on the residual fallback without unwrapping.
+            assertQuery("SELECT ts, v FROM t WHERE and_offset(ts - 1_000_000L IN now(), 'h', 1)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t", "filter:")
+                    .returns("ts\tv\n");
+
+            // Malformed nested hand-written and_offset wrappers bail out of the unwrap loop and
+            // preserve the existing error paths without leaking internal state.
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', v, 1), 'h', 1)",
+                    33,
+                    "unknown function name: and_offset"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', 'h'), 'h', 1)",
+                    33,
+                    "unknown function name: and_offset"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', '', 1), 'h', 1)",
+                    44,
+                    "invalid time period"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', 'ms', 1), 'h', 1)",
+                    44,
+                    "there is no matching function `dateadd` with the argument types: (STRING, INT, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', 123, 1), 'h', 1)",
+                    44,
+                    "there is no matching function `dateadd` with the argument types: (INT, INT, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', 1, 1), 'h', 1)",
+                    44,
+                    "there is no matching function `dateadd` with the argument types: (INT, INT, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', 'h', 'bad'), 'h', 1)",
+                    33,
+                    "unknown function name: and_offset"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts - 1000L >= '2022-01-01', 'h', -1), 'h', 1)",
+                    33,
+                    "unknown function name: and_offset"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(v > 1, ts, 1), 'h', 1)",
+                    33,
+                    "unknown function name: and_offset"
+            );
+        });
+    }
+
+    @Test
+    public void testMonotonicInnerExprWideningCastUnderflowPreservesError() throws Exception {
+        // CastTimestampToTimestampFunctionFactory checks whether its argument is a
+        // MonotonicTimestampFunction to decide if a widening micro->nano cast can underflow
+        // 1677-09-21 and throw ImplicitCastException on an open lower bound. Inside and_offset,
+        // compiling against the bare column hid the negative dateadd shift, suppressing the error
+        // (returning the row for <= and returning 0 rows for ::TIMESTAMP_NS - 1000L <=).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('1970-01-01T00:00:00.000000Z')");
+            execute("CREATE TABLE t_us_plain (ts TIMESTAMP)");
+            execute("INSERT INTO t_us_plain VALUES ('1970-01-01T00:00:00.000000Z')");
+
+            final String castSqlPlain = """
+                    SELECT * FROM (SELECT dateadd('d', -110_000, ts) AS shifted_ts FROM t_us_plain)
+                    WHERE shifted_ts::TIMESTAMP_NS <= '2000-01-01'
+                    """;
+            final String castSqlDesig = """
+                    SELECT * FROM (SELECT dateadd('d', -110_000, ts) AS shifted_ts FROM t_us)
+                    WHERE shifted_ts::TIMESTAMP_NS <= '2000-01-01'
+                    """;
+            assertExceptionNoLeakCheck(castSqlPlain, 0, "inconvertible value: -9504000000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+            assertExceptionNoLeakCheck(castSqlDesig, 0, "inconvertible value: -9504000000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+
+            final String castSubSqlPlain = """
+                    SELECT * FROM (SELECT dateadd('d', -110_000, ts) AS shifted_ts FROM t_us_plain)
+                    WHERE shifted_ts::TIMESTAMP_NS - 1000L <= '2000-01-01'
+                    """;
+            final String castSubSqlDesig = """
+                    SELECT * FROM (SELECT dateadd('d', -110_000, ts) AS shifted_ts FROM t_us)
+                    WHERE shifted_ts::TIMESTAMP_NS - 1000L <= '2000-01-01'
+                    """;
+            assertExceptionNoLeakCheck(castSubSqlPlain, 0, "inconvertible value: -9504000000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+            assertExceptionNoLeakCheck(castSubSqlDesig, 0, "inconvertible value: -9504000000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+
+            // Non-underflowing rows keep interval pruning (with residual filter for safety).
+            execute("CREATE TABLE t_ok (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ok VALUES ('2022-01-02T00:00:00.000000Z'), ('2022-01-10T00:00:00.000000Z')");
+            assertQuery("""
+                    SELECT * FROM (SELECT dateadd('d', -1, ts) AS shifted_ts FROM t_ok)
+                    WHERE shifted_ts::TIMESTAMP_NS <= '2022-01-02T00:00:00.000000000Z'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted_ts")
+                    .withPlanContaining("Interval forward scan on: t_ok")
+                    .returns("""
+                            shifted_ts
+                            2022-01-01T00:00:00.000000Z
                             """);
         });
     }

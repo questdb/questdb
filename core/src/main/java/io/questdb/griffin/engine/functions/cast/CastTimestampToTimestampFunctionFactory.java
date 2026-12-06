@@ -95,6 +95,19 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public boolean hasOpenLowerCastUnderflow() {
+            // newInstance unwraps identity casts, so a micro source always widens to nano.
+            return (ColumnType.isTimestampMicro(leftTimestampType) && arg instanceof MonotonicTimestampFunction)
+                    || MonotonicTimestampFunction.super.hasOpenLowerCastUnderflow();
+        }
+
+        @Override
+        public boolean hasOpenUpperCastOverflow() {
+            return ColumnType.isTimestampMicro(leftTimestampType)
+                    || MonotonicTimestampFunction.super.hasOpenUpperCastOverflow();
+        }
+
+        @Override
         public boolean preservesTimestampOrder() {
             return ColumnType.isTimestampNano(leftTimestampType) && ColumnType.isTimestampMicro(getType());
         }
@@ -112,7 +125,10 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
                 }
                 if (hi != Long.MAX_VALUE) {
                     hi = Math.floorDiv(hi, NANOS_PER_MICRO);
-                    soundness = EXACT;
+                    // an open lower bound stays exact directly on a non-negative designated timestamp,
+                    // but an inner monotonic expression (e.g. ts - k) can underflow the nano domain and
+                    // throw on cast at runtime, so keep the filter to preserve that error
+                    soundness = lo == Numbers.LONG_NULL && arg instanceof MonotonicTimestampFunction ? SUPERSET : EXACT;
                 } else {
                     // a micro value beyond the nano domain throws on cast at runtime; leaving the upper
                     // bound open and keeping the filter preserves that error rather than pruning the row
@@ -140,6 +156,20 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
             }
             io.of(lo, hi);
             return soundness;
+        }
+
+        @Override
+        public boolean isExactForFiniteIntervals(Interval scratch) {
+            // The cast changes the precision, as an identity cast is its own argument, so a cast from
+            // micro widens to nano, which inverts every finite upper end exactly, see above
+            return ColumnType.isTimestampMicro(leftTimestampType);
+        }
+
+        @Override
+        public long minOutputTimestamp() {
+            // Micro-to-nano widening throws on overflow rather than wrapping negative, and
+            // nano-to-micro narrowing preserves sign, so non-negative inputs stay non-negative.
+            return shiftInputFloor() >= 0 ? 0L : Long.MIN_VALUE + 1;
         }
     }
 }
