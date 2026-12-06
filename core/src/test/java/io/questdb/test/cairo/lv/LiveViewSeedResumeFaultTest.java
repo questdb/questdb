@@ -257,12 +257,14 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
 
     // Runs turns before the turn whose fifth filter run fails. The fault is charged once, the seed completes with
     // every row once, the view takes a row the base commits after the seed, and the turns re-filter the 30 rows the
-    // first turn fed at the tie group's timestamp once.
+    // first turn fed at the tie group's timestamp once. The turns skip by count, the ones after the fault included,
+    // and no skip reads a row of the base scan.
     private void assertFilteredSeedFaultResumes(int turns) throws Exception {
         try {
             assertMemoryLeak(() -> {
                 final LiveViewSeedSweepModel.FilterCallback filter = createTieView();
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
                     for (int turn = 0; turn < turns; turn++) {
                         runTurn(job);
                     }
@@ -278,12 +280,15 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
                     Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= faultAt);
                     Assert.assertEquals(1, instance.getRefreshFaultCount());
                     Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+                    final long countedSkipsBeforeRecovery = seedSkipCost.getSkipCount();
                     driveSeedToCompletion(job, "lv");
                     driveRefreshToQuiescence(job);
                     Assert.assertEquals(1, instance.getRefreshFaultCount());
                     Assert.assertFalse(instance.isInvalid());
                     Assert.assertEquals(100, instance.getLvRowsTotal());
                     Assert.assertEquals(30, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
+                    Assert.assertTrue("the turns after the fault skipped by count", seedSkipCost.getSkipCount() > countedSkipsBeforeRecovery);
+                    seedSkipCost.assertSkipsReadNoRow();
                     execute("INSERT INTO base VALUES ('2026-01-02T00:00:00.000000Z', 'a', 3_000)");
                     drainWalQueue();
                     driveRefreshToQuiescence(job);

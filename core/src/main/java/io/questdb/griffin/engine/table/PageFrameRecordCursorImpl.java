@@ -40,6 +40,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     private static final long NO_SKIP_WALK = -1;
@@ -113,6 +114,16 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
 
     public RowCursorFactory getRowCursorFactory() {
         return rowCursorFactory;
+    }
+
+    /**
+     * The rows {@link #hasNext()} yielded since the cursor opened, went back to its top or last
+     * skipped: {@link #skipRows} zeroes the count as it starts, and again once a row-by-row skip
+     * lands.
+     */
+    @TestOnly
+    public long getRowsProducedSinceSkip() {
+        return rowsProducedSinceSkip;
     }
 
     @Override

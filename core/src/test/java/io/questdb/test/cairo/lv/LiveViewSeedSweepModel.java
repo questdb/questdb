@@ -56,6 +56,8 @@ import java.util.function.LongPredicate;
 final class LiveViewSeedSweepModel {
     // The rows each turn fed, in turn order.
     final LongList fedRowsPerTurn = new LongList();
+    // The turns that re-opened the base and skipped the rows there by their count, without the filter.
+    long countedSkipCount;
     // Runs of the view's filter: one per base row the turns read, and one per row a turn re-filtered.
     long evaluations;
     long refilteredRows;
@@ -97,7 +99,9 @@ final class LiveViewSeedSweepModel {
                 model.resumeCount++;
                 final long rowsThroughLastFed = next - lastFedTsFirstRow;
                 model.skippedRows += rowsThroughLastFed;
-                if (!isCounted) {
+                if (isCounted) {
+                    model.countedSkipCount++;
+                } else {
                     model.refilteredRows += rowsThroughLastFed;
                     model.evaluations += rowsThroughLastFed;
                     isCounted = true;

@@ -794,7 +794,9 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
         // The server's defaults, a turn of up to 1_000_000 rows or 50 ms, over 2_000_000 rows at one timestamp,
         // under a filter that passes every row and takes 1 us a row. Each turn skips the rows the turns before it
         // fed there by their count, so each feeds 50_000 rows in its 50 ms. Running the filter over those rows
-        // again would spend the second turn's budget on its skip and leave every turn after it a single row.
+        // again would spend the second turn's budget on its skip and leave every turn after it a single row. The
+        // filter passes the first row, so each of the 40 turns after the first skips by count, past 50_000 to
+        // 2_000_000 rows, without reading one.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_DURATION_MICROS, 50_000);
         assertMemoryLeak(() -> {
@@ -805,10 +807,12 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             createLiveView(TIE_SELECT + " WHERE test_latched_counter()");
             final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
                 final LongList fedRowsPerTurn = driveSeedTurns(job, "lv", new LongList());
                 Assert.assertEquals(sameRowsPerTurn(40, 50_000).toString(), fedRowsPerTurn.toString());
                 Assert.assertEquals(2_000_000, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
                 Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
+                seedSkipCost.assertSkipsReadNoRow(40);
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv");
             }
@@ -1095,9 +1099,9 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
     public void testFilteredSeedSurvivesO3BetweenTurns() throws Exception {
         // Ten passing rows a turn over 300 rows at one timestamp. Between the second turn and the third, the base
         // commits rows at that timestamp and below it, into the partition the sweep reads. The sweep reads its
-        // pinned snapshot alone, so its turns match the model over the rows it pinned; the drain after it takes
-        // the new rows. The commit's notification has a refresh pass run more than one turn, so the passes do not
-        // tell the turns apart.
+        // pinned snapshot alone, so its turns match the model over the rows it pinned, and skip by count where the
+        // model does, without reading a row of the scan; the drain after it takes the new rows. The commit's
+        // notification has a refresh pass run more than one turn, so the passes do not tell the turns apart.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
             installSeedFilter("lv", x -> x % 3 == 0);
@@ -1108,6 +1112,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             createLiveView(TIE_SELECT + " WHERE test_latched_counter()");
             final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
                 final LongList fedRowsPerTurn = new LongList();
                 runSeedTurn(job, "lv", fedRowsPerTurn);
                 runSeedTurn(job, "lv", fedRowsPerTurn);
@@ -1117,6 +1122,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
                 driveSeedTurns(job, "lv", fedRowsPerTurn);
                 Assert.assertEquals(model.evaluations, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
                 model.assertResumes(job.getStatsForTest());
+                seedSkipCost.assertSkipsReadNoRow(model.countedSkipCount);
                 Assert.assertEquals(100, viewInstance().getLvRowsTotal());
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv");
@@ -2098,7 +2104,8 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
         engine.closeNameRegistry();
     }
 
-    // 30 rows at one timestamp, then y, then 60 more rows there with y set: -1 where x % 3 = 0, x otherwise.
+    // 30 rows at one timestamp, then y, then 60 more rows there with y set: -1 where x % 3 = 0, x otherwise. The turns
+    // that skip by count are the model's, and each of their skips reads no row of the base scan.
     private void assertFilteredSeedOverAColumnTop(String where, LongPredicate isPassing, int turnRows) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, turnRows);
         assertMemoryLeak(() -> {
@@ -2114,7 +2121,9 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
                     + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base" + where;
             createLiveView(select);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
                 model.assertTurns(job.getStatsForTest(), driveSeedTurns(job, "lv", new LongList()));
+                seedSkipCost.assertSkipsReadNoRow(model.countedSkipCount);
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv");
             }
@@ -2234,16 +2243,19 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
 
     // Seeds the view over the base as it stands under a test_latched_counter() filter that passes the rows whose x
     // isPassing accepts, turnRows rows a turn, and checks every turn's rows, the filter's runs and the sweep's
-    // counters against the model, and the view against its SELECT with oracleWhere.
+    // counters against the model, and the view against its SELECT with oracleWhere. The turns that skip by count
+    // are the model's, and each of their skips reads no row of the base scan.
     private LiveViewSeedSweepModel assertSeedMatchesModel(LongPredicate isPassing, String oracleWhere, int turnRows) throws Exception {
         installSeedFilter("lv", isPassing);
         final LiveViewSeedSweepModel model = seedSweepModel("SELECT ts, x FROM base", x -> true, isPassing, turnRows);
         createLiveView(TIE_SELECT + " WHERE test_latched_counter()");
         final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
         try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
             final LongList fedRowsPerTurn = driveSeedTurns(job, "lv", new LongList());
             Assert.assertEquals("filter runs", model.evaluations, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
             model.assertTurns(job.getStatsForTest(), fedRowsPerTurn);
+            seedSkipCost.assertSkipsReadNoRow(model.countedSkipCount);
             driveRefreshToQuiescence(job);
             assertNoRefreshFaults("lv");
         }

@@ -374,6 +374,39 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testUnfilteredSeedTieGroupInNative() throws Exception {
+        // 1_000 rows at one timestamp in a native partition and ten on 2026-01-02, ten rows a turn, without a filter:
+        // every turn after the first skips the rows the turns before it fed there by their count, without reading
+        // one.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBase();
+            insertTieRows(TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            drainWalQueue();
+            assertTieSeedMatchesModel("", x -> true, x -> true, "");
+        });
+    }
+
+    @Test
+    public void testUnfilteredSeedTieGroupSpansParquetRowGroups() throws Exception {
+        // The case above with 2026-01-01 a parquet partition of row groups of 100 rows: the turns' skips pass whole
+        // row groups by their row counts, one at the 11th turn and all ten at the 101st, and decode only the frame
+        // they land in.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBase();
+            insertTieRows(TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            drainWalQueue();
+            execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+            drainWalQueue();
+            assertTieSeedMatchesModel("", x -> true, x -> true, "");
+        });
+    }
+
     // Whether x, which is plus or minus its row's number, comes from a row group the pushdown of WHERE x > 0 keeps
     // over the layout createTieBaseWithPrunedRowGroups(0, false) writes: the even ones of 100 rows each.
     private static boolean isInUnprunedRowGroup(long x) {
@@ -459,7 +492,8 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     // 40 rows there. rootOffset is the base rows the pruned scan yields through the root's last row, all at TIE_TS:
     // the root's offset, and the rows the first turn after the restart skips by count. refilteredRows is the rows the
     // second turn runs the filter again over, which no turn after the restart adds to, and viewRows the rows the seed
-    // feeds.
+    // feeds. Every skip by count, the restart's past the pruned row groups included, reads no row of the scan and
+    // decodes only the frame it lands in.
     private void assertFilteredSeedRestartInsideTieGroupWithPrunedParquetRowGroups(
             int leadingRowCount,
             long rootOffset,
@@ -472,6 +506,7 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             createTieBaseWithPrunedRowGroups(leadingRowCount, true);
             execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + " WHERE x > 0");
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
                 final LongList fedRowsPerTurn = new LongList();
                 for (int turn = 0; turn < 3; turn++) {
                     runSeedTurn(job, "lv", fedRowsPerTurn);
@@ -482,14 +517,17 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
                 engine.getLiveViewRegistry().clear();
                 engine.buildViewGraphs();
                 final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
+                final long countedSkipsBefore = seedSkipCost.getSkipCount();
                 runSeedTurn(job, "lv", fedRowsPerTurn);
                 Assert.assertEquals(rootOffset, stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore);
+                Assert.assertEquals("the turn skipped the root's rows by count", 1, seedSkipCost.getSkipCount() - countedSkipsBefore);
                 // The resume found the root's offset: the rows below TIE_TS it counts, none, and those at it.
                 Assert.assertEquals(0, stats.get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT));
                 driveSeedTurns(job, "lv", fedRowsPerTurn);
                 Assert.assertEquals(refilteredRows, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
                 Assert.assertEquals(0, stats.get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
                 Assert.assertEquals(viewRows, engine.getLiveViewRegistry().getViewInstance("lv").getLvRowsTotal());
+                seedSkipCost.assertSkipsReadNoRow();
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv");
             }
@@ -533,17 +571,20 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
 
     // Seeds the view over the base as it stands, ten rows a turn under where, and checks every turn's rows and the
     // sweep's counters against the model over the rows the scan yields, the filter's runs too when where is a
-    // test_latched_counter() filter, and the view against its SELECT with oracleWhere.
+    // test_latched_counter() filter, and the view against its SELECT with oracleWhere. The turns that skip by count
+    // are the model's, and each of their skips reads no row of the scan and decodes only the frame it lands in.
     private void assertTieSeedMatchesModel(String where, LongPredicate isYielded, LongPredicate isPassing, String oracleWhere) throws Exception {
         final LiveViewSeedSweepModel model = seedSweepModel("SELECT ts, x FROM base", isYielded, isPassing, 10);
         execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + where);
         final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
         try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
             final LongList fedRowsPerTurn = driveSeedTurns(job, "lv", new LongList());
             if (where.contains("test_latched_counter()")) {
                 Assert.assertEquals("filter runs", model.evaluations, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
             }
             model.assertTurns(job.getStatsForTest(), fedRowsPerTurn);
+            seedSkipCost.assertSkipsReadNoRow(model.countedSkipCount);
             driveRefreshToQuiescence(job);
             assertNoRefreshFaults("lv");
         }

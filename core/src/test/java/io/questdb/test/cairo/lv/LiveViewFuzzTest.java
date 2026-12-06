@@ -9901,7 +9901,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return shapes;
     }
 
-    // One run of testFuzzSeedResume, which puts every shape it took into shapes.
+    // One run of testFuzzSeedResume, which puts every shape it took into shapes. No seed turn's skip by count, on any
+    // job the run starts, reads a row of the base scan.
     private void runSeedResumeFuzz(Rnd rnd, IntHashSet shapes) throws Exception {
         setCurrentMicros(MicrosTimestampDriver.floor("2025-12-31T00:00:00.000000Z"));
         // A turn sweeps as many rows as a root covers, so a long seed seals many roots.
@@ -9967,7 +9968,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // partition then.
         boolean isPushdownScan = false;
         LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+        final LiveViewSeedSkipCost seedSkipCost = new LiveViewSeedSkipCost();
         try {
+            seedSkipCost.installOn(job);
             for (int step = 0; step < 400; step++) {
                 final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertNotNull(instance);
@@ -10003,6 +10006,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             engine.getLiveViewRegistry().clear();
                             engine.buildViewGraphs();
                             job = new LiveViewRefreshJob(0, engine, 1);
+                            seedSkipCost.installOn(job);
                             shapes.add(SEED_RESUME_SHAPE_RESTART);
                             if (isRemoved) {
                                 shapes.add(SEED_RESUME_SHAPE_RESTART_AFTER_REMOVAL);
@@ -10143,6 +10147,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         Assert.assertFalse("[reason=" + instance.getCheckpointRecoveryReason() + ']', instance.isCheckpointRecoveryBlocked());
         Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
         assertNoRefreshFaults("lv");
+        seedSkipCost.assertSkipsReadNoRow();
         TestUtils.assertSqlCursors(
                 engine,
                 sqlExecutionContext,

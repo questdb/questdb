@@ -13012,6 +13012,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 if (lastFedTsBaseRows != Numbers.LONG_NULL) {
                                     seedSkipCounter.set(lastFedTsBaseRows);
                                     pageCursor.skipRows(seedSkipCounter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                                    hooks.afterSeedTurnCountedSkip(pageCursor);
                                     skippedRows = lastFedTsBaseRows - seedSkipCounter.get();
                                 } else {
                                     assert filter != null;
