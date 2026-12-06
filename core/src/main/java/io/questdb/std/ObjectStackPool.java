@@ -35,10 +35,10 @@ import org.jetbrains.annotations.TestOnly;
  * This pool acts very much like a stack, may be with some exceptions:
  * - it pre-allocates new objects, so that stack is non-empty to begin with
  * - it clears each object in {@link #fill(int)} and {@link #release(Mutable)} before pushing it onto the stack,
- *   so idle pool slots never retain stale references or oversized buffers and {@link #next()} always returns a cleared object
+ * so idle pool slots never retain stale references or oversized buffers and {@link #next()} always returns a cleared object
  * - it can reset its capacity, when capacity is reduced, unreferenced objects will be GCd
  * - technically there is nothing stopping calling code to return objects that have never been part of the pool
- *   the client code must be diligent not to return stray objects
+ * the client code must be diligent not to return stray objects
  * - returning null is allowed, it would not break the pool
  * - getting objects out of the pool using `next()` when pool is empty will double capacity of the pool
  */
