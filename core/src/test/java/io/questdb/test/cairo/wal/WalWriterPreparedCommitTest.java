@@ -1389,8 +1389,8 @@ public class WalWriterPreparedCommitTest extends AbstractCairoTest {
                 }
 
                 @Override
-                public void tableCreated(TableToken tableToken, long timestamp) {
-                    delegateListener.tableCreated(tableToken, timestamp);
+                public void tableCreated(TableToken tableToken, long timestamp, int partitionBy, int timestampType) {
+                    delegateListener.tableCreated(tableToken, timestamp, partitionBy, timestampType);
                 }
 
                 @Override
