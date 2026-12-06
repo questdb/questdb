@@ -9941,6 +9941,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             while (to < postOrder.length && tsv[postOrder[to]] == tsv[postOrder[to - 1]]) {
                                 to++;
                             }
+                            // The commit ends exactly where the rows at the timestamp of its last drawn row end.
+                            final long lastDrawnTs = tsv[postOrder[drawnTo - 1]];
+                            Assert.assertEquals(
+                                    "the commit must not run past the rows at its last drawn row's timestamp",
+                                    lastDrawnTs,
+                                    tsv[postOrder[to - 1]]
+                            );
+                            Assert.assertTrue(
+                                    "the commit must not stop inside the rows at its last drawn row's timestamp",
+                                    to == postOrder.length || tsv[postOrder[to]] > lastDrawnTs
+                            );
                             if (to > drawnTo) {
                                 shapes.add(SEED_RESUME_SHAPE_COMMIT_THROUGH_TIE_GROUP);
                             }
