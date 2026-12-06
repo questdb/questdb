@@ -1366,6 +1366,34 @@ public final class PostingIndexUtils {
     }
 
     /**
+     * Returns true when {@code path} (trimmed to {@code pathTrimTo}) holds at
+     * least one {@code .pv} value file belonging to {@code (columnName, postingColumnNameTxn)}.
+     * Ignores {@code .pc} covering sidecars to avoid host-token-0 aliasing with
+     * {@link #COLUMN_NAME_TXN_NONE}. Propagates {@link CairoException} when
+     * directory iteration fails, and leaves {@code path} trimmed to {@code pathTrimTo}.
+     */
+    public static boolean hasSealedValueFiles(
+            FilesFacade ff,
+            Path path,
+            int pathTrimTo,
+            CharSequence columnName,
+            long postingColumnNameTxn
+    ) {
+        final boolean[] hasPv = {false};
+        scanSealedFiles(ff, path, pathTrimTo, columnName, postingColumnNameTxn, new SealedFileVisitor() {
+            @Override
+            public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long fileSealTxn) {
+            }
+
+            @Override
+            public void onValueFile(long fileSealTxn) {
+                hasPv[0] = true;
+            }
+        });
+        return hasPv[0];
+    }
+
+    /**
      * The .pk chain-header FORMAT_VERSION values this build can read. Every
      * version gate goes through here so a new version reaches the pread reader,
      * the mapped reader and the writer together. {@link #V2_FORMAT_VERSION} is
@@ -1663,19 +1691,8 @@ public final class PostingIndexUtils {
         if (!hasInitialisedKeyFileHeader(ff, keyFilePath)) {
             return -1;
         }
-        final boolean[] hasPv = {false};
-        scanSealedFiles(ff, path, pathTrimTo, columnName, postingColumnNameTxn, new SealedFileVisitor() {
-            @Override
-            public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long fileSealTxn) {
-            }
-
-            @Override
-            public void onValueFile(long fileSealTxn) {
-                hasPv[0] = true;
-            }
-        });
-        if (hasPv[0]) {
-            // scanSealedFiles trimmed path back to the partition dir, so the
+        if (hasSealedValueFiles(ff, path, pathTrimTo, columnName, postingColumnNameTxn)) {
+            // hasSealedValueFiles trims path back to the partition dir, so the
             // keyFilePath LPSZ now points at the partition dir rather than at
             // the .pk.<txn> file. Rebuild the full path for the diagnostic.
             throw CairoException.critical(savedErrno)

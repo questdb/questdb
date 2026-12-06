@@ -25,6 +25,7 @@
 package io.questdb.test.cairo;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
@@ -51,6 +52,7 @@ import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Files;
@@ -70,6 +72,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1760,6 +1763,408 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testFirstPkOpenCrashLeftoverRecoversAcrossPartialInitLayouts() throws Exception {
+        // Check every non-uninitialised shape directly so corrupt/published headers fail closed.
+        assertMemoryLeak(() -> {
+            final FilesFacade rawFf = configuration.getFilesFacade();
+            try (Path dir = new Path().of(configuration.getDbRoot()).concat("pk_partial_init")) {
+                TableUtils.createDirsOrFail(rawFf, dir, configuration.getMkDirMode());
+                final int dLen = dir.size();
+
+                // 0-byte leftover with an unrelated dropped-column .pv and a .pc sidecar (both ignored).
+                final long colTxn = 1L;
+                final LPSZ droppedPv = PostingIndexUtils.valueFileName(dir.trimTo(dLen), "sym_zero", TableUtils.COLUMN_NAME_TXN_NONE, 0L);
+                assertTrue(rawFf.touch(droppedPv));
+                final LPSZ siblingPc = PostingIndexUtils.coverDataFileName(dir.trimTo(dLen), "sym_zero", 0, colTxn, colTxn, 0L);
+                assertTrue(rawFf.touch(siblingPc));
+                assertTrue(rawFf.touch(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_zero", colTxn)));
+                assertOpenOrInitRecoversAndIndexes(dir, dLen, "sym_zero", colTxn);
+
+                // Short (4096-byte) leftover (< KEY_FILE_RESERVED).
+                writeRawKeyFile(rawFf, dir.trimTo(dLen), "sym_short", colTxn, 4096L, 0L, 0L, 0L, 0L);
+                assertOpenOrInitRecoversAndIndexes(dir, dLen, "sym_short", colTxn);
+
+                // Zero-filled page-sized leftover (0, 0, 0, 0), also hard-linked to a sibling path.
+                final long fullSize = PostingIndexUtils.KEY_FILE_RESERVED;
+                writeRawKeyFile(rawFf, dir.trimTo(dLen), "sym_allzero", colTxn, fullSize, 0L, 0L, 0L, 0L);
+                try (Path hardLink = new Path().of(dir.trimTo(dLen)).concat("sym_allzero.pk.sibling")) {
+                    assertEquals(0, rawFf.hardLink(
+                            PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_allzero", colTxn),
+                            hardLink.$()
+                    ));
+                    assertOpenOrInitRecoversAndIndexes(dir, dLen, "sym_allzero", colTxn);
+                    // Recovery unlinks before creating a fresh .pk, leaving any hard-linked sibling untouched.
+                    assertFalse(PostingIndexUtils.hasInitialisedKeyFileHeader(rawFf, hardLink.$()));
+                }
+
+                // Mid-initKeyMemory torn Page A: (seqStartA=2, seqEndA=0, seqStartB=0, seqEndB=0).
+                writeRawKeyFile(rawFf, dir.trimTo(dLen), "sym_torn_start", colTxn, fullSize, 2L, 0L, 0L, 0L);
+                assertOpenOrInitRecoversAndIndexes(dir, dLen, "sym_torn_start", colTxn);
+
+                // Torn 512-byte sector reorder on Page A: (seqStartA=0, seqEndA=2, seqStartB=0, seqEndB=0).
+                writeRawKeyFile(rawFf, dir.trimTo(dLen), "sym_torn_end", colTxn, fullSize, 0L, 2L, 0L, 0L);
+                assertOpenOrInitRecoversAndIndexes(dir, dLen, "sym_torn_end", colTxn);
+
+                // Direct check of PostingIndexChainHeader.isUninitialised() false combinations.
+                final long[][] nonUninitialised = {
+                        {2L, 2L, 0L, 0L},
+                        {3L, 5L, 0L, 0L},
+                        {0L, 0L, 2L, 0L},
+                        {0L, 0L, 0L, 2L},
+                        {0L, 4L, 0L, 0L},
+                        {4L, 0L, 0L, 0L},
+                        {2L, 4L, 0L, 0L},
+                };
+                for (int i = 0; i < nonUninitialised.length; i++) {
+                    final long[] s = nonUninitialised[i];
+                    final String name = "sym_not_uninit_" + i;
+                    writeRawKeyFile(rawFf, dir.trimTo(dLen), name, colTxn, fullSize, s[0], s[1], s[2], s[3]);
+                    final LPSZ pk = PostingIndexUtils.keyFileName(dir.trimTo(dLen), name, colTxn);
+                    try (MemoryCMARW mem = Vm.getCMARWInstance(rawFf, pk, fullSize, fullSize, MemoryTag.MMAP_INDEX_WRITER, CairoConfiguration.O_NONE)) {
+                        assertFalse("expected isUninitialised=false for case " + i, PostingIndexChainHeader.isUninitialised(mem));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFirstPkOpenFaultRecoversNonWalFreshWriter() throws Exception {
+        assertFirstPkOpenFaultRecoversNonWal(false);
+        assertFirstPkOpenFaultRecoversNonWal(true);
+    }
+
+    @Test
+    public void testFirstPkOpenFaultRecoversWalCoveringFastLag() throws Exception {
+        assertFirstPkOpenFaultRecoversWal(true, false, true, "2022-02-24T01:00:00.000000Z", "O3PartitionJob.publishCoveredIndexesForAppend");
+        assertFirstPkOpenFaultRecoversWal(true, true, true, "2022-02-24T01:00:00.000000Z", "O3PartitionJob.publishCoveredIndexesForAppend");
+    }
+
+    @Test
+    public void testFirstPkOpenFaultRecoversWalDefaultAndMergeAppend() throws Exception {
+        // Server default (merge-append off): O3CopyJob -> PostingIndexWriter.openFromO3Context.
+        assertFirstPkOpenFaultRecoversWal(false, false, false, "2022-02-24T01:00:00.000000Z", "PostingIndexWriter.openFromO3Context");
+        assertFirstPkOpenFaultRecoversWal(false, false, false, "2022-02-24T00:00:10.000000Z", "PostingIndexWriter.openFromO3Context");
+        assertFirstPkOpenFaultRecoversWal(false, true, false, "2022-02-24T01:00:00.000000Z", "PostingIndexWriter.openFromO3Context");
+
+        // Merge-append on: O3PartitionJob -> ContiguousFileIndexedFrameColumn.ofRW (after-max and mid-partition).
+        assertFirstPkOpenFaultRecoversWal(true, false, false, "2022-02-24T01:00:00.000000Z", "ContiguousFileIndexedFrameColumn.ofRW");
+        assertFirstPkOpenFaultRecoversWal(true, true, false, "2022-02-24T01:00:00.000000Z", "ContiguousFileIndexedFrameColumn.ofRW");
+        assertFirstPkOpenFaultRecoversWal(true, false, false, "2022-02-24T00:00:05.000000Z", "ContiguousFileIndexedFrameColumn.ofRW");
+        assertFirstPkOpenFaultRecoversWal(true, true, false, "2022-02-24T00:00:05.000000Z", "ContiguousFileIndexedFrameColumn.ofRW");
+    }
+
+    @Test
+    public void testFirstPkOpenRemoveQuietFailureLogsAndLayer2Recovers() throws Exception {
+        // Case 1: allocate fails AND removeQuiet returns false -> 0-byte .pk persists, Layer 2 recovers on RESUME WAL.
+        assertFirstPkOpenLeftoverRecoversWhenCleanupFails(false, false, false);
+        // Case 2: mmap fails AND removeQuiet throws -> zero-filled .pk persists without masking CairoException, Layer 2 recovers.
+        assertFirstPkOpenLeftoverRecoversWhenCleanupFails(false, true, true);
+        // Case 3: merge-append path with 0-byte and zero-filled leftovers when removeQuiet fails.
+        assertFirstPkOpenLeftoverRecoversWhenCleanupFails(true, false, false);
+        assertFirstPkOpenLeftoverRecoversWhenCleanupFails(true, true, true);
+
+        // Case 4: openRW itself fails before creating .pk -> cleanup sees !removeQuiet && !exists cleanly.
+        final AtomicBoolean failOpen = new AtomicBoolean(true);
+        final TestFilesFacadeImpl openFailFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (name != null && Utf8s.containsAscii(name, "sym_open_fail.pk") && failOpen.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(openFailFf, () -> {
+            try (Path dir = new Path().of(configuration.getDbRoot()).concat("pk_open_fail")) {
+                TableUtils.createDirsOrFail(openFailFf, dir, configuration.getMkDirMode());
+                final int dLen = dir.size();
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration)) {
+                    try {
+                        writer.openOrInit(dir.trimTo(dLen), "sym_open_fail", 1L);
+                        fail("expected openRW failure");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "could not open read-write");
+                    }
+                    assertFalse(openFailFf.exists(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_open_fail", 1L)));
+                    writer.openOrInit(dir.trimTo(dLen), "sym_open_fail", 1L);
+                    writer.add(TableUtils.toIndexKey(0), 1L);
+                    writer.setMaxValue(1L);
+                    writer.commit();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOpenOrInitRefusesToWipeCorruptOrTransientlyFailingKeyFile() throws Exception {
+        final AtomicBoolean failLength = new AtomicBoolean(false);
+        final AtomicBoolean failOpenRw = new AtomicBoolean(false);
+        final AtomicBoolean failOpenRo = new AtomicBoolean(false);
+        final AtomicBoolean failMmap = new AtomicBoolean(false);
+        final AtomicBoolean failFindFirst = new AtomicBoolean(false);
+        final AtomicBoolean clipLengthToHeader = new AtomicBoolean(false);
+        final AtomicReference<String> targetName = new AtomicReference<>("");
+        final ConcurrentHashMap<Long, Boolean> trackedFds = new ConcurrentHashMap<>();
+
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                trackedFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long findFirst(LPSZ path) {
+                if (failFindFirst.get()) {
+                    throw CairoException.critical(24).put("injected findFirst EMFILE");
+                }
+                return super.findFirst(path);
+            }
+
+            @Override
+            public long length(LPSZ name) {
+                final String t = targetName.get();
+                if (!t.isEmpty() && name != null && Utf8s.containsAscii(name, t)) {
+                    if (failLength.get()) {
+                        return -1L;
+                    }
+                    if (clipLengthToHeader.get()) {
+                        return PostingIndexUtils.KEY_FILE_RESERVED;
+                    }
+                }
+                return super.length(name);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (failMmap.get() && trackedFds.containsKey(fd)) {
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final String t = targetName.get();
+                if (failOpenRo.get() && !t.isEmpty() && name != null && Utf8s.containsAscii(name, t)) {
+                    return -1L;
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final String t = targetName.get();
+                if (!t.isEmpty() && name != null && Utf8s.containsAscii(name, t)) {
+                    if (failOpenRw.get()) {
+                        return -1L;
+                    }
+                    long fd = super.openRW(name, opts);
+                    if (fd >= 0) {
+                        trackedFds.put(fd, Boolean.TRUE);
+                    }
+                    return fd;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            final long colTxn = 1L;
+            final long fullSize = PostingIndexUtils.KEY_FILE_RESERVED;
+            try (Path dir = new Path().of(configuration.getDbRoot()).concat("pk_guard_test")) {
+                TableUtils.createDirsOrFail(faultFf, dir, configuration.getMkDirMode());
+                final int dLen = dir.size();
+
+                // 1. Short .pk paired with a matching .pv must NOT be wiped.
+                assertTrue(faultFf.touch(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_short_pv", colTxn)));
+                assertTrue(faultFf.touch(PostingIndexUtils.valueFileName(dir.trimTo(dLen), "sym_short_pv", colTxn, 0L)));
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_short_pv", colTxn);
+                    fail("expected Index file too short");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "Index file too short");
+                }
+                assertEquals(0L, faultFf.length(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_short_pv", colTxn)));
+
+                // 2. Zero-filled .pk paired with a matching .pv must NOT be wiped.
+                writeRawKeyFile(faultFf, dir.trimTo(dLen), "sym_zero_pv", colTxn, fullSize, 0L, 0L, 0L, 0L);
+                assertTrue(faultFf.touch(PostingIndexUtils.valueFileName(dir.trimTo(dLen), "sym_zero_pv", colTxn, 0L)));
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_zero_pv", colTxn);
+                    fail("expected posting index header unreadable");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "posting index header unreadable");
+                }
+                assertFalse(PostingIndexUtils.hasInitialisedKeyFileHeader(
+                        faultFf, PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_zero_pv", colTxn)));
+
+                // 3. Non-zero odd/corrupt seqlocks without .pv must NOT be wiped.
+                writeRawKeyFile(faultFf, dir.trimTo(dLen), "sym_corrupt_odd", colTxn, fullSize, 3L, 5L, 0L, 0L);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_corrupt_odd", colTxn);
+                    fail("expected posting index header unreadable");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "posting index header unreadable");
+                }
+                assertFalse(PostingIndexUtils.hasInitialisedKeyFileHeader(
+                        faultFf, PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_corrupt_odd", colTxn)));
+
+                // 4. Plain of(..., isInit=false) rejects missing, short, and zero-filled .pk files.
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.of(dir.trimTo(dLen), "sym_missing", colTxn, false);
+                    fail("expected index does not exist");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "index does not exist");
+                }
+                assertTrue(faultFf.touch(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_short_plain", colTxn)));
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.of(dir.trimTo(dLen), "sym_short_plain", colTxn, false);
+                    fail("expected Index file too short");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "Index file too short");
+                }
+                writeRawKeyFile(faultFf, dir.trimTo(dLen), "sym_plain_reopen", colTxn, fullSize, 0L, 0L, 0L, 0L);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.of(dir.trimTo(dLen), "sym_plain_reopen", colTxn, false);
+                    fail("expected posting index header unreadable");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "posting index header unreadable");
+                }
+
+                // 5. Unsupported format version and invalid region bounds propagate without wiping.
+                writeRawKeyFile(faultFf, dir.trimTo(dLen), "sym_bad_ver", colTxn, fullSize, 2L, 2L, 0L, 0L);
+                final LPSZ badVerPk = PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_bad_ver", colTxn);
+                try (MemoryCMARW mem = Vm.getCMARWInstance(faultFf, badVerPk, fullSize, fullSize, MemoryTag.MMAP_INDEX_WRITER, CairoConfiguration.O_NONE)) {
+                    mem.putLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_FORMAT_VERSION, 99L);
+                }
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_bad_ver", colTxn);
+                    fail("expected Unsupported Posting index version");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "Unsupported Posting index version");
+                }
+                // readLiveSealTxnFromKeyFileOrThrow reuses hasSealedValueFiles: -1 without .pv, throws with .pv.
+                assertEquals(-1L, PostingIndexUtils.readLiveSealTxnFromKeyFileOrThrow(
+                        faultFf, dir.trimTo(dLen), dLen, "sym_bad_ver", colTxn,
+                        PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_bad_ver", colTxn)));
+                assertTrue(faultFf.touch(PostingIndexUtils.valueFileName(dir.trimTo(dLen), "sym_bad_ver", colTxn, 0L)));
+                try {
+                    PostingIndexUtils.readLiveSealTxnFromKeyFileOrThrow(
+                            faultFf, dir.trimTo(dLen), dLen, "sym_bad_ver", colTxn,
+                            PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_bad_ver", colTxn));
+                    fail("expected readLiveSealTxnFromKeyFileOrThrow to fail when .pv exists");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "could not read live sealTxn");
+                }
+
+                writeRawKeyFile(faultFf, dir.trimTo(dLen), "sym_bad_region", colTxn, fullSize, 2L, 2L, 0L, 0L);
+                final LPSZ badRegPk = PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_bad_region", colTxn);
+                try (MemoryCMARW mem = Vm.getCMARWInstance(faultFf, badRegPk, fullSize, fullSize, MemoryTag.MMAP_INDEX_WRITER, CairoConfiguration.O_NONE)) {
+                    mem.putLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_FORMAT_VERSION, PostingIndexUtils.V2_FORMAT_VERSION);
+                    mem.putLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_REGION_BASE, 64L);
+                }
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_bad_region", colTxn);
+                    fail("expected invalid region");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "posting index header has invalid region");
+                }
+
+                // 6. Directory iteration failure during hasSealedValueFiles fails closed without deleting .pk.
+                assertTrue(faultFf.touch(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_find_fail", colTxn)));
+                failFindFirst.set(true);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_find_fail", colTxn);
+                    fail("expected findFirst failure");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected findFirst EMFILE");
+                } finally {
+                    failFindFirst.set(false);
+                }
+                assertTrue(faultFf.exists(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_find_fail", colTxn)));
+
+                // 7. Healthy live .pk (sealTxn=1): transient length=-1, openRW=-1, mmap=MAP_FAILED all
+                //    preserve the chain; openRO=-1 does not even interrupt openOrInit; stale length 8192 extends.
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_live", colTxn);
+                    w.setNextTxnAtSeal(1L);
+                    w.add(TableUtils.toIndexKey(0), 5L);
+                    w.setMaxValue(5L);
+                    w.commit();
+                    w.seal();
+                }
+                final LPSZ livePk = PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_live", colTxn);
+                assertEquals(1L, PostingIndexUtils.readSealTxnFromKeyFile(faultFf, livePk));
+                targetName.set("sym_live.pk.1");
+
+                failLength.set(true);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_live", colTxn);
+                    fail("expected failure when length returns -1");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "Index file too short");
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "actual=-1");
+                } finally {
+                    failLength.set(false);
+                }
+
+                failOpenRw.set(true);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_live", colTxn);
+                    fail("expected openRW failure");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "could not open read-write");
+                } finally {
+                    failOpenRw.set(false);
+                }
+
+                failMmap.set(true);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_live", colTxn);
+                    fail("expected mmap failure");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "could not mmap");
+                } finally {
+                    failMmap.set(false);
+                }
+
+                // openRO failure must not affect openOrInit at all (it reads the already-mapped keyMem).
+                failOpenRo.set(true);
+                clipLengthToHeader.set(true);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_live", colTxn);
+                    assertEquals(5L, w.getMaxValue());
+                } finally {
+                    failOpenRo.set(false);
+                    clipLengthToHeader.set(false);
+                    targetName.set("");
+                }
+                assertEquals(1L, PostingIndexUtils.readSealTxnFromKeyFile(
+                        faultFf, PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_live", colTxn)));
+
+                // 8. Failure in valueMem.of() AFTER initKeyMemory() completed preserves the valid empty .pk,
+                //    and the next openOrInit() reopens it cleanly at sealTxn=0.
+                targetName.set("sym_pv_fail.pv.1.0");
+                failOpenRw.set(true);
+                try (PostingIndexWriter w = new PostingIndexWriter(configuration)) {
+                    w.openOrInit(dir.trimTo(dLen), "sym_pv_fail", colTxn);
+                    fail("expected valueMem openRW failure");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "could not open read-write");
+                } finally {
+                    failOpenRw.set(false);
+                    targetName.set("");
+                }
+                assertTrue(PostingIndexUtils.hasInitialisedKeyFileHeader(
+                        faultFf, PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_pv_fail", colTxn)));
+                assertOpenOrInitRecoversAndIndexes(dir, dLen, "sym_pv_fail", colTxn);
+            }
+        });
+    }
+
     private static void assertCursorRows(IndexReader indexReader, int indexKey, long maxRowId, long... expectedRowIds) {
         final LongList actual = new LongList();
         try (RowCursor cursor = indexReader.getCursor(indexKey, 0, maxRowId)) {
@@ -2498,5 +2903,368 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 purgeJobRef.set(null);
             }
         });
+    }
+
+    private static void writeRawKeyFile(
+            FilesFacade ff,
+            Path dir,
+            CharSequence name,
+            long colTxn,
+            long size,
+            long seqStartA,
+            long seqEndA,
+            long seqStartB,
+            long seqEndB
+    ) {
+        final int dLen = dir.size();
+        try {
+            final LPSZ pk = PostingIndexUtils.keyFileName(dir, name, colTxn);
+            TableUtils.removeExistingOrFail(ff, pk);
+            final long fd = TableUtils.openFileRWOrFail(ff, pk, CairoConfiguration.O_NONE);
+            try {
+                assertTrue(ff.allocate(fd, size));
+            } finally {
+                ff.close(fd);
+            }
+            if (size >= PostingIndexUtils.KEY_FILE_RESERVED) {
+                try (MemoryCMARW mem = Vm.getCMARWInstance(ff, pk, size, size, MemoryTag.MMAP_INDEX_WRITER, CairoConfiguration.O_NONE)) {
+                    mem.putLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_START, seqStartA);
+                    mem.putLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_END, seqEndA);
+                    mem.putLong(PostingIndexUtils.PAGE_B_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_START, seqStartB);
+                    mem.putLong(PostingIndexUtils.PAGE_B_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_END, seqEndB);
+                    mem.jumpTo(size);
+                }
+            }
+        } finally {
+            dir.trimTo(dLen);
+        }
+    }
+
+    private void assertFirstPkOpenFaultRecoversNonWal(boolean isMmapFault) throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        final AtomicBoolean isArmed = new AtomicBoolean(false);
+        final AtomicBoolean isFaultFired = new AtomicBoolean(false);
+        final AtomicBoolean isExpectedCaller = new AtomicBoolean(false);
+        final ConcurrentHashMap<Long, Boolean> pkFds = new ConcurrentHashMap<>();
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long size) {
+                if (!isMmapFault && pkFds.containsKey(fd) && isArmed.compareAndSet(true, false)) {
+                    isFaultFired.set(true);
+                    isExpectedCaller.set(currentStackContains("PostingIndexWriter.openFromO3Context"));
+                    return false;
+                }
+                return super.allocate(fd, size);
+            }
+
+            @Override
+            public boolean close(long fd) {
+                pkFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isMmapFault && pkFds.containsKey(fd) && isArmed.compareAndSet(true, false)) {
+                    isFaultFired.set(true);
+                    isExpectedCaller.set(currentStackContains("PostingIndexWriter.openFromO3Context"));
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                long fd = super.openRW(name, opts);
+                if (fd >= 0 && name != null
+                        && Utf8s.containsAscii(name, DAY_DIR)
+                        && Utf8s.containsAscii(name, "sym_top.pk")) {
+                    pkFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:00:10.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            execute("ALTER TABLE t ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+
+            final TableToken token = engine.verifyTableName("t");
+            final long dayTs = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+            final long colTxn = getColumnNameTxn(token, dayTs, "sym_top");
+
+            isArmed.set(true);
+            try {
+                execute("INSERT INTO t VALUES ('2022-02-24T01:00:00.000000Z', 42, 'X')");
+                fail("expected injected fault on first .pk open");
+            } catch (CairoException expected) {
+                // O3 wraps the worker exception as bulk update failure.
+            } finally {
+                isArmed.set(false);
+            }
+            assertTrue("fault must fire", isFaultFired.get());
+            assertTrue("fault must hit openFromO3Context", isExpectedCaller.get());
+
+            // Layer 1 removes the uninitialised .pk immediately on failure.
+            try (Path dir = partitionPath(token, dayTs, -1L)) {
+                assertFalse(faultFf.exists(PostingIndexUtils.keyFileName(dir, "sym_top", colTxn)));
+            }
+
+            engine.releaseAllWriters();
+            execute("INSERT INTO t VALUES ('2022-02-24T01:00:00.000000Z', 42, 'X')");
+            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'X'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T01:00:00.000000Z\t42\tX
+                            """);
+            execute("DROP TABLE t");
+        });
+    }
+
+    private void assertFirstPkOpenFaultRecoversWal(
+            boolean isMergeAppend,
+            boolean isMmapFault,
+            boolean isCovering,
+            String o3Ts,
+            String expectedFrame
+    ) throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, isMergeAppend ? "true" : "false");
+        final AtomicBoolean isArmed = new AtomicBoolean(false);
+        final AtomicBoolean isFaultFired = new AtomicBoolean(false);
+        final AtomicBoolean isExpectedCaller = new AtomicBoolean(false);
+        final ConcurrentHashMap<Long, Boolean> pkFds = new ConcurrentHashMap<>();
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long size) {
+                if (!isMmapFault && pkFds.containsKey(fd) && isArmed.compareAndSet(true, false)) {
+                    isFaultFired.set(true);
+                    isExpectedCaller.set(currentStackContains(expectedFrame));
+                    return false;
+                }
+                return super.allocate(fd, size);
+            }
+
+            @Override
+            public boolean close(long fd) {
+                pkFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isMmapFault && pkFds.containsKey(fd) && isArmed.compareAndSet(true, false)) {
+                    isFaultFired.set(true);
+                    isExpectedCaller.set(currentStackContains(expectedFrame));
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                long fd = super.openRW(name, opts);
+                if (fd >= 0 && name != null
+                        && Utf8s.containsAscii(name, DAY_DIR)
+                        && Utf8s.containsAscii(name, "sym_top.pk")) {
+                    pkFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:00:10.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            drainWalQueue();
+            if (isCovering) {
+                execute("ALTER TABLE t ADD COLUMN sym_top SYMBOL");
+                execute("ALTER TABLE t ALTER COLUMN sym_top ADD INDEX TYPE POSTING INCLUDE (v)");
+            } else {
+                execute("ALTER TABLE t ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            }
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("t");
+            final long dayTs = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+            final long colTxn = getColumnNameTxn(token, dayTs, "sym_top");
+
+            execute("INSERT INTO t VALUES ('" + o3Ts + "', 42, 'X')");
+            isArmed.set(true);
+            try {
+                drainWalQueue();
+            } finally {
+                isArmed.set(false);
+            }
+            assertTrue("fault must fire", isFaultFired.get());
+            assertTrue("fault must hit " + expectedFrame, isExpectedCaller.get());
+            assertTrue("table must suspend after injected fault", engine.getTableSequencerAPI().isSuspended(token));
+
+            // Layer 1 removes the uninitialised .pk immediately on failure.
+            try (Path dir = partitionPath(token, dayTs, -1L)) {
+                assertFalse(faultFf.exists(PostingIndexUtils.keyFileName(dir, "sym_top", colTxn)));
+            }
+
+            engine.releaseAllWriters();
+            execute("ALTER TABLE t RESUME WAL");
+            drainWalQueue();
+            assertFalse("first retry must unsuspend WAL table", engine.getTableSequencerAPI().isSuspended(token));
+
+            final var q = assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'X'")
+                    .noLeakCheck()
+                    .timestamp("ts");
+            if (isCovering) {
+                q.noRandomAccess().expectSize();
+            }
+            q.returns("ts\tv\tsym_top\n" + o3Ts + "\t42\tX\n");
+            execute("DROP TABLE t");
+            drainWalQueue();
+        });
+    }
+
+    private void assertFirstPkOpenLeftoverRecoversWhenCleanupFails(
+            boolean isMergeAppend,
+            boolean isMmapFault,
+            boolean isThrowOnRemove
+    ) throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, isMergeAppend ? "true" : "false");
+        final AtomicBoolean isArmed = new AtomicBoolean(false);
+        final AtomicBoolean isBlockRemove = new AtomicBoolean(false);
+        final AtomicBoolean isFaultFired = new AtomicBoolean(false);
+        final ConcurrentHashMap<Long, Boolean> pkFds = new ConcurrentHashMap<>();
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long size) {
+                if (!isMmapFault && pkFds.containsKey(fd) && isArmed.compareAndSet(true, false)) {
+                    isFaultFired.set(true);
+                    isBlockRemove.set(true);
+                    return false;
+                }
+                return super.allocate(fd, size);
+            }
+
+            @Override
+            public boolean close(long fd) {
+                pkFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isMmapFault && pkFds.containsKey(fd) && isArmed.compareAndSet(true, false)) {
+                    isFaultFired.set(true);
+                    isBlockRemove.set(true);
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                long fd = super.openRW(name, opts);
+                if (fd >= 0 && name != null
+                        && Utf8s.containsAscii(name, DAY_DIR)
+                        && Utf8s.containsAscii(name, "sym_top.pk")) {
+                    pkFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (isBlockRemove.get() && name != null
+                        && Utf8s.containsAscii(name, DAY_DIR)
+                        && Utf8s.containsAscii(name, "sym_top.pk")) {
+                    if (isThrowOnRemove) {
+                        throw new RuntimeException("injected removeQuiet failure");
+                    }
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:00:10.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE t ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("t");
+            final long dayTs = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+            final long colTxn = getColumnNameTxn(token, dayTs, "sym_top");
+
+            execute("INSERT INTO t VALUES ('2022-02-24T01:00:00.000000Z', 42, 'X')");
+            isArmed.set(true);
+            try {
+                drainWalQueue();
+            } finally {
+                isArmed.set(false);
+                isBlockRemove.set(false);
+            }
+            assertTrue("fault must fire", isFaultFired.get());
+            assertTrue("table must suspend after fault", engine.getTableSequencerAPI().isSuspended(token));
+
+            // Confirm the uninitialised .pk really stayed on disk so Layer 2 handles recovery.
+            try (Path dir = partitionPath(token, dayTs, -1L)) {
+                final LPSZ pk = PostingIndexUtils.keyFileName(dir, "sym_top", colTxn);
+                assertTrue("leftover .pk must remain when removeQuiet failed", faultFf.exists(pk));
+                if (isMmapFault) {
+                    assertTrue(faultFf.length(pk) >= PostingIndexUtils.KEY_FILE_RESERVED);
+                } else {
+                    assertEquals(0L, faultFf.length(pk));
+                }
+                assertFalse(PostingIndexUtils.hasInitialisedKeyFileHeader(faultFf, pk));
+            }
+
+            engine.releaseAllWriters();
+            execute("ALTER TABLE t RESUME WAL");
+            drainWalQueue();
+            assertFalse("Layer 2 must recover leftover .pk on first RESUME WAL", engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'X'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T01:00:00.000000Z\t42\tX
+                            """);
+            execute("DROP TABLE t");
+            drainWalQueue();
+        });
+    }
+
+    private void assertOpenOrInitRecoversAndIndexes(Path dir, int dLen, CharSequence name, long colTxn) {
+        try (PostingIndexWriter writer = new PostingIndexWriter(configuration)) {
+            writer.openOrInit(dir.trimTo(dLen), name, colTxn);
+            writer.setNextTxnAtSeal(1L);
+            writer.add(TableUtils.toIndexKey(0), 2L);
+            writer.setMaxValue(2L);
+            writer.commit();
+        }
+        assertEquals(
+                0L,
+                PostingIndexUtils.readSealTxnFromKeyFile(
+                        configuration.getFilesFacade(),
+                        PostingIndexUtils.keyFileName(dir.trimTo(dLen), name, colTxn)
+                )
+        );
     }
 }

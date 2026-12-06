@@ -821,9 +821,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             final IndexWriter indexWriter = IndexFactory.createWriter(indexType, tableWriter.getConfiguration());
             try {
                 // A column whose first row in this partition is this very write has no index files yet,
-                // since the writer that would have built them was never opened for it. Build them now.
-                final boolean isFresh = !ff.exists(IndexFactory.keyFileName(indexType, partitionDir.trimTo(dirLen), colName, colNameTxn));
-                indexWriter.of(partitionDir.trimTo(dirLen), colName, colNameTxn, isFresh);
+                // since the writer that would have built them was never opened for it. Reopen any
+                // initialised .pk to keep sealTxn monotonic, or initialise when absent / partial-init.
+                ((PostingIndexWriter) indexWriter).openOrInit(partitionDir.trimTo(dirLen), colName, colNameTxn);
                 // The covered sidecar a deferred purge has to find later lives under the partition
                 // directory, which the path-based of() above does not carry.
                 indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn);

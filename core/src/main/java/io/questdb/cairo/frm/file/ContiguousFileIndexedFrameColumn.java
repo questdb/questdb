@@ -31,7 +31,6 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexWriter;
-import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
@@ -150,23 +149,15 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
                 this.indexType = indexType;
                 this.indexWriter = IndexFactory.createWriter(indexType, configuration);
             }
-            final boolean isInit;
-            if (isEmpty && columnTop > 0 && IndexType.isPosting(indexType)) {
+            if (isEmpty && columnTop > 0 && indexWriter instanceof PostingIndexWriter pw) {
                 // On a live existing partition whose row count shrank to (or stayed at) columnTop,
                 // an earlier write may already have published a .pk chain and pending seal purges.
-                // Preserve any existing .pk instead of unlinking and resetting sealTxn to 0.
-                final int plen = partitionPath.size();
-                try {
-                    isInit = !configuration.getFilesFacade().exists(
-                            PostingIndexUtils.keyFileName(partitionPath, columnName, columnTxn)
-                    );
-                } finally {
-                    partitionPath.trimTo(plen);
-                }
+                // Reopen any initialised .pk so sealTxn stays monotonic, while still recovering an
+                // absent or uninitialised partial-init .pk leftover when no .pv files exist.
+                pw.openOrInit(partitionPath, columnName, columnTxn);
             } else {
-                isInit = isEmpty;
+                indexWriter.of(partitionPath, columnName, columnTxn, isEmpty ? indexBlockCapacity : 0);
             }
-            indexWriter.of(partitionPath, columnName, columnTxn, isInit ? indexBlockCapacity : 0);
         } catch (Throwable e) {
             close();
             throw e;
