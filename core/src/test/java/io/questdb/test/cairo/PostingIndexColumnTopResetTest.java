@@ -42,17 +42,22 @@ import io.questdb.cairo.frm.file.ContiguousFileIndexedFrameColumn;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingIndexChainEntry;
 import io.questdb.cairo.idx.PostingIndexChainHeader;
+import io.questdb.cairo.idx.PostingIndexFwdReader;
 import io.questdb.cairo.idx.PostingIndexKeyFileView;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -64,6 +69,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -109,50 +115,79 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
             final long day25 = MicrosFormatUtils.parseTimestamp("2022-02-25T00:00:00.000000Z");
             final long colNameTxn = getColumnNameTxn(token, day24, "sym_post");
-            final long nextDirTxn;
-            try (TableReader reader = engine.getReader(token)) {
-                nextDirTxn = reader.getTxn();
-            }
-            engine.releaseAllReaders();
-
             final FilesFacade ff = configuration.getFilesFacade();
-            final long liveSealBefore;
-            final long livePkLenBefore;
-            try (Path liveDir = partitionPath(token, day24, -1L);
-                 Path staleNewDir = partitionPath(token, day25, nextDirTxn)) {
-                final int liveLen = liveDir.size();
-                final int staleLen = staleNewDir.size();
-                liveSealBefore = PostingIndexUtils.readSealTxnFromKeyFile(
-                        ff,
-                        PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
-                );
-                livePkLenBefore = ff.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn));
-                TableUtils.createDirsOrFail(ff, staleNewDir.trimTo(staleLen), configuration.getMkDirMode());
-                assertEquals(
-                        0,
-                        ff.hardLink(
-                                PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn),
-                                PostingIndexUtils.keyFileName(staleNewDir.trimTo(staleLen), "sym_post", colNameTxn)
-                        )
-                );
-            }
+            // Pin a reader across the O3 append so NOSYNC housekeeping keeps 2022-02-24 on disk.
+            try (TableReader pinned = engine.getReader(token)) {
+                // OPEN_NEW_PARTITION_FOR_APPEND names a brand-new partition with txn - 1.
+                final long expectedNewDirTxn = pinned.getTxn() - 1L;
+                final long liveSealBefore;
+                final long livePkLenBefore;
+                final long livePvLenBefore;
+                final java.nio.file.Path livePkNio;
+                final java.nio.file.Path stalePkNio;
+                final java.nio.file.Path livePvNio;
+                final java.nio.file.Path stalePv0Nio;
+                final java.nio.file.Path staleHigherPvNio;
+                try (Path liveDir = partitionPath(token, day24, -1L);
+                     Path staleNewDir = partitionPath(token, day25, expectedNewDirTxn)) {
+                    final int liveLen = liveDir.size();
+                    final int staleLen = staleNewDir.size();
+                    final LPSZ livePk = PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn);
+                    liveSealBefore = PostingIndexUtils.readSealTxnFromKeyFile(ff, livePk);
+                    livePkLenBefore = ff.length(livePk);
+                    livePkNio = java.nio.file.Path.of(liveDir.toString());
 
-            // O3 insert into brand-new 2022-02-25 (before maxTimestamp 2022-02-26) -> OPEN_NEW_PARTITION_FOR_APPEND.
-            execute("INSERT INTO t VALUES ('2022-02-25T00:00:00.000000Z', 2, 'B', 'BB')");
+                    TableUtils.createDirsOrFail(ff, staleNewDir.trimTo(staleLen), configuration.getMkDirMode());
+                    final LPSZ stalePk = PostingIndexUtils.keyFileName(staleNewDir.trimTo(staleLen), "sym_post", colNameTxn);
+                    assertEquals(0, ff.hardLink(livePk, stalePk));
+                    stalePkNio = java.nio.file.Path.of(staleNewDir.toString());
+                    assertSameFile(true, livePkNio, stalePkNio);
 
-            try (Path liveDir = partitionPath(token, day24, -1L)) {
-                final int liveLen = liveDir.size();
-                assertEquals(
-                        liveSealBefore,
-                        PostingIndexUtils.readSealTxnFromKeyFile(
-                                ff,
-                                PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
-                        )
-                );
-                assertEquals(
-                        livePkLenBefore,
-                        ff.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn))
-                );
+                    // Also hard-link .pv.{liveSealBefore} and a higher-generation stale .pv.{liveSealBefore + 1}.
+                    // PostingIndexWriter.of(..., isInit=true) only unlinks .pk and .pv.0; only
+                    // O3OpenColumnJob.removeStalePostingIndexFiles sweeps higher-generation sealed files.
+                    final LPSZ livePv = PostingIndexUtils.valueFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn, liveSealBefore);
+                    livePvLenBefore = ff.length(livePv);
+                    livePvNio = java.nio.file.Path.of(liveDir.toString());
+
+                    final LPSZ stalePv0 = PostingIndexUtils.valueFileName(staleNewDir.trimTo(staleLen), "sym_post", colNameTxn, liveSealBefore);
+                    assertEquals(0, ff.hardLink(livePv, stalePv0));
+                    stalePv0Nio = java.nio.file.Path.of(staleNewDir.toString());
+                    assertSameFile(true, livePvNio, stalePv0Nio);
+
+                    final LPSZ staleHigherPv = PostingIndexUtils.valueFileName(staleNewDir.trimTo(staleLen), "sym_post", colNameTxn, liveSealBefore + 1L);
+                    assertEquals(0, ff.hardLink(livePv, staleHigherPv));
+                    staleHigherPvNio = java.nio.file.Path.of(staleNewDir.toString());
+                    assertSameFile(true, livePvNio, staleHigherPvNio);
+                }
+
+                // O3 insert into brand-new 2022-02-25 (before maxTimestamp 2022-02-26) -> OPEN_NEW_PARTITION_FOR_APPEND.
+                execute("INSERT INTO t VALUES ('2022-02-25T00:00:00.000000Z', 2, 'B', 'BB')");
+
+                assertEquals(expectedNewDirTxn, getPartitionNameTxn(token, day25));
+                assertSameFile(false, livePkNio, stalePkNio);
+                assertSameFile(false, livePvNio, stalePv0Nio);
+                assertFalse("stale higher-generation hard-linked .pv must be unlinked", java.nio.file.Files.exists(staleHigherPvNio));
+
+                try (Path liveDir = partitionPath(token, day24, -1L)) {
+                    final int liveLen = liveDir.size();
+                    assertEquals(
+                            liveSealBefore,
+                            PostingIndexUtils.readSealTxnFromKeyFile(
+                                    ff,
+                                    PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
+                            )
+                    );
+                    assertEquals(
+                            livePkLenBefore,
+                            ff.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn))
+                    );
+                    assertEquals(
+                            livePvLenBefore,
+                            ff.length(PostingIndexUtils.valueFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn, liveSealBefore))
+                    );
+                }
+                assertPinnedReaderRows(pinned, "sym_post", "A", new long[]{0});
             }
 
             assertQuery("SELECT ts, v, sym_post, sym_bmp FROM t WHERE sym_post = 'B'")
@@ -319,18 +354,8 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1K");
         setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, 8);
 
-        final AtomicBoolean failDay26 = new AtomicBoolean(false);
-        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
-            @Override
-            public long openRW(LPSZ name, int opts) {
-                if (failDay26.get() && name != null && Utf8s.containsAscii(name, "2022-02-26")) {
-                    return -1;
-                }
-                return super.openRW(name, opts);
-            }
-        };
-
-        assertMemoryLeak(faultFf, () -> {
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
             execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""
                     INSERT INTO t VALUES
@@ -362,19 +387,27 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             try (TableReader reader = engine.getReader(token)) {
                 eBefore = reader.getGeometry().getE(0);
             }
-            try (Path dir = partitionPath(token, day24, partNameTxn);
-                 PostingIndexWriter writer = new PostingIndexWriter(configuration, IndexType.POSTING)) {
-                writer.of(dir, "sym_cov", colNameTxn, true);
-                writer.setPartitionContext(day24, partNameTxn);
-                writer.setNextTxnAtSeal(0L);
-                writer.add(TableUtils.toIndexKey(0), eBefore);
-                writer.setMaxValue(eBefore);
-                writer.commit();
+            engine.releaseAllWriters();
+            try (Path dir = partitionPath(token, day24, partNameTxn)) {
+                seedPostingChain(dir, "sym_cov", colNameTxn, day24, partNameTxn, true, 0L, 0, eBefore, false);
             }
 
             // Append 1 row into 2022-02-24 (at lo == columnTop == eBefore), triggering discardForRebuild().
             execute("INSERT INTO t VALUES ('2022-02-24T00:00:15.000000Z', 50, 'COV1')");
             drainWalQueue();
+            assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+            final PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+            final LongList sealTxns = new LongList();
+            try (Path dir = partitionPath(token, day24, partNameTxn)) {
+                readChainSnapshot(ff, PostingIndexUtils.keyFileName(dir, "sym_cov", colNameTxn), header, sealTxns, null);
+                // discardForRebuild() preserves the pre-existing sealTxn=0 entry ([2, 1, 0]), whereas
+                // rollbackConditionally(lo) truncates .pk in place down to [2, 1].
+                assertEquals("discardForRebuild must preserve prior chain entry at columnTop", 3L, header.entryCount);
+                assertEquals(2L, sealTxns.getQuick(0));
+                assertEquals(1L, sealTxns.getQuick(1));
+                assertEquals(0L, sealTxns.getQuick(2));
+            }
 
             // Seed a stale tail above columnTop (at rowId == eMid > columnTop), then append again so
             // publishCoveredIndexesForAppend sees hasStaleIndexedTail && lo > columnTop and takes
@@ -386,14 +419,9 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 txnMid = reader.getTxn();
             }
             assertTrue(eMid > eBefore);
-            try (Path dir = partitionPath(token, day24, partNameTxn);
-                 PostingIndexWriter writer = new PostingIndexWriter(configuration, IndexType.POSTING)) {
-                writer.of(dir, "sym_cov", colNameTxn, false);
-                writer.setPartitionContext(day24, partNameTxn);
-                writer.setNextTxnAtSeal(txnMid);
-                writer.add(TableUtils.toIndexKey(0), eMid);
-                writer.setMaxValue(eMid);
-                writer.commit();
+            engine.releaseAllWriters();
+            try (Path dir = partitionPath(token, day24, partNameTxn)) {
+                seedPostingChain(dir, "sym_cov", colNameTxn, day24, partNameTxn, false, txnMid, 0, eMid, false);
             }
 
             execute("INSERT INTO t VALUES ('2022-02-24T00:00:25.000000Z', 60, 'COV2')");
@@ -423,11 +451,10 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                             """);
 
             try (Path dir = partitionPath(token, day24, partNameTxn)) {
-                final long sealTxn = PostingIndexUtils.readSealTxnFromKeyFile(
-                        faultFf,
-                        PostingIndexUtils.keyFileName(dir, "sym_cov", colNameTxn)
-                );
-                assertTrue("covering publish at columnTop must advance sealTxn past 0, got " + sealTxn, sealTxn >= 1);
+                readChainSnapshot(ff, PostingIndexUtils.keyFileName(dir, "sym_cov", colNameTxn), header, sealTxns, null);
+                assertEquals(5L, header.entryCount);
+                assertEquals(4L, sealTxns.getQuick(0));
+                assertEquals(0L, sealTxns.getQuick(4));
             }
         });
     }
@@ -978,21 +1005,67 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_PIECE_THRESHOLD, 2);
 
             final TableToken token = engine.verifyTableName("x");
+            final FilesFacade ff = configuration.getFilesFacade();
             final long dayTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
-            final int partsBefore;
-            try (TableReader reader = engine.getReader(token)) {
-                partsBefore = reader.getPartitionCount();
-            }
-            for (int p = 0; p < 6; p++) {
-                final String passDay = "2024-01-0" + (p + 2);
-                execute("INSERT INTO x SELECT x::INT, 'PASS'::SYMBOL, timestamp_sequence('" + passDay + "', 60*1_000_000L) ts FROM long_sequence(2)");
-                drainWalQueue();
-            }
+            final long tailTs = MicrosFormatUtils.parseTimestamp("2024-01-01T05:00:00.000000Z");
+            final long colNameTxn = getColumnNameTxn(token, dayTs, "sym");
+            final long liveNameTxn = getPartitionNameTxn(token, dayTs);
 
-            // Verify MOVE-TAIL split out a tail sibling partition and indexed 'TAIL' cleanly.
-            try (TableReader reader = engine.getReader(token)) {
-                assertTrue("MOVE-TAIL must add a sibling partition for 2024-01-01", reader.getPartitionCount() > partsBefore + 6);
-                assertEquals(dayTs, reader.getTxFile().getPartitionTimestampByIndex(0));
+            // Pin a reader across MOVE-TAIL so NOSYNC housekeeping preserves the source directory.
+            try (TableReader pinned = engine.getReader(token)) {
+                final int partsBefore = pinned.getPartitionCount();
+                // The 2024-01-02 WAL commit advances txn by 1 before post-commit MOVE-TAIL creates its sibling dir.
+                final long expectedTailDirTxn = pinned.getTxn() + 1L;
+                final long liveSealBefore;
+                final long livePkLenBefore;
+                final PostingIndexChainHeader.Snapshot liveHeaderBefore = new PostingIndexChainHeader.Snapshot();
+                final LongList sealTxns = new LongList();
+                final java.nio.file.Path livePkNio;
+                final java.nio.file.Path stalePkNio;
+                try (Path liveDir = partitionPath(token, dayTs, liveNameTxn);
+                     Path staleTailDir = partitionPath(token, tailTs, expectedTailDirTxn)) {
+                    final int liveLen = liveDir.size();
+                    final int staleLen = staleTailDir.size();
+                    final LPSZ livePk = PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym", colNameTxn);
+                    liveSealBefore = PostingIndexUtils.readSealTxnFromKeyFile(ff, livePk);
+                    livePkLenBefore = ff.length(livePk);
+                    readChainSnapshot(ff, livePk, liveHeaderBefore, sealTxns, null);
+                    livePkNio = java.nio.file.Path.of(liveDir.toString());
+
+                    TableUtils.createDirsOrFail(ff, staleTailDir.trimTo(staleLen), configuration.getMkDirMode());
+                    final LPSZ stalePk = PostingIndexUtils.keyFileName(staleTailDir.trimTo(staleLen), "sym", colNameTxn);
+                    assertEquals(0, ff.hardLink(livePk, stalePk));
+                    stalePkNio = java.nio.file.Path.of(staleTailDir.toString());
+                    assertSameFile(true, livePkNio, stalePkNio);
+
+                    // Hard-link .pv.{liveSealBefore} alongside .pk so omitting stale-file removal opens
+                    // and mutates the shared live .pk inode instead of failing on a missing value file.
+                    final LPSZ livePv = PostingIndexUtils.valueFileName(liveDir.trimTo(liveLen), "sym", colNameTxn, liveSealBefore);
+                    final LPSZ stalePv = PostingIndexUtils.valueFileName(staleTailDir.trimTo(staleLen), "sym", colNameTxn, liveSealBefore);
+                    assertEquals(0, ff.hardLink(livePv, stalePv));
+                    assertSameFile(true, java.nio.file.Path.of(liveDir.toString()), java.nio.file.Path.of(staleTailDir.toString()));
+                }
+
+                execute("INSERT INTO x SELECT x::INT, 'PASS'::SYMBOL, timestamp_sequence('2024-01-02', 60*1_000_000L) ts FROM long_sequence(2)");
+                drainWalQueue();
+                assertFalse("MOVE-TAIL must not suspend table", engine.getTableSequencerAPI().isSuspended(token));
+
+                // Verify MOVE-TAIL split out the tail into the exact planted directory without mutating liveDir.
+                try (TableReader reader = engine.getReader(token)) {
+                    assertEquals("MOVE-TAIL must add one sibling partition for 2024-01-01", partsBefore + 2, reader.getPartitionCount());
+                    assertEquals(dayTs, reader.getTxFile().getPartitionTimestampByIndex(0));
+                }
+                assertEquals(expectedTailDirTxn, getPartitionNameTxn(token, tailTs));
+                assertSameFile(false, livePkNio, stalePkNio);
+
+                try (Path liveDir = partitionPath(token, dayTs, liveNameTxn)) {
+                    final LPSZ livePk = PostingIndexUtils.keyFileName(liveDir, "sym", colNameTxn);
+                    assertEquals(liveSealBefore, PostingIndexUtils.readSealTxnFromKeyFile(ff, livePk));
+                    assertEquals(livePkLenBefore, ff.length(livePk));
+                    final PostingIndexChainHeader.Snapshot liveHeaderAfter = new PostingIndexChainHeader.Snapshot();
+                    readChainSnapshot(ff, livePk, liveHeaderAfter, sealTxns, null);
+                    assertEquals(liveHeaderBefore.entryCount, liveHeaderAfter.entryCount);
+                }
             }
             assertQuery("SELECT count() FROM x WHERE sym = 'TAIL'")
                     .noLeakCheck()
@@ -1042,6 +1115,15 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                     writer.commit();
                 }
 
+                // 4. 7-arg with isExistingPartition=true and isInit=true on an existing .pk preserves sealTxn=1.
+                try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 4L, dayTs, -1L, true);
+                    writer.openFromO3Context(true);
+                    writer.add(TableUtils.toIndexKey(1), 7L);
+                    writer.setMaxValue(7L);
+                    writer.commit();
+                }
+
                 assertEquals(
                         1L,
                         PostingIndexUtils.readSealTxnFromKeyFile(
@@ -1049,6 +1131,33 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                                 PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE)
                         )
                 );
+                try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                        configuration, dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, -1L, 0L
+                )) {
+                    assertCursorRows(reader, TableUtils.toIndexKey(1), 7L, 5L, 6L, 7L);
+                }
+
+                // 5. Negative control: isExistingPartition=false with isInit=true unlinks and resets sealTxn to 0.
+                try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 5L, dayTs, -1L, false);
+                    writer.openFromO3Context(true);
+                    writer.add(TableUtils.toIndexKey(1), 8L);
+                    writer.setMaxValue(8L);
+                    writer.commit();
+                }
+
+                assertEquals(
+                        0L,
+                        PostingIndexUtils.readSealTxnFromKeyFile(
+                                ff,
+                                PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE)
+                        )
+                );
+                try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                        configuration, dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, -1L, 0L
+                )) {
+                    assertCursorRows(reader, TableUtils.toIndexKey(1), 8L, 8L);
+                }
             }
         });
     }
@@ -1093,60 +1202,76 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 );
             }
             drainWalQueue();
+            assertFalse("Pass 1 split removal must not suspend table", engine.getTableSequencerAPI().isSuspended(token));
 
-            // Pass 2: plant a hard-linked .pk in the uncommitted next split dir 00:00:00.000001.{nextDirTxn},
+            // Pass 2: plant hard-linked .pk and .pv in the uncommitted next split dir 00:00:00.000001.{nextDirTxn},
             // then empty 00:00:01.000001 -> processSplitPartitionRemoval cleans the stale dir without mutating live .pk.
-            final long nextDirTxn;
-            try (TableReader reader = engine.getReader(token)) {
-                nextDirTxn = reader.getTxn();
-            }
             final long nextSplitTs = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000001Z");
             final FilesFacade ff = configuration.getFilesFacade();
-            final long liveSealBefore;
-            final long livePkLenBefore;
-            try (Path liveDir = partitionPath(token, day24, livePartTxn);
-                 Path staleDir = partitionPath(token, nextSplitTs, nextDirTxn)) {
-                final int liveLen = liveDir.size();
-                final int staleLen = staleDir.size();
-                liveSealBefore = PostingIndexUtils.readSealTxnFromKeyFile(
-                        ff,
-                        PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
-                );
-                livePkLenBefore = ff.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn));
-                TableUtils.createDirsOrFail(ff, staleDir.trimTo(staleLen), configuration.getMkDirMode());
-                assertEquals(
-                        0,
-                        ff.hardLink(
-                                PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn),
-                                PostingIndexUtils.keyFileName(staleDir.trimTo(staleLen), "sym_post", colNameTxn)
-                        )
-                );
+            try (TableReader pinned = engine.getReader(token)) {
+                final long nextDirTxn = pinned.getTxn();
+                final long liveSealBefore;
+                final long livePkLenBefore;
+                final PostingIndexChainHeader.Snapshot liveHeaderBefore = new PostingIndexChainHeader.Snapshot();
+                final LongList sealTxns = new LongList();
+                final java.nio.file.Path livePkNio;
+                final java.nio.file.Path stalePkNio;
+                try (Path liveDir = partitionPath(token, day24, livePartTxn);
+                     Path staleDir = partitionPath(token, nextSplitTs, nextDirTxn)) {
+                    final int liveLen = liveDir.size();
+                    final int staleLen = staleDir.size();
+                    final LPSZ livePk = PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn);
+                    liveSealBefore = PostingIndexUtils.readSealTxnFromKeyFile(ff, livePk);
+                    livePkLenBefore = ff.length(livePk);
+                    readChainSnapshot(ff, livePk, liveHeaderBefore, sealTxns, null);
+                    livePkNio = java.nio.file.Path.of(liveDir.toString());
+
+                    TableUtils.createDirsOrFail(ff, staleDir.trimTo(staleLen), configuration.getMkDirMode());
+                    final LPSZ stalePk = PostingIndexUtils.keyFileName(staleDir.trimTo(staleLen), "sym_post", colNameTxn);
+                    assertEquals(0, ff.hardLink(livePk, stalePk));
+                    stalePkNio = java.nio.file.Path.of(staleDir.toString());
+                    assertSameFile(true, livePkNio, stalePkNio);
+
+                    // Hard-link .pv.{liveSealBefore} alongside .pk so removing stale-file cleanup mutates
+                    // the shared live .pk inode instead of failing on a missing value file.
+                    final LPSZ livePv = PostingIndexUtils.valueFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn, liveSealBefore);
+                    final LPSZ stalePv = PostingIndexUtils.valueFileName(staleDir.trimTo(staleLen), "sym_post", colNameTxn, liveSealBefore);
+                    assertEquals(0, ff.hardLink(livePv, stalePv));
+                    assertSameFile(true, java.nio.file.Path.of(liveDir.toString()), java.nio.file.Path.of(staleDir.toString()));
+                }
+
+                try (WalWriter walWriter = engine.getWalWriter(token)) {
+                    walWriter.commitWithParams(
+                            MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:01.000001Z"),
+                            MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:02.000001Z"),
+                            WAL_DEDUP_MODE_REPLACE_RANGE
+                    );
+                }
+                drainWalQueue();
+                assertFalse("Pass 2 split removal must not suspend table", engine.getTableSequencerAPI().isSuspended(token));
+
+                try (TableReader latest = engine.getReader(token)) {
+                    assertEquals(nextDirTxn + 1L, latest.getTxn());
+                }
+                assertEquals(nextDirTxn, getPartitionNameTxn(token, nextSplitTs));
+                assertSameFile(false, livePkNio, stalePkNio);
+
+                try (Path liveDir = partitionPath(token, day24, livePartTxn)) {
+                    final LPSZ livePk = PostingIndexUtils.keyFileName(liveDir, "sym_post", colNameTxn);
+                    assertEquals(liveSealBefore, PostingIndexUtils.readSealTxnFromKeyFile(ff, livePk));
+                    assertEquals(livePkLenBefore, ff.length(livePk));
+                    final PostingIndexChainHeader.Snapshot liveHeaderAfter = new PostingIndexChainHeader.Snapshot();
+                    readChainSnapshot(ff, livePk, liveHeaderAfter, sealTxns, null);
+                    assertEquals(liveHeaderBefore.entryCount, liveHeaderAfter.entryCount);
+                }
             }
 
-            try (WalWriter walWriter = engine.getWalWriter(token)) {
-                walWriter.commitWithParams(
-                        MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:01.000001Z"),
-                        MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:02.000001Z"),
-                        WAL_DEDUP_MODE_REPLACE_RANGE
-                );
-            }
-            drainWalQueue();
-
-            try (Path liveDir = partitionPath(token, day24, livePartTxn)) {
-                final int liveLen = liveDir.size();
-                assertEquals(
-                        liveSealBefore,
-                        PostingIndexUtils.readSealTxnFromKeyFile(
-                                ff,
-                                PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn)
-                        )
-                );
-                assertEquals(
-                        livePkLenBefore,
-                        ff.length(PostingIndexUtils.keyFileName(liveDir.trimTo(liveLen), "sym_post", colNameTxn))
-                );
-            }
-
+            assertQuery("SELECT ts, v, sym_post, sym_bmp FROM t WHERE sym_post = 'C'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_post\tsym_bmp
+                            """);
             assertQuery("SELECT ts, v, sym_post, sym_bmp FROM t WHERE sym_post = 'B'")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -1187,44 +1312,79 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             drainWalQueue();
 
             final TableToken token = engine.verifyTableName("t");
+            final FilesFacade ff = configuration.getFilesFacade();
             final long dayTs = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
             final long colNameTxn = getColumnNameTxn(token, dayTs, "sym_top");
             final long partNameTxn = getPartitionNameTxn(token, dayTs);
 
-            execute("INSERT INTO t VALUES ('2022-02-24T00:00:10.000000Z', 6, 'A')");
-            drainWalQueue();
-            execute("INSERT INTO t VALUES ('2022-02-24T00:00:05.000000Z', 7, 'B')");
-            drainWalQueue();
+            final long eBefore;
+            final long txnBefore;
+            try (TableReader reader = engine.getReader(token)) {
+                eBefore = reader.getGeometry().getE(0);
+                txnBefore = reader.getTxn();
+            }
 
-            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'B' ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            ts\tv\tsym_top
-                            2022-02-24T00:00:05.000000Z\t7\tB
-                            """);
-            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'A' ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            ts\tv\tsym_top
-                            2022-02-24T00:00:10.000000Z\t6\tA
-                            """);
-            assertQuery("SELECT count() FROM t WHERE sym_top IS NULL")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("""
-                            count
-                            6
-                            """);
-
+            // Seed a non-empty .pk chain at sealTxn=1 with a stale entry at rowId == E (== columnTop),
+            // keeping the default frame cache enabled (unlike the cache-disabled test above).
+            engine.releaseAllWriters();
+            final PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+            final LongList sealTxns = new LongList();
             try (Path path = partitionPath(token, dayTs, partNameTxn)) {
-                final long sealTxn = PostingIndexUtils.readSealTxnFromKeyFile(
-                        configuration.getFilesFacade(),
-                        PostingIndexUtils.keyFileName(path, "sym_top", colNameTxn)
-                );
-                assertTrue("composite partition must have a valid live sealTxn", sealTxn >= 0);
+                final int dLen = path.size();
+                seedPostingChain(path.trimTo(dLen), "sym_top", colNameTxn, dayTs, partNameTxn, true, txnBefore, 0, eBefore, true);
+                readChainSnapshot(ff, PostingIndexUtils.keyFileName(path.trimTo(dLen), "sym_top", colNameTxn), header, sealTxns, null);
+                assertEquals(2L, header.entryCount);
+                assertEquals(1L, sealTxns.getQuick(0));
+            }
+
+            try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                execute("INSERT INTO t VALUES ('2022-02-24T00:00:10.000000Z', 6, 'A')");
+                drainWalQueue();
+                execute("INSERT INTO t VALUES ('2022-02-24T00:00:05.000000Z', 7, 'B')");
+                drainWalQueue();
+                assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+                assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'B' ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tv\tsym_top
+                                2022-02-24T00:00:05.000000Z\t7\tB
+                                """);
+                assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'A' ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tv\tsym_top
+                                2022-02-24T00:00:10.000000Z\t6\tA
+                                """);
+                assertQuery("SELECT count() FROM t WHERE sym_top IS NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count
+                                6
+                                """);
+
+                // Advance past both adaptive save-point slots and release cached frames/readers so the
+                // deferred purge from the cached composite frame can reclaim sealTxn=1.
+                releaseSavePointHolds("t");
+                engine.releaseInactive();
+                runPurgeJob(purgeJob, 4);
+
+                try (Path path = partitionPath(token, dayTs, partNameTxn)) {
+                    final int dLen = path.size();
+                    readChainSnapshot(ff, PostingIndexUtils.keyFileName(path.trimTo(dLen), "sym_top", colNameTxn), header, sealTxns, null);
+                    assertTrue("composite append at columnTop must advance sealTxn past 1, got " + sealTxns.getQuick(0), sealTxns.getQuick(0) >= 2L);
+                    assertTrue("discardForRebuild must preserve prior chain entries, got " + header.entryCount, header.entryCount >= 3L);
+                    assertEquals(1L, sealTxns.getQuick(sealTxns.size() - 2));
+                    assertEquals(0L, sealTxns.getQuick(sealTxns.size() - 1));
+                    assertFalse(
+                            "superseded sealTxn=1 must be purged after draining cached composite frame",
+                            ff.exists(PostingIndexUtils.valueFileName(path.trimTo(dLen), "sym_top", colNameTxn, 1L))
+                    );
+                }
             }
         });
     }
@@ -1340,10 +1500,19 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
     public void testInPlaceO3AppendAtColumnTopRecoveryDropsAbandonedEntryOnCommitFailure() throws Exception {
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         final AtomicBoolean failNewDayPartition = new AtomicBoolean(false);
+        final AtomicInteger day26PkOpens = new AtomicInteger(0);
+        final AtomicInteger injectedFailures = new AtomicInteger(0);
         final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
             @Override
             public long openRW(LPSZ name, int opts) {
-                if (failNewDayPartition.get() && name != null && Utf8s.containsAscii(name, "2022-02-26")) {
+                // Fail on the 2nd open of 2022-02-26's sym_top.pk, which runs inside the single-threaded
+                // sealPostingIndexesForO3Partitions sweep after O3CopyJob has already committed the
+                // abandoned sealTxn=2 entry to 2022-02-24/sym_top.pk.
+                if (failNewDayPartition.get() && name != null
+                        && Utf8s.containsAscii(name, "2022-02-26")
+                        && Utf8s.containsAscii(name, "sym_top.pk")
+                        && day26PkOpens.incrementAndGet() == 2) {
+                    injectedFailures.incrementAndGet();
                     return -1;
                 }
                 return super.openRW(name, opts);
@@ -1393,10 +1562,16 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             }
 
             // Pin a reader on the shrunk 5-row partition (txn > splitNameTxn, so tail is NOT pinned).
+            final long committedTxn;
+            final PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+            final LongList sealTxns = new LongList();
+            final LongList txnAtSeals = new LongList();
             try (TableReader rAfterSplit = engine.getReader(token)) {
+                committedTxn = rAfterSplit.getTxn();
                 // Multi-partition O3 commit: row 1 touches 2022-02-24's maxTs (00:00:04) ->
-                // OPEN_MID_PARTITION_FOR_APPEND at row==columnTop=5, while row 2 fails opening
-                // 2022-02-26 before txWriter.commit().
+                // OPEN_MID_PARTITION_FOR_APPEND at row==columnTop=5, publishing an abandoned entry at
+                // committedTxn + 1, while row 2 fails during sealPostingIndexesForO3Partitions on 2022-02-26
+                // before txWriter.commit().
                 failNewDayPartition.set(true);
                 try {
                     execute("""
@@ -1405,27 +1580,37 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                             ('2022-02-26T00:00:00.000000Z', 100, 'Y')
                             """);
                     fail("expected O3 commit to fail on 2022-02-26");
-                } catch (Throwable expected) {
+                } catch (CairoException expected) {
                     // expected fault injection failure
                 } finally {
                     failNewDayPartition.set(false);
                 }
+                assertEquals("injected fault must fire once during seal sweep", 1, injectedFailures.get());
 
-                // Abandoned O3 append must never wipe .pk back to sealTxn=0.
+                // Abandoned O3 append must rotate to sealTxn=2 while preserving committed entries [1, 0].
                 try (Path dir = partitionPath(token, dayTs, -1L)) {
+                    final int dLen = dir.size();
+                    readChainSnapshot(
+                            faultFf,
+                            PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_top", colNameTxn),
+                            header,
+                            sealTxns,
+                            txnAtSeals
+                    );
+                    assertEquals("abandoned append must keep committed chain entries", 3L, header.entryCount);
+                    assertEquals(2L, sealTxns.getQuick(0));
+                    assertEquals(committedTxn + 1L, txnAtSeals.getQuick(0));
+                    assertEquals(1L, sealTxns.getQuick(1));
+                    assertEquals(0L, sealTxns.getQuick(2));
                     assertTrue(
-                            "abandoned O3 append must never wipe .pk back to sealTxn=0",
-                            PostingIndexUtils.readSealTxnFromKeyFile(
-                                    faultFf,
-                                    PostingIndexUtils.keyFileName(dir, "sym_top", colNameTxn)
-                            ) >= 1L
+                            "abandoned sealTxn=2 value file must exist before recovery",
+                            faultFf.exists(PostingIndexUtils.valueFileName(dir.trimTo(dLen), "sym_top", colNameTxn, 2L))
                     );
                 }
                 assertEquals(5L, rAfterSplit.openPartition(0));
             }
 
-            // Reopen writers to run recovery walk, then verify the abandoned commit left no stale 'Z'
-            // and subsequent writes succeed cleanly.
+            // Release inactive writer and verify committed readers skip the abandoned entry.
             engine.releaseInactive();
             assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'Z'")
                     .noLeakCheck()
@@ -1434,7 +1619,39 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                             ts\tv\tsym_top
                             """);
 
+            // Reopen 2022-02-24 with the committed table txn to run PostingIndexWriter's recovery walk,
+            // verifying it drops the abandoned sealTxn=2 entry, restores head=1, and unlinks .pv.2.
+            try (Path dir = partitionPath(token, dayTs, -1L)) {
+                final int dLen = dir.size();
+                try (PostingIndexWriter recoveryWriter = new PostingIndexWriter(configuration, IndexType.POSTING)) {
+                    recoveryWriter.setCurrentTableTxn(committedTxn);
+                    recoveryWriter.of(dir.trimTo(dLen), "sym_top", colNameTxn, false);
+                }
+                readChainSnapshot(
+                        faultFf,
+                        PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_top", colNameTxn),
+                        header,
+                        sealTxns,
+                        null
+                );
+                assertEquals("recovery must drop only the abandoned entry", 2L, header.entryCount);
+                assertEquals(1L, sealTxns.getQuick(0));
+                assertEquals(0L, sealTxns.getQuick(1));
+                assertEquals("generation counter must stay monotonic after recovery drop", 2L, header.generationCounter);
+                assertFalse(
+                        "recovery must unlink abandoned sealTxn=2 value file",
+                        faultFf.exists(PostingIndexUtils.valueFileName(dir.trimTo(dLen), "sym_top", colNameTxn, 2L))
+                );
+            }
+
             execute("INSERT INTO t VALUES ('2022-02-24T00:00:04.000000Z', 99, 'Z')");
+            try (Path dir = partitionPath(token, dayTs, -1L)) {
+                final long sealAfter = PostingIndexUtils.readSealTxnFromKeyFile(
+                        faultFf,
+                        PostingIndexUtils.keyFileName(dir, "sym_top", colNameTxn)
+                );
+                assertTrue("follow-up append must advance sealTxn past dropped 2, got " + sealAfter, sealAfter >= 3L);
+            }
             assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'Z'")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -1543,21 +1760,60 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertCursorRows(IndexReader indexReader, int indexKey, long maxRowId, long... expectedRowIds) {
+        final LongList actual = new LongList();
+        try (RowCursor cursor = indexReader.getCursor(indexKey, 0, maxRowId)) {
+            while (cursor.hasNext()) {
+                actual.add(cursor.next());
+            }
+        }
+        assertEquals("row count mismatch for key " + indexKey, expectedRowIds.length, actual.size());
+        for (int i = 0; i < expectedRowIds.length; i++) {
+            assertEquals("rowId[" + i + "] mismatch", expectedRowIds[i], actual.getQuick(i));
+        }
+    }
+
     private static void assertPinnedReaderRows(TableReader reader, String columnName, String symValue, long[] expectedRowIds) {
         final int colIdx = reader.getMetadata().getColumnIndex(columnName);
         final int key = reader.getSymbolMapReader(colIdx).keyOf(symValue);
         assertTrue("symbol '" + symValue + "' must exist in pinned reader", key != SymbolTable.VALUE_NOT_FOUND);
         final long partRowCount = reader.openPartition(0);
         final IndexReader indexReader = reader.getIndexReader(0, colIdx, IndexReader.DIR_FORWARD);
-        final LongList actual = new LongList();
-        try (RowCursor cursor = indexReader.getCursor(TableUtils.toIndexKey(key), 0, partRowCount - 1)) {
-            while (cursor.hasNext()) {
-                actual.add(cursor.next());
+        assertCursorRows(indexReader, TableUtils.toIndexKey(key), partRowCount - 1, expectedRowIds);
+    }
+
+    private static void assertSameFile(boolean expectedSame, java.nio.file.Path first, java.nio.file.Path second) throws IOException {
+        assertEquals(expectedSame, java.nio.file.Files.isSameFile(first, second));
+    }
+
+    private static void readChainSnapshot(
+            FilesFacade ff,
+            LPSZ keyFile,
+            PostingIndexChainHeader.Snapshot headerOut,
+            LongList sealTxnsOut,
+            LongList txnAtSealsOut
+    ) {
+        final long fileSize = ff.length(keyFile);
+        assertTrue("key file must hold header pages, got " + fileSize, fileSize >= PostingIndexUtils.KEY_FILE_RESERVED);
+        try (MemoryCMR pk = Vm.getCMRInstance(ff, keyFile, fileSize, MemoryTag.MMAP_DEFAULT)) {
+            assertTrue("posting chain header must be readable", PostingIndexChainHeader.readUnderSeqlock(pk, headerOut));
+            sealTxnsOut.clear();
+            if (txnAtSealsOut != null) {
+                txnAtSealsOut.clear();
             }
-        }
-        assertEquals("pinned reader row count mismatch for '" + symValue + "'", expectedRowIds.length, actual.size());
-        for (int i = 0; i < expectedRowIds.length; i++) {
-            assertEquals("pinned reader rowId[" + i + "] mismatch", expectedRowIds[i], actual.getQuick(i));
+            final PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+            long offset = headerOut.headEntryOffset;
+            long visited = 0;
+            while (offset != PostingIndexUtils.V2_NO_HEAD) {
+                assertTrue("posting chain exceeds declared entryCount", visited++ < headerOut.entryCount);
+                PostingIndexChainEntry.read(pk, offset, entry);
+                sealTxnsOut.add(entry.sealTxn);
+                if (txnAtSealsOut != null) {
+                    txnAtSealsOut.add(entry.txnAtSeal);
+                }
+                offset = entry.prevEntryOffset;
+            }
+            assertEquals("walked chain length must match header entryCount", headerOut.entryCount, visited);
         }
     }
 
@@ -1909,6 +2165,31 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             job.run();
             setCurrentMicros(currentMicros + 100L * purgeTick++);
             job.run();
+        }
+    }
+
+    private void seedPostingChain(
+            Path dir,
+            String colName,
+            long colNameTxn,
+            long partTs,
+            long partNameTxn,
+            boolean isInit,
+            long txnAtSeal,
+            int symKey,
+            long rowId,
+            boolean isSealed
+    ) {
+        try (PostingIndexWriter writer = new PostingIndexWriter(configuration, IndexType.POSTING)) {
+            writer.of(dir, colName, colNameTxn, isInit);
+            writer.setPartitionContext(partTs, partNameTxn);
+            writer.setNextTxnAtSeal(txnAtSeal);
+            writer.add(TableUtils.toIndexKey(symKey), rowId);
+            writer.setMaxValue(rowId);
+            writer.commit();
+            if (isSealed) {
+                writer.seal();
+            }
         }
     }
 
