@@ -140,15 +140,24 @@ public final class IntervalUtils {
     private static final long LENIENT_INTERVAL_LIMIT_MULTIPLIER = 8L;
     // Sentinel for knownLimit passed to dropped-interval checks when the caller has not read it.
     private static final long LIMIT_UNREAD = -1L;
-    private static final int MAX_RETAINED_BRACKET_LEVELS = 16;
+    // Caps retained BracketLevel entries per pooled BracketExpansionCache (matches default
+    // maxBracketDepth=8, covering realistic bracket depths while bounding idle fiber memory).
+    private static final int MAX_RETAINED_BRACKET_LEVELS = 8;
     // Caps retained capacity of MergeRange.droppedIntervals (32,768 longs = 256 KiB): the legal
     // default dropped-interval cap is DROPPED_INTERVAL_LIMIT_MULTIPLIER * 1024 = 12,288 intervals
     // (24,576 longs), and LongList's power-of-2 doubling from 16 allocates 32,768 longs to hold it.
     private static final int MAX_RETAINED_DROPPED_SCRATCH_CAPACITY = 32_768;
+    // Caps retained capacity of BracketLevel.numericRanges (64 longs = 512 B): ranges like [00..59]
+    // pack into 1 long, and 64 longs hold all 60 discrete minutes or 31 discrete days without churn.
+    private static final int MAX_RETAINED_NUMERIC_RANGES_CAPACITY = 64;
     // Caps retained capacity of compile, exchange-filter, union and time-suffix scratch LongLists
     // (4096 longs = 32 KiB, sufficient for default maxIntervalsAfterMerge=1024 + mergeThreshold=256
     // + sort stack without reallocating).
     private static final int MAX_RETAINED_SCRATCH_CAPACITY = 4096;
+    // Caps retained capacity of TimeListSlot.slotSuffix.variableParts (16 longs = 128 B): fixed
+    // durations allocate no list, ;1y6M15d uses 6 longs, and 16 longs cover 3 alternating
+    // calendar/fixed groups while bounding nested slot x level x cache retention.
+    private static final int MAX_RETAINED_SLOT_VARIABLE_PARTS_CAPACITY = 16;
     private static final int MAX_RETAINED_TIME_LIST_SLOTS = 32;
     // Day of week constants (Monday=1, Sunday=7, matching TimestampDriver.getDayOfWeek())
     private static final int MONDAY = 1;
@@ -483,6 +492,15 @@ public final class IntervalUtils {
     }
 
     /**
+     * Returns the number of idle pooled {@link BracketExpansionCache} instances in the current
+     * thread/fiber's {@code tlBracketCaches} pool.
+     */
+    @TestOnly
+    public static int getBracketCachePoolSizeForTesting() {
+        return tlBracketCaches.get().getSize();
+    }
+
+    /**
      * Returns the backing capacity (in longs) of the current thread/fiber's
      * {@code tlCompileStaticIntervals} scratch list, for tests asserting that tick expression
      * compilation never permanently retains oversized buffers.
@@ -570,6 +588,62 @@ public final class IntervalUtils {
     }
 
     /**
+     * Returns the maximum number of retained {@link BracketLevel} entries across all idle slots
+     * of the current thread/fiber's {@code tlBracketCaches} pool.
+     */
+    @TestOnly
+    public static int getMaxRetainedBracketLevelsForTesting() {
+        final ObjectStackPool<BracketExpansionCache> pool = tlBracketCaches.get();
+        int maxLevels = 0;
+        for (int i = 0, n = pool.getSize(); i < n; i++) {
+            maxLevels = Math.max(maxLevels, pool.peekForTesting(i).levelCount());
+        }
+        return maxLevels;
+    }
+
+    /**
+     * Returns the maximum backing capacity (in longs) of {@code BracketLevel.numericRanges} across
+     * all idle slots of the current thread/fiber's {@code tlBracketCaches} pool.
+     */
+    @TestOnly
+    public static int getMaxRetainedBracketNumericRangesCapacityForTesting() {
+        final ObjectStackPool<BracketExpansionCache> pool = tlBracketCaches.get();
+        int maxCap = 0;
+        for (int i = 0, n = pool.getSize(); i < n; i++) {
+            maxCap = Math.max(maxCap, pool.peekForTesting(i).maxNumericRangesCapacity());
+        }
+        return maxCap;
+    }
+
+    /**
+     * Returns the maximum backing capacity (in longs) of {@code TimeListSlot.slotSuffix.variableParts}
+     * across all idle slots of the current thread/fiber's {@code tlBracketCaches} pool.
+     */
+    @TestOnly
+    public static int getMaxRetainedBracketSlotVariablePartsCapacityForTesting() {
+        final ObjectStackPool<BracketExpansionCache> pool = tlBracketCaches.get();
+        int maxCap = 0;
+        for (int i = 0, n = pool.getSize(); i < n; i++) {
+            maxCap = Math.max(maxCap, pool.peekForTesting(i).maxSlotVariablePartsCapacity());
+        }
+        return maxCap;
+    }
+
+    /**
+     * Returns the maximum retained {@code BracketLevel.slots} size across all idle slots of the
+     * current thread/fiber's {@code tlBracketCaches} pool.
+     */
+    @TestOnly
+    public static int getMaxRetainedBracketTimeListSlotsForTesting() {
+        final ObjectStackPool<BracketExpansionCache> pool = tlBracketCaches.get();
+        int maxSlots = 0;
+        for (int i = 0, n = pool.getSize(); i < n; i++) {
+            maxSlots = Math.max(maxSlots, pool.peekForTesting(i).maxTimeListSlots());
+        }
+        return maxSlots;
+    }
+
+    /**
      * Returns the maximum backing capacity (in longs) of {@code droppedIntervals} across all idle
      * slots of the current thread/fiber's {@code tlMergeRanges} pool, or {@code 0} when no idle
      * slot holds a dropped-interval buffer.
@@ -580,6 +654,20 @@ public final class IntervalUtils {
         int maxCap = 0;
         for (int i = 0, n = pool.getSize(); i < n; i++) {
             maxCap = Math.max(maxCap, pool.peekForTesting(i).droppedIntervalsCapacity());
+        }
+        return maxCap;
+    }
+
+    /**
+     * Returns the maximum backing capacity (in longs) of {@code variableParts} across all idle
+     * slots of the current thread/fiber's {@code tlParsedSuffixes} pool.
+     */
+    @TestOnly
+    public static int getMaxRetainedParsedSuffixVariablePartsCapacityForTesting() {
+        final ObjectStackPool<ParsedIntervalSuffix> pool = tlParsedSuffixes.get();
+        int maxCap = 0;
+        for (int i = 0, n = pool.getSize(); i < n; i++) {
+            maxCap = Math.max(maxCap, pool.peekForTesting(i).variablePartsCapacity());
         }
         return maxCap;
     }
@@ -5545,7 +5633,6 @@ public final class IntervalUtils {
             }
         }
         BracketExpansionCache listSuffixBracketCache = null;
-        BracketExpansionCache elemBracketCache = null;
         // expandDateList0() acquires this lazily after a non-empty day-level date-variable range so
         // subsequent non-range elements compact and cap only the post-range tail, matching
         // CompiledTickExpression.evaluate().
@@ -6039,6 +6126,8 @@ public final class IntervalUtils {
                             }
                             final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
                             final StringSink expansionSink = sinks.next();
+                            final ObjectStackPool<BracketExpansionCache> elemBracketCaches = canShareSuffixBrackets ? null : tlBracketCaches.get();
+                            final BracketExpansionCache elemBracketCache = elemBracketCaches != null ? elemBracketCaches.next() : null;
                             final boolean hadTimeListBracket;
                             try {
                                 final CharSequence bracketSeq;
@@ -6052,11 +6141,6 @@ public final class IntervalUtils {
                                     bracketLim = suffixHeadEnd;
                                     activeBracketCache = listSuffixBracketCache;
                                 } else {
-                                    if (elemBracketCache == null) {
-                                        elemBracketCache = tlBracketCaches.get().next();
-                                    } else {
-                                        elemBracketCache.clear();
-                                    }
                                     bracketSeq = sink;
                                     bracketLo = 0;
                                     bracketLim = dateLim;
@@ -6084,6 +6168,7 @@ public final class IntervalUtils {
                                         activeBracketCache
                                 );
                             } finally {
+                                releaseBracketCache(elemBracketCaches, elemBracketCache);
                                 sinks.release(expansionSink);
                                 if (hasOwnMergeRange) {
                                     mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim, listMergeWorkDebt, listOverCapMergeDebt);
@@ -6144,6 +6229,12 @@ public final class IntervalUtils {
 
                     elementStart = i + 1;
                 }
+            }
+            // Return the shared suffix cache before post-loop validateTimeSuffix() runs so
+            // tlBracketCaches never exceeds 2 simultaneous checkouts.
+            if (listSuffixBracketCache != null) {
+                releaseBracketCache(tlBracketCaches.get(), listSuffixBracketCache);
+                listSuffixBracketCache = null;
             }
             final boolean hasEmptyDayRange = hasEmptyCalendarDayRange || hasEmptyNonCalendarDayRange;
             if (suffixStart < suffixHeadEnd && !suffixTimeUsed && (listHasDayElement == 1 || hasEmptyDayRange)
@@ -6266,7 +6357,6 @@ public final class IntervalUtils {
                 tlMergeRanges.get().release(tailMergeRange);
             }
             releaseBracketCache(tlBracketCaches.get(), listSuffixBracketCache);
-            releaseBracketCache(tlBracketCaches.get(), elemBracketCache);
             releaseParsedSuffix(tlParsedSuffixes.get(), calendarDurationSuffix);
             releaseParsedSuffix(listSuffixPool, listSuffix);
             if (timeSuffixDateSink != null) {
@@ -10913,11 +11003,12 @@ public final class IntervalUtils {
 
         @Override
         public void clear() {
-            for (int i = 0; i < usedLevels; i++) {
+            final int retained = Math.min(usedLevels, MAX_RETAINED_BRACKET_LEVELS);
+            for (int i = 0; i < retained; i++) {
                 levels.getQuick(i).clear();
             }
-            for (int i = levels.size() - 1; i >= MAX_RETAINED_BRACKET_LEVELS; i--) {
-                levels.remove(i);
+            if (levels.size() > MAX_RETAINED_BRACKET_LEVELS) {
+                levels.remove(MAX_RETAINED_BRACKET_LEVELS, levels.size() - 1);
             }
             usedLevels = 0;
         }
@@ -10930,6 +11021,34 @@ public final class IntervalUtils {
                 usedLevels = depth + 1;
             }
             return levels.getQuick(depth);
+        }
+
+        int levelCount() {
+            return levels.size();
+        }
+
+        int maxNumericRangesCapacity() {
+            int maxCap = 0;
+            for (int i = 0, n = levels.size(); i < n; i++) {
+                maxCap = Math.max(maxCap, levels.getQuick(i).numericRangesCapacity());
+            }
+            return maxCap;
+        }
+
+        int maxSlotVariablePartsCapacity() {
+            int maxCap = 0;
+            for (int i = 0, n = levels.size(); i < n; i++) {
+                maxCap = Math.max(maxCap, levels.getQuick(i).maxSlotVariablePartsCapacity());
+            }
+            return maxCap;
+        }
+
+        int maxTimeListSlots() {
+            int maxSlots = 0;
+            for (int i = 0, n = levels.size(); i < n; i++) {
+                maxSlots = Math.max(maxSlots, levels.getQuick(i).timeListSlotsSize());
+            }
+            return maxSlots;
         }
     }
 
@@ -10955,18 +11074,19 @@ public final class IntervalUtils {
             nextScanIdx = 0;
             pos = -1;
             if (numericRanges != null) {
-                if (numericRanges.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+                if (numericRanges.capacity() > MAX_RETAINED_NUMERIC_RANGES_CAPACITY) {
                     numericRanges = null;
                 } else {
                     numericRanges.clear();
                 }
             }
             if (slots != null) {
-                for (int i = 0; i < usedSlots; i++) {
-                    slots.getQuick(i).clear();
-                }
                 if (slots.size() > MAX_RETAINED_TIME_LIST_SLOTS) {
                     slots = null;
+                } else {
+                    for (int i = 0; i < usedSlots; i++) {
+                        slots.getQuick(i).clear();
+                    }
                 }
                 usedSlots = 0;
             }
@@ -10979,6 +11099,21 @@ public final class IntervalUtils {
             return numericRanges;
         }
 
+        int maxSlotVariablePartsCapacity() {
+            if (slots == null) {
+                return 0;
+            }
+            int maxCap = 0;
+            for (int i = 0, n = slots.size(); i < n; i++) {
+                maxCap = Math.max(maxCap, slots.getQuick(i).slotSuffixVariablePartsCapacity());
+            }
+            return maxCap;
+        }
+
+        int numericRangesCapacity() {
+            return numericRanges != null ? numericRanges.capacity() : 0;
+        }
+
         TimeListSlot slot(int index) {
             if (slots == null) {
                 slots = new ObjList<>(4);
@@ -10989,6 +11124,10 @@ public final class IntervalUtils {
             assert index == usedSlots;
             usedSlots = index + 1;
             return slots.getQuick(index);
+        }
+
+        int timeListSlotsSize() {
+            return slots != null ? slots.size() : 0;
         }
     }
 
@@ -11532,30 +11671,7 @@ public final class IntervalUtils {
 
         @Override
         public void clear() {
-            if (variableParts != null) {
-                if (variableParts.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
-                    variableParts = null;
-                } else {
-                    variableParts.clear();
-                }
-            }
-            count = 0;
-            fixedDelta = 0L;
-            hasFixedDelta = false;
-            hasPreParsedRepeat = false;
-            isParsed = false;
-            lim = 0;
-            maxTimestamp = 0L;
-            minTimestamp = 0L;
-            period = 0;
-            periodType = PeriodType.NONE;
-            semicolonPos = -1;
-            seq = null;
-            tailCount = 0;
-            tailKind = TAIL_UNPARSED;
-            tailPeriod = 0;
-            tailPeriodType = PeriodType.NONE;
-            variableStepCount = 0;
+            clear(MAX_RETAINED_SCRATCH_CAPACITY);
         }
 
         /**
@@ -11595,6 +11711,33 @@ public final class IntervalUtils {
                 throw DateExpressionEvaluator.timestampRangeException(position, timestampDriver);
             }
             return result;
+        }
+
+        void clear(int maxVariablePartsCapacity) {
+            if (variableParts != null) {
+                if (variableParts.capacity() > maxVariablePartsCapacity) {
+                    variableParts = null;
+                } else {
+                    variableParts.clear();
+                }
+            }
+            count = 0;
+            fixedDelta = 0L;
+            hasFixedDelta = false;
+            hasPreParsedRepeat = false;
+            isParsed = false;
+            lim = 0;
+            maxTimestamp = 0L;
+            minTimestamp = 0L;
+            period = 0;
+            periodType = PeriodType.NONE;
+            semicolonPos = -1;
+            seq = null;
+            tailCount = 0;
+            tailKind = TAIL_UNPARSED;
+            tailPeriod = 0;
+            tailPeriodType = PeriodType.NONE;
+            variableStepCount = 0;
         }
 
         void ensureTailParsed(SqlExecutionCircuitBreaker circuitBreaker) {
@@ -11774,6 +11917,10 @@ public final class IntervalUtils {
                 }
             }
             return timestamp;
+        }
+
+        int variablePartsCapacity() {
+            return variableParts != null ? variableParts.capacity() : 0;
         }
 
         private void appendFixedRun(
@@ -11959,7 +12106,7 @@ public final class IntervalUtils {
             semiPos = -1;
             slotSemiCount = 0;
             if (slotSuffix != null) {
-                slotSuffix.clear();
+                slotSuffix.clear(MAX_RETAINED_SLOT_VARIABLE_PARTS_CAPACITY);
             }
             timeEnd = 0;
             timePartEnd = 0;
@@ -11979,6 +12126,10 @@ public final class IntervalUtils {
                 slotSuffix = new ParsedIntervalSuffix();
             }
             return slotSuffix;
+        }
+
+        int slotSuffixVariablePartsCapacity() {
+            return slotSuffix != null ? slotSuffix.variablePartsCapacity() : 0;
         }
     }
 }

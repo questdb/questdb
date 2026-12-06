@@ -8262,6 +8262,87 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBracketCacheRetentionCompactReadOnlySql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            // Saturday 2026-12-05 so $today..$today+0bd is empty and exercises post-loop validateTimeSuffix().
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2026-12-05T12:00:00.000000Z"));
+            try {
+                final String tl32Expr = "concat('[',rpad('',51057,concat('00:00;',rpad('',1640,'0M0s'),',')),'00:00;',rpad('',1640,'0M0s'),']')";
+                final StringBuilder tmplA = new StringBuilder("'[");
+                for (int d = 0; d < 8; d++) {
+                    if (d > 0) {
+                        tmplA.append(',');
+                    }
+                    tmplA.append("2025-01-01T").append("[@+00:00]".repeat(d)).append('#');
+                }
+                tmplA.append("]'");
+
+                final StringBuilder tmplB = new StringBuilder("'[2025-01-01");
+                for (int d = 0; d < 8; d++) {
+                    tmplB.append(",2025-01-01T09:").append("[@+00:00]".repeat(d)).append('#');
+                }
+                tmplB.append("]T[09:00]'");
+
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    // Compact ~1.1 KiB read-only tableless SQL targeting 2 caches x 8 depths x 32 slots x 4096-long variableParts.
+                    final String compactSql = "SELECT count() FROM long_sequence(1) WHERE cast('2025-01-01' AS " + tsType
+                            + ") IN concat(replace(" + tmplB + ",'#'," + tl32Expr
+                            + ")) AND cast('2025-01-01' AS " + tsType
+                            + ") IN concat(replace(" + tmplA + ",'#'," + tl32Expr + "))";
+                    assertQuery(compactSql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n0\n");
+
+                    // Compile-only validation path (/api/v1/sql/validate).
+                    try (SqlCompiler compiler = engine.getSqlCompiler();
+                         SqlExecutionContextImpl validateCtx = new SqlExecutionContextImpl(engine, 1)) {
+                        validateCtx.with(AllowAllSecurityContext.INSTANCE);
+                        validateCtx.initNow();
+                        validateCtx.setValidationOnly(true);
+                        final CompiledQuery cq = compiler.compile(compactSql, validateCtx);
+                        try (RecordCursorFactory ignored = cq.getRecordCursorFactory()) {
+                            Assert.assertEquals(CompiledQuery.SELECT, cq.getType());
+                        }
+                    }
+
+                    // Empty weekend business-day range + non-sharing bracketed element + 2049-entry numeric suffix.
+                    final String weekendSql = "SELECT count() FROM long_sequence(1) WHERE cast('2025-01-01T09:00:00Z' AS " + tsType
+                            + ") IN concat('[$today..$today+0bd,2025-01-[01]T09:00]T[@+00:00][@+00:00][',rpad('',4096,'1,'),'1]:00')";
+                    assertQuery(weekendSql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n1\n");
+
+                    Assert.assertEquals("tlBracketCaches must stay at pool size 2", 2, IntervalUtils.getBracketCachePoolSizeForTesting());
+                    Assert.assertTrue(
+                            "retained bracket levels must be <= 8, got " + IntervalUtils.getMaxRetainedBracketLevelsForTesting(),
+                            IntervalUtils.getMaxRetainedBracketLevelsForTesting() <= 8
+                    );
+                    Assert.assertTrue(
+                            "retained slot variableParts capacity must be <= 16, got " + IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting(),
+                            IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting() <= 16
+                    );
+                    Assert.assertTrue(
+                            "retained numericRanges capacity must be <= 64, got " + IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting(),
+                            IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting() <= 64
+                    );
+                    Assert.assertTrue(
+                            "retained time-list slots must be <= 32, got " + IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting(),
+                            IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 32
+                    );
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testTickExprFallBackUpperBoundOverflowSql() throws Exception {
         // A fall-back start (2024-11-03T01:30@America/New_York, slowOffset=-4h) whose duration
         // lands in (Long.MAX_VALUE - 4h, Long.MAX_VALUE) must keep both UTC pieces and clamp the
