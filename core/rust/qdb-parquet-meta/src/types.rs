@@ -30,6 +30,7 @@ compile_error!("parquet meta format requires a little-endian target");
 use crate::error::ParquetMetaErrorKind;
 use crate::error::ParquetMetaResult;
 use crate::parquet_meta_err;
+use serde::{Deserialize, Serialize};
 
 // ── File format constants ──────────────────────────────────────────────
 
@@ -80,10 +81,11 @@ pub const SUPPORTED_FOOTER_SECTIONS: usize = 3;
 pub const MAX_SCRATCHPAD_SIZE: usize = 1 << 20;
 
 /// Apply-time `seqTxn` stamped into the `_pm` footer's SEQ_TXN section.
-/// `-1` is the unset sentinel; any other value (including other negative
-/// values) is a real `seqTxn`.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+/// `-1` is the unset sentinel. Serde deserialization accepts only this sentinel
+/// or a non-negative sequence number.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[repr(transparent)]
+#[serde(transparent)]
 pub struct SeqTxn(i64);
 
 impl SeqTxn {
@@ -105,6 +107,22 @@ impl SeqTxn {
 impl Default for SeqTxn {
     fn default() -> Self {
         Self::UNSET
+    }
+}
+
+impl<'de> Deserialize<'de> for SeqTxn {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = i64::deserialize(deserializer)?;
+        if value < -1 {
+            return Err(serde::de::Error::invalid_value(
+                serde::de::Unexpected::Signed(value),
+                &"seqTxn >= -1",
+            ));
+        }
+        Ok(Self::new(value))
     }
 }
 
@@ -245,6 +263,20 @@ impl FooterFeatureFlags {
     /// identity map. A reader ignoring it would resolve index rows at the wrong row group.
     pub const INDEX_ROW_MAP_BIT: u64 = 1 << 32;
 
+    /// Readers trust the header's `IS_ASCII` column flags for every row group of this snapshot.
+    /// Only `_pm` files written by QuestDB 10.2.0 and older flag columns in the header. The header
+    /// is written once, so an update that appends a footer cannot clear a flag there. Its footer
+    /// carries this bit only when every chunk the update writes of a flagged column is ASCII and
+    /// the row groups it keeps are trusted: the snapshot before is the first of the chain or
+    /// carries the bit, or the update decoded their values and found them ASCII. The first
+    /// snapshot needs no bit: readers and writers trust its header flags without a check. They can
+    /// be wrong: QuestDB 9.4.0 to 10.2.0 built some first snapshots from a parquet footer whose
+    /// `ascii` 9.3.4 or 9.3.5 left true over non-ASCII values
+    /// (<https://github.com/questdb/questdb/issues/8570>), and an in-place update that writes
+    /// ASCII values into such a file sets this bit over the wrong flag. So the bit does not prove
+    /// that the values were checked. No section.
+    pub const HEADER_ASCII_VALID_BIT: u64 = 1 << 2;
+
     pub const KNOWN_REQUIRED: u64 = Self::INDEX_ROW_MAP_BIT;
 
     pub const fn new() -> Self {
@@ -273,6 +305,14 @@ impl FooterFeatureFlags {
 
     pub const fn with_scratchpad(self) -> Self {
         Self(self.0 | Self::SCRATCHPAD_BIT)
+    }
+
+    pub const fn has_header_ascii_valid(self) -> bool {
+        self.0 & Self::HEADER_ASCII_VALID_BIT != 0
+    }
+
+    pub const fn with_header_ascii_valid(self) -> Self {
+        Self(self.0 | Self::HEADER_ASCII_VALID_BIT)
     }
 
     pub const fn has_index_row_map(self) -> bool {
@@ -573,6 +613,37 @@ impl StatFlags {
     }
 }
 
+// ── ChunkFlags ─────────────────────────────────────────────────────────
+
+/// Bitfield stored in each column chunk's FLAGS field.
+///
+/// A row group block never changes once written, so a chunk flag describes its own values in
+/// every snapshot that refers to the block.
+///
+/// Layout:
+/// - bit 0: IS_ASCII (varchar columns): every value of the chunk is ASCII. Only a writer that
+///   checked the values of the chunk sets it, or one that copies the chunk together with it;
+///   never from a flag that describes the whole column.
+/// - bits 1-31: reserved
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub struct ChunkFlags(pub u32);
+
+impl ChunkFlags {
+    const IS_ASCII_BIT: u32 = 1 << 0;
+
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    pub const fn is_ascii(self) -> bool {
+        self.0 & Self::IS_ASCII_BIT != 0
+    }
+
+    pub const fn with_ascii(self) -> Self {
+        Self(self.0 | Self::IS_ASCII_BIT)
+    }
+}
+
 // ── FieldRepetition ────────────────────────────────────────────────────
 
 /// Field repetition level, stored in bits 2-3 of [`ColumnFlags`].
@@ -629,7 +700,10 @@ impl TryFrom<u8> for FieldRepetition {
 ///
 /// Layout:
 /// - bit 0: LOCAL_KEY_IS_GLOBAL (symbol columns)
-/// - bit 1: IS_ASCII (varchar columns)
+/// - bit 1: IS_ASCII (varchar columns): the writer said every value of the column was ASCII when
+///   it created the file. Written only by QuestDB 10.2.0 and older; later versions flag chunks
+///   instead ([`ChunkFlags`]). Readers trust it for the first snapshot, and for a later one only
+///   under [`FooterFeatureFlags::HEADER_ASCII_VALID_BIT`]; it can be wrong, see there.
 /// - bits 2-3: FIELD_REPETITION (2 bits)
 /// - bit 4: DESCENDING (for sorted columns)
 /// - bits 5-31: reserved
@@ -696,6 +770,48 @@ pub const fn decode_stat_sizes(stat_sizes: u8) -> (u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_flags_ascii() {
+        assert!(!ChunkFlags::new().is_ascii());
+        assert!(ChunkFlags::new().with_ascii().is_ascii());
+        assert_eq!(ChunkFlags::new().with_ascii().0, 1);
+        // the other bits are reserved and do not read as ASCII
+        assert!(!ChunkFlags(!1).is_ascii());
+    }
+
+    #[test]
+    fn footer_flags_header_ascii_valid() {
+        let flags = FooterFeatureFlags::new();
+        assert!(!flags.has_header_ascii_valid());
+        let flags = flags.with_header_ascii_valid();
+        assert!(flags.has_header_ascii_valid());
+        assert_eq!(flags.0, 1 << 2);
+        // optional: a reader that does not know the bit accepts the footer
+        assert_eq!(flags.unknown_required(0), 0);
+        assert!(!FooterFeatureFlags(!(1 << 2)).has_header_ascii_valid());
+    }
+
+    #[test]
+    fn seq_txn_serde_round_trip() {
+        for value in [-1, 0, 1, i64::MAX] {
+            let json = value.to_string();
+            let seq_txn = serde_json::from_str::<SeqTxn>(&json).unwrap();
+            assert_eq!(seq_txn.get(), value);
+            assert_eq!(serde_json::to_string(&seq_txn).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn seq_txn_serde_rejects_invalid_values() {
+        for value in [i64::MIN, -2] {
+            let error = serde_json::from_str::<SeqTxn>(&value.to_string()).unwrap_err();
+            assert!(error.to_string().contains("seqTxn >= -1"));
+        }
+        for json in ["null", "true", "1.5", "\"1\"", "9223372036854775808"] {
+            assert!(serde_json::from_str::<SeqTxn>(json).is_err(), "{json}");
+        }
+    }
 
     // ── Codec tests ────────────────────────────────────────────────────
 

@@ -661,6 +661,9 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         columnBits.clear();
         coveringColumnIndicesList.clear();
         parquetEncodingConfigs.clear();
+        // A live view's dedup keys name the pair a repair upserts on, not a uniqueness guarantee; a
+        // plain table that inherited them would collapse rows the view legitimately emits.
+        final boolean isDedupKeyInherited = !likeTableMetadata.getTableToken().isLiveView();
         for (int i = 0; i < likeTableMetadata.getColumnCount(); i++) {
             TableColumnMetadata colMeta = likeTableMetadata.getColumnMetadata(i);
             addColumnBits(
@@ -669,7 +672,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                     colMeta.getSymbolCapacity(),
                     colMeta.getIndexType(),
                     colMeta.getIndexValueBlockCapacity(),
-                    colMeta.isDedupKeyFlag(),
+                    isDedupKeyInherited && colMeta.isDedupKeyFlag(),
                     colMeta.isCovering(),
                     colMeta.getParquetEncodingConfig()
             );
@@ -798,7 +801,12 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                 parquetEncodingConfig = augMeta.getParquetEncodingConfig();
             } else {
                 columnType = metadata.getColumnType(i);
-                if (ColumnType.isNull(columnType)) {
+                if (ColumnType.isNull(columnType) && tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT) {
+                    // A Parquet export writes a bare NULL as a STRING column of NULLs, as its other
+                    // modes do, see HybridColumnMaterializer. The row copier leaves the column out,
+                    // and the writer fills it with NULL.
+                    columnType = ColumnType.STRING;
+                } else if (ColumnType.isNull(columnType)) {
                     throw SqlException
                             .$(0, "cannot create NULL-type column, please use type cast, e.g. ")
                             .put(columnName).put("::").put("type");
@@ -808,7 +816,12 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                 indexType = IndexType.NONE;
                 isDedupKey = false;
                 indexBlockCapacity = 0;
-                parquetEncodingConfig = 0;
+                // A Parquet export encodes its temp table, so the table keeps the PARQUET(...) config the select
+                // carries for each column, which the streaming export paths apply too. A user's CREATE TABLE AS
+                // SELECT starts every column from the defaults.
+                parquetEncodingConfig = tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT
+                        ? metadata.getColumnMetadata(i).getParquetEncodingConfig()
+                        : 0;
             }
 
             if (!ColumnType.isSymbol(columnType) && IndexType.isIndexed(indexType)) {

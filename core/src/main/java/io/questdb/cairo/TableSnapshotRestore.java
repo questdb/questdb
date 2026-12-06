@@ -103,6 +103,9 @@ public class TableSnapshotRestore implements QuietCloseable {
     private final ExecutorService executor;
     private final FilesFacade ff;
     private final ObjList<Future<?>> futures = new ObjList<>();
+    // Partitions whose _pm a worker rebuilt from data.parquet, whose footer may carry an older stamp
+    // than the one uploaded or sealed. Guarded by itself; cleared once the workers finish.
+    private final IntList rebuiltParquetMetaPartitions = new IntList();
     private final int threadCount;
     private final Utf8StringSink utf8Sink = new Utf8StringSink();
     @TestOnly
@@ -422,6 +425,20 @@ public class TableSnapshotRestore implements QuietCloseable {
             AtomicInteger recoveredSymbolFiles,
             boolean rebuildPartitionColumnIndexes
     ) {
+        rebuildTableFiles(tablePath, recoveredSymbolFiles, rebuildPartitionColumnIndexes, false);
+    }
+
+    /**
+     * Like {@link #rebuildTableFiles(Path, AtomicInteger, boolean)}. {@code isRemoteCleared} clears
+     * REMOTE on every partition not remotely served, for a restore onto a cold storage root other than
+     * the one the copies were uploaded to.
+     */
+    public void rebuildTableFiles(
+            Path tablePath,
+            AtomicInteger recoveredSymbolFiles,
+            boolean rebuildPartitionColumnIndexes,
+            boolean isRemoteCleared
+    ) {
         pathTableLen = tablePath.size();
         try {
             if (tableMetadata == null) {
@@ -494,6 +511,22 @@ public class TableSnapshotRestore implements QuietCloseable {
             resetUncommittedPostingIndexes(tablePath, pathTableLen);
             finalizeParallelTasks();
 
+            // A rebuilt _pm loses its seal stamp and its upload, so the partition falls back to released
+            // behaviour and uploads or dedups again.
+            for (int i = 0, n = rebuiltParquetMetaPartitions.size(); i < n; i++) {
+                txWriter.clearPartitionStampFlagsUnsafe(rebuiltParquetMetaPartitions.getQuick(i), true);
+            }
+            rebuiltParquetMetaPartitions.clear();
+            // A local copy's upload went to another root, so it uploads or dedups again against this one.
+            // A remotely served copy reads a base the restore named in this root.
+            if (isRemoteCleared) {
+                for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+                    if (!txWriter.isPartitionRemotelyServed(i)) {
+                        txWriter.clearPartitionStampFlagsUnsafe(i, false);
+                    }
+                }
+            }
+
             if (tableMetadata.isWalEnabled() && txWriter.getLagRowCount() > 0) {
                 LOG.info().$("resetting WAL lag [table=").$(tablePath)
                         .$(", walLagRowCount=").$(txWriter.getLagRowCount())
@@ -521,6 +554,7 @@ public class TableSnapshotRestore implements QuietCloseable {
             throw th;
         } finally {
             futures.clear();
+            rebuiltParquetMetaPartitions.clear();
             tablePath.trimTo(pathTableLen);
         }
     }
@@ -872,7 +906,9 @@ public class TableSnapshotRestore implements QuietCloseable {
      * their value files. A fast-lag commit can tag a post-checkpoint seal with the checkpoint txn itself,
      * so the walk alone does not guarantee a checkpointed head. Rebuild the index from restored column
      * data when the retained head names a missing or short value file, when the .pk is shorter than its
-     * chain region, and when the .pk of a column with rows in the partition is missing.
+     * chain region, and when the .pk of a column with rows in the partition is missing. Remove the index
+     * files of a column with no rows in the partition instead of reading them. Leave read-only partitions as
+     * they are.
      */
     private void dropUncommittedPostingIndexEntries(
             String tablePathStr,
@@ -892,6 +928,10 @@ public class TableSnapshotRestore implements QuietCloseable {
         try {
             int i;
             while (!abortParallelTasks.get() && (i = cursor.getAndIncrement()) < partitionCount) {
+                // Nothing writes a read-only partition, and its soft link can lead to storage the restore must not write
+                if (txWriter.isPartitionReadOnly(i)) {
+                    continue;
+                }
                 final long partitionTimestamp;
                 final long partitionNameTxn;
                 if (isPartitioned) {
@@ -919,6 +959,14 @@ public class TableSnapshotRestore implements QuietCloseable {
                     }
                     final long columnNameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, writerIndex);
                     final String columnName = tableMetadata.getColumnName(colIdx);
+                    // A column with no rows in the partition has nothing to index, and TableWriter, readers and
+                    // O3 all accept it without index files. The copy can still hold some: a .pk that the first
+                    // write after the checkpoint was creating and has no header yet, or one with entries newer
+                    // than the checkpoint. Remove them, and the marker of an interrupted rebuild with them.
+                    if (hasNoRows(columnTop, tablePathStr, partitionBy, timestampType, isPartitioned, i)) {
+                        removePostingIndexFilesOfEmptyColumn(path, partitionPathLen, columnName, columnNameTxn, tableTxn);
+                        continue;
+                    }
                     // An earlier restore stopped inside this rebuild. The partial index may open cleanly and
                     // miss rows, so rebuild it again; the marker check comes first as the .pk may be gone.
                     if (ff.exists(rebuildMarkerFileName(path.trimTo(partitionPathLen), columnName, columnNameTxn))) {
@@ -932,12 +980,7 @@ public class TableSnapshotRestore implements QuietCloseable {
                     }
                     final int action;
                     if (!ff.exists(PostingIndexUtils.keyFileName(path.trimTo(partitionPathLen), columnName, columnNameTxn))) {
-                        // A column with no rows in the partition may have no .pk, as TableWriter allows.
-                        // One with rows must have it: the copy lost it.
-                        final long partitionRowCount = isPartitioned ? txWriter.getPartitionSize(i) : txWriter.getTransientRowCount();
-                        if (columnTop >= partitionRowCount) {
-                            continue;
-                        }
+                        // The column has rows in the partition, so it must have a .pk: the copy lost it
                         LOG.info().$("rebuilding restored posting index with missing key file [path=").$(path.trimTo(partitionPathLen))
                                 .$(", column=").$safe(columnName)
                                 .$(", txn=").$(tableTxn)
@@ -1054,15 +1097,7 @@ public class TableSnapshotRestore implements QuietCloseable {
             }
             return;
         }
-        long partitionRowCount = isPartitioned
-                ? txWriter.getPartitionSize(partitionIndex)
-                : txWriter.getTransientRowCount();
-        if (isPartitioned && txWriter.isPartitionComposite(partitionIndex)) {
-            try (PartitionGeometry geometry = new PartitionGeometry().of(ff, txWriter, tablePathStr,
-                    timestampType, partitionBy, MemoryTag.NATIVE_TABLE_WRITER)) {
-                partitionRowCount = Math.max(partitionRowCount, geometry.getE(partitionIndex));
-            }
-        }
+        final long partitionRowCount = getPartitionFileRowCount(tablePathStr, partitionBy, timestampType, isPartitioned, partitionIndex);
         rebuildBitmapIndexForNativePartitionColumn(
                 path,
                 tablePathStr,
@@ -1184,11 +1219,80 @@ public class TableSnapshotRestore implements QuietCloseable {
                 && columnVersionReader.getColumnNameTxn(partitionTimestamp, tableMetadata.getWriterIndex(columnIndex)) == columnNameTxn;
     }
 
+    /**
+     * Rows the partition's column files reach: the live row count, or for a COMPOSITE partition its whole file
+     * extent, which can reach past the live rows.
+     */
+    private long getPartitionFileRowCount(
+            String tablePathStr,
+            int partitionBy,
+            int timestampType,
+            boolean isPartitioned,
+            int partitionIndex
+    ) {
+        if (!isPartitioned) {
+            return txWriter.getTransientRowCount();
+        }
+        final long partitionRowCount = txWriter.getPartitionSize(partitionIndex);
+        if (!txWriter.isPartitionComposite(partitionIndex)) {
+            return partitionRowCount;
+        }
+        try (PartitionGeometry geometry = new PartitionGeometry().of(ff, txWriter, tablePathStr,
+                timestampType, partitionBy, MemoryTag.NATIVE_TABLE_WRITER)) {
+            return Math.max(partitionRowCount, geometry.getE(partitionIndex));
+        }
+    }
+
+    private boolean hasNoRows(
+            long columnTop,
+            String tablePathStr,
+            int partitionBy,
+            int timestampType,
+            boolean isPartitioned,
+            int partitionIndex
+    ) {
+        final long liveRowCount = isPartitioned ? txWriter.getPartitionSize(partitionIndex) : txWriter.getTransientRowCount();
+        // Resolve the composite file extent only when the live rows alone say the column has none
+        return columnTop >= liveRowCount
+                && columnTop >= getPartitionFileRowCount(tablePathStr, partitionBy, timestampType, isPartitioned, partitionIndex);
+    }
+
     private boolean isPostingIndexedSymbol(int colIdx) {
         // Deleted columns may still carry the indexed flag
         return tableMetadata.isColumnIndexed(colIdx)
                 && ColumnType.isSymbol(tableMetadata.getColumnType(colIdx))
                 && IndexType.isPosting(tableMetadata.getColumnIndexType(colIdx));
+    }
+
+    /**
+     * Removes every index file of a POSTING column that has no rows in the partition, and the marker of an
+     * interrupted rebuild. The .pk goes after the value and sidecar files, so a removal that fails leaves the
+     * .pk for the repeated restore to find. {@code path} points at the partition directory.
+     */
+    private void removePostingIndexFilesOfEmptyColumn(
+            Path path,
+            int partitionPathLen,
+            CharSequence columnName,
+            long columnNameTxn,
+            long tableTxn
+    ) {
+        final boolean hasKeyFile = ff.exists(PostingIndexUtils.keyFileName(path.trimTo(partitionPathLen), columnName, columnNameTxn));
+        if (PostingIndexUtils.removeAllSealedFiles(ff, path, partitionPathLen, columnName, columnNameTxn)) {
+            final int errno = ff.errno();
+            throw CairoException.critical(errno)
+                    .put("could not remove posting index files of a column with no rows [path=").put(path.trimTo(partitionPathLen))
+                    .put(", column=").put(columnName)
+                    .put(']');
+        }
+        removeFile(ff, PostingIndexUtils.keyFileName(path.trimTo(partitionPathLen), columnName, columnNameTxn));
+        removeFile(ff, rebuildMarkerFileName(path.trimTo(partitionPathLen), columnName, columnNameTxn));
+        path.trimTo(partitionPathLen);
+        if (hasKeyFile) {
+            LOG.info().$("removed posting index of a column with no rows in restored partition [path=").$(path)
+                    .$(", column=").$safe(columnName)
+                    .$(", txn=").$(tableTxn)
+                    .I$();
+        }
     }
 
     /**
@@ -1291,10 +1395,12 @@ public class TableSnapshotRestore implements QuietCloseable {
                 // size are not MVCC-visible.
                 final long parquetFileSize = txWriter.getPartitionParquetFileSize(i);
                 // An empty parquet partition still needs a valid _pm but no index
-                // rebuild (rebuildBitmapIndexes skips rowCount<=0 too).
-                final boolean doRebuild = rebuildIndexes && partitionRowCount > 0;
+                // rebuild (rebuildBitmapIndexes skips rowCount<=0 too). Delta
+                // catalogs retain frozen indexes, so preserve those as well.
+                final boolean doRebuild = rebuildIndexes && partitionRowCount > 0 && !txWriter.isPartitionDeltaActive(i);
                 try {
                     processParquetPartition(
+                            i,
                             path,
                             metaReader,
                             rowGroupBuffers,
@@ -1311,7 +1417,8 @@ public class TableSnapshotRestore implements QuietCloseable {
                             parquetFileSize,
                             partitionBy,
                             timestampType,
-                            doRebuild
+                            doRebuild,
+                            txWriter.getPartitionHasDelta(i)
                     );
                 } finally {
                     // POSTING seal() retains Path thread-locals; clear per partition.
@@ -1393,7 +1500,7 @@ public class TableSnapshotRestore implements QuietCloseable {
      * the stale footer still resolves at the committed size. Takes per-task
      * {@code path}/{@code taskReader} as it runs on parallel executor threads.
      */
-    private long mapResolvableParquetMeta(Path path, int partitionDirLen, long parquetFileSize, long onDiskSize, ParquetMetaFileReader taskReader) {
+    private long mapResolvableParquetMeta(int partitionIndex, Path path, int partitionDirLen, long parquetFileSize, long onDiskSize, ParquetMetaFileReader taskReader) {
         path.trimTo(partitionDirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME).$();
         final boolean exists = ff.exists(path.$());
         // Trust an existing _pm only when data.parquet is EXACTLY the committed
@@ -1450,6 +1557,12 @@ public class TableSnapshotRestore implements QuietCloseable {
         }
 
         regenerateParquetMetaFile(path, partitionDirLen, parquetFileSize);
+        if (txWriter.isPartitionSealStamped(partitionIndex) || txWriter.isPartitionRemote(partitionIndex)) {
+            // The rebuilt _pm takes the data.parquet footer's stamp, not the one a seal wrote or an upload keyed.
+            synchronized (rebuiltParquetMetaPartitions) {
+                rebuiltParquetMetaPartitions.add(partitionIndex);
+            }
+        }
 
         path.trimTo(partitionDirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME).$();
         long addr = ParquetMetaFileReader.openAndMapRO(ff, path.$(), taskReader);
@@ -1640,8 +1753,11 @@ public class TableSnapshotRestore implements QuietCloseable {
      * shallow-copies its state, so the {@code _pm} footer is resolved and
      * CRC-verified once instead of three times. The caller owns {@code path}; the
      * rebuild-only buffers are non-null only when {@code rebuildIndexes} is set.
+     * With {@code hasDelta}, only {@code data.parquet} is validated: the Delta
+     * catalog owns {@code _pm}.
      */
     private void processParquetPartition(
+            int partitionIndex,
             Path path,
             ParquetMetaFileReader metaReader,
             RowGroupBuffers rowGroupBuffers,
@@ -1658,7 +1774,8 @@ public class TableSnapshotRestore implements QuietCloseable {
             long parquetFileSize,
             int partitionBy,
             int timestampType,
-            boolean rebuildIndexes
+            boolean rebuildIndexes,
+            boolean hasDelta
     ) {
         // Reset the reused path to the table root.
         path.of(tablePathStr).trimTo(pathTableLen);
@@ -1666,6 +1783,13 @@ public class TableSnapshotRestore implements QuietCloseable {
         // Set path to partition dir
         TableUtils.setPathForNativePartition(path, timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
         int partitionDirLen = path.size();
+
+        if (hasDelta) {
+            // The Delta catalog owns this partition's base. Its checkpoint restore has installed
+            // the selected _pm slot and checked the local data.parquet when that base reads it;
+            // a base the catalog replaced leaves no local data file to check.
+            return;
+        }
 
         // Validate data.parquet by size before touching _pm: regeneration reads
         // it at the committed size, so an undersized file must fail first. Runs
@@ -1686,13 +1810,12 @@ public class TableSnapshotRestore implements QuietCloseable {
                     .put(", onDisk=").put(onDiskSize)
                     .put(']');
         }
-
         long parquetMetaAddr = 0;
         long parquetMetaFileSize = 0;
         try {
             // Validate + (if needed) regenerate the sidecar, leaving it mapped and
             // its footer resolved. The only _pm map+CRC on this path.
-            parquetMetaAddr = mapResolvableParquetMeta(path, partitionDirLen, parquetFileSize, onDiskSize, metaReader);
+            parquetMetaAddr = mapResolvableParquetMeta(partitionIndex, path, partitionDirLen, parquetFileSize, onDiskSize, metaReader);
             parquetMetaFileSize = metaReader.getFileSize();
 
             if (!rebuildIndexes) {
@@ -1806,7 +1929,8 @@ public class TableSnapshotRestore implements QuietCloseable {
                         : liveRows;
                 // Append before any continue below, so entry i really is partition i.
                 partitionFileRows.add(partitionRowCount);
-                if (partitionRowCount <= 0) {
+                if (partitionRowCount <= 0 || (isPartitioned && txWriter.isPartitionDeltaActive(partitionIndex))) {
+                    // Frozen indexes retain the identities recorded by Delta catalogs.
                     continue;
                 }
                 if (isPartitioned && txWriter.isPartitionParquet(partitionIndex)) {
@@ -2192,7 +2316,7 @@ public class TableSnapshotRestore implements QuietCloseable {
             int covType = metadata.getColumnType(covDenseIdx);
             names.add(metadata.getColumnName(covDenseIdx));
             nameTxns.add(columnVersionReader.getColumnNameTxn(partitionTimestamp, covWriterIdx));
-            tops.add(Math.max(0, columnVersionReader.getColumnTop(partitionTimestamp, covWriterIdx)));
+            tops.add(PostingIndexUtils.coveredColumnTop(columnVersionReader.getColumnTop(partitionTimestamp, covWriterIdx)));
             shifts.add(ColumnType.pow2SizeOf(covType));
             indices.add(covWriterIdx);
             types.add(covType);

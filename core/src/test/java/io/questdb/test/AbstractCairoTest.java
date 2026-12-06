@@ -72,6 +72,8 @@ import io.questdb.griffin.engine.functions.catalogue.DumpThreadStacksFunctionFac
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
@@ -89,6 +91,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.RostiAllocFacade;
 import io.questdb.std.Unsafe;
@@ -474,6 +477,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
         sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
         sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
         sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
+        sqlExecutionContext.setStreamGroupByEnabled(configuration.isSqlStreamGroupByEnabled());
         sqlExecutionContext.setParallelTopKEnabled(configuration.isSqlParallelTopKEnabled());
         sqlExecutionContext.setParallelWindowJoinEnabled(configuration.isSqlParallelWindowJoinEnabled());
         sqlExecutionContext.setParallelHorizonJoinEnabled(configuration.isSqlParallelHorizonJoinEnabled());
@@ -522,6 +526,14 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     private static TestCairoEngineFactory getEngineFactory() {
         return engineFactory != null ? engineFactory : CairoEngine::new;
+    }
+
+    // the modification time of a file created now
+    private static long stampFileTime(FilesFacade ff, Path path) {
+        Assert.assertTrue(ff.touch(path.$()));
+        final long time = ff.getLastModified(path.$());
+        Assert.assertTrue(ff.removeQuiet(path.$()));
+        return time;
     }
 
     private static String txnToString(
@@ -815,6 +827,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
         TestUtils.assertContains(message, ", max=" + max + ']');
     }
 
+    /**
+     * Waits until a file written now gets a later modification time than every file written before the call. File
+     * times move in ticks of the kernel clock, 4 ms on many Linux kernels, so two writes a moment apart can get the
+     * same time. A test that moves the clock past a wait that the code under test measures against file times calls
+     * this as well: the real time that the move stands for would have moved the file times on.
+     */
+    protected static void awaitFileTimeTick() {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (Path path = new Path()) {
+            path.of(temp.getRoot().getAbsolutePath()).concat("file-time-probe").$();
+            final long start = stampFileTime(ff, path);
+            // a files facade that reports no times gives the code under test none to compare
+            while (start > 0 && stampFileTime(ff, path) <= start) {
+                Os.sleep(1);
+            }
+        }
+    }
+
     protected static void configOverrideRostiAllocFacade(RostiAllocFacade rostiAllocFacade) {
         node1.getConfigurationOverrides().setRostiAllocFacade(rostiAllocFacade);
     }
@@ -919,6 +949,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static void enableCompositePartitionRandomisation(Rnd rnd) {
         if (rnd.nextBoolean()) {
             enableCompositePartitionRandomisation();
+        }
+    }
+
+    /**
+     * Encodes the first partition of the table into the Parquet file {@code fileName} in the db root, replacing a
+     * file of that name. {@code read_parquet()} finds the file when the test sets {@code inputRoot} to {@code root}.
+     */
+    protected static void encodeTable(CharSequence tableName, CharSequence fileName) {
+        try (
+                Path path = new Path();
+                PartitionDescriptor descriptor = new PartitionDescriptor();
+                TableReader reader = engine.getReader(tableName)
+        ) {
+            path.of(root).concat(fileName);
+            engine.getConfiguration().getFilesFacade().remove(path.$());
+            PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+            PartitionEncoder.encode(descriptor, path);
+            Assert.assertTrue(Files.exists(path.$()));
         }
     }
 
@@ -1443,6 +1491,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
         FACTORY_TAGS[MemoryTag.NATIVE_OFFLOAD] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_READER] = false;
+        FACTORY_TAGS[MemoryTag.NATIVE_SYMBOL_CACHE] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_WRITER] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_IMPORT] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_PARALLEL_IMPORT] = false;

@@ -63,6 +63,7 @@ import io.questdb.std.Transient;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.StringSink;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -84,6 +85,8 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private final MicrosecondClock microClock;
     private final NanosecondClock nanoClock;
     private final ObjList<PageFrameSequence<?>> pageFrameSequences = new ObjList<>();
+    // see getRequestVariables(), empty for none
+    private final StringSink requestVariables = new StringSink();
     private final int sharedQueryWorkerCount;
     private final AtomicBooleanCircuitBreaker simpleCircuitBreaker;
     private final Telemetry<TelemetryTask> telemetry;
@@ -99,6 +102,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private boolean clockUseNow = false;
     private boolean cloneSymbolTables;
     private boolean containsSecret;
+    private SqlExecutionResources executionResources;
     private CharSequence expiryMaterializingViewName;
     private TableToken expiryRawReadTable;
     private ExpiryReadPolicy expiryReadPolicy = ExpiryReadPolicy.FILTER;
@@ -127,9 +131,12 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private boolean parallelWindowJoinEnabled;
     private long queryRegistryOwnerId = -1;
     private QueryFutureUpdateListener queryFutureUpdateListener = QueryFutureUpdateListener.EMPTY;
+    private CharSequence queryVariables;
+    private CharSequence queryVariablesSqlText;
     private Rnd random;
     private ResourcePoolSupervisor<TableReader> readerPoolSupervisor;
     private long requestFd = -1;
+    private boolean streamGroupByEnabled;
     private TableFunctionView tableFunctionView;
     private boolean useSimpleCircuitBreaker;
     private boolean validationOnly = false;
@@ -156,6 +163,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         parallelWindowJoinEnabled = cairoConfiguration.isSqlParallelWindowJoinEnabled() && sharedQueryWorkerCount > 0;
         parallelReadParquetEnabled = cairoConfiguration.isSqlParallelReadParquetEnabled() && sharedQueryWorkerCount > 0;
         parquetRowGroupPruningEnabled = cairoConfiguration.isSqlParquetRowGroupPruningEnabled();
+        streamGroupByEnabled = cairoConfiguration.isSqlStreamGroupByEnabled();
         telemetry = cairoEngine.getTelemetry();
         telemetryFacade = telemetry.isEnabled() ? this::doStoreTelemetry : this::storeTelemetryNoOp;
         // default set to micro
@@ -332,6 +340,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public @Nullable SqlExecutionResources getExecutionResources() {
+        return executionResources;
+    }
+
+    @Override
     public @Nullable ExecutionState getExecutionState() {
         return executionState;
     }
@@ -402,6 +415,16 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public @Nullable CharSequence getQueryVariables() {
+        return queryVariables;
+    }
+
+    @Override
+    public @Nullable CharSequence getQueryVariablesSqlText() {
+        return queryVariablesSqlText;
+    }
+
+    @Override
     public Rnd getRandom() {
         if (random != null) {
             return random;
@@ -424,6 +447,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public long getRequestFd() {
         return requestFd;
+    }
+
+    @Override
+    public @Nullable CharSequence getRequestVariables() {
+        return requestVariables.length() > 0 ? requestVariables : null;
     }
 
     @Override
@@ -546,6 +574,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public boolean isParallelWindowJoinEnabled() {
         return parallelWindowJoinEnabled;
+    }
+
+    @Override
+    public boolean isStreamGroupByEnabled() {
+        return streamGroupByEnabled;
     }
 
     @Override
@@ -746,6 +779,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setExecutionResources(@Nullable SqlExecutionResources resources) {
+        this.executionResources = resources;
+    }
+
+    @Override
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         this.memoryTracker = tracker;
     }
@@ -813,6 +851,19 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.parallelWindowJoinEnabled = parallelWindowJoinEnabled;
     }
 
+    /**
+     * Sets the variables the client declared outside the text of the statement it sent, and that
+     * text, or {@code null} for both without variables, see {@link #getQueryVariables()}. Empty
+     * variables declare none as well, with or without the text. The parser reads them only
+     * where it parses that text, not in the other SQL a compile of it parses, such as a stored
+     * definition. The caller sets them around the compiles of the text and clears them after, so
+     * they never reach another statement on the connection.
+     */
+    public void setQueryVariables(@Nullable CharSequence queryVariables, @Nullable CharSequence sqlText) {
+        this.queryVariables = queryVariables;
+        this.queryVariablesSqlText = sqlText;
+    }
+
     @Override
     public void setRandom(Rnd rnd) {
         this.random = rnd;
@@ -821,6 +872,24 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setReaderPoolSupervisor(@Nullable ResourcePoolSupervisor<TableReader> supervisor) {
         this.readerPoolSupervisor = supervisor;
+    }
+
+    /**
+     * Sets the variables the client sent with the request this context runs, or {@code null} for
+     * none, see {@link #getRequestVariables()}. The context keeps a copy. Rebinding the context
+     * to another statement of the same request keeps them, so the caller clears them when the
+     * request ends.
+     */
+    public void setRequestVariables(@Nullable CharSequence requestVariables) {
+        this.requestVariables.clear();
+        if (requestVariables != null) {
+            this.requestVariables.put(requestVariables);
+        }
+    }
+
+    @Override
+    public void setStreamGroupByEnabled(boolean isEnabled) {
+        this.streamGroupByEnabled = isEnabled;
     }
 
     @Override
@@ -975,6 +1044,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         isViewMetadataSubquery = false;
         // QueryRegistry owns the tracker lifecycle; null it defensively so an error
         // unwinding between register() and unregister() cannot leak it into reuse.
+        this.executionResources = null;
         this.memoryTracker = null;
         this.queryRegistryOwnerId = -1;
         // Defensive: a query reusing this per-connection context must never inherit a

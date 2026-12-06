@@ -30,11 +30,13 @@ public interface MemoryMAR extends MemoryMA, MemoryMR, MemoryR {
     @Override
     default long getAppendAddress() {
         long appendOffset = getAppendOffset();
-        return getPageAddress(pageIndex(appendOffset)) + offsetInPage(appendOffset);
+        long pageAddress = getPageAddress(pageIndex(appendOffset));
+        return pageAddress != 0 ? pageAddress + offsetInPage(appendOffset) : 0L;
     }
 
     @Override
     default long getAppendAddressSize() {
-        return getPageSize() - offsetInPage(getAppendOffset());
+        long appendOffset = getAppendOffset();
+        return getPageAddress(pageIndex(appendOffset)) != 0 ? getPageSize() - offsetInPage(appendOffset) : 0L;
     }
 }

@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -59,6 +60,7 @@ import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.wal.WalEventReader;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -69,8 +71,10 @@ import io.questdb.jit.JitUtil;
 import io.questdb.mp.Queue;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
@@ -80,12 +84,14 @@ import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.Nanos;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.CompositePartitionRandomiser;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -96,6 +102,7 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -576,6 +583,141 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSuspendWalDuringMatViewApplyStaysSuspended() throws Exception {
+        // ALTER MATERIALIZED VIEW ... SUSPEND WAL lands while the apply of the view's own WAL, already past
+        // the hard-suspension check, is parked in its open of a new partition. The parked apply finishes,
+        // and its progress must leave the view suspended with the operator's tag and message: the refresh
+        // keeps committing to the view's WAL, nothing applies it, and RESUME WAL lands it.
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final CountDownLatch parked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final String[] viewDir = new String[1];
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final String dir = viewDir[0];
+                if (dir != null
+                        && Utf8s.containsAscii(name, dir)
+                        && Utf8s.containsAscii(name, "2024-10")
+                        && Utf8s.endsWithAscii(name, ".d")
+                        && isArmed.compareAndSet(true, false)) {
+                    parked.countDown();
+                    try {
+                        if (!release.await(30, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("the parked apply was never released");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            // The randomiser commits transactions of its own to the view, which the txn counts below exclude.
+            disableCompositePartitionRandomisation();
+            execute("create table base_price (sym varchar, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("create materialized view price_1h as select sym, last(price) as price, ts from base_price sample by 1h");
+            execute("insert into base_price values ('gbpusd', 1.320, '2024-09-10T12:01')");
+            drainQueues();
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            viewDir[0] = viewToken.getDirName();
+
+            // The view is partitioned by month. The refresh commits the October bucket to the view's WAL, and
+            // another thread's apply of it parks in its open of the new partition.
+            execute("insert into base_price values ('gbpusd', 1.330, '2024-10-11T12:01')");
+            drainWalQueue();
+            drainMatViewQueue(engine);
+            final long committedSeqTxn = engine.getTableSequencerAPI().getTxnTracker(viewToken).getSeqTxn();
+            isArmed.set(true);
+            final AtomicReference<Throwable> applyError = new AtomicReference<>();
+            final Thread applier = new Thread(() -> {
+                try {
+                    drainWalQueue();
+                } catch (Throwable th) {
+                    applyError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
+                }
+            });
+            applier.start();
+            try {
+                Assert.assertTrue("the view's apply never reached the October partition", parked.await(30, TimeUnit.SECONDS));
+                execute("alter materialized view price_1h suspend wal with 'DISK FULL', 'manual halt'");
+            } finally {
+                release.countDown();
+                applier.join();
+            }
+            Assert.assertNull(applyError.get());
+            final SeqTxnTracker viewTracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+            Assert.assertEquals("the parked apply lands what was committed before the suspension", committedSeqTxn, viewTracker.getWriterTxn());
+            assertMatViewSuspensionReport("price_1h\ttrue\tDISK FULL\tmanual halt\n");
+
+            // The refresh keeps committing to the view's WAL, and nothing applies it.
+            execute("insert into base_price values ('gbpusd', 1.340, '2024-11-12T12:01')");
+            drainQueues();
+            Assert.assertEquals(committedSeqTxn, viewTracker.getWriterTxn());
+            Assert.assertTrue("the refresh must commit the November bucket", viewTracker.getSeqTxn() > committedSeqTxn);
+            assertMatViewSuspensionReport("price_1h\ttrue\tDISK FULL\tmanual halt\n");
+            assertQuery("price_1h")
+                    .noLeakCheck().expectSize().timestamp("ts")
+                    .returns("sym\tprice\tts\n" +
+                            "gbpusd\t1.32\t2024-09-10T12:00:00.000000Z\n" +
+                            "gbpusd\t1.33\t2024-10-11T12:00:00.000000Z\n");
+
+            execute("alter materialized view price_1h resume wal");
+            drainQueues();
+            assertMatViewSuspensionReport("price_1h\tfalse\t\t\n");
+            Assert.assertEquals(viewTracker.getSeqTxn(), viewTracker.getWriterTxn());
+            TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "select sym, last(price) as price, ts from base_price sample by 1h",
+                    "price_1h",
+                    LOG
+            );
+            assertQuery("select count() from price_1h").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+        });
+    }
+
+    @Test
+    public void testAllNullCaseCastInDefinition() throws Exception {
+        // The refresh runs the view's SAMPLE BY, whose reduce read the all-NULL CASE as an INT and a
+        // DOUBLE; before the CASE folded to the NULL literal that read threw and invalidated the view.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String viewSql = "SELECT ts, (CASE WHEN x > 0 THEN NULL END)::int k, max((CASE WHEN x > 0 THEN NULL END)::double) m, count() c"
+                    + " FROM base_price SAMPLE BY 1h";
+            createMatView(viewSql);
+            execute("""
+                    INSERT INTO base_price VALUES
+                      ('2026-04-01T00:00:00.000000Z', 'A', 1),
+                      ('2026-04-01T00:30:00.000000Z', 'B', -1),
+                      ('2026-04-01T01:00:00.000000Z', NULL, NULL),
+                      ('2026-04-01T01:30:00.000000Z', 'A', 3)""");
+            drainQueues();
+            assertAllNullCaseMatView(viewSql, """
+                    ts\tk\tm\tc
+                    2026-04-01T00:00:00.000000Z\tnull\tnull\t2
+                    2026-04-01T01:00:00.000000Z\tnull\tnull\t2
+                    """);
+
+            execute("""
+                    INSERT INTO base_price VALUES
+                      ('2026-04-01T01:45:00.000000Z', 'B', 5),
+                      ('2026-04-01T02:00:00.000000Z', 'A', -5)""");
+            drainQueues();
+            assertAllNullCaseMatView(viewSql, """
+                    ts\tk\tm\tc
+                    2026-04-01T00:00:00.000000Z\tnull\tnull\t2
+                    2026-04-01T01:00:00.000000Z\tnull\tnull\t3
+                    2026-04-01T02:00:00.000000Z\tnull\tnull\t1
+                    """);
+        });
+    }
+
+    @Test
     public void testAlterAddIndexInvalidStatement() throws Exception {
         assertMemoryLeak(() -> {
             execute(
@@ -1037,7 +1179,10 @@ public class MatViewTest extends AbstractCairoTest {
             execute("alter materialized view price_1h set refresh limit 2 months;");
 
             // period refresh should respect the refresh limit,
-            // so only the 2023-12-31 rows should be aggregated in the view
+            // so only the 2023-12-31 rows should be aggregated in the view;
+            // the view was created on the real clock, and the clock now steps
+            // back into the 24h period [2024-01-01, 2024-01-02), so the last
+            // complete period ends at 2024-01-01T00:00
             currentMicros = parseFloorPartialTimestamp("2024-01-01T01:01:01.000000Z");
             drainQueues();
 
@@ -1049,7 +1194,7 @@ public class MatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             view_name\trefresh_type\tbase_table_name\tlast_refresh_start_timestamp\tlast_refresh_finish_timestamp\tview_status\trefresh_period_hi\trefresh_base_table_txn\tbase_table_txn\tperiod_length\tperiod_length_unit\trefresh_limit\trefresh_limit_unit
-                            price_1h\timmediate\tbase_price\t2024-01-01T01:01:01.000000Z\t2024-01-01T01:01:01.000000Z\tvalid\t2024-01-02T00:00:00.000000Z\t1\t1\t24\tHOUR\t2\tMONTH
+                            price_1h\timmediate\tbase_price\t2024-01-01T01:01:01.000000Z\t2024-01-01T01:01:01.000000Z\tvalid\t2024-01-01T00:00:00.000000Z\t1\t1\t24\tHOUR\t2\tMONTH
                             """);
             assertQuery("price_1h order by sym, ts")
                     .expectSize()
@@ -4943,6 +5088,104 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIncrementalRefreshPeriodEndsWithBatchCommit() throws Exception {
+        // Regression test for #8072. The period cuts off the txn interval of the row in the incomplete period, so
+        // the last step group of the refresh interval iterator holds no txn interval. With a one-row batch size,
+        // the step group with the row in the complete period ends in a batch commit, and the iterator yields no
+        // more intervals. The refresh used to leak the view's query factory and never advance the watermark,
+        // leaving the view 'refreshing' and rescanning the same intervals on every later refresh.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 1);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 1);
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp(
+                    "create table base_price (price double, ts #TIMESTAMP) timestamp(ts) partition by HOUR WAL"
+            );
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T11:30:00.000000Z");
+            execute(
+                    "create materialized view price_1h refresh immediate period (length 1h) as " +
+                            "select ts, last(price) as price from base_price sample by 1h"
+            );
+            execute("insert into base_price(price, ts) values (1.0, '2024-09-10T10:01')");
+            final MatViewTimerJob timerJob = new MatViewTimerJob(engine);
+            drainMatViewTimerQueue(timerJob);
+            drainQueues();
+            // The first refresh measured its scan and commit times. The gap threshold of the txn interval
+            // clustering derives from them, and a threshold above the three-hour gap between the next two
+            // rows would merge their txn intervals into one that the last step group intersects. Reset the
+            // measurements, so the threshold takes its cold-start value of two seconds.
+            execute("refresh materialized view price_1h stats");
+
+            // a row in a complete period and a row in the incomplete period, in two transactions
+            execute("insert into base_price(price, ts) values (2.0, '2024-09-10T08:01')");
+            execute("insert into base_price(price, ts) values (3.0, '2024-09-10T11:10')");
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T11:40:00.000000Z");
+            drainMatViewTimerQueue(timerJob);
+            drainQueues();
+
+            final String expected = replaceExpectedTimestamp("""
+                    ts\tprice
+                    2024-09-10T08:00:00.000000Z\t2.0
+                    2024-09-10T10:00:00.000000Z\t1.0
+                    """);
+            assertQuery("price_1h")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("select view_name, view_status, last_refresh_start_timestamp, last_refresh_finish_timestamp, " + txnColumns() + " from materialized_views")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tview_status\tlast_refresh_start_timestamp\tlast_refresh_finish_timestamp\trefresh_base_table_txn\tbase_table_txn
+                            price_1h\tvalid\t2024-09-10T11:40:00.000000Z\t2024-09-10T11:40:00.000000Z\t3\t3
+                            """);
+
+            // another row in the incomplete period: the view's rows stay the same, but the refresh advances
+            // the watermark
+            execute("insert into base_price(price, ts) values (4.0, '2024-09-10T11:20')");
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T11:45:00.000000Z");
+            drainMatViewTimerQueue(timerJob);
+            drainQueues();
+
+            assertQuery("price_1h")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("select view_name, view_status, last_refresh_start_timestamp, last_refresh_finish_timestamp, " + txnColumns() + " from materialized_views")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tview_status\tlast_refresh_start_timestamp\tlast_refresh_finish_timestamp\trefresh_base_table_txn\tbase_table_txn
+                            price_1h\tvalid\t2024-09-10T11:45:00.000000Z\t2024-09-10T11:45:00.000000Z\t4\t4
+                            """);
+
+            // the period completes, and its range refresh writes the 11:00 bucket
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T12:10:00.000000Z");
+            drainMatViewTimerQueue(timerJob);
+            drainQueues();
+
+            assertQuery("price_1h")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns(replaceExpectedTimestamp("""
+                            ts\tprice
+                            2024-09-10T08:00:00.000000Z\t2.0
+                            2024-09-10T10:00:00.000000Z\t1.0
+                            2024-09-10T11:00:00.000000Z\t4.0
+                            """));
+            assertQuery("select view_name, view_status, " + txnColumns() + " from materialized_views")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tview_status\trefresh_base_table_txn\tbase_table_txn
+                            price_1h\tvalid\t4\t4
+                            """);
+        });
+    }
+
+    @Test
     public void testIncrementalRefreshRecoversWhenWalSegmentIsGone() throws Exception {
         // The base table is renamed, dropped, swapped or has its WAL purged here, so the
         // transaction the composite randomiser commits against it cannot be subtracted back
@@ -5356,7 +5599,7 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -5392,7 +5635,8 @@ public class MatViewTest extends AbstractCairoTest {
                     """;
 
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -5426,7 +5670,8 @@ public class MatViewTest extends AbstractCairoTest {
                     """;
 
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -5461,7 +5706,8 @@ public class MatViewTest extends AbstractCairoTest {
                     """;
 
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -5494,7 +5740,8 @@ public class MatViewTest extends AbstractCairoTest {
                     2021-03-28T01:00:00.000000Z\ta\t33.45558404694713\t128.42101395467057
                     """;
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -5692,7 +5939,7 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -5764,7 +6011,6 @@ public class MatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected1));
             assertQuery(view1Sql + " order by sym")
-                    .expectSize()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected1));
 
@@ -5778,7 +6024,6 @@ public class MatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected2));
             assertQuery(view2Sql + " order by sym")
-                    .expectSize()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected2));
         });
@@ -5841,7 +6086,7 @@ public class MatViewTest extends AbstractCairoTest {
             final String viewSql = "select ts, first(ts) as first_ts from x sample by 10y";
             assertQuery(viewSql)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
 
@@ -8033,7 +8278,13 @@ public class MatViewTest extends AbstractCairoTest {
             execute("insert into base_price(price, ts) values (2.0, '2024-09-09T05:01')");
             execute("insert into base_price(price, ts) values (3.0, '2024-09-10T11:01')");
 
+            // The period [11:00, 12:00) completes at 12:00, so at 12:30 the
+            // period timer fires too. Refresh the two transactions first: a
+            // period refresh that ran before them would recompute the 11:00
+            // bucket on its own, which is not what this test counts. The
+            // period refresh then finds the period refreshed already.
             currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30:00.000000Z");
+            drainQueues();
             drainMatViewTimerQueue(timerJob);
             drainQueues();
 
@@ -9249,7 +9500,7 @@ public class MatViewTest extends AbstractCairoTest {
                     """;
             assertQuery(viewSql + " order by ts")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery("price_1h order by ts")
@@ -9592,7 +9843,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             final String out = "select to_timezone(k, 'Iran') k, c";
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -9630,7 +9882,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             final String out = "select to_timezone(k, 'Europe/Berlin') k, c";
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -9675,7 +9928,8 @@ public class MatViewTest extends AbstractCairoTest {
                     """;
             final String out = "select to_timezone(k, 'Europe/Berlin') k, c";
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -9726,7 +9980,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             final String out = "select to_timezone(k, 'Europe/Berlin') k, c";
             assertQuery(outSelect(out, viewQuery))
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -9793,7 +10048,7 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(viewQuery)
                     .timestamp("k")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(viewName)
@@ -9828,7 +10083,7 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(viewQuery)
                     .timestamp("k")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(viewName)
@@ -10167,7 +10422,6 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery("select sym, last(price) as price, ts from base_price sample by 1h order by ts, sym")
                     .timestamp("ts")
-                    .expectSize()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery("price_1h order by ts, sym")
@@ -11593,7 +11847,7 @@ public class MatViewTest extends AbstractCairoTest {
                     """;
             assertQuery(viewQuery)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery("price_1h")
@@ -12280,7 +12534,8 @@ public class MatViewTest extends AbstractCairoTest {
                     "FROM historical_prices " +
                     "SAMPLE BY 1w")
                     .timestamp("timestamp")
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(expected);
 
@@ -12431,6 +12686,22 @@ public class MatViewTest extends AbstractCairoTest {
                 writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
             }
         }
+    }
+
+    private void assertAllNullCaseMatView(String viewSql, String expected) throws Exception {
+        assertQuery("SELECT view_status, invalidation_reason FROM materialized_views WHERE view_name = 'price_1h'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
+                        view_status\tinvalidation_reason
+                        valid\t
+                        """);
+        TestUtils.assertSqlCursors(engine, sqlExecutionContext, viewSql, "price_1h", LOG);
+        assertQuery("price_1h")
+                .noLeakCheck()
+                .expectSize()
+                .timestamp("ts")
+                .returns(expected);
     }
 
     private void assertFullRefreshAfterBaseColumnTypeChange(String type, String newAt, boolean isRehydrated) throws Exception {
@@ -12728,6 +12999,13 @@ public class MatViewTest extends AbstractCairoTest {
                 """);
         drainQueues();
         assertTimestampMatViewAfterTypeChange();
+    }
+
+    private void assertMatViewSuspensionReport(String expectedRow) throws Exception {
+        assertQuery("select name, suspended, errorTag, errorMessage from wal_tables() where name = 'price_1h'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("name\tsuspended\terrorTag\terrorMessage\n" + expectedRow);
     }
 
     private void drainQueues() {

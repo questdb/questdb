@@ -37,6 +37,7 @@ import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursor;
@@ -247,6 +248,48 @@ public class UpdateTest extends AbstractCairoTest {
                             1970-01-01T00:00:02.000000Z\t3\t3\t3
                             1970-01-01T00:00:03.000000Z\t4\t4\t4
                             1970-01-01T00:00:04.000000Z\t5\t5\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testResumeWalAppliesAllNullCaseUpdate() throws Exception {
+        // The WAL keeps the UPDATE's SQL, and the apply job compiles it again when RESUME WAL applies
+        // the transactions a suspension held back, here after a restart. A version whose all-NULL
+        // CASE threw on read suspended the table again on every RESUME WAL.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE u (ts TIMESTAMP, c INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO u VALUES ('2026-04-01T00:00:00.000000Z', 7), ('2026-04-01T00:01:00.000000Z', -7)");
+            drainWalQueue();
+            execute("ALTER TABLE u SUSPEND WAL");
+            execute("UPDATE u SET c = CASE WHEN c > 0 THEN NULL END");
+            execute("INSERT INTO u VALUES ('2026-04-01T00:02:00.000000Z', 8)");
+            drainWalQueue();
+
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            engine.releaseAllWalWriters();
+            engine.releaseInactiveTableSequencers();
+            engine.clear();
+
+            execute("ALTER TABLE u RESUME WAL");
+            drainWalQueue();
+            assertQuery("SELECT ts, c FROM u")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tc
+                            2026-04-01T00:00:00.000000Z\tnull
+                            2026-04-01T00:01:00.000000Z\tnull
+                            2026-04-01T00:02:00.000000Z\t8
+                            """);
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'u'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            suspended
+                            false
                             """);
         });
     }
@@ -903,6 +946,55 @@ public class UpdateTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000000Z\t1\t[[1.0,2.0],[3.0,4.0]]
                             1970-01-01T00:00:01.000000Z\t2\t[[2.0,3.0],[4.0,5.0]]
                             1970-01-01T00:00:02.000000Z\t3\t[]
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateBindNullArrayOnWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tab AS (
+                        SELECT timestamp_sequence(0, 1_000_000) ts, x::INT x, ARRAY[[1.0, 2.0], [3.0, 4.0]] y
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            final BindVariableService bindVariableService = sqlExecutionContext.getBindVariableService();
+            try (DirectArray array = new DirectArray()) {
+                array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 2));
+                array.setDimLen(0, 1);
+                array.setDimLen(1, 1);
+                array.applyShape();
+                array.startMemoryA().putDouble(5);
+
+                bindVariableService.clear();
+                bindVariableService.setArray(0, array);
+                bindVariableService.setArray(0, null);
+                update("UPDATE tab SET y = $1 WHERE x = 1");
+
+                bindVariableService.clear();
+                bindVariableService.define(0, ColumnType.encodeArrayType(ColumnType.DOUBLE, 2), 0);
+                bindVariableService.setStr(0, null);
+                update("UPDATE tab SET y = $1 WHERE x = 2");
+
+                bindVariableService.clear();
+                bindVariableService.setArray(0, array);
+                update("UPDATE tab SET y = $1 WHERE x = 3");
+            }
+            execute("INSERT INTO tab VALUES ('1970-01-01T00:00:03.000000Z', 4, ARRAY[[6.0]])");
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("tab")));
+            assertQuery("tab")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx\ty
+                            1970-01-01T00:00:00.000000Z\t1\tnull
+                            1970-01-01T00:00:01.000000Z\t2\tnull
+                            1970-01-01T00:00:02.000000Z\t3\t[[5.0]]
+                            1970-01-01T00:00:03.000000Z\t4\t[[6.0]]
                             """);
         });
     }
@@ -2268,6 +2360,49 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateSetsAllNullCase() throws Exception {
+        // UPDATE copies the all-NULL CASE into an INT column. On a WAL table the apply job runs the
+        // copy, so a CASE that threw on read suspended the table and left the next INSERT unapplied.
+        assertMemoryLeak(() -> {
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                for (String value : new String[]{"CASE WHEN c > 0 THEN NULL END", "(CASE WHEN c > 0 THEN NULL END)::int"}) {
+                    execute("CREATE TABLE u (ts TIMESTAMP, c INT) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                    execute("""
+                            INSERT INTO u VALUES
+                              ('2026-04-01T00:00:00.000000Z', 7),
+                              ('2026-04-01T00:01:00.000000Z', -7),
+                              ('2026-04-01T00:02:00.000000Z', NULL)""");
+                    drainWalQueue();
+                    execute("UPDATE u SET c = " + value);
+                    execute("INSERT INTO u VALUES ('2026-04-01T00:03:00.000000Z', 8)");
+                    drainWalQueue();
+                    assertQuery("SELECT ts, c FROM u")
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tc
+                                    2026-04-01T00:00:00.000000Z\tnull
+                                    2026-04-01T00:01:00.000000Z\tnull
+                                    2026-04-01T00:02:00.000000Z\tnull
+                                    2026-04-01T00:03:00.000000Z\t8
+                                    """);
+                    if ("WAL".equals(walMode)) {
+                        assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'u'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .returns("""
+                                        suspended
+                                        false
+                                        """);
+                    }
+                    execute("DROP TABLE u");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUpdateSinglePartitionColumnTopAndAroundDense() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table up as" +
@@ -3313,6 +3448,67 @@ public class UpdateTest extends AbstractCairoTest {
                             1970-01-08T16:40:00.000000Z\tquestdb1\t14\tquestdb2
                             1970-01-08T22:40:00.000000Z\trdgb\t15\t
                             """);
+        });
+    }
+
+    @Test
+    public void testUpdateVarcharColumnWithColumnTopLoweredByLaterUpdate() throws Exception {
+        assertMemoryLeak(() -> {
+            final String wal = walEnabled ? " WAL" : "";
+            execute("""
+                    CREATE TABLE up AS (
+                        SELECT timestamp_sequence(0, 4 * 60 * 60 * 1_000_000L) ts,
+                            x lng2,
+                            rnd_bin(10, 20, 2) b0,
+                            rnd_double_array(1) a0
+                        FROM long_sequence(12)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""" + wal);
+            drainWalQueue();
+            // The reference table has every column from the start, so it has no column tops.
+            execute("""
+                    CREATE TABLE ref (
+                        ts TIMESTAMP, lng2 LONG, b0 BINARY, a0 DOUBLE[],
+                        v VARCHAR, s STRING, b BINARY, a DOUBLE[]
+                    ) TIMESTAMP(ts) PARTITION BY DAY""" + wal);
+            execute("INSERT INTO ref(ts, lng2, b0, a0) SELECT ts, lng2, b0, a0 FROM up");
+
+            execute("ALTER TABLE up ADD COLUMN v VARCHAR");
+            execute("ALTER TABLE up ADD COLUMN s STRING");
+            execute("ALTER TABLE up ADD COLUMN b BINARY");
+            execute("ALTER TABLE up ADD COLUMN a DOUBLE[]");
+            drainWalQueue();
+
+            // The last partition gets two rows above its column top; a later update has to copy them.
+            for (String table : new String[]{"ref", "up"}) {
+                execute("INSERT INTO " + table + """
+                         SELECT dateadd('h', x::INT, ts), 12 + x, b0, a0,
+                            'pre-existing varchar value ' || x, 'pre-existing string value ' || x, b0, a0
+                        FROM up CROSS JOIN long_sequence(2)
+                        WHERE lng2 = 12""");
+                drainWalQueue();
+            }
+
+            final String[] updates = {
+                    // Create the column files in the first partition. In the second, lower the column top from row 6 to
+                    // row 4 and write row 6, so the update copies row 7 while the new column top is still above row 0.
+                    "SET v = 'long varchar value ' || lng2, s = 'long string value ' || lng2, b = b0, a = a0 WHERE lng2 IN (5, 11, 13)",
+                    // Lower the column top of both partitions; the values above it move up the new files.
+                    "SET v = 'another varchar value ' || lng2, s = 'another string value ' || lng2, b = b0, a = a0 WHERE lng2 IN (2, 8)",
+                    // Write on both sides of the column top, adjacent rows and row 0 included, with NULL and empty values.
+                    """
+                    SET v = CASE lng2 % 3 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'third varchar value ' || lng2 END,
+                        s = CASE lng2 % 3 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'third string value ' || lng2 END,
+                        b = NULL, a = NULL
+                    WHERE lng2 IN (1, 3, 4, 6, 7, 10, 13)""",
+                    // The columns now start at row 0 of both partitions.
+                    "SET v = 'final varchar value ' || lng2, s = 'final string value ' || lng2, b = b0, a = a0 WHERE lng2 IN (1, 9, 12, 14)",
+            };
+            for (String update : updates) {
+                update("UPDATE ref " + update);
+                update("UPDATE up " + update);
+                drainWalQueue();
+                assertSqlCursors("ref", "up");
+            }
         });
     }
 

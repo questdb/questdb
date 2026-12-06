@@ -83,6 +83,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.network.Net;
@@ -91,6 +92,7 @@ import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.CarrierLocal;
 import io.questdb.std.Chars;
+import io.questdb.std.CpuTopology;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Files;
@@ -144,6 +146,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Paths;
@@ -152,12 +156,15 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -179,6 +186,10 @@ public final class TestUtils {
     private static final Log LOG = LogFactory.getLog(TestUtils.class);
     private static final long THREAD_JOIN_CLEANUP_TIMEOUT_MILLIS = 1_000;
     private static final long THREAD_JOIN_TIMEOUT_MILLIS = 20_000;
+    // per nest of classes, the Rnds generateRandom(Log) seeded from the clock or from -Dfuzz.s0
+    // and -Dfuzz.s1 for the code of the nest
+    private static final ConcurrentHashMap<Class<?>, AtomicLong> generatedRandomCounts = new ConcurrentHashMap<>();
+    private static final StackWalker stackWalker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final Object threadAllocationLock = new Object();
     private static final Object threadCpuTimeLock = new Object();
     private static final CarrierLocal<StringSink> tlSink = new CarrierLocal<>(StringSink::new);
@@ -325,6 +336,9 @@ public final class TestUtils {
                 Assert.fail("Actual cursor does not have record at " + rowIndex);
             }
             rowIndex++;
+            // Before a row can be stashed: the stash compares rows as printed, and printing ignores the flag.
+            assertVarcharAsciiCompliance(metadataActual, l);
+            assertVarcharAsciiCompliance(metadataExpected, r);
             if (timestampValue != -1) {
                 // we are or were stashing record with the same timestamp
                 long tsL = l.getTimestamp(timestampIndex);
@@ -736,11 +750,23 @@ public final class TestUtils {
         assertEventually(assertion, 60);
     }
 
+    /**
+     * Runs {@code assertion} until it completes, for up to 30 seconds, retrying the failures
+     * of {@code exceptionTypesToCatch} and of {@link AssertionError}. It leaves the caller's
+     * set as it was.
+     */
     public static void assertEventually(EventualCode assertion, Set<Class<?>> exceptionTypesToCatch) throws Exception {
-        exceptionTypesToCatch.add(AssertionError.class);
-        assertEventually(assertion, 30, exceptionTypesToCatch);
+        final Set<Class<?>> types = new HashSet<>(exceptionTypesToCatch);
+        types.add(AssertionError.class);
+        assertEventually(assertion, 30, types);
     }
 
+    /**
+     * Runs {@code assertion} until it completes, for up to {@code timeoutSeconds}. A failure of
+     * one of {@code exceptionTypesToCatch}, or of a subclass, makes it try again; that includes
+     * errors such as {@link AssertionError} when the caller lists them. Any other failure, and
+     * the last one when the time is up, goes to the caller.
+     */
     public static void assertEventually(EventualCode assertion, int timeoutSeconds, Set<Class<?>> exceptionTypesToCatch) throws Exception {
         long maxSleepingTimeMillis = 1000;
         long nextSleepingTimeMillis = 10;
@@ -750,11 +776,8 @@ public final class TestUtils {
             try {
                 assertion.run();
                 return;
-            } catch (Exception error) {
-                if (!exceptionTypesToCatch.contains(error.getClass())) {
-                    throw error;
-                }
-                if (System.nanoTime() >= deadline) {
+            } catch (Throwable error) {
+                if (!isInstanceOfAny(exceptionTypesToCatch, error) || System.nanoTime() >= deadline) {
                     throw error;
                 }
             }
@@ -1075,6 +1098,37 @@ public final class TestUtils {
     }
 
     /**
+     * Asserts that {@code configurationClass}, a wrapper around another
+     * {@link WorkerPoolConfiguration}, overrides every method of that interface, so that no
+     * method falls back to the interface default and drops the delegate's value. A method the
+     * class inherits from a superclass counts as an override. {@code isLegacy()} is exempt: its
+     * default derives from {@code getWorkerPoolMode()}.
+     */
+    public static void assertOverridesWorkerPoolConfiguration(Class<? extends WorkerPoolConfiguration> configurationClass) {
+        final ArrayList<String> notOverridden = new ArrayList<>();
+        for (Method method : WorkerPoolConfiguration.class.getMethods()) {
+            if (Modifier.isStatic(method.getModifiers()) || method.getName().equals("isLegacy")) {
+                continue;
+            }
+            final Method resolved;
+            try {
+                resolved = configurationClass.getMethod(method.getName(), method.getParameterTypes());
+            } catch (NoSuchMethodException e) {
+                throw new AssertionError(e);
+            }
+            if (resolved.getDeclaringClass().isInterface()) {
+                notOverridden.add(method.getName());
+            }
+        }
+        notOverridden.sort(null);
+        Assert.assertEquals(
+                configurationClass.getName() + " leaves WorkerPoolConfiguration methods to interface defaults",
+                "[]",
+                notOverridden.toString()
+        );
+    }
+
+    /**
      * Cross-checks every WAL table's reported physical row count against its designated timestamp
      * column's actual on-disk file length. {@link TableReader#getPartitionPhysicalRowCount} is pure
      * {@code _geometry}/{@code _txn} bookkeeping - never itself read back from the files a commit wrote -
@@ -1351,6 +1405,15 @@ public final class TestUtils {
         assertEquals(expected, sink);
     }
 
+    // A VARCHAR value flagged ASCII must be ASCII.
+    public static void assertVarcharAsciiCompliance(RecordMetadata metadata, Record record) {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (metadata.getColumnType(i) == ColumnType.VARCHAR) {
+                assertAsciiCompliance(record.getVarcharA(i));
+            }
+        }
+    }
+
     public static void assertViewState(boolean expectedInvalid, ViewState viewState) {
         assertNotNull(viewState);
         try {
@@ -1359,6 +1422,21 @@ public final class TestUtils {
         } finally {
             viewState.unlockAfterRead();
         }
+    }
+
+    /**
+     * Skips the calling test unless {@link #runOnOneCpu(LeakProneCode)} lowers the CPU count a
+     * thread sees from at least {@code minCpuCount} to 1. Thread CPU sets apply on Linux only, and
+     * both the calling thread's CPU set and the JVM's CPU count must hold {@code minCpuCount} CPUs:
+     * a CPU quota caps the JVM's count below the CPU set.
+     */
+    public static void assumeRestrictableToOneCpu(int minCpuCount) throws IOException {
+        Assume.assumeTrue("thread CPU sets apply on Linux only", Os.isLinux());
+        Assume.assumeTrue("needs at least " + minCpuCount + " allowed CPUs", getThreadAllowedCpus().length >= minCpuCount);
+        Assume.assumeTrue(
+                "needs a JVM CPU count of at least " + minCpuCount,
+                Runtime.getRuntime().availableProcessors() >= minCpuCount
+        );
     }
 
     public static void await(CyclicBarrier barrier) {
@@ -1885,7 +1963,15 @@ public final class TestUtils {
 
     @NotNull
     public static Rnd generateRandom(Log log) {
-        return generateRandom(log, seedOf("fuzz.s0", System.nanoTime()), seedOf("fuzz.s1", System.currentTimeMillis()));
+        // only the clock readings go through mixSeed(): -Dfuzz.s0 and -Dfuzz.s1, set to the printed seeds,
+        // reproduce the run
+        final Rnd rnd = generateRandom(
+                log,
+                seedOf("fuzz.s0", mixSeed(System.nanoTime())),
+                seedOf("fuzz.s1", mixSeed(System.currentTimeMillis()))
+        );
+        generatedRandomCounts.computeIfAbsent(stackWalker.getCallerClass().getNestHost(), _ -> new AtomicLong()).incrementAndGet();
+        return rnd;
     }
 
     @NotNull
@@ -1904,6 +1990,19 @@ public final class TestUtils {
 
     public static String getCsvRoot() {
         return getTestResourcePath("/csv");
+    }
+
+    /**
+     * Returns how many Rnds {@link #generateRandom(Log)} has seeded in this JVM for the code of the
+     * nest of {@code cls}: its top-level class and every class nested in that one. Each of them
+     * logs seeds of its own, which {@code -Dfuzz.s0} and {@code -Dfuzz.s1} replace with one pair
+     * for all, so a test that must replay from the one pair it logged checks that its code seeded
+     * no other Rnd. {@link #generateRandom(Log, long, long)} takes its seeds from the caller and
+     * does not count.
+     */
+    public static long getGeneratedRandomCount(Class<?> cls) {
+        final AtomicLong count = generatedRandomCounts.get(cls.getNestHost());
+        return count != null ? count.get() : 0;
     }
 
     public static int getJavaVersion() {
@@ -1992,6 +2091,18 @@ public final class TestUtils {
         } catch (URISyntaxException e) {
             throw new RuntimeException("Could not determine resource path", e);
         }
+    }
+
+    /**
+     * The CPUs the calling thread may run on, from {@code /proc/thread-self/status}. Linux only.
+     */
+    public static int[] getThreadAllowedCpus() throws IOException {
+        for (String line : java.nio.file.Files.readAllLines(Paths.get("/proc/thread-self/status"))) {
+            if (line.startsWith("Cpus_allowed_list:")) {
+                return CpuTopology.parseCpuList(line.substring("Cpus_allowed_list:".length()));
+            }
+        }
+        throw new AssertionError("no Cpus_allowed_list in /proc/thread-self/status");
     }
 
     public static TestTimestampType getTimestampType() {
@@ -2516,6 +2627,35 @@ public final class TestUtils {
     }
 
     /**
+     * Runs {@code code} on a new thread restricted to the first CPU the calling thread may use, once
+     * {@link Runtime#availableProcessors()} reports that single CPU to it, the way a worker of a
+     * network pool split by CPU socket runs on its socket's CPUs. A failure on that thread fails the
+     * calling test through {@link #rethrowFirst(AtomicReference)}. Linux only.
+     */
+    public static void runOnOneCpu(LeakProneCode code) throws Exception {
+        final int cpu = getThreadAllowedCpus()[0];
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try {
+                Assert.assertEquals(0, Os.setCurrentThreadCpus(new int[]{cpu}));
+                // in a container, the JVM caches the CPU count across threads for a few milliseconds
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                int cpuCount;
+                while ((cpuCount = Runtime.getRuntime().availableProcessors()) != 1 && System.nanoTime() < deadline) {
+                    Os.pause();
+                }
+                Assert.assertEquals("the restricted thread sees only its own CPU", 1, cpuCount);
+                code.run();
+            } catch (Throwable th) {
+                failure.set(th);
+            }
+        });
+        thread.start();
+        thread.join();
+        rethrowFirst(failure);
+    }
+
+    /**
      * Joins all workers against one bounded deadline. Workers still alive at the deadline are interrupted and
      * given a short bounded cleanup window before the method fails.
      */
@@ -2975,6 +3115,14 @@ public final class TestUtils {
     ) {
         int colTypeL = metaL.getColumnType(col);
         int colTypeR = metaR.getColumnType(col);
+        // Two values of equal bytes compare equal whatever their ASCII flags say, and a wrong flag
+        // makes string functions return wrong results.
+        if (colTypeL == ColumnType.VARCHAR) {
+            assertAsciiCompliance(lr.getVarcharA(col));
+        }
+        if (colTypeR == ColumnType.VARCHAR) {
+            assertAsciiCompliance(rr.getVarcharA(col));
+        }
         if (genericStringMatch && colTypeL != colTypeR) {
             if (colTypeL != ColumnType.VARCHAR && colTypeR != ColumnType.VARCHAR) {
                 CharSequence left = readAsCharSequence(colTypeL, lr, col);
@@ -3234,6 +3382,15 @@ public final class TestUtils {
         return ss;
     }
 
+    private static boolean isInstanceOfAny(Set<Class<?>> types, Throwable error) {
+        for (Class<?> type : types) {
+            if (type.isInstance(error)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static long partitionIncrement(TimestampDriver driver, int partitionBy, long fromTimestamp, int totalRows, int partitionCount) {
         long increment = 0;
         if (PartitionBy.isPartitioned(partitionBy)) {
@@ -3375,6 +3532,18 @@ public final class TestUtils {
         properties.setProperty("user", username);
         properties.setProperty("password", password);
         return DriverManager.getConnection(getPgConnectionUri(pgPort), properties);
+    }
+
+    /**
+     * Spreads a clock reading over all 64 bits of a seed: returns the first value of SplitMix64 seeded with it. Rnd
+     * carries the bits of its seeds into the high bits of its values slowly, so Rnds seeded with close raw readings,
+     * such as those of tests that start close together, draw nearly the same first values.
+     */
+    static long mixSeed(long value) {
+        long z = value + 0x9e3779b97f4a7c15L;
+        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+        return z ^ (z >>> 31);
     }
 
     public interface CheckedIntFunction {

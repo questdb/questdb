@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.SecurityContext;
@@ -69,6 +70,7 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.SynchronizedJob;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -78,6 +80,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
@@ -92,6 +95,7 @@ import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -447,16 +451,14 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             " sample by 1h")
                             .noLeakCheck()
                             .assertsPlan("""
-                                    Encode sort light
+                                    Async Stream Group By workers: 1
                                       keys: [timestamp]
-                                        Async Group By workers: 1
-                                          keys: [timestamp]
-                                          keyFunctions: [timestamp_floor_utc('1h',timestamp)]
-                                          values: [count(*)]
-                                          filter: (symbol ~ .*?.ETH [state-shared] and row_id!=100)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                      keyFunctions: [timestamp_floor_utc('1h',timestamp)]
+                                      values: [count(*)]
+                                      filter: (symbol ~ .*?.ETH [state-shared] and row_id!=100)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                                     """);
                 }, 4, 4
         );
@@ -847,6 +849,132 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 );
             }
         });
+    }
+
+    @Test
+    public void testPerFrameErrorPastLimitDoesNotFailQuery() throws Exception {
+        // A per-frame non-critical error in a prefetched later frame (frame 2) must not fail an Async Filter LIMIT
+        // satisfied by frame 0, even when frame 2 fails before the owner collects frame 0. When a larger LIMIT
+        // reaches frame 1 (failing after frame 2), the query deterministically reports frame 1's error.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, Integer.MAX_VALUE);
+
+        final String expectedLimit5 = """
+                x
+                1
+                2
+                3
+                4
+                5
+                """;
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            final AtomicBoolean isFrame2Failing = new AtomicBoolean();
+            final AtomicBoolean isFrame1Failing = new AtomicBoolean();
+            final AtomicBoolean isFrame2Failed = new AtomicBoolean();
+            final AtomicBoolean isFrame1Failed = new AtomicBoolean();
+            PageFrameSequence.setPerFrameErrorHookForTesting(taskIndex -> {
+                if (taskIndex == 2) {
+                    isFrame2Failed.set(true);
+                } else if (taskIndex == 1) {
+                    isFrame1Failed.set(true);
+                }
+            });
+            PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                if (taskIndex == 0) {
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (isFrame2Failing.get() && !isFrame2Failed.get()) {
+                        if (System.nanoTime() > deadline) {
+                            throw new AssertionError(mode + ": frame 2 did not fail");
+                        }
+                        Os.pause();
+                    }
+                    while (isFrame1Failing.get() && !isFrame1Failed.get()) {
+                        if (System.nanoTime() > deadline) {
+                            throw new AssertionError(mode + ": frame 1 did not fail");
+                        }
+                        Os.pause();
+                    }
+                }
+            });
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    final long x = rec.getLong(0);
+                    if (isFrame2Failing.get() && x == 21) {
+                        throw CairoException.nonCritical().put("frame 2 failed");
+                    }
+                    if (isFrame1Failing.get() && x == 11) {
+                        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                        while (!isFrame2Failed.get()) {
+                            if (System.nanoTime() > deadline) {
+                                throw new AssertionError(mode + ": frame 2 did not fail before frame 1");
+                            }
+                            Os.pause();
+                        }
+                        throw CairoException.nonCritical().put("frame 1 failed");
+                    }
+                    return true;
+                }
+            });
+            try {
+                assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, mode), (engine, compiler, context) -> {
+                    context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                    engine.execute("DROP TABLE IF EXISTS x", context);
+                    engine.execute("CREATE TABLE x AS (SELECT x FROM long_sequence(60))", context);
+
+                    final StringSink actual = new StringSink();
+                    try (RecordCursorFactory factory = compiler.compile(
+                            "SELECT * FROM x WHERE test_latched_counter() LIMIT 5",
+                            context
+                    ).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                        isFrame2Failing.set(true);
+                        try {
+                            for (int i = 0; i < 4; i++) {
+                                isFrame2Failed.set(false);
+                                if (i > 0) {
+                                    cursor.toTop();
+                                }
+                                actual.clear();
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                                Assert.assertEquals(mode + " pass " + i, expectedLimit5, actual.toString());
+                                Assert.assertTrue(mode + " pass " + i + ": frame 2 did not fail", isFrame2Failed.get());
+                            }
+                        } finally {
+                            isFrame2Failing.set(false);
+                        }
+                    }
+
+                    try (RecordCursorFactory factory = compiler.compile(
+                            "SELECT * FROM x WHERE test_latched_counter() LIMIT 15",
+                            context
+                    ).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                        isFrame2Failed.set(false);
+                        isFrame1Failed.set(false);
+                        isFrame2Failing.set(true);
+                        isFrame1Failing.set(true);
+                        try {
+                            actual.clear();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                            Assert.fail(mode + ": expected frame 1 error");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "frame 1 failed");
+                        } finally {
+                            isFrame2Failing.set(false);
+                            isFrame1Failing.set(false);
+                        }
+                    }
+                }, configuration, LOG));
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+                PageFrameSequence.setReducedCheckHookForTesting(null);
+                PageFrameSequence.setPerFrameErrorHookForTesting(null);
+            }
+        }
     }
 
     @Test
@@ -1705,6 +1833,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public boolean isStreamGroupByEnabled() {
+            return sqlExecutionContext.isStreamGroupByEnabled();
+        }
+
+        @Override
         public boolean isTimestampRequired() {
             return sqlExecutionContext.isTimestampRequired();
         }
@@ -1858,6 +1991,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         @Override
         public void setRandom(Rnd rnd) {
             sqlExecutionContext.setRandom(rnd);
+        }
+
+        @Override
+        public void setStreamGroupByEnabled(boolean isEnabled) {
+            sqlExecutionContext.setStreamGroupByEnabled(isEnabled);
         }
 
         @Override

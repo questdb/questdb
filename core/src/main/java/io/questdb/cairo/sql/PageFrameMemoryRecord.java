@@ -259,6 +259,11 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         return getArrayDouble1d2d0(columnIndex, columnType, idx0, idx1, rowIndex);
     }
 
+    public long getBatchPageAddress(int columnIndex, long rowIndex, long compactedRowIndex, long valueSize) {
+        final long pageAddress = getPageAddress(columnIndex);
+        return pageAddress != 0 ? pageAddress + rowIndex * valueSize : 0;
+    }
+
     @Override
     public BinarySequence getBin(int columnIndex) {
         final long dataPageAddress = pageAddresses.get(columnOffset + columnIndex);
@@ -853,8 +858,8 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         // record still points at that pool's live buffers. A foreign pool (e.g. a
         // reduce task's) that later frees its buffers leaves boundPool != the
         // navigating pool, forcing a safe rebind.
-        this.boundPool = frameMemory.getPool();
-        this.boundGeneration = boundPool != null ? boundPool.getBindGeneration() : 0;
+        final PageFrameMemoryPool pool = frameMemory.getPool();
+        setBoundPool(pool, pool != null ? pool.getBindGeneration() : 0);
     }
 
     @Override
@@ -870,6 +875,8 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     public void setBoundPool(PageFrameMemoryPool boundPool, long boundGeneration) {
         this.boundPool = boundPool;
         this.boundGeneration = boundGeneration;
+        // Delta output uses native layout but only survives until its frame is released.
+        this.stableStrings &= boundPool == null || boundPool.isFrameStable(frameIndex);
     }
 
     /**
