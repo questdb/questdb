@@ -33,7 +33,6 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
@@ -48,6 +47,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -57,6 +57,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Sequential model fuzz of user backfill into a materialized view with REFRESH LIMIT. A round runs random operations
@@ -387,35 +388,37 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     }
 
     // Every accepted backfill is in the view of the given engine exactly once, at its timestamp, and no refused one is;
-    // one that an ALTER extending the limit may overwrite counts at most once.
+    // one that an ALTER extending the limit may overwrite counts at most once. The first query leaves out the row of
+    // each backfill an ALTER may overwrite at its timestamp, there or not, and must return every other accepted backfill
+    // once at its timestamp, and nothing else; the second finds a backfill with more than one row.
     private static void assertBackfillRows(
             Map<String, Long> accepted,
             Set<String> mayBeOverwritten,
             CairoEngine engine,
             SqlExecutionContext context
     ) throws Exception {
-        final Map<String, Integer> counts = new HashMap<>();
-        try (
-                RecordCursorFactory factory = engine.select("SELECT sym, ts FROM price_1h WHERE sym != 'a'", context);
-                RecordCursor cursor = factory.getCursor(context)
-        ) {
-            final Record record = cursor.getRecord();
-            while (cursor.hasNext()) {
-                final String sym = record.getSymA(0).toString();
-                final Long acceptedTs = accepted.get(sym);
-                Assert.assertNotNull("a refused or unknown backfill is in the view: " + sym + " at " + ts(record.getTimestamp(1)), acceptedTs);
-                Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
-                counts.merge(sym, 1, Integer::sum);
-            }
-        }
-        for (Map.Entry<String, Long> e : accepted.entrySet()) {
-            final int count = counts.getOrDefault(e.getKey(), 0);
+        final StringSink sql = new StringSink();
+        sql.put("SELECT sym, ts FROM price_1h WHERE sym != 'a'");
+        final StringSink expected = new StringSink();
+        expected.put("sym\tts\n");
+        boolean hasOverwritable = false;
+        for (Map.Entry<String, Long> e : new TreeMap<>(accepted).entrySet()) {
             if (mayBeOverwritten.contains(e.getKey())) {
-                Assert.assertTrue("backfill " + e.getKey() + " twice", count <= 1);
+                sql.put(hasOverwritable ? ", '" : " AND concat(sym, '@', ts::long) NOT IN ('").put(e.getKey()).put('@').put(e.getValue()).put('\'');
+                hasOverwritable = true;
             } else {
-                Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + ts(e.getValue()), 1, count);
+                expected.put(e.getKey()).put('\t').put(ts(e.getValue())).put('\n');
             }
         }
+        if (hasOverwritable) {
+            sql.put(')');
+        }
+        sql.put(" ORDER BY sym");
+        // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+        new QueryAssertion(engine, context, null, sql).noLeakCheck().returns(expected);
+        new QueryAssertion(engine, context, null, "SELECT sym FROM (SELECT sym, count() AS row_count FROM price_1h WHERE sym != 'a') WHERE row_count > 1")
+                .noLeakCheck()
+                .returns("sym\n");
     }
 
     // The floor that a refresh under the given limit committed, if it committed one, is the one the model staged for
@@ -662,8 +665,12 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
 
     // A backfill in the band around backfill_max_ts, from three buckets below to three above its floor.
     private void backfill(Rnd rnd, Round r, boolean isDuringRun, ShapeCounts counts) throws Exception {
+        // backfill_max_ts is set under the view's limit: the draw below starts from it
+        assertQuery("SELECT backfill_max_ts IS NOT NULL AS has_backfill_max_ts FROM materialized_views() WHERE view_name = 'price_1h'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("has_backfill_max_ts\ntrue\n");
         final long backfillMaxTs = readTimestamp(engine, sqlExecutionContext, "SELECT backfill_max_ts FROM materialized_views() WHERE view_name = 'price_1h'");
-        Assert.assertNotEquals(Numbers.LONG_NULL, backfillMaxTs);
         final long ts = backfillMaxTs + (rnd.nextInt(7) - 3) * HOUR_MICROS - (1 + rnd.nextInt(59)) * MINUTE_MICROS;
         if (ts < 0) {
             return;

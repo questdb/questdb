@@ -551,6 +551,11 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
 
             // One base row every 2 hours from 2022-02-24, one view bucket each: the committed batches hold the first
             // buckets, and no later one.
+            assertQuery("SELECT count() > 0 AS has_first_batch, count() < 30 AS lacks_later_buckets FROM price_1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("has_first_batch\tlacks_later_buckets\ntrue\ttrue\n");
             final long rowCount;
             try (
                     RecordCursorFactory factory = select("SELECT count() FROM price_1h");
@@ -559,8 +564,6 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
                 Assert.assertTrue(cursor.hasNext());
                 rowCount = cursor.getRecord().getLong(0);
             }
-            Assert.assertTrue("rows of the first batch: " + rowCount, rowCount > 0);
-            Assert.assertTrue("rows after the failed rebuild: " + rowCount, rowCount < 30);
             final StringBuilder expected = new StringBuilder(sym).append("\tts\n");
             final DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'");
             for (int i = 1; i <= rowCount; i++) {

@@ -31,7 +31,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.pool.PoolListener;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalTxnType;
@@ -2097,32 +2096,41 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     // Every accepted backfill of the band fuzz is in price_1h exactly once at its timestamp, and no refused one is; one
-    // that a later ALTER may overwrite counts at most once. Returns how many count exactly once.
+    // that a later ALTER may overwrite counts at most once. The first query leaves out the row of each backfill a later
+    // ALTER may overwrite at its timestamp, there or not, and must return every other accepted backfill once at its
+    // timestamp, and nothing else; the second finds a backfill with more than one row. A refresh of the worker pool that
+    // removes the row of an overwritable backfill while the check runs changes neither result. Returns how many count
+    // exactly once.
     private static int assertBandBackfillRows(TestServerMain serverMain, Map<String, Long> accepted, Set<String> mayBeOverwritten) throws Exception {
-        final Map<String, Integer> counts = new HashMap<>();
-        try (
-                RecordCursorFactory factory = serverMain.getEngine().select("select sym, ts from price_1h where sym != 'a'", serverMain.getSqlExecutionContext());
-                RecordCursor cursor = factory.getCursor(serverMain.getSqlExecutionContext())
-        ) {
-            final Record record = cursor.getRecord();
-            while (cursor.hasNext()) {
-                final String sym = record.getSymA(0).toString();
-                final Long acceptedTs = accepted.get(sym);
-                Assert.assertNotNull("a refused backfill is in the view: " + sym, acceptedTs);
-                Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
-                counts.merge(sym, 1, Integer::sum);
-            }
-        }
+        final StringSink sql = new StringSink();
+        sql.put("SELECT sym, ts FROM price_1h WHERE sym != 'a'");
+        final StringSink expected = new StringSink();
+        expected.put("sym\tts\n");
+        boolean hasOverwritable = false;
         int exactlyOnceCount = 0;
-        for (Map.Entry<String, Long> e : accepted.entrySet()) {
-            final int count = counts.getOrDefault(e.getKey(), 0);
+        for (Map.Entry<String, Long> e : new TreeMap<>(accepted).entrySet()) {
             if (mayBeOverwritten.contains(e.getKey())) {
-                Assert.assertTrue("backfill " + e.getKey() + " twice", count <= 1);
+                sql.put(hasOverwritable ? ", '" : " AND concat(sym, '@', ts::long) NOT IN ('").put(e.getKey()).put('@').put(e.getValue()).put('\'');
+                hasOverwritable = true;
             } else {
-                Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + Micros.toUSecString(e.getValue()), 1, count);
+                expected.put(e.getKey()).put('\t').put(Micros.toUSecString(e.getValue())).put('\n');
                 exactlyOnceCount++;
             }
         }
+        if (hasOverwritable) {
+            sql.put(')');
+        }
+        sql.put(" ORDER BY sym");
+        // no memory usage check: it reads process-wide counters per memory tag, which the started server's threads
+        // change on their own
+        new QueryAssertion(serverMain.getEngine(), serverMain.getSqlExecutionContext(), null, sql)
+                .noLeakCheck()
+                .noMemoryUsageCheck()
+                .returns(expected);
+        new QueryAssertion(serverMain.getEngine(), serverMain.getSqlExecutionContext(), null, "SELECT sym FROM (SELECT sym, count() AS row_count FROM price_1h WHERE sym != 'a') WHERE row_count > 1")
+                .noLeakCheck()
+                .noMemoryUsageCheck()
+                .returns("sym\n");
         return exactlyOnceCount;
     }
 

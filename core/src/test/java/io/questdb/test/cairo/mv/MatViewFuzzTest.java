@@ -436,6 +436,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 TestUtils.assertEquals(expected, removedByBase);
                 replay.assertBaseRows();
 
+                // Without stream group-by, the base's SELECT DISTINCT ts sorts a hash group-by, and the sort's cursor
+                // supports random access: the builder fails though the base holds the replay's rows, and the replay
+                // passes the builder's error on.
+                sqlExecutionContext.setStreamGroupByEnabled(false);
+                try {
+                    replay.assertBaseRows();
+                    Assert.fail("the replay passes a check the builder fails");
+                } catch (AssertionError e) {
+                    TestUtils.assertEquals("supports random access (remove .noRandomAccess()) expected:<false> but was:<true>", e.getMessage());
+                } finally {
+                    sqlExecutionContext.setStreamGroupByEnabled(configuration.isSqlStreamGroupByEnabled());
+                }
+
                 // A replay that misses the last transaction and takes on one the base did not ends with other rows than
                 // the base.
                 final ObjList<FuzzTransaction> divergingTransactions = new ObjList<>();
@@ -1458,45 +1471,37 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
         drainOperationsFuzzQueues();
         final MatViewState state = opsViewState("mv2");
-        final int[] readings = new int[2];
         if (op.racedViewOutcome == MatViewFuzzOpGenerator.RACED_VIEW_BUILT_BEFORE_CHANGE) {
             Assert.assertTrue("the view built while the change applied is valid", state.isInvalid());
             Assert.assertEquals(MatViewBareNameGuard.invalidationReason("count"), state.getInvalidationReasonForReport());
-            countBareNameReadings("mv2", "[racedView=built before the change]", readings);
-            Assert.assertEquals("buckets of the view built before the change that call count()", 0, readings[0]);
-            Assert.assertTrue("buckets of the view built before the change", readings[1] > 0);
+            assertBareNameReadings("mv2", "[racedView=built before the change]", "reading\ncolumn\n");
         } else {
             execute("REFRESH MATERIALIZED VIEW mv2 INCREMENTAL");
             drainOperationsFuzzQueues();
             Assert.assertFalse("the view built after the change is invalid: " + state.getInvalidationReasonForReport(), state.isInvalid());
-            countBareNameReadings("mv2", "[racedView=built after the change]", readings);
-            Assert.assertTrue("buckets of the view built after the change", readings[0] > 0);
-            Assert.assertEquals("buckets of the view built after the change that read the column", 0, readings[1]);
+            assertBareNameReadings("mv2", "[racedView=built after the change]", "reading\ncall\n");
         }
         execute("DROP MATERIALIZED VIEW mv2");
         drainWalAndMatViewQueues();
     }
 
-    // Counts the buckets of the view that call count(), which hold a positive count, in readings[0], and those that
-    // read the column count, which holds NULL since no row of a bare-name round writes it, in readings[1].
-    private static void countBareNameReadings(String viewName, String context, int[] readings) throws SqlException {
-        readings[0] = 0;
-        readings[1] = 0;
-        try (
-                SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile("SELECT count FROM " + viewName, sqlExecutionContext).getRecordCursorFactory();
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-        ) {
-            final Record record = cursor.getRecord();
-            while (cursor.hasNext()) {
-                final long count = record.getLong(0);
-                if (count == Numbers.LONG_NULL) {
-                    readings[1]++;
-                } else {
-                    Assert.assertTrue("a bucket counts its rows " + context, count > 0);
-                    readings[0]++;
-                }
-            }
+    // Asserts the readings of the bare name count that the buckets of the view hold, apart from the open readings, which
+    // the check leaves out: call for a bucket that called count(), which holds its positive row count; column for one that
+    // read the column, which holds NULL, since no row of a bare-name round writes it; call without rows for a count()
+    // below 1, which no bucket may hold. expected lists the readings after the header, in their order.
+    private static void assertBareNameReadings(String viewName, String context, String expected, String... openReadings) throws Exception {
+        final StringSink sql = new StringSink();
+        sql.put("SELECT DISTINCT reading FROM (SELECT CASE WHEN \"count\" IS NULL THEN 'column' WHEN \"count\" > 0 THEN 'call'")
+                .put(" ELSE 'call without rows' END AS reading FROM ").put(viewName).put(')');
+        for (int i = 0; i < openReadings.length; i++) {
+            sql.put(i == 0 ? " WHERE" : " AND").put(" reading != '").put(openReadings[i]).put('\'');
+        }
+        sql.put(" ORDER BY reading");
+        try {
+            // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+            new QueryAssertion(engine, sqlExecutionContext, null, sql).noLeakCheck().expectSize().returns(expected);
+        } catch (AssertionError e) {
+            throw new AssertionError("readings of the buckets of " + viewName + ' ' + context, e);
         }
     }
 
@@ -1516,19 +1521,15 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         drainOperationsFuzzQueues();
         Assert.assertFalse("view is invalid: " + state.getInvalidationReasonForReport() + ' ' + context, state.isInvalid());
 
-        final int[] readings = new int[2];
-        countBareNameReadings("mv", context, readings);
-        final int callRowCount = readings[0];
-        final int columnRowCount = readings[1];
-        LOG.info().$("fuzz: view rows [callRows=").$(callRowCount).$(", columnRows=").$(columnRowCount)
-                .$(", mixedByAlter=").$(generator.isReadingMixedByAlter())
+        LOG.info().$("fuzz: view rows [mixedByAlter=").$(generator.isReadingMixedByAlter())
+                .$(", rowsReadingColumn=").$(generator.isRowsReadingColumn())
                 .I$();
-        if (!generator.isReadingMixedByAlter()) {
-            if (generator.isRowsReadingColumn()) {
-                Assert.assertEquals("buckets that call count() in a view whose rows read the column " + context, 0, callRowCount);
-            } else {
-                Assert.assertEquals("buckets that read the column in a view whose rows call count() " + context, 0, columnRowCount);
-            }
+        if (generator.isReadingMixedByAlter()) {
+            assertBareNameReadings("mv", context, "reading\n", "call", "column");
+        } else if (generator.isRowsReadingColumn()) {
+            assertBareNameReadings("mv", context, "reading\n", "column");
+        } else {
+            assertBareNameReadings("mv", context, "reading\n", "call");
         }
     }
 
@@ -1982,8 +1983,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // policy and the DDL of mv. Like the twin, it lives for the check only.
     private static void checkOperationsFuzzShowCreate(MatViewFuzzOracle oracle, CharSequence context) throws Exception {
         final String ddl = showCreateOperationsFuzzView("mv");
+        // a DDL that does not name the view as 'mv' replays as mv itself, which the replay refuses as existing
         final String replayDdl = ddl.replace("CREATE MATERIALIZED VIEW 'mv'", "CREATE MATERIALIZED VIEW 'mv_replay'");
-        Assert.assertNotEquals(ddl, replayDdl);
         try {
             execute(replayDdl);
         } catch (SqlException e) {
@@ -2074,7 +2075,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             String viewSql,
             String viewName,
             BaseRowsReplay baseRowsReplay
-    ) throws SqlException {
+    ) throws Exception {
         baseRowsReplay.assertBaseRows();
         assertViewMatchesBase(compiler, viewSql, viewName, baseRowsReplay.removedRanges, baseRowsReplay.emptiedPartitions);
     }
@@ -4493,6 +4494,10 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         private final TimestampDriver.TimestampFloorMethod partitionFloor;
         // the floors of the partitions that hold the rows a replace commit replaces
         private final LongList replacedPartitions = new LongList();
+        // the base's designated timestamp column
+        private final String timestampColumnName;
+        // the driver of the base's timestamp type, which prints its timestamps as the query result does
+        private final TimestampDriver timestampDriver;
         // the distinct timestamps of the base rows
         private final TreeSet<Long> timestamps = new TreeSet<>();
         // false once a transaction removed rows that the replay does not model: DROP PARTITION, TTL or a dropped and
@@ -4506,9 +4511,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             final int timestampType;
             try (TableReader reader = engine.getReader(baseTableName)) {
                 timestampType = reader.getMetadata().getTimestampType();
+                timestampColumnName = reader.getMetadata().getColumnName(reader.getMetadata().getTimestampIndex());
                 partitionFloor = PartitionBy.getPartitionFloorMethod(timestampType, reader.getPartitionedBy());
                 partitionCeil = PartitionBy.getPartitionCeilMethod(timestampType, reader.getPartitionedBy());
             }
+            timestampDriver = ColumnType.getTimestampDriver(timestampType);
             final LongList initialTimestamps = new LongList();
             fuzzer.collectInitialRowTimestamps(timestampType, initialTimestamps);
             for (int i = 0, n = initialTimestamps.size(); i < n; i++) {
@@ -4516,19 +4523,39 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             }
         }
 
-        // Asserts that the replay ends with the rows the base holds, so that it saw the partitions the base emptied.
-        void assertBaseRows() throws SqlException {
+        // Asserts that the replay ends with the rows the base holds, so that it saw the partitions the base emptied: the
+        // distinct designated timestamps of the base are the replay's.
+        void assertBaseRows() throws Exception {
             if (!isExact) {
                 return;
             }
-            final TreeSet<Long> baseTimestamps = new TreeSet<>();
-            readBaseTimestamps(baseTimestamps);
-            if (!baseTimestamps.equals(timestamps)) {
+            final StringSink expected = new StringSink();
+            expected.put(timestampColumnName).put('\n');
+            for (long ts : timestamps) {
+                timestampDriver.append(expected, ts);
+                expected.put('\n');
+            }
+            try {
+                // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+                new QueryAssertion(engine, sqlExecutionContext, null,
+                        "SELECT DISTINCT " + timestampColumnName + " FROM " + baseTableName + " ORDER BY " + timestampColumnName)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp(timestampColumnName)
+                        .returns(expected);
+            } catch (AssertionError e) {
+                // The builder's error holds both lists whole. The failure names the first timestamp that only one side
+                // holds, unless the two agree and the builder failed on another check.
+                final TreeSet<Long> baseTimestamps = new TreeSet<>();
+                readBaseTimestamps(baseTimestamps);
+                if (baseTimestamps.equals(timestamps)) {
+                    throw e;
+                }
                 final TreeSet<Long> baseOnly = new TreeSet<>(baseTimestamps);
                 baseOnly.removeAll(timestamps);
                 final TreeSet<Long> replayOnly = new TreeSet<>(timestamps);
                 replayOnly.removeAll(baseTimestamps);
-                Assert.fail("the replay of the transactions of " + baseTableName + " ends with other rows than the base [baseOnly="
+                throw new AssertionError("the replay of the transactions of " + baseTableName + " ends with other rows than the base [baseOnly="
                         + (baseOnly.isEmpty() ? "none" : baseOnly.size() + " from " + baseOnly.first())
                         + ", replayOnly=" + (replayOnly.isEmpty() ? "none" : replayOnly.size() + " from " + replayOnly.first()) + ']');
             }
