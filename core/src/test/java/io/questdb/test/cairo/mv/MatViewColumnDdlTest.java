@@ -1381,6 +1381,58 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMappingKeptWhenDropColumnRefusedAfterWriterCatchUp() throws Exception {
+        // A WAL writer that other writers' column changes left behind learns of them when the view's sequencer turns its
+        // own change down, and catches up with the view's columns. Its DROP COLUMN of the column that another writer
+        // dropped then fails the writer's check against those columns and never reaches the sequencer: the view's
+        // columns and the mapping stay as the other writers left them.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            final String sql = "ALTER MATERIALIZED VIEW price_1h DROP COLUMN price";
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    WalWriter staleWriter = engine.getWalWriter(viewToken)
+            ) {
+                final AlterOperation dropColumn = compiler.compile(sql, sqlExecutionContext).getAlterOperation();
+                assertMapping("price_1h", "", "");
+                // the statements take other writers of the view, as this one is checked out
+                execute(sql);
+                assertMapping("price_1h", "", "price");
+                // x sets the view's columns apart from the stale writer's, which still have price and lack x
+                execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN x INT");
+                assertMapping("price_1h", "x", "price");
+                final long seqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+                dropColumn.withContext(sqlExecutionContext);
+                dropColumn.withSqlStatement(sql);
+                try {
+                    staleWriter.apply(dropColumn, true);
+                    Assert.fail("the view no longer has the column that the stale writer's change drops");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals("cannot remove, column does not exist [table=price_1h, column=price]", e.getFlyweightMessage());
+                }
+                Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(viewToken));
+                assertMapping("price_1h", "x", "price");
+            }
+            drainWalQueue();
+            assertColumns("price_1h", """
+                    column\ttype
+                    ts\tTIMESTAMP
+                    sym\tSYMBOL
+                    amount\tDOUBLE
+                    x\tINT
+                    """);
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "x", "price");
+            assertViewValid("price_1h");
+        });
+    }
+
+    @Test
     public void testMappingKeptWhenDropColumnRefusedByExpiryPolicyChange() throws Exception {
         // A compiled DROP COLUMN that executes after the view's EXPIRE ROWS policy changed asks for a fresh compile,
         // and drops nothing: the mapping keeps the column. Once the policy is the one the statement compiled against,
