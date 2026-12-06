@@ -227,17 +227,27 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
     }
 
     /**
-     * A DROP TABLE of a table the engine reports as local (CairoEngine.isLocalTableDrop) passes the gate on a
-     * read-only node; a DROP of any other table, a DROP ALL TABLES, and every other write
-     * type stay refused. The configuration-only overload knows no engine and refuses it.
+     * A DROP TABLE or DROP MATERIALIZED VIEW of a table the engine reports as local (CairoEngine.isLocalTableDrop)
+     * passes the gate on a read-only node; a DROP of any other table, a DROP VIEW, a DROP ALL TABLES, and every
+     * other write type stay refused. The configuration-only overload knows no engine and refuses it.
      */
     @Test
     public void testLocalTableDropExemption() throws Exception {
         assertMemoryLeak(() -> {
             Assert.assertFalse(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation(LOCAL_DROP_TABLE), engine));
+            Assert.assertFalse(ReadOnlyStatementGate.isRefusedOnReadOnly(
+                    CompiledQuery.DROP,
+                    new GenericDropOperation(io.questdb.cairo.OperationCodes.DROP_MAT_VIEW, null, LOCAL_DROP_TABLE, 0, false),
+                    engine
+            ));
             Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation(LOCAL_DROP_TABLE), engine.getConfiguration()));
             Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation("other"), engine));
             Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(
+                    CompiledQuery.DROP,
+                    new GenericDropOperation(io.questdb.cairo.OperationCodes.DROP_VIEW, null, LOCAL_DROP_TABLE, 0, false),
+                    engine
+            ));
             Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(
                     CompiledQuery.DROP,
                     new GenericDropOperation(io.questdb.cairo.OperationCodes.DROP_ALL, null, LOCAL_DROP_TABLE, 0, false),
