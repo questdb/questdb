@@ -8005,6 +8005,25 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     setTickExprBindVariable("[$now]T15:00:00UTC", false);
                     final String noDurBind = "SELECT count() FROM " + table + " WHERE ts IN $1";
                     assertExceptionNoLeakCheck(noDurBind, noDurBind.indexOf("$1"), "Invalid date: 2025-01-24T15:00:00UTC");
+
+                    // Malformed date-list prefixes with three semicolons before T<digit> reject cleanly
+                    // across literals, STRING/VARCHAR bind variables, and runtime row expressions.
+                    for (String[] badCase : new String[][]{
+                            {"[2024-01-01;1h;1d;2 2024-01-05T10:00]T09:00;1h", "Count not a number"},
+                            {"[2024-01-01;1h;1d;2T10:00]T[09:00,10:00];1h", "Count not a number"},
+                            {"[;;;T0]T09:00;1h", "Period not a number"}
+                    }) {
+                        final String badLit = "SELECT count() FROM " + table + " WHERE ts IN '" + badCase[0] + "'";
+                        assertExceptionNoLeakCheck(badLit, badLit.indexOf('\''), badCase[1]);
+                        for (boolean isVarchar : new boolean[]{false, true}) {
+                            setTickExprBindVariable(badCase[0], isVarchar);
+                            final String badBind = "SELECT count() FROM " + table + " WHERE ts IN $1";
+                            assertExceptionNoLeakCheck(badBind, badBind.indexOf("$1"), badCase[1]);
+                        }
+                        final String badCaseExpr = "SELECT count() FROM " + table
+                                + " WHERE ts IN CASE WHEN ts > 0 THEN '" + badCase[0] + "' ELSE '' END";
+                        assertExceptionNoLeakCheck(badCaseExpr, badCaseExpr.indexOf("CASE"), badCase[1]);
+                    }
                 }
 
                 // On TIMESTAMP (micros), 9-digit fractional seconds with a duration stay rejected on both

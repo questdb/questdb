@@ -8987,6 +8987,8 @@ public final class IntervalUtils {
             int durationMode,
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
+        // parseIntervalWithSuffix() handles DURATION_VALIDATE_ONLY and DURATION_SKIP via a non-null parsedSuffix.
+        assert durationMode == DURATION_APPLY || durationMode == DURATION_ANY_FORMAT_ONLY;
         int writeIndex = out.size();
         int pos0 = 0, pos1 = 0, pos2 = 0;
         int p = -1;
@@ -9038,7 +9040,6 @@ public final class IntervalUtils {
                 }
             case 0:
                 // single semicolon, expect a period format after date
-                assert durationMode == DURATION_APPLY || durationMode == DURATION_ANY_FORMAT_ONLY;
                 return parseRange(
                         timestampDriver,
                         seq,
@@ -9054,8 +9055,6 @@ public final class IntervalUtils {
             case 2:
                 // 2018-01-10T10:30:00.000Z;30m;2d;2
                 // means 10:30-11:00 every second day starting 2018-01-10
-                // a date that keeps its own extent has a single ';'
-                assert durationMode == DURATION_APPLY;
                 int period;
                 try {
                     period = Numbers.parseInt(seq, pos1 + 1, pos2 - 1);

@@ -352,6 +352,7 @@ public class WalTickExprTest extends AbstractCairoTest {
                         "ts IN to_str(ts, 'yyyy/MM/dd')",
                         "ts IN concat(to_str(systimestamp(), 'yyyy-MM-dd'), '@Invalid/Zone')",
                         "ts IN CASE WHEN ts > 0 THEN '' ELSE '' END",
+                        "ts IN CASE WHEN ts > 0 THEN '[;;;T0]T09:00;1h' ELSE '' END",
                         "ts IN CASE WHEN ts > 0 THEN '[$today..$today + 2000d]T09:00' ELSE '' END",
                         "ts IN CASE WHEN ts > 0 THEN '$today + 100000y' ELSE '' END",
                         "ts IN CASE WHEN ts = '2024-01-01T00:00:00.000000Z' THEN '2024-01-01' ELSE 'bad' END",
@@ -1989,7 +1990,20 @@ public class WalTickExprTest extends AbstractCairoTest {
                 // too: $today would hold the 09:00 of the second row
                 assertUpdateAppliedWithSecondRowValue("[$tomorrow..$today@Bogus/Zone, $today]", "ts IN " + column, "21221");
                 assertUpdateAppliedWithSecondRowValue("[$tomorrow..$today@Bogus/Zone, $today]", "ts NOT IN " + column, "12112");
+                // Malformed date-list prefixes with three semicolons before T<digit> must throw
+                // SqlException (not AssertionError) so WAL apply stays lenient without suspending.
+                for (String badExpr : new String[]{
+                        "[2024-01-01;1h;1d;2T10:00]T09:00;1h",
+                        "[2024-01-01;1h;1d;2 2024-01-05T10:00]T09:00;1h",
+                        "[2024-01-01;1h;1d;2T10:00]T[09:00,10:00];1h",
+                        "[;;;T0]T09:00;1h"
+                }) {
+                    assertUpdateAppliedWithSecondRowValue(badExpr, "ts IN " + column, "21221");
+                    assertUpdateAppliedWithSecondRowValue(badExpr, "ts NOT IN " + column, "12112");
+                }
             }
+            assertUpdateApplied("ts IN CASE WHEN ts > 0 THEN '[;;;T0]T09:00;1h' ELSE '' END", "11111");
+            assertUpdateApplied("ts NOT IN CASE WHEN ts > 0 THEN '[;;;T0]T09:00;1h' ELSE '' END", "22222");
         });
     }
 

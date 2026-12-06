@@ -11093,6 +11093,27 @@ public class TickExprTest {
         assertParseFailsAtEveryCheckLevel("[$now - 1h..$now]T15:00:00UTC;1x", friday, "Invalid duration unit: x");
         assertParseFailsAtEveryCheckLevel("[$now]T15:00:00UTC;1x", friday, "Invalid duration unit: x");
         assertParseFailsAtEveryCheckLevel("[2025-01-24;1hT10:00]T15:00:00UTC;1h", friday, "Expected number before unit 'T'");
+        // Malformed date-list prefixes with three semicolons before T<digit> enter case 2 of
+        // parseIntervalSuffix() under DURATION_ANY_FORMAT_ONLY and must reject with SqlException
+        // rather than tripping an assertion, matching the no-duration DURATION_APPLY errors.
+        assertParseFailsAtEveryCheckLevel("[2024-01-01;1h;1d;2T10:00]T09:00;1h", friday, "Count not a number");
+        assertParseFailsAtEveryCheckLevel("[2024-01-01;1h;1d;2T10:00]T09:00", friday, "Count not a number");
+        assertParseFailsAtEveryCheckLevel("[2024-01-01;1h;1d;2 2024-01-05T10:00]T09:00;1h", friday, "Count not a number");
+        assertParseFailsAtEveryCheckLevel("[2024-01-01;1h;1d;2T10:00]T[09:00,10:00];1h", friday, "Count not a number");
+        assertParseFailsAtEveryCheckLevel("[;;;T0]T09:00;1h", friday, "Period not a number");
+        assertParseFailsAtEveryCheckLevel("[;;;T0]T09:00", friday, "Period not a number");
+        assertParseFailsAtEveryCheckLevel("[2024-01-01;1h;1d;2T10:00, $now]T09:00;1h", friday, "Count not a number");
+        assertValidateFailsWith("[2024-01-01;1h;1d;2T10:00, $now]T09:00;1h", friday, "Count not a number");
+        assertParseFailsAtEveryCheckLevel(
+                "[$now, 2024-01-01;1h;1d;2T10:00]T09:00;1h",
+                friday,
+                "Invalid interval format (too many semicolons): 2024-01-01;1h;1d;2T10:00;1h"
+        );
+        assertValidateFailsWith(
+                "[$now, 2024-01-01;1h;1d;2T10:00]T09:00;1h",
+                friday,
+                "Invalid interval format (too many semicolons): 2024-01-01;1h;1d;2T10:00;1h"
+        );
         assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T15:00:00UTC;1h;1d", saturday, "Invalid interval format: ;1h;1d");
         assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T15:00:00UTC;1x;bad;1", saturday, "Period not a number");
         assertParseFails("$nowT[00..23]:[00..59]:00;1h", friday, IntervalUtils.TICK_CHECK_ALL, 7,
