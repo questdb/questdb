@@ -87,10 +87,8 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     private static final String BACKFILL_FUZZ_ROUNDS_PROPERTY = "questdb.fuzz.matview.backfill.rounds";
     private static final long HOUR_MICROS = 3_600_000_000L;
     private static final Log LOG = LogFactory.getLog(ServerMainMatViewBackfillTest.class);
-    // base max 12:00 and REFRESH LIMIT 1 HOUR put the view's boundary bucket floor at 11:00
-    private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
-            + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
-            + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // view v's refusal of its row at 12:45
+    private static final String MANAGED_ZONE_MESSAGE = managedZoneMessage("v");
     // a view without REFRESH LIMIT that gains one once its WAL applies an ALTER: a retry after the apply can pass
     private static final String PENDING_LIMIT_MESSAGE = "cannot modify materialized view until its REFRESH LIMIT applies [view=v]";
     // the kinds of a fuzz flush's view row, see testMixedTableBackfillFlushFuzz()
@@ -1398,6 +1396,57 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testIlpTcpViewCommitRefusalWithMultiByteViewName() throws Exception {
+        // A view whose name has 2- and 3-byte UTF-8 chars refuses an ILP/TCP sender's rows at the max-uncommitted-rows
+        // commit and at the commit as the connection closes. Every line that the server logs for the refusals carries
+        // the name intact, as valid UTF-8: the discarded rows, the refused commit, the refused line and the refused
+        // commit at the close. The name has no 4-byte char: the refused line logs the line's table name as UTF-8 through
+        // Utf8s.putSafe(), which renders a supplementary char as "??" (Utf8sTest#testPutSafeValidFourByteSequence).
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithoutIntervalCommits(
+                    null,
+                    PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS.getEnvVarName(), "3"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                final String viewName = "вью_価格";
+                final String refusal = managedZoneMessage(viewName);
+                createBackfillableView(serverMain, engine, viewName);
+
+                // row 3 commits rows 1-3, which the view refuses, and the refused line drops the connection
+                capture.start();
+                sendUntilDropped(viewName, "s", sender -> writeRowsToView(sender, viewName, "s", "07:00", "12:45", "08:00"));
+                capture.drain();
+                assertDiscardedRows(capture, viewName, 3, "07:00", "12:45", refusal);
+                assertRefusedLine(capture, viewName, refusal);
+
+                // the commit as the connection closes refuses rows 1-2
+                capture.start();
+                try (Sender sender = newTcpSender()) {
+                    writeRowsToView(sender, viewName, "s", "07:00", "12:45");
+                }
+                capture.waitForRegex("cannot commit writer transaction, rolling back before releasing it \\[table=");
+                capture.drain();
+                assertDiscardedRows(capture, viewName, 2, "07:00", "12:45", refusal);
+                assertCloseCommitErrorWithoutStackTrace(capture, viewName, refusal);
+                assertNoCriticalIlpLine(capture);
+
+                // the view still takes rows, and neither refused commit left one
+                sendFreshViewRow(serverMain, viewName, "s");
+                awaitRefreshed(engine, viewName, 1, true);
+                serverMain.assertSql("select * from " + viewName + " order by sym, ts", """
+                        sym\tprice\tts
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        s\t2.0\t2024-09-10T02:00:00.000000Z
+                        """);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testIlpTcpViewLineWithoutTimestampRefusedAlone() throws Exception {
         // An ILP/TCP view line without a timestamp takes the server's time, which lies past every floor of the frozen
         // zone at every retry: the line is refused as it appends, as a bad line, logged as an error, not as critical.
@@ -2080,10 +2129,15 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     // The commit of view v's rows as an ILP/TCP connection closed failed for the refusal, which the server logged once,
     // as an error without a stack trace.
     private static void assertCloseCommitErrorWithoutStackTrace(LogCapture capture, String refusal) {
+        assertCloseCommitErrorWithoutStackTrace(capture, "v", refusal);
+    }
+
+    // As assertCloseCommitErrorWithoutStackTrace(LogCapture, String), for the view named viewName.
+    private static void assertCloseCommitErrorWithoutStackTrace(LogCapture capture, String viewName, String refusal) {
         assertLogCount(
                 capture,
-                "Z E i\\.q\\.c\\.l\\.t\\.TableUpdateDetails cannot commit writer transaction, rolling back before releasing it \\[table=v~\\d+,ex="
-                        + Pattern.quote(refusal) + "]\\r?\\n",
+                "Z E i\\.q\\.c\\.l\\.t\\.TableUpdateDetails cannot commit writer transaction, rolling back before releasing it \\[table="
+                        + Pattern.quote(viewName) + "~\\d+,ex=" + Pattern.quote(refusal) + "]\\r?\\n",
                 1
         );
         assertLogCount(capture, "cannot commit writer transaction[^\\n]*\\n\\s+at ", 0);
@@ -2103,10 +2157,16 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     // The view's writer refused one transaction and discarded its rows, from minTime to maxTime on 2024-09-10, such as
     // "07:00", for the reason.
     private static void assertDiscardedRows(LogCapture capture, int rowCount, String minTime, String maxTime, String reason) {
+        assertDiscardedRows(capture, "v", rowCount, minTime, maxTime, reason);
+    }
+
+    // As assertDiscardedRows(LogCapture, int, String, String, String), for the view named viewName.
+    private static void assertDiscardedRows(LogCapture capture, String viewName, int rowCount, String minTime, String maxTime, String reason) {
         assertLogCount(capture, "pre-commit check refused the transaction", 1);
         assertLogCount(
                 capture,
-                "Z E i\\.q\\.c\\.w\\.WalWriter pre-commit check refused the transaction, discarding its rows \\[table=v~\\d+, "
+                "Z E i\\.q\\.c\\.w\\.WalWriter pre-commit check refused the transaction, discarding its rows \\[table="
+                        + Pattern.quote(viewName) + "~\\d+, "
                         + Pattern.quote("rows=" + rowCount + ", minTs=2024-09-10T" + minTime + ":00.000000Z, maxTs=2024-09-10T" + maxTime
                         + ":00.000000Z, reason=" + reason + ']'),
                 1
@@ -2145,14 +2205,19 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     // The server answered the view's clean refusal of an ILP/TCP sender's rows as a refused line: one error line that
     // quotes the refusal, and no critical line. It logged the refused commit once, without a stack trace.
     private static void assertRefusedLine(LogCapture capture, String refusal) {
+        assertRefusedLine(capture, "v", refusal);
+    }
+
+    // As assertRefusedLine(LogCapture, String), for the view named viewName.
+    private static void assertRefusedLine(LogCapture capture, String viewName, String refusal) {
         assertNoCriticalIlpLine(capture);
         assertLogCount(
                 capture,
                 "Z E i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] could not process line data 1 "
-                        + Pattern.quote("[table=v, msg=could not write ILP message [tableName=v, error=" + refusal + "], errno=-1]"),
+                        + Pattern.quote("[table=" + viewName + ", msg=could not write ILP message [tableName=" + viewName + ", error=" + refusal + "], errno=-1]"),
                 1
         );
-        assertCommitErrorWithoutStackTrace(capture, "v", refusal);
+        assertCommitErrorWithoutStackTrace(capture, viewName, refusal);
     }
 
     // The server answered the ILP/TCP line whose commit of view rows failed as a writer fault: two critical lines that
@@ -2226,13 +2291,18 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     // A WAL base table with rows at 09:10 and 12:00 on 2024-09-10 and a view v of its 1h buckets with REFRESH LIMIT
     // 1 HOUR: base max 12:00 puts the boundary bucket floor at 11:00. Plain WAL tables t and t2 take other rows.
     private static void createBackfillableView(TestServerMain serverMain, CairoEngine engine) {
+        createBackfillableView(serverMain, engine, "v");
+    }
+
+    // As createBackfillableView(TestServerMain, CairoEngine), with the view named viewName.
+    private static void createBackfillableView(TestServerMain serverMain, CairoEngine engine, String viewName) {
         serverMain.execute("create table base_price (sym symbol, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
         serverMain.execute("insert into base_price values ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
         serverMain.awaitTxn("base_price", 1);
-        serverMain.execute("create materialized view v as (select sym, last(price) price, ts from base_price sample by 1h)");
-        awaitRefreshed(engine, "v", 1, false);
-        setRefreshLimit(serverMain, engine, "v", true);
-        awaitRefreshed(engine, "v", 1, true);
+        serverMain.execute("create materialized view " + viewName + " as (select sym, last(price) price, ts from base_price sample by 1h)");
+        awaitRefreshed(engine, viewName, 1, false);
+        setRefreshLimit(serverMain, engine, viewName, true);
+        awaitRefreshed(engine, viewName, 1, true);
         serverMain.execute("create table t (x long, ts timestamp) timestamp(ts) partition by DAY WAL");
         serverMain.execute("create table t2 (x long, ts timestamp) timestamp(ts) partition by DAY WAL");
         serverMain.awaitTable("t");
@@ -2359,6 +2429,14 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         awaitRefreshed(engine, "v", baseTxn, true);
     }
 
+    // The refusal of a row at 12:45 by a view that createBackfillableView() created: base max 12:00 and REFRESH LIMIT
+    // 1 HOUR put the view's boundary bucket floor at 11:00.
+    private static String managedZoneMessage(String viewName) {
+        return "backfill row falls in or past the managed zone of materialized view [view=" + viewName + ", "
+                + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
+                + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    }
+
     private static Sender newTcpSender() {
         return Sender.builder(Sender.Transport.TCP).address("localhost").port(ILP_PORT).build();
     }
@@ -2387,16 +2465,26 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     // Sends a frozen-zone row of view v with the symbol at 02:00 over a new ILP/TCP connection and waits until it lands:
     // after a refusal, the view and the server still take rows.
     private static void sendFreshViewRow(TestServerMain serverMain, String sym) {
+        sendFreshViewRow(serverMain, "v", sym);
+    }
+
+    // As sendFreshViewRow(TestServerMain, String), to the view named viewName.
+    private static void sendFreshViewRow(TestServerMain serverMain, String viewName, String sym) {
         try (Sender sender = newTcpSender()) {
-            writeViewRows(sender, sym, "02:00");
+            writeRowsToView(sender, viewName, sym, "02:00");
         }
-        awaitCount(serverMain, "select count() from v where sym = '" + sym + "' and ts = '2024-09-10T02:00:00.000000Z'", 1);
+        awaitCount(serverMain, "select count() from " + viewName + " where sym = '" + sym + "' and ts = '2024-09-10T02:00:00.000000Z'", 1);
     }
 
     // Sends the rows that the writer writes over a new ILP/TCP connection, then rows of view v with the symbol at 01:00,
     // which must never land, until a flush fails: the server dropped the connection, as it does at a refused line under
     // the default line.tcp.disconnect.on.error.
     private static void sendUntilDropped(String sym, Consumer<Sender> rowWriter) {
+        sendUntilDropped("v", sym, rowWriter);
+    }
+
+    // As sendUntilDropped(String, Consumer), with the rows at 01:00 sent to the view named viewName.
+    private static void sendUntilDropped(String viewName, String sym, Consumer<Sender> rowWriter) {
         final long deadline = System.currentTimeMillis() + 60_000;
         try (Sender sender = newTcpSender()) {
             rowWriter.accept(sender);
@@ -2404,7 +2492,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
             while (true) {
                 Assert.assertTrue("the server kept the connection", System.currentTimeMillis() < deadline);
                 Os.sleep(50);
-                writeViewRows(sender, sym, "01:00");
+                writeRowsToView(sender, viewName, sym, "01:00");
                 sender.flush();
             }
         } catch (LineSenderException e) {
@@ -2510,14 +2598,19 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         }
     }
 
-    // Writes rows of view v with the symbol at the times of 2024-09-10, such as "07:00". A row's price is its time in
-    // hours: 7.0 at 07:00.
-    private static void writeViewRows(Sender sender, String sym, String... times) {
+    // As writeViewRows(), to the view named viewName.
+    private static void writeRowsToView(Sender sender, String viewName, String sym, String... times) {
         final long dayStart = parseFloorPartialTimestamp("2024-09-10");
         for (String time : times) {
             final long ts = parseFloorPartialTimestamp("2024-09-10T" + time);
-            sender.table("v").symbol("sym", sym).doubleColumn("price", (double) (ts - dayStart) / HOUR_MICROS).at(ts, ChronoUnit.MICROS);
+            sender.table(viewName).symbol("sym", sym).doubleColumn("price", (double) (ts - dayStart) / HOUR_MICROS).at(ts, ChronoUnit.MICROS);
         }
+    }
+
+    // Writes rows of view v with the symbol at the times of 2024-09-10, such as "07:00". A row's price is its time in
+    // hours: 7.0 at 07:00.
+    private static void writeViewRows(Sender sender, String sym, String... times) {
+        writeRowsToView(sender, "v", sym, times);
     }
 
     // A failure that a validator on the view's writer throws at the commit of user rows, and the text it carries. Unless
