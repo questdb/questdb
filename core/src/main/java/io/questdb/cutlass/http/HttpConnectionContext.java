@@ -402,6 +402,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return localValueMap;
     }
 
+    public long getMaxChunkedHeaderBytes(CharSequence contentType, @Nullable CharSequence keepAliveHeader) {
+        return responseSink.getMaxChunkedHeaderBytes(contentType, keepAliveHeader);
+    }
+
     public Metrics getMetrics() {
         return metrics;
     }

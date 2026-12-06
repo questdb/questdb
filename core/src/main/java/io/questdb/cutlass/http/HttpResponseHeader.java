@@ -26,9 +26,24 @@ package io.questdb.cutlass.http;
 
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
 
 public interface HttpResponseHeader extends Utf8Sink {
+    String CONTENT_DISPOSITION_ATTACHMENT_PREFIX = "Content-Disposition: attachment; filename=\"";
+
+    default void putContentDispositionAttachment(CharSequence fileName, CharSequence fileExtension) {
+        putAscii(CONTENT_DISPOSITION_ATTACHMENT_PREFIX);
+        HttpSemantics.putQuotedStringContent(this, fileName);
+        putAscii(fileExtension).putAscii('"').putEOL();
+    }
+
+    default void putContentDispositionAttachment(Utf8Sequence fileName) {
+        putAscii(CONTENT_DISPOSITION_ATTACHMENT_PREFIX);
+        HttpSemantics.putQuotedStringContent(this, fileName);
+        putAscii('"').putEOL();
+    }
+
     void send() throws PeerDisconnectedException, PeerIsSlowToReadException;
 
     void setCookie(CharSequence name, CharSequence value);

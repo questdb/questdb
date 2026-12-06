@@ -41,6 +41,7 @@ import io.questdb.cutlass.http.RejectProcessorFactory;
 import io.questdb.log.Log;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.NoSpaceLeftInResponseBufferException;
+import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.network.PlainSocket;
 import io.questdb.network.PlainSocketFactory;
 import io.questdb.network.Socket;
@@ -52,11 +53,105 @@ import io.questdb.std.str.DirectUtf16Sink;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractOomSweepTest;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class HttpConnectionContextTest extends AbstractOomSweepTest {
+
+    @Test
+    public void testBookmarkResetAcrossRequestResetAndPoolReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            final RecordingSocketFactory socketFactory = new RecordingSocketFactory();
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration) {
+                @Override
+                public int getSendBufferSize() {
+                    return 256;
+                }
+
+                @Override
+                public boolean preAllocateBuffers() {
+                    return false;
+                }
+            };
+            try (HttpConnectionContext context = new HttpConnectionContext(httpConfig, socketFactory)) {
+                context.init();
+                final HttpChunkedResponse response = context.getChunkedResponse();
+                final HttpRawSocket raw = context.getRawResponseSocket();
+
+                response.putAscii("pre");
+                response.bookmark();
+                Assert.assertTrue(response.resetToBookmark());
+
+                // A keep-alive request boundary must drop the previous request's bookmark so an
+                // overflow before the next bookmark cannot rewind into stale offsets.
+                context.reset();
+                Assert.assertFalse(response.resetToBookmark());
+                Assert.assertEquals(256, raw.getBufferSize());
+
+                response.putAscii("keep");
+                response.bookmark();
+                Assert.assertTrue(response.resetToBookmark());
+
+                // Pool return frees the send buffer when preAllocateBuffers() is false; reopening
+                // allocates a new native block, so clear() must drop the old pointer.
+                context.clear();
+                context.init();
+                Assert.assertFalse(response.resetToBookmark());
+                Assert.assertEquals(256, raw.getBufferSize());
+            }
+        });
+    }
+
+    @Test
+    public void testBookmarkResetOnStatusSendHeaderAndSendChunk() throws Exception {
+        assertMemoryLeak(() -> {
+            final RecordingSocketFactory socketFactory = new RecordingSocketFactory();
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration) {
+                @Override
+                public int getSendBufferSize() {
+                    return 256;
+                }
+
+                @Override
+                public boolean preAllocateBuffers() {
+                    return true;
+                }
+            };
+            try (HttpConnectionContext context = new HttpConnectionContext(httpConfig, socketFactory)) {
+                context.init();
+                final HttpChunkedResponse response = context.getChunkedResponse();
+
+                // status() starts a new response header and must clear any earlier bookmark.
+                response.putAscii("pre");
+                response.bookmark();
+                response.status(200, "text/csv; charset=utf-8");
+                Assert.assertFalse(response.resetToBookmark());
+
+                // sendHeader() flushes headers and prepares the body buffer, clearing any bookmark.
+                response.bookmark();
+                response.sendHeader();
+                Assert.assertFalse(response.resetToBookmark());
+
+                // sendChunk() flushes the committed chunk, so an immediately following oversized
+                // write sees resetToBookmark() == false rather than rewinding to the old offset.
+                response.putAscii("row1");
+                response.bookmark();
+                response.sendChunk(false);
+                Assert.assertFalse(response.resetToBookmark());
+
+                // Even when sendChunk() stalls on a slow peer, the bookmark from the flushed chunk
+                // must already be cleared before the processor resumes writing the next chunk.
+                response.putAscii("row2");
+                response.bookmark();
+                socketFactory.stallNextSend = true;
+                Assert.assertThrows(PeerIsSlowToReadException.class, () -> response.sendChunk(false));
+                context.resumeResponseSend();
+                Assert.assertFalse(response.resetToBookmark());
+            }
+        });
+    }
 
     @Test
     public void testClearDisarmsBreakerOnPoolReturnWhileProtocolSwitched() throws Exception {
@@ -532,6 +627,26 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
     private static class InjectedFailure extends RuntimeException {
         InjectedFailure() {
             super("injected factory failure", null, false, false);
+        }
+    }
+
+    private static class RecordingSocketFactory implements SocketFactory {
+        final Utf8StringSink sent = new Utf8StringSink();
+        boolean stallNextSend;
+
+        @Override
+        public Socket newInstance(NetworkFacade nf, Log log) {
+            return new PlainSocket(nf, log) {
+                @Override
+                public int send(long addr, int len) {
+                    if (stallNextSend) {
+                        stallNextSend = false;
+                        return 0;
+                    }
+                    sent.putNonAscii(addr, addr + len);
+                    return len;
+                }
+            };
         }
     }
 }
