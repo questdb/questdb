@@ -88,21 +88,29 @@ public class LiveViewLogNameTest extends AbstractLiveViewTest {
             fault.of(engine.verifyTableName("tx").getDirName());
             events.start();
             final String[] names = {LATIN_NAME, CYRILLIC_NAME};
-            for (String name : names) {
-                // The seed's reader opens the base's partitions afresh, which the fault needs.
-                engine.releaseAllReaders();
-                execute("CREATE LIVE VIEW \"" + name + "\" FLUSH EVERY 100ms START FROM BEGINNING AS " + FAILURE_VIEW_SQL);
-                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(name);
-                fault.failOpensIn("2026-01-01");
-                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                    drainJob(job);
-                    Assert.assertEquals("the seed fails once", 1, instance.getRefreshFaultCount());
+            // The fault arms a 100 ms retry backoff, and the simulated clock holds it: drainJob leaves
+            // the clock alone, so a test thread that stalls past the backoff cannot let the job retry
+            // the seed into the fault, which is still armed. driveSeedToCompletion moves the clock on.
+            setCurrentMicros(0);
+            try {
+                for (String name : names) {
+                    // The seed's reader opens the base's partitions afresh, which the fault needs.
+                    engine.releaseAllReaders();
+                    execute("CREATE LIVE VIEW \"" + name + "\" FLUSH EVERY 100ms START FROM BEGINNING AS " + FAILURE_VIEW_SQL);
+                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(name);
+                    fault.failOpensIn("2026-01-01");
+                    try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                        drainJob(job);
+                        Assert.assertEquals("the seed fails once", 1, instance.getRefreshFaultCount());
+                        Assert.assertFalse(instance.isInvalid());
+                        fault.failOpensIn(null);
+                        driveSeedToCompletion(job, name);
+                    }
+                    Assert.assertEquals("the seed recovers with no other failure", 1, instance.getRefreshFaultCount());
                     Assert.assertFalse(instance.isInvalid());
-                    fault.failOpensIn(null);
-                    driveSeedToCompletion(job, name);
                 }
-                Assert.assertEquals("the seed recovers with no other failure", 1, instance.getRefreshFaultCount());
-                Assert.assertFalse(instance.isInvalid());
+            } finally {
+                setCurrentMicros(-1);
             }
             for (String name : names) {
                 events.assertLogged(LiveViewEvent.REFRESH_FAILED, "live view refresh failed [view=" + name + ", retryCount=1, error=");
