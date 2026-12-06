@@ -26,26 +26,33 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
 import io.questdb.TelemetryJob;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.mv.MatViewRefreshJob;
+import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
+import io.questdb.std.Rnd;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
@@ -65,6 +72,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.cairo.wal.WalUtils.*;
 
@@ -79,12 +87,72 @@ import static io.questdb.cairo.wal.WalUtils.*;
  * counts from the base's newest timestamp capped at the clock, so the tests that set the clock keep
  * it at or after the base's newest row whenever TTL should drop a partition. The refresh step,
  * which cairo.mat.view.rows.per.query.estimate sizes, spans many partitions unless a test lowers it.
+ * <p>
+ * A refresh commits what it recomputed before each gap that holds view rows, and only its last commit moves its
+ * refresh position. The tests that interrupt a refresh right after one of these gap commits check that the view keeps
+ * its position and the complete buckets of the commits made, and that every recovery ends with the rows of a twin
+ * view whose refresh nothing interrupted: a redone commit replaces whole buckets.
  */
 @RunWith(Parameterized.class)
 public class MatViewPartitionClipTest extends AbstractCairoTest {
     // A WAL event type of a downstream distribution, see WalTxnType.
     private static final byte DOWNSTREAM_TXN_TYPE = 64;
     private static final Log LOG = LogFactory.getLog(MatViewPartitionClipTest.class);
+    // The rows of the base of createViewsOverDroppedGaps(): a row on each of 2024-01-01..05, priced as the day.
+    private static final String DROPPED_GAPS_BASE_ROWS = """
+            INSERT INTO base VALUES
+            ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+            ('a', 2.0, '2024-01-02T00:10:00.000000Z'),
+            ('a', 3.0, '2024-01-03T00:10:00.000000Z'),
+            ('a', 4.0, '2024-01-04T00:10:00.000000Z'),
+            ('a', 5.0, '2024-01-05T00:10:00.000000Z')
+            """;
+    // The late commit of createViewsOverDroppedGaps(): ten times the price, in the same hour bucket, into the days the
+    // base keeps, before its newest row.
+    private static final String DROPPED_GAPS_LATE_ROWS = """
+            INSERT INTO base VALUES
+            ('a', 10.0, '2024-01-01T00:20:00.000000Z'),
+            ('a', 30.0, '2024-01-03T00:20:00.000000Z'),
+            ('a', 50.0, '2024-01-05T00:20:00.000000Z')
+            """;
+    // The rows of the views of createViewsOverDroppedGaps() before the late commit, which they keep for the days the
+    // base dropped.
+    private static final String DROPPED_GAPS_VIEW_ROWS = """
+            ts\tsym\tprice
+            2024-01-01T00:00:00.000000Z\ta\t1.0
+            2024-01-02T00:00:00.000000Z\ta\t2.0
+            2024-01-03T00:00:00.000000Z\ta\t3.0
+            2024-01-04T00:00:00.000000Z\ta\t4.0
+            2024-01-05T00:00:00.000000Z\ta\t5.0
+            """;
+    // The rows once the refresh of the late commit made its first gap commit, of 2024-01-01.
+    private static final String DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT = """
+            ts\tsym\tprice
+            2024-01-01T00:00:00.000000Z\ta\t10.0
+            2024-01-02T00:00:00.000000Z\ta\t2.0
+            2024-01-03T00:00:00.000000Z\ta\t3.0
+            2024-01-04T00:00:00.000000Z\ta\t4.0
+            2024-01-05T00:00:00.000000Z\ta\t5.0
+            """;
+    // The rows once the refresh of the late commit made its second gap commit, of 2024-01-03.
+    private static final String DROPPED_GAPS_VIEW_ROWS_AFTER_SECOND_GAP_COMMIT = """
+            ts\tsym\tprice
+            2024-01-01T00:00:00.000000Z\ta\t10.0
+            2024-01-02T00:00:00.000000Z\ta\t2.0
+            2024-01-03T00:00:00.000000Z\ta\t30.0
+            2024-01-04T00:00:00.000000Z\ta\t4.0
+            2024-01-05T00:00:00.000000Z\ta\t5.0
+            """;
+    // The rows once the refresh of the late commit completed: the late prices on the days the base keeps, the old ones
+    // on the days it dropped.
+    private static final String DROPPED_GAPS_VIEW_ROWS_REFRESHED = """
+            ts\tsym\tprice
+            2024-01-01T00:00:00.000000Z\ta\t10.0
+            2024-01-02T00:00:00.000000Z\ta\t2.0
+            2024-01-03T00:00:00.000000Z\ta\t30.0
+            2024-01-04T00:00:00.000000Z\ta\t4.0
+            2024-01-05T00:00:00.000000Z\ta\t50.0
+            """;
     // The rows of the view of createDstGapView() over the rows of insertDstGapRows() and a row x=100 at
     // 2023-03-26T13:00Z: the row before the transition counts in the bucket before the gap, the other two in the
     // bucket inside it.
@@ -112,7 +180,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             2024-01-01T05:00:00.000000Z\tb\t2.0
             """;
     private static final String PERIOD_VIEW_SQL = "SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h";
-    // A user RANGE across all the days of the base of GAPPY_BASE_ROWS.
+    // A user RANGE across all the days of the bases of GAPPY_BASE_ROWS and of createViewsOverDroppedGaps().
     private static final String RANGE_ACROSS_GAPS = "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-06T00:00:00.000000Z'";
     // The rows of the period view of createPeriodTimerView() once it recomputed the base UPDATE of
     // createPeriodTimerViewWithUpdatedDay(), which multiplies the prices of 2024-01-01 by 10.
@@ -285,6 +353,21 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             assertViewCaughtUp("price_1h");
             assertViewValid();
         });
+    }
+
+    @Test
+    public void testFailureAfterFirstGapCommitInvalidatesViewUntilResume() throws Exception {
+        // A failure right after the first gap commit, of 2024-01-01, invalidates the view. The view keeps the rows of
+        // that commit and its refresh position before the refresh, base txn 2, which only the refresh's last commit
+        // would move. RESUME refreshes the late commit from there, and its commits replace the buckets of the first one.
+        assertMemoryLeak(() -> assertFailureAfterGapCommitInvalidatesViewUntilResume(1, DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT));
+    }
+
+    @Test
+    public void testFailureAfterSecondGapCommitInvalidatesViewUntilResume() throws Exception {
+        // As testFailureAfterFirstGapCommitInvalidatesViewUntilResume(), right after the second gap commit, of
+        // 2024-01-03.
+        assertMemoryLeak(() -> assertFailureAfterGapCommitInvalidatesViewUntilResume(2, DROPPED_GAPS_VIEW_ROWS_AFTER_SECOND_GAP_COMMIT));
     }
 
     @Test
@@ -762,6 +845,40 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOutOfMemoryAfterGapCommitRedoesRefreshInCall() throws Exception {
+        // An out-of-memory error right after the first gap commit makes the refresh halve its step and walk its
+        // intervals again in the call. The redo commits at both gaps again, its first commit replaces the buckets of the
+        // failed walk's, and the refresh ends with the rows of an uninterrupted one.
+        assertMemoryLeak(() -> {
+            createViewsOverDroppedGaps(false);
+            final long viewTxns = walTxnCount("price_1h");
+            // the failed walk's gap commit, then the redo's two
+            Assert.assertEquals(3, runRefreshInterruptedAfterGapCommit(1, Failure.OUT_OF_MEMORY));
+            drainWalQueue();
+            // the view state event of the cached intervals, the failed walk's gap commit, the redo's two gap commits and
+            // its last commit
+            assertWalTxnCount("price_1h", viewTxns + 5);
+            assertDroppedGapsViewCaughtUpWithTwin();
+        });
+    }
+
+    @Test
+    public void testOutOfMemoryAfterGapCommitWithOneBucketStepLeavesViewRetrying() throws Exception {
+        // A step of one bucket, which the refresh cannot halve.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_STEP, "1h");
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT, 0);
+        assertMemoryLeak(this::assertOutOfMemoryAfterGapCommitLeavesViewRetrying);
+    }
+
+    @Test
+    public void testOutOfMemoryAfterGapCommitWithoutRetriesLeavesViewRetrying() throws Exception {
+        // No retry left in the call.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_RETRIES, 0);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT, 0);
+        assertMemoryLeak(this::assertOutOfMemoryAfterGapCommitLeavesViewRetrying);
+    }
+
+    @Test
     public void testOutOfOrderAndPostGapWritesInOneRefreshKeepViewValid() throws Exception {
         // One incremental refresh of two transactions, an out-of-order row a year back and a row in the bucket after
         // the gap: the snap from the old row's bucket to the bucket after the gap lands on the transition.
@@ -926,6 +1043,77 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                     2024-01-05T00:00:00.000000Z\te\t5.0
                     """);
             assertViewValid();
+        });
+    }
+
+    @Test
+    public void testPeriodRefreshFailingAfterGapCommitKeepsPeriodHiUntilRedrive() throws Exception {
+        // Two period views, built at 2024-01-01T00:00 when no period is complete, hold their periods up to 2024-01-01
+        // at base txn 1, and a user RANGE writes the rows of createViewsOverDroppedGaps() ahead of the periods. The base
+        // drops 2024-01-02 and 2024-01-04, and a late commit writes into 01, 03 and 05. At 2024-01-06 the period
+        // timer's refresh of the periods up to then commits at both gaps. A busy table right after the first gap commit
+        // of price_1h's refresh leaves the view retrying with its periods up to 2024-01-01, which only the refresh's
+        // last commit would move. With no retry backoff, the timer job re-drives the view, which then holds the rows of
+        // twin, whose refresh nothing interrupted.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT, 0);
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z");
+            createBase("DAY", null);
+            for (String view : new String[]{"price_1h", "twin"}) {
+                execute("CREATE MATERIALIZED VIEW " + view + " REFRESH EVERY 1h PERIOD (LENGTH 1d) AS (" + PERIOD_VIEW_SQL + ") PARTITION BY DAY");
+            }
+            execute(DROPPED_GAPS_BASE_ROWS);
+            drainWalQueue();
+            for (String view : new String[]{"price_1h", "twin"}) {
+                engine.getMatViewStateStore().enqueueIncrementalRefresh(engine.verifyTableName(view));
+            }
+            drainWalAndMatViewQueues();
+            assertPeriodViewsState("""
+                    price_1h\tvalid\t1\t2024-01-01T00:00:00.000000Z
+                    twin\tvalid\t1\t2024-01-01T00:00:00.000000Z
+                    """);
+            for (String view : new String[]{"price_1h", "twin"}) {
+                execute("REFRESH MATERIALIZED VIEW " + view + " RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-06T00:00:00.000000Z'");
+            }
+            drainWalAndMatViewQueues();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02', '2024-01-04'");
+            execute(DROPPED_GAPS_LATE_ROWS);
+            drainWalAndMatViewQueues();
+            // the views refresh on their timers only
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS);
+            assertViewRows("twin", DROPPED_GAPS_VIEW_ROWS);
+
+            // the period timer's refreshes at 2024-01-06
+            currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
+            final long periodHi = ts("2024-01-06T00:00:00");
+            engine.getMatViewStateStore().enqueueRangeRefresh(engine.verifyTableName("twin"), Numbers.LONG_NULL, periodHi - 1);
+            Assert.assertEquals(2, runRefreshCountingGapCommits());
+            engine.getMatViewStateStore().enqueueRangeRefresh(engine.verifyTableName("price_1h"), Numbers.LONG_NULL, periodHi - 1);
+            Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.RETRIABLE));
+            drainWalQueue();
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+            assertViewRows("twin", DROPPED_GAPS_VIEW_ROWS_REFRESHED);
+            assertPeriodViewsState("""
+                    price_1h\tretrying\t1\t2024-01-01T00:00:00.000000Z
+                    twin\tvalid\t1\t2024-01-06T00:00:00.000000Z
+                    """);
+            assertRefreshPosition(1, "2024-01-01T00:00:00");
+
+            drainMatViewTimerQueue(new MatViewTimerJob(engine));
+            drainWalAndMatViewQueues();
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_REFRESHED);
+            assertPeriodViewsState("""
+                    price_1h\tvalid\t3\t2024-01-06T00:00:00.000000Z
+                    twin\tvalid\t3\t2024-01-06T00:00:00.000000Z
+                    """);
+            assertRefreshPosition(3, "2024-01-06T00:00:00");
+            assertSqlEquals("price_1h ORDER BY ts, sym", "twin ORDER BY ts, sym");
+            // a later incremental refresh has nothing to do
+            final long viewTxns = walTxnCount("price_1h");
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertWalTxnCount("price_1h", viewTxns);
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_REFRESHED);
         });
     }
 
@@ -1177,6 +1365,174 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRandomFailureBetweenGapCommitsDrawsEveryShape() {
+        // Generator-coverage pin of testRandomFailureBetweenGapCommitsRecoversUninterruptedRows(). Each round of a fixed
+        // range of seeds starts a Rnd as TestUtils.generateRandom() does, so that -Dfuzz.s0 and -Dfuzz.s1 replay it as
+        // the first round of that test. Every round has rows for each of its base transactions and throws at a gap of
+        // the refresh under test, with a late day on each side, so that the rows after the interruption differ from the
+        // rows before the refresh and after it. The rounds reach every shape that the round's model knows.
+        final Rnd seeds = new Rnd(42, 42);
+        final int refreshKindCount = RefreshKind.values().length;
+        final int outcomeCount = Outcome.values().length;
+        final boolean[][] isKindOutcomeReached = new boolean[refreshKindCount][outcomeCount];
+        final boolean[][][] isRecoveryReached = new boolean[outcomeCount][Restart.values().length][RecoveryAction.values().length];
+        // rounds by the number of gaps that the refresh under test commits at, and by the gap commit it throws after
+        final int[] refreshGapCounts = new int[8];
+        final int[] throwAtCounts = new int[8];
+        int rangeRoundsWithGapOutsideLateDays = 0;
+        int rangeRoundsThrowingAfterGapBeforeLateDays = 0;
+        int roundsDroppingEveryPartition = 0;
+        int roundsBringingBackDroppedDay = 0;
+        int roundsJoiningGap = 0;
+        final IntList joinedGapStarts = new IntList();
+        final int[][] parallelSqlRoundsByFailure = new int[Failure.values().length][2];
+        for (int i = 0; i < 2_000; i++) {
+            final long s0 = seeds.nextLong();
+            final long s1 = seeds.nextLong();
+            final Rnd rnd = new Rnd(s0, s1);
+            rnd.nextBoolean();
+            rnd.nextBoolean();
+            final GapInterruptionRound round = GapInterruptionRound.draw(rnd);
+            final String message = "-Dfuzz.s0=" + s0 + " -Dfuzz.s1=" + s1 + " " + round;
+
+            boolean hasWrittenDay = false;
+            boolean hasDroppedDay = false;
+            boolean hasLateDroppedDay = false;
+            boolean isEveryWrittenDayDropped = true;
+            boolean hasLateDayBeforeThrowGap = false;
+            boolean hasLateDayAfterThrowGap = false;
+            int firstLateDay = 0;
+            int lastLateDay = 0;
+            for (int d = 1; d <= round.dayCount; d++) {
+                hasWrittenDay |= round.isWritten[d];
+                hasDroppedDay |= round.isDropped[d];
+                hasLateDroppedDay |= round.isDropped[d] && round.isLate[d];
+                isEveryWrittenDayDropped &= !round.isWritten[d] || round.isDropped[d];
+                if (round.isLate[d]) {
+                    hasLateDayBeforeThrowGap |= d < round.throwGapStart;
+                    hasLateDayAfterThrowGap |= d > round.throwGapStart;
+                    firstLateDay = firstLateDay == 0 ? d : firstLateDay;
+                    lastLateDay = d;
+                }
+            }
+            Assert.assertTrue(message, hasWrittenDay);
+            Assert.assertTrue(message, hasDroppedDay);
+            Assert.assertTrue(message, hasLateDayBeforeThrowGap);
+            Assert.assertTrue(message, hasLateDayAfterThrowGap);
+            Assert.assertTrue(message, round.throwAt > 0);
+            Assert.assertEquals(message, round.throwGapStart, round.refreshGapStarts.getQuick(round.throwAt - 1));
+            final String partialRows = round.viewRows(round.throwGapStart);
+            Assert.assertNotEquals(message, round.viewRows(0), partialRows);
+            Assert.assertNotEquals(message, round.viewRows(Integer.MAX_VALUE), partialRows);
+
+            isKindOutcomeReached[round.refreshKind.ordinal()][round.outcome.ordinal()] = true;
+            isRecoveryReached[round.outcome.ordinal()][round.restart.ordinal()][round.recoveryAction.ordinal()] = true;
+            refreshGapCounts[round.refreshGapStarts.size()]++;
+            throwAtCounts[round.throwAt]++;
+            if (round.isRange()) {
+                for (int g = 0, n = round.refreshGapStarts.size(); g < n; g++) {
+                    final int gapStart = round.refreshGapStarts.getQuick(g);
+                    if (gapStart < firstLateDay || gapStart > lastLateDay) {
+                        rangeRoundsWithGapOutsideLateDays++;
+                        break;
+                    }
+                }
+                // the RANGE committed at a gap before the late days, which the late commit's refresh does not span
+                if (round.throwAt > round.incrementalGapStarts.indexOf(round.throwGapStart, 0, round.incrementalGapStarts.size()) + 1) {
+                    rangeRoundsThrowingAfterGapBeforeLateDays++;
+                }
+            }
+            if (isEveryWrittenDayDropped) {
+                roundsDroppingEveryPartition++;
+            }
+            if (hasLateDroppedDay) {
+                roundsBringingBackDroppedDay++;
+            }
+            round.collectGapStarts(round.isRange(), false, joinedGapStarts);
+            if (joinedGapStarts.size() > 0) {
+                roundsJoiningGap++;
+            }
+            parallelSqlRoundsByFailure[round.failure.ordinal()][round.isParallelSql ? 1 : 0]++;
+        }
+
+        for (RefreshKind refreshKind : RefreshKind.values()) {
+            for (Outcome outcome : Outcome.values()) {
+                // a user RANGE never invalidates the view, schedules a retry or defers, and only a user RANGE ends with
+                // a RANGE error
+                final boolean isReachable = refreshKind == RefreshKind.MANUAL_RANGE
+                        ? outcome == Outcome.COMPLETED || outcome == Outcome.RANGE_ERROR || outcome == Outcome.SHUTDOWN
+                        : outcome != Outcome.RANGE_ERROR;
+                Assert.assertEquals(refreshKind + " " + outcome, isReachable, isKindOutcomeReached[refreshKind.ordinal()][outcome.ordinal()]);
+            }
+        }
+        int recoveryCount = 0;
+        for (boolean[][] byRestart : isRecoveryReached) {
+            for (boolean[] byAction : byRestart) {
+                for (boolean isReached : byAction) {
+                    recoveryCount += isReached ? 1 : 0;
+                }
+            }
+        }
+        // the recoveries of COMPLETED 1, INVALID 3, RETRYING 4, RANGE_ERROR 4, DEFERRED 3 and SHUTDOWN 6, see
+        // GapInterruptionRound.drawRecovery()
+        Assert.assertEquals(21, recoveryCount);
+        for (int gapCommit = 1; gapCommit <= 4; gapCommit++) {
+            Assert.assertTrue("refreshes committing at " + gapCommit + " gaps", refreshGapCounts[gapCommit] > 0);
+            Assert.assertTrue("throws after gap commit " + gapCommit, throwAtCounts[gapCommit] > 0);
+        }
+        Assert.assertTrue(rangeRoundsWithGapOutsideLateDays > 0);
+        Assert.assertTrue(rangeRoundsThrowingAfterGapBeforeLateDays > 0);
+        Assert.assertTrue(roundsDroppingEveryPartition > 0);
+        Assert.assertTrue(roundsBringingBackDroppedDay > 0);
+        // a gap without view rows, which the refresh joins to the days around it
+        Assert.assertTrue(roundsJoiningGap > 0);
+        // CANCEL and SHUTDOWN among them, which trip the refresh's circuit breaker on the serial and the parallel path
+        for (Failure failure : Failure.values()) {
+            Assert.assertTrue(failure + " with serial SQL", parallelSqlRoundsByFailure[failure.ordinal()][0] > 0);
+            Assert.assertTrue(failure + " with parallel SQL", parallelSqlRoundsByFailure[failure.ordinal()][1] > 0);
+        }
+    }
+
+    @Test
+    public void testRandomFailureBetweenGapCommitsRecoversUninterruptedRows() throws Exception {
+        // Seeded random rounds, questdb.fuzz.matview.rounds of them, of a refresh that a failure interrupts right after
+        // one of its gap commits, see GapInterruptionRound: a random layout of written, dropped and late days, refresh
+        // kind, gap commit, failure, refresh step, retry budget, parallel SQL and recovery. Each round asserts the rows
+        // and states of the round's model after the interruption and after the recovery, and that the view then holds
+        // the rows of twin, whose refresh nothing interrupts. -Dfuzz.s0 and -Dfuzz.s1 replay the logged seeds.
+        final int rounds = Integer.getInteger("questdb.fuzz.matview.rounds", 1);
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT, 0);
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < rounds; i++) {
+                final GapInterruptionRound round = GapInterruptionRound.draw(rnd);
+                LOG.info().$("gap interruption round [round=").$(i).$(", ").$(round.toString()).I$();
+                try {
+                    assertGapInterruptionRound(round);
+                } catch (Throwable th) {
+                    throw new AssertionError("round " + i + ": " + round, th);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRefreshAcrossDroppedGapsCommitsEachGapBeforeLastCommit() throws Exception {
+        // The refresh of the late commit of createViewsOverDroppedGaps() commits 2024-01-01 and 2024-01-03, each before
+        // the gap after it, which holds view rows, and then 2024-01-05 with its last commit, the one that moves the
+        // refresh position. The other tests over createViewsOverDroppedGaps() interrupt the refresh after a gap commit.
+        assertMemoryLeak(() -> {
+            createViewsOverDroppedGaps(false);
+            final long viewTxns = walTxnCount("price_1h");
+            Assert.assertEquals(2, runRefreshCountingGapCommits());
+            drainWalQueue();
+            // the view state event of the cached intervals, the two gap commits and the last commit
+            assertWalTxnCount("price_1h", viewTxns + 4);
+            assertDroppedGapsViewCaughtUpWithTwin();
+        });
+    }
+
+    @Test
     public void testRefreshAfterDstGapKeepsPreGapBucketWhoseFirstPartitionIsDropped() throws Exception {
         // The bucket before the gap, [2023-03-25T01:30Z, 2023-03-26T01:00Z), straddles the base partitions of
         // 2023-03-25 and 2023-03-26. The base drops 2023-03-25. A refresh of the bucket after the gap starts at the
@@ -1381,6 +1737,69 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRetriableFailureAfterGapCommitOfManualRefreshRecoversOnRerun() throws Exception {
+        // A busy table right after the first gap commit of a REFRESH ... INCREMENTAL of a MANUAL view leaves the view
+        // retrying, with the rows of that commit and its refresh position before the refresh. With no retry backoff, the
+        // statement run again refreshes the view.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT, 0);
+        assertMemoryLeak(() -> {
+            createViewsOverDroppedGaps(true);
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.RETRIABLE));
+            drainWalQueue();
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+            assertViewState("retrying", "", "", 2, 3);
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertDroppedGapsViewCaughtUpWithTwin();
+        });
+    }
+
+    @Test
+    public void testRetriableFailureAfterGapCommitRecoversOnRestartWithViewWalApplied() throws Exception {
+        // A busy table right after the first gap commit leaves the view retrying, with the rows of that commit and its
+        // refresh position before the refresh. A restart reads the position and the cached intervals of the late commit
+        // from the view's state, and refreshes the IMMEDIATE view from there.
+        assertMemoryLeak(() -> assertRetriableFailureAfterGapCommitRecoversOnRestart(true));
+    }
+
+    @Test
+    public void testRetriableFailureAfterGapCommitRecoversOnRestartWithoutViewWalApplied() throws Exception {
+        // As testRetriableFailureAfterGapCommitRecoversOnRestartWithViewWalApplied(), with the restart before the view's
+        // WAL applies the refresh's transactions, from which the restart reads the view's state.
+        assertMemoryLeak(() -> assertRetriableFailureAfterGapCommitRecoversOnRestart(false));
+    }
+
+    @Test
+    public void testRetriableFailureAfterGapCommitRecoversOnTimerRedrive() throws Exception {
+        // A busy table right after the first gap commit leaves the view retrying, with the rows of that commit and its
+        // refresh position before the refresh. With no retry backoff, the timer job re-drives the refresh at once.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT, 0);
+        assertMemoryLeak(() -> {
+            createViewsOverDroppedGaps(false);
+            Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.RETRIABLE));
+            drainWalQueue();
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+            assertViewState("retrying", "", "", 2, 3);
+            drainMatViewTimerQueue(new MatViewTimerJob(engine));
+            drainWalAndMatViewQueues();
+            assertDroppedGapsViewCaughtUpWithTwin();
+        });
+    }
+
+    @Test
+    public void testShutdownAfterGapCommitKeepsViewValidUntilRestart() throws Exception {
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, "true");
+        assertMemoryLeak(this::assertShutdownAfterGapCommitKeepsViewValidUntilRestart);
+    }
+
+    @Test
+    public void testShutdownAfterGapCommitKeepsViewValidUntilRestartWithSerialSql() throws Exception {
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, "false");
+        assertMemoryLeak(this::assertShutdownAfterGapCommitKeepsViewValidUntilRestart);
+    }
+
+    @Test
     public void testSplitPartitionCountsAsOnePartition() throws Exception {
         // An out-of-order write into the middle of the newest partition splits it into two parts that
         // share one logical partition. The clip treats them as one partition range: refreshes into and
@@ -1424,6 +1843,55 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             );
             assertViewCaughtUp("price_1h");
             assertViewValid();
+        });
+    }
+
+    @Test
+    public void testStaleReferenceAfterGapCommitRedoesRefreshInCall() throws Exception {
+        // A stale table reference right after the first gap commit makes the refresh compile its SQL again and walk its
+        // intervals again in the call. The redo commits at both gaps again, its first commit replaces the buckets of the
+        // failed walk's, and the refresh ends with the rows of an uninterrupted one.
+        assertMemoryLeak(() -> {
+            createViewsOverDroppedGaps(false);
+            final long viewTxns = walTxnCount("price_1h");
+            // the failed walk's gap commit, then the redo's two
+            Assert.assertEquals(3, runRefreshInterruptedAfterGapCommit(1, Failure.STALE_REFERENCE));
+            drainWalQueue();
+            // the view state event of the cached intervals, the failed walk's gap commit, the redo's two gap commits and
+            // its last commit
+            assertWalTxnCount("price_1h", viewTxns + 5);
+            assertDroppedGapsViewCaughtUpWithTwin();
+        });
+    }
+
+    @Test
+    public void testStaleReferenceAfterGapCommitWithoutRetriesDefersRefresh() throws Exception {
+        // With no recompile retries, a stale table reference right after the first gap commit of an incremental refresh
+        // queues the refresh again and ends the job's pass. The view stays valid, with the rows of that commit and its
+        // refresh position before the refresh. The job's next pass runs the queued refresh, which commits at both gaps.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_RETRIES, 0);
+        assertMemoryLeak(() -> {
+            createViewsOverDroppedGaps(false);
+            final long viewTxns = walTxnCount("price_1h");
+            final AtomicInteger seamCalls = new AtomicInteger();
+            try (MatViewRefreshJob job = new MatViewRefreshJob(0, engine, 0)) {
+                job.setOnBatchCommittedForTesting(() -> {
+                    if (seamCalls.incrementAndGet() == 1) {
+                        throw TableReferenceOutOfDateException.of("base");
+                    }
+                });
+                drainMatViewQueue(job);
+                Assert.assertEquals(1, seamCalls.get());
+                drainWalQueue();
+                // the view state event of the cached intervals and the gap commit: the deferral writes no view state
+                assertWalTxnCount("price_1h", viewTxns + 2);
+                assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+                assertViewState("valid", "", "", 2, 3);
+                drainMatViewQueue(job);
+                Assert.assertEquals(3, seamCalls.get());
+            }
+            drainWalQueue();
+            assertDroppedGapsViewCaughtUpWithTwin();
         });
     }
 
@@ -1677,6 +2145,18 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUserCancelAfterGapCommitInvalidatesViewUntilResume() throws Exception {
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, "true");
+        assertMemoryLeak(this::assertUserCancelAfterGapCommitInvalidatesViewUntilResume);
+    }
+
+    @Test
+    public void testUserCancelAfterGapCommitInvalidatesViewUntilResumeWithSerialSql() throws Exception {
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, "false");
+        assertMemoryLeak(this::assertUserCancelAfterGapCommitInvalidatesViewUntilResume);
+    }
+
+    @Test
     public void testUserRangeAcrossDroppedInteriorPartitionKeepsRows() throws Exception {
         setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 1);
         assertMemoryLeak(this::assertUserRangeAcrossDroppedInteriorPartitionKeepsRows);
@@ -1731,6 +2211,12 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUserRangeFailingAfterGapCommitKeepsViewValidUntilRerun() throws Exception {
+        // A non-retriable failure, which the refresh ends the RANGE with itself.
+        assertMemoryLeak(() -> assertUserRangeFailingAfterGapCommitKeepsViewValidUntilRerun(Failure.NON_RETRIABLE));
+    }
+
+    @Test
     public void testUserRangeInBucketAfterDstGapRefreshesRows() throws Exception {
         // A user RANGE over the bucket after the gap, which the clip turns into a working interval, recomputes the
         // bucket from the transition on and records no refresh error.
@@ -1753,6 +2239,36 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             execute("REFRESH MATERIALIZED VIEW v RANGE FROM '2023-03-26T12:00:00.000000Z' TO '2023-03-26T14:00:00.000000Z'");
             drainWalAndMatViewQueues();
             assertDstGapView("v", DST_GAP_VIEW_ROWS);
+        });
+    }
+
+    @Test
+    public void testUserRangeRetriableFailureAfterGapCommitKeepsViewValidUntilRerun() throws Exception {
+        // A busy table, which the refresh passes on to the range refresh: a user RANGE schedules no retry, unlike a period
+        // refresh, and ends with the error.
+        assertMemoryLeak(() -> assertUserRangeFailingAfterGapCommitKeepsViewValidUntilRerun(Failure.RETRIABLE));
+    }
+
+    @Test
+    public void testUserRangeStaleReferenceAfterGapCommitWithoutRetriesFails() throws Exception {
+        // With no recompile retries, a stale table reference right after the first gap commit of a user RANGE ends the
+        // RANGE with its error, as a user RANGE is not queued again. The view stays valid, with the rows of that commit,
+        // until the RANGE runs again.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_RETRIES, 0);
+        assertMemoryLeak(() -> {
+            createViewsOverDroppedGaps(true);
+            execute(RANGE_ACROSS_GAPS);
+            Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.STALE_REFERENCE));
+            drainWalQueue();
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+            assertViewState("valid", "", failureMessage(Failure.STALE_REFERENCE, 1), 2, 3);
+            execute(RANGE_ACROSS_GAPS);
+            drainWalAndMatViewQueues();
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_REFRESHED);
+            assertViewState("valid", "", "", 2, 3);
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertDroppedGapsViewCaughtUpWithTwin();
         });
     }
 
@@ -1825,6 +2341,158 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .returns("first\n" + firstPartition + "\n");
+    }
+
+    // The state of the round's price_1h once RESUME or a restart queued its refresh: an IMMEDIATE view catches up, while
+    // a MANUAL one keeps the rows and refresh position that the interruption left, as nothing refreshes it on its own.
+    private void assertCaughtUpUnlessManual(GapInterruptionRound round, String partialRows, String refreshedRows) throws Exception {
+        if (round.refreshKind == RefreshKind.IMMEDIATE) {
+            assertViewRows(refreshedRows);
+            assertViewState("valid", "", "", 3, 3);
+        } else {
+            assertViewRows(partialRows);
+            assertViewState("valid", "", "", 2, 3);
+        }
+    }
+
+    // price_1h of createViewsOverDroppedGaps() holds the rows of the refresh of the late commit, as twin does once its
+    // refresh commits at both gaps.
+    private void assertDroppedGapsViewCaughtUpWithTwin() throws Exception {
+        assertViewCaughtUpWithTwin(DROPPED_GAPS_VIEW_ROWS_REFRESHED, "", 2);
+    }
+
+    // createViewsOverDroppedGaps(), then a failure right after the refresh's gap commit number gapCommit invalidates the
+    // IMMEDIATE price_1h, which keeps the given rows and its refresh position before the refresh, base txn 2, until
+    // RESUME refreshes it.
+    private void assertFailureAfterGapCommitInvalidatesViewUntilResume(int gapCommit, String rowsAfterFailure) throws Exception {
+        createViewsOverDroppedGaps(false);
+        Assert.assertEquals(gapCommit, runRefreshInterruptedAfterGapCommit(gapCommit, Failure.NON_RETRIABLE));
+        drainWalQueue();
+        assertViewRows(rowsAfterFailure);
+        assertViewState("invalid", failureMessage(Failure.NON_RETRIABLE, gapCommit), "", 2, 3);
+        execute("REFRESH MATERIALIZED VIEW price_1h RESUME");
+        drainWalAndMatViewQueues();
+        assertDroppedGapsViewCaughtUpWithTwin();
+    }
+
+    // Runs a round of testRandomFailureBetweenGapCommitsRecoversUninterruptedRows() on new tables, which it drops at its
+    // end. It asserts the rows and states of the round's model after the interruption, after the restart and after the
+    // recovery's action, and that the view then holds the rows of twin, whose refresh nothing interrupts.
+    private void assertGapInterruptionRound(GapInterruptionRound round) throws Exception {
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_STEP, round.isOneBucketStep ? "1h" : null);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_RETRIES, round.isZeroRetryBudget ? "0" : null);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, round.isParallelSql ? "true" : "false");
+        // A fixed clock keeps the refresh timestamps, and so the view's status, deterministic.
+        currentMicros = parseFloorPartialTimestamp("2024-01-20T00:00:00.000000Z");
+        final boolean isManual = round.refreshKind != RefreshKind.IMMEDIATE;
+        createBase("DAY", null);
+        if (isManual) {
+            createManualView();
+        } else {
+            createView("1h", "DAY");
+        }
+        createTwinView();
+        execute("INSERT INTO base VALUES " + round.writtenRows());
+        drainWalQueue();
+        refreshManualViews(isManual);
+        execute("ALTER TABLE base DROP PARTITION LIST " + round.droppedPartitions());
+        drainWalQueue();
+        refreshManualViews(isManual);
+        final String oldRows = round.viewRows(0);
+        final String partialRows = round.viewRows(round.throwGapStart);
+        final String refreshedRows = round.viewRows(Integer.MAX_VALUE);
+        assertViewRows(oldRows);
+        assertViewRows("twin", oldRows);
+        assertViewState("valid", "", "", 2, 2);
+
+        execute("INSERT INTO base VALUES " + round.lateRows());
+        drainWalQueue();
+        // the base's apply of the late commit queued the refresh of an IMMEDIATE view
+        if (round.refreshKind == RefreshKind.MANUAL_INCREMENTAL) {
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+        } else if (round.refreshKind == RefreshKind.MANUAL_RANGE) {
+            execute(round.rangeRefreshSql());
+        }
+        Assert.assertEquals(round.seamCalls(), runRefreshInterruptedAfterGapCommit(round.throwAt, round.failure));
+        final String error = failureMessage(round.failure, round.throwAt);
+        if (round.outcome == Outcome.COMPLETED) {
+            drainWalQueue();
+            assertViewRows(refreshedRows);
+            assertViewState("valid", "", "", round.isRange() ? 2 : 3, 3);
+        } else {
+            if (round.restart == Restart.BEFORE_VIEW_WAL_APPLY) {
+                // the view's WAL holds the transactions of the interrupted refresh unapplied
+                assertViewRows(oldRows);
+            } else {
+                drainWalQueue();
+                // the days before the throw gap hold their new rows, the others their old ones
+                assertViewRows(partialRows);
+                switch (round.outcome) {
+                    case INVALID -> assertViewState("invalid", error, "", 2, 3);
+                    case RETRYING -> assertViewState("retrying", "", "", 2, 3);
+                    case RANGE_ERROR -> assertViewState("valid", "", error, 2, 3);
+                    // a deferral and a shutdown leave the view valid at its refresh position
+                    default -> assertViewState("valid", "", "", 2, 3);
+                }
+            }
+            if (round.restart != Restart.NONE) {
+                restartMatViews();
+                drainWalAndMatViewQueues();
+                if (round.outcome == Outcome.INVALID) {
+                    assertViewRows(partialRows);
+                    assertViewState("invalid", error, "", 2, 3);
+                } else if (round.isRange()) {
+                    // a restart forgets the error of a user RANGE, and does not run the RANGE again
+                    assertViewRows(partialRows);
+                    assertViewState("valid", "", "", 2, 3);
+                } else {
+                    assertCaughtUpUnlessManual(round, partialRows, refreshedRows);
+                }
+            }
+            switch (round.recoveryAction) {
+                case RESUME -> {
+                    execute("REFRESH MATERIALIZED VIEW price_1h RESUME");
+                    drainWalAndMatViewQueues();
+                    assertCaughtUpUnlessManual(round, partialRows, refreshedRows);
+                }
+                case TIMER_REDRIVE -> {
+                    drainMatViewTimerQueue(new MatViewTimerJob(engine));
+                    drainWalAndMatViewQueues();
+                    assertViewRows(refreshedRows);
+                    assertViewState("valid", "", "", 3, 3);
+                }
+                case INCREMENTAL -> {
+                    execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+                    drainWalAndMatViewQueues();
+                    assertViewRows(refreshedRows);
+                    assertViewState("valid", "", round.lastRefreshError(), 3, 3);
+                }
+                case RANGE_RERUN -> {
+                    execute(round.rangeRefreshSql());
+                    drainWalAndMatViewQueues();
+                    assertViewRows(refreshedRows);
+                    assertViewState("valid", "", "", 2, 3);
+                }
+                case NEXT_DRAIN -> {
+                    // the refresh that the deferral queued
+                    drainWalAndMatViewQueues();
+                    assertViewRows(refreshedRows);
+                    assertViewState("valid", "", "", 3, 3);
+                }
+                case NONE -> {
+                }
+            }
+        }
+        // a MANUAL view catches up as its user would
+        if (isManual) {
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+        }
+        assertViewCaughtUpWithTwin(refreshedRows, round.lastRefreshError(), round.incrementalGapStarts.size());
+        execute("DROP MATERIALIZED VIEW price_1h");
+        execute("DROP MATERIALIZED VIEW twin");
+        execute("DROP TABLE base");
+        drainWalAndMatViewQueues();
     }
 
     // Writes, into a dense base (days 1..2N+1) and into a base that lacks every second day (N gaps that
@@ -2008,6 +2676,28 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         TestUtils.assertEquals(expected, persisted.getRefreshIntervals());
     }
 
+    // createViewsOverDroppedGaps(), then an out-of-memory error right after the refresh's first gap commit, which the
+    // refresh cannot retry in the call, leaves the IMMEDIATE price_1h retrying, with the rows of that commit and its
+    // refresh position before the refresh, base txn 2. With no retry backoff, the timer job re-drives the refresh at
+    // once.
+    private void assertOutOfMemoryAfterGapCommitLeavesViewRetrying() throws Exception {
+        createViewsOverDroppedGaps(false);
+        Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.OUT_OF_MEMORY));
+        drainWalQueue();
+        assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+        assertViewState("retrying", "", "", 2, 3);
+        drainMatViewTimerQueue(new MatViewTimerJob(engine));
+        drainWalAndMatViewQueues();
+        assertDroppedGapsViewCaughtUpWithTwin();
+    }
+
+    // Asserts the status, the refresh position and the end of the last refreshed period of the views price_1h and twin.
+    private void assertPeriodViewsState(String expected) throws Exception {
+        assertQuery("SELECT view_name, view_status, refresh_base_table_txn, refresh_period_hi FROM materialized_views() ORDER BY view_name")
+                .noLeakCheck()
+                .returns("view_name\tview_status\trefresh_base_table_txn\trefresh_period_hi\n" + expected);
+    }
+
     // Asserts the refresh position of price_1h and the end of its last refreshed period, in memory and in the view's
     // state file.
     private void assertRefreshPosition(long baseTxn, String periodHi) throws Exception {
@@ -2017,6 +2707,40 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         final MatViewStateReader persisted = readPersistedState();
         Assert.assertEquals(baseTxn, persisted.getLastRefreshBaseTxn());
         Assert.assertEquals(ts(periodHi), persisted.getLastPeriodHi());
+    }
+
+    // createViewsOverDroppedGaps(), then a busy table right after the refresh's first gap commit leaves the IMMEDIATE
+    // price_1h retrying, with the rows of that commit and its refresh position before the refresh, base txn 2. A restart,
+    // after or before the view's WAL applies the refresh's transactions, refreshes the view from there.
+    private void assertRetriableFailureAfterGapCommitRecoversOnRestart(boolean isViewWalApplied) throws Exception {
+        createViewsOverDroppedGaps(false);
+        Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.RETRIABLE));
+        if (isViewWalApplied) {
+            drainWalQueue();
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+            assertViewState("retrying", "", "", 2, 3);
+        } else {
+            // the view's WAL holds the refresh's transactions unapplied
+            assertViewRows(DROPPED_GAPS_VIEW_ROWS);
+        }
+        restartMatViews();
+        drainWalAndMatViewQueues();
+        assertDroppedGapsViewCaughtUpWithTwin();
+    }
+
+    // createViewsOverDroppedGaps(), then the engine starts closing right after the refresh's first gap commit. The
+    // refresh's circuit breaker trips as the query of the next piece opens its cursor, and the refresh stops without a
+    // failure: the view stays valid, with the rows of that commit and its refresh position before the refresh, base
+    // txn 2, from which the restart refreshes it.
+    private void assertShutdownAfterGapCommitKeepsViewValidUntilRestart() throws Exception {
+        createViewsOverDroppedGaps(false);
+        Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.SHUTDOWN));
+        drainWalQueue();
+        assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+        assertViewState("valid", "", "", 2, 3);
+        restartMatViews();
+        drainWalAndMatViewQueues();
+        assertDroppedGapsViewCaughtUpWithTwin();
     }
 
     private void assertSqlEquals(String actual, String expected) throws Exception {
@@ -2107,6 +2831,21 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 .returns("view_status\nvalid\n");
     }
 
+    // createViewsOverDroppedGaps(), then a user cancels the query of the piece after the refresh's first gap commit, as
+    // cancel_query() does. The cancel trips the refresh's circuit breaker as the query opens its cursor and fails the
+    // refresh, as the engine is not closing: the IMMEDIATE price_1h turns invalid, with the rows of that commit and its
+    // refresh position before the refresh, base txn 2, until RESUME refreshes it.
+    private void assertUserCancelAfterGapCommitInvalidatesViewUntilResume() throws Exception {
+        createViewsOverDroppedGaps(false);
+        Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, Failure.CANCEL));
+        drainWalQueue();
+        assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+        assertViewState("invalid", failureMessage(Failure.CANCEL, 1), "", 2, 3);
+        execute("REFRESH MATERIALIZED VIEW price_1h RESUME");
+        drainWalAndMatViewQueues();
+        assertDroppedGapsViewCaughtUpWithTwin();
+    }
+
     // The base drops its interior partition 2024-01-02, and the view keeps its row there. The view's own
     // 2024-01-04 partition is dropped, so that a user RANGE across the gap has work to do: it restores 2024-01-04
     // and keeps 2024-01-02.
@@ -2133,6 +2872,26 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         assertViewValid();
     }
 
+    // createViewsOverDroppedGaps() with a MANUAL price_1h, then the given failure right after the first gap commit of a
+    // user RANGE across all the days ends the RANGE with its error. The view stays valid, with the rows of that commit and
+    // its refresh position, which a RANGE never moves. The RANGE run again recomputes all its days and clears the error,
+    // and the incremental refresh after it moves the position.
+    private void assertUserRangeFailingAfterGapCommitKeepsViewValidUntilRerun(Failure failure) throws Exception {
+        createViewsOverDroppedGaps(true);
+        execute(RANGE_ACROSS_GAPS);
+        Assert.assertEquals(1, runRefreshInterruptedAfterGapCommit(1, failure));
+        drainWalQueue();
+        assertViewRows(DROPPED_GAPS_VIEW_ROWS_AFTER_FIRST_GAP_COMMIT);
+        assertViewState("valid", "", failureMessage(failure, 1), 2, 3);
+        execute(RANGE_ACROSS_GAPS);
+        drainWalAndMatViewQueues();
+        assertViewRows(DROPPED_GAPS_VIEW_ROWS_REFRESHED);
+        assertViewState("valid", "", "", 2, 3);
+        execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+        drainWalAndMatViewQueues();
+        assertDroppedGapsViewCaughtUpWithTwin();
+    }
+
     private void assertViewCaughtUp(String viewName) throws Exception {
         assertQuery("SELECT refresh_base_table_txn = base_table_txn AS caught_up FROM materialized_views() WHERE view_name = '" + viewName + "'")
                 .noLeakCheck()
@@ -2140,8 +2899,41 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 .returns("caught_up\ntrue\n");
     }
 
+    // Asserts that price_1h holds the given rows and is valid at base txn 3, the base's last, with the given error of a
+    // user RANGE. The incremental refresh of twin, which nothing interrupts, commits at the given number of gaps and
+    // ends with the same rows, and a later incremental refresh of price_1h has nothing to do.
+    private void assertViewCaughtUpWithTwin(String rows, String lastRefreshError, int twinGapCommits) throws Exception {
+        assertViewRows(rows);
+        assertViewState("valid", "", lastRefreshError, 3, 3);
+        execute("REFRESH MATERIALIZED VIEW twin INCREMENTAL");
+        Assert.assertEquals(twinGapCommits, runRefreshCountingGapCommits());
+        drainWalQueue();
+        assertViewRows("twin", rows);
+        assertSqlEquals("price_1h ORDER BY ts, sym", "twin ORDER BY ts, sym");
+        final long viewTxns = walTxnCount("price_1h");
+        execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+        drainWalAndMatViewQueues();
+        assertWalTxnCount("price_1h", viewTxns);
+        assertViewRows(rows);
+        assertViewState("valid", "", lastRefreshError, 3, 3);
+    }
+
     private void assertViewRows(String expected) throws Exception {
-        assertQuery("price_1h ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs(expected));
+        assertViewRows("price_1h", expected);
+    }
+
+    private void assertViewRows(String viewName, String expected) throws Exception {
+        assertQuery(viewName + " ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs(expected));
+    }
+
+    // Asserts what materialized_views() reports for price_1h: its status, its invalidation reason, the error of its last
+    // failed user RANGE, its refresh position and the base's applied txn.
+    private void assertViewState(String status, String invalidationReason, String lastRefreshError, long refreshBaseTxn, long baseTxn) throws Exception {
+        assertQuery("SELECT view_status, invalidation_reason, last_refresh_error, refresh_base_table_txn, base_table_txn FROM materialized_views() WHERE view_name = 'price_1h'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("view_status\tinvalidation_reason\tlast_refresh_error\trefresh_base_table_txn\tbase_table_txn\n"
+                        + status + '\t' + invalidationReason + '\t' + lastRefreshError + '\t' + refreshBaseTxn + '\t' + baseTxn + '\n');
     }
 
     private void assertViewValid() throws Exception {
@@ -2204,6 +2996,20 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     private static void drainParentAndChild() {
         drainWalAndMatViewQueues();
         drainWalAndMatViewQueues();
+    }
+
+    // The error that a refresh reports once the given failure interrupted it right after its gap commit number gapCommit,
+    // see runRefreshInterruptedAfterGapCommit(): as the reason of the invalid view, or as the error of a failed user RANGE.
+    private static String failureMessage(Failure failure, int gapCommit) {
+        return switch (failure) {
+            case NON_RETRIABLE -> "[-1]: injected failure after gap commit " + gapCommit;
+            case CANCEL -> "[-1]: cancelled by user";
+            case RETRIABLE -> "[-1]: table busy [reason=injected busy after gap commit " + gapCommit + ']';
+            case OUT_OF_MEMORY -> "[-1]: injected out-of-memory after gap commit " + gapCommit;
+            // the error of a user RANGE that ran out of recompiles, which an incremental refresh defers instead
+            case STALE_REFERENCE -> "base table is under heavy DDL changes during range refresh";
+            case SHUTDOWN -> "";
+        };
     }
 
     // A DAY base that holds 2024-01-01, 2024-01-03 and 2024-01-05 and never held rows in the gaps 2024-01-02 and
@@ -2284,8 +3090,42 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         assertViewRows(PERIOD_VIEW_ROWS);
     }
 
+    // The MANUAL view twin, with the SQL of price_1h: the oracle of the tests that interrupt a refresh of price_1h, which
+    // refresh twin without an interruption.
+    private void createTwinView() throws Exception {
+        execute("CREATE MATERIALIZED VIEW twin REFRESH MANUAL AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY");
+    }
+
     private void createView(String sampleBy, String viewPartitionBy) throws Exception {
         execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY " + sampleBy + ") PARTITION BY " + viewPartitionBy);
+    }
+
+    // A DAY base with a row on each of 2024-01-01..05, priced as the day, and over it the view price_1h, IMMEDIATE or
+    // MANUAL, and twin, both built at base txn 1. The base then drops 2024-01-02 and 2024-01-04, base txn 2, which the
+    // views refresh to and keep their rows of, and applies a late commit, base txn 3, of ten times the price into 01, 03
+    // and 05, which queues the refresh of an IMMEDIATE price_1h. The refresh of the late commit recomputes 01..05, which
+    // the gaps split: it commits 01 and 03, each before the gap after it, and then 05 with its last commit. The clock
+    // stays at 2024-01-06, which keeps the refresh timestamps, and so the views' statuses, deterministic.
+    private void createViewsOverDroppedGaps(boolean isManual) throws Exception {
+        currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
+        createBase("DAY", null);
+        if (isManual) {
+            createManualView();
+        } else {
+            createView("1h", "DAY");
+        }
+        createTwinView();
+        execute(DROPPED_GAPS_BASE_ROWS);
+        drainWalQueue();
+        refreshManualViews(isManual);
+        execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02', '2024-01-04'");
+        drainWalQueue();
+        refreshManualViews(isManual);
+        assertViewRows(DROPPED_GAPS_VIEW_ROWS);
+        assertViewRows("twin", DROPPED_GAPS_VIEW_ROWS);
+        assertViewState("valid", "", "", 2, 2);
+        execute(DROPPED_GAPS_LATE_ROWS);
+        drainWalQueue();
     }
 
     // Removes the event files of the base's WAL segments, so that the next refresh cannot read the
@@ -2355,8 +3195,25 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         }
     }
 
+    // Refreshes the views over the base that its commits do not refresh: twin, and price_1h when it is MANUAL.
+    private static void refreshManualViews(boolean isManual) throws SqlException {
+        if (isManual) {
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+        }
+        execute("REFRESH MATERIALIZED VIEW twin INCREMENTAL");
+        drainWalAndMatViewQueues();
+    }
+
     private String replaceTs(String expected) {
         return ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? expected : expected.replace(".000000Z", ".000000000Z");
+    }
+
+    // Restarts the materialized views as a server restart does: the views' state store forgets their in-memory state
+    // and queued tasks, then reads their state from their state files and the events of their unapplied WAL
+    // transactions, and queues the refresh of the IMMEDIATE views.
+    private static void restartMatViews() {
+        engine.getMatViewStateStore().clear();
+        engine.hydrateMatViewStateStore();
     }
 
     // Enqueues the incremental refresh of price_1h that its EVERY timer enqueues, at the given time, and runs it.
@@ -2372,6 +3229,61 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         currentMicros = parseFloorPartialTimestamp(periodHi + ".000000Z");
         engine.getMatViewStateStore().enqueueRangeRefresh(engine.verifyTableName("price_1h"), Numbers.LONG_NULL, ts(periodHi) - 1);
         drainWalAndMatViewQueues();
+    }
+
+    // Runs the queued refresh tasks and returns the number of the refreshes' commits before their last ones. With the
+    // default batch size, which the tests' few rows never reach, these are the commits before the gaps.
+    private static int runRefreshCountingGapCommits() {
+        final AtomicInteger seamCalls = new AtomicInteger();
+        try (MatViewRefreshJob job = new MatViewRefreshJob(0, engine, 0)) {
+            job.setOnBatchCommittedForTesting(seamCalls::incrementAndGet);
+            drainMatViewQueue(job);
+        }
+        return seamCalls.get();
+    }
+
+    // Runs the queued refresh tasks on a job that interrupts a refresh with the given failure right after its commit
+    // before a gap number gapCommit, before the refresh writes its next row, and returns the number of commits before
+    // a gap that the refreshes made, as runRefreshCountingGapCommits() does.
+    private static int runRefreshInterruptedAfterGapCommit(int gapCommit, Failure failure) {
+        final QueryRegistry queryRegistry = engine.getQueryRegistry();
+        final AtomicBoolean isCancelArmed = new AtomicBoolean();
+        final AtomicInteger cancels = new AtomicInteger();
+        if (failure == Failure.CANCEL) {
+            // cancels the query of the refresh's next piece as it registers, as cancel_query() does
+            queryRegistry.setListener((query, queryId, executionContext) -> {
+                if (executionContext instanceof MatViewRefreshSqlExecutionContext && isCancelArmed.getAndSet(false)) {
+                    cancels.incrementAndGet();
+                    queryRegistry.getEntry(queryId).cancel();
+                }
+            });
+        }
+        final AtomicInteger seamCalls = new AtomicInteger();
+        try (MatViewRefreshJob job = new MatViewRefreshJob(0, engine, 0)) {
+            job.setOnBatchCommittedForTesting(() -> {
+                if (seamCalls.incrementAndGet() == gapCommit) {
+                    switch (failure) {
+                        case NON_RETRIABLE -> throw CairoException.nonCritical().put("injected failure after gap commit ").put(gapCommit);
+                        case CANCEL -> isCancelArmed.set(true);
+                        case RETRIABLE -> throw EntryUnavailableException.instance("injected busy after gap commit " + gapCommit);
+                        case OUT_OF_MEMORY -> throw CairoException.nonCritical()
+                                .put("injected out-of-memory after gap commit ").put(gapCommit)
+                                .setOutOfMemory(true);
+                        case STALE_REFERENCE -> throw TableReferenceOutOfDateException.of("base");
+                        // the refresh's circuit breaker trips as the query of the next piece opens its cursor
+                        case SHUTDOWN -> engine.setClosing(true);
+                    }
+                }
+            });
+            drainMatViewQueue(job);
+        } finally {
+            engine.setClosing(false);
+            queryRegistry.setListener(null);
+        }
+        if (failure == Failure.CANCEL) {
+            Assert.assertEquals(1, cancels.get());
+        }
+        return seamCalls.get();
     }
 
     // Rows every six hours, at 00:00, 06:00, 12:00 and 18:00 of each day from 2024-01-0<firstDay> to
@@ -2415,6 +3327,340 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                 Assert.assertTrue(cursor.hasNext());
                 return cursor.getRecord().getLong(0);
             }
+        }
+    }
+
+    // The failures that runRefreshInterruptedAfterGapCommit() interrupts a refresh with.
+    private enum Failure {
+        // an error that no retry gets past
+        NON_RETRIABLE,
+        // a user's cancel of the query of the refresh's next piece
+        CANCEL,
+        // a busy table
+        RETRIABLE,
+        // an out-of-memory error, which the refresh retries in the call with a halved step, while it has retries left
+        // and the step spans more than one bucket
+        OUT_OF_MEMORY,
+        // a stale table reference, which the refresh retries in the call with its SQL compiled again, while it has
+        // retries left
+        STALE_REFERENCE,
+        // the engine starting to close
+        SHUTDOWN
+    }
+
+    // How the interrupted refresh of a GapInterruptionRound ends.
+    private enum Outcome {
+        // the refresh retried in the call, walked its intervals again and completed
+        COMPLETED,
+        // the refresh invalidated the view
+        INVALID,
+        // the refresh scheduled a retry of the view
+        RETRYING,
+        // the user RANGE ended with its error and left the view valid
+        RANGE_ERROR,
+        // the refresh, out of retries, queued itself again and ended the job's pass
+        DEFERRED,
+        // the refresh stopped as the engine closed and left the view valid
+        SHUTDOWN
+    }
+
+    // What the recovery of a GapInterruptionRound does after its restart, if any.
+    private enum RecoveryAction {
+        NONE,
+        // REFRESH ... RESUME
+        RESUME,
+        // the timer job's re-drive of the view's retry
+        TIMER_REDRIVE,
+        // REFRESH ... INCREMENTAL
+        INCREMENTAL,
+        // the user RANGE once again
+        RANGE_RERUN,
+        // the next pass of a refresh job, which runs the refresh that the deferral queued
+        NEXT_DRAIN
+    }
+
+    // The refresh of the late commit that a GapInterruptionRound interrupts.
+    private enum RefreshKind {
+        // the refresh of an IMMEDIATE view that the base's apply of the late commit queues
+        IMMEDIATE,
+        // REFRESH ... INCREMENTAL of a MANUAL view
+        MANUAL_INCREMENTAL,
+        // REFRESH ... RANGE of a MANUAL view over all the days
+        MANUAL_RANGE
+    }
+
+    // Whether the recovery of a GapInterruptionRound starts with a restart, and when.
+    private enum Restart {
+        NONE,
+        // once the view's WAL applied the transactions of the interrupted refresh
+        AFTER_VIEW_WAL_APPLY,
+        // before the view's WAL applies them
+        BEFORE_VIEW_WAL_APPLY
+    }
+
+    // A round of testRandomFailureBetweenGapCommitsRecoversUninterruptedRows(), and the model of its rows and states. A
+    // DAY base of 4 to 14 days from 2024-01-01: base txn 1 writes a row into some of the days, priced as the day; base
+    // txn 2 drops some of these, whose rows the views keep; base txn 3, a late commit, writes ten times the price into
+    // some of the days, which brings back the partitions of dropped ones. A refresh of the late commit, of the drawn kind,
+    // fails right after one of its gap commits, and the drawn recovery follows.
+    // A refresh commits what it recomputed before a gap, a run of days without a base partition strictly inside the days
+    // it spans, when the view holds rows in the gap, that is when the gap holds a dropped day. The incremental refresh of
+    // the late commit spans its first to its last late day, a user RANGE over all the days the base's first to last
+    // partition. The round throws right after the commit before a gap of the late commit's incremental refresh, which
+    // lies between two late days: every refresh kind commits before it, and the rows after the interruption differ from
+    // the rows before the refresh and after it.
+    private static class GapInterruptionRound {
+        // the first days of the gaps that the incremental refresh of the late commit commits before
+        private final IntList incrementalGapStarts = new IntList();
+        // the first days of the gaps that the refresh under test commits before
+        private final IntList refreshGapStarts = new IntList();
+        private int dayCount;
+        private Failure failure;
+        // by day, from 1: whether base txn 2 dropped the day's partition
+        private boolean[] isDropped;
+        // by day, from 1: whether the late commit wrote into the day
+        private boolean[] isLate;
+        private boolean isOneBucketStep;
+        private boolean isParallelSql;
+        // by day, from 1: whether base txn 1 wrote into the day
+        private boolean[] isWritten;
+        private boolean isZeroRetryBudget;
+        private int layoutDraws;
+        private Outcome outcome;
+        private RecoveryAction recoveryAction;
+        private RefreshKind refreshKind;
+        private Restart restart;
+        // the number, from 1, of the throw gap among the gaps that the refresh under test commits before
+        private int throwAt;
+        // the first day of the gap after whose commit the failure interrupts the refresh
+        private int throwGapStart;
+
+        // Draws a round: the refresh step, the retry budget, parallel SQL, the refresh kind, the layout of the days, the
+        // throw gap, the failure and the recovery, in this order.
+        private static GapInterruptionRound draw(Rnd rnd) {
+            final GapInterruptionRound round = new GapInterruptionRound();
+            round.isOneBucketStep = rnd.nextBoolean();
+            round.isZeroRetryBudget = rnd.nextBoolean();
+            round.isParallelSql = rnd.nextBoolean();
+            round.refreshKind = RefreshKind.values()[rnd.nextInt(RefreshKind.values().length)];
+            do {
+                round.layoutDraws++;
+                round.dayCount = 4 + rnd.nextInt(11);
+                round.isWritten = new boolean[round.dayCount + 1];
+                round.isDropped = new boolean[round.dayCount + 1];
+                round.isLate = new boolean[round.dayCount + 1];
+                for (int d = 1; d <= round.dayCount; d++) {
+                    round.isWritten[d] = rnd.nextDouble() < 0.85;
+                    round.isDropped[d] = round.isWritten[d] && rnd.nextDouble() < 0.6;
+                    round.isLate[d] = rnd.nextDouble() < 0.3;
+                }
+                round.collectGapStarts(false, true, round.incrementalGapStarts);
+            } while (round.incrementalGapStarts.size() == 0);
+            round.collectGapStarts(round.isRange(), true, round.refreshGapStarts);
+            round.throwGapStart = round.incrementalGapStarts.getQuick(rnd.nextInt(round.incrementalGapStarts.size()));
+            round.throwAt = round.refreshGapStarts.indexOf(round.throwGapStart, 0, round.refreshGapStarts.size()) + 1;
+            round.failure = Failure.values()[rnd.nextInt(Failure.values().length)];
+            round.outcome = round.computeOutcome();
+            round.drawRecovery(rnd);
+            return round;
+        }
+
+        private static String day(int day) {
+            return "2024-01-" + (day < 10 ? "0" : "") + day;
+        }
+
+        @Override
+        public String toString() {
+            // W written, D written and dropped, - not written, + late
+            final StringBuilder sink = new StringBuilder("days=[");
+            for (int d = 1; d <= dayCount; d++) {
+                sink.append(d > 1 ? " " : "").append(d).append(':').append(isWritten[d] ? (isDropped[d] ? 'D' : 'W') : '-');
+                if (isLate[d]) {
+                    sink.append('+');
+                }
+            }
+            return sink.append("], layoutDraws=").append(layoutDraws)
+                    .append(", refresh=").append(refreshKind)
+                    .append(", refreshGapStarts=").append(refreshGapStarts)
+                    .append(", incrementalGapStarts=").append(incrementalGapStarts)
+                    .append(", throwAt=").append(throwAt)
+                    .append(", failure=").append(failure)
+                    .append(", oneBucketStep=").append(isOneBucketStep)
+                    .append(", zeroRetryBudget=").append(isZeroRetryBudget)
+                    .append(", parallelSql=").append(isParallelSql)
+                    .append(", outcome=").append(outcome)
+                    .append(", restart=").append(restart)
+                    .append(", recovery=").append(recoveryAction)
+                    .toString();
+        }
+
+        // Collects the first day of each gap, with view rows or without, inside the days that a refresh spans: a run of
+        // days without a base partition strictly between the first and the last of them. A gap holds view rows when it
+        // holds a dropped day: the refresh commits before such a gap, and joins the others to the days around them. The
+        // incremental refresh of the late commit spans its first to its last late day, a user RANGE over all the days
+        // the base's first to last partition. Day 0 stands for no day.
+        private void collectGapStarts(boolean isRange, boolean hasViewRows, IntList gapStarts) {
+            gapStarts.clear();
+            int firstDay = 0;
+            int lastDay = 0;
+            for (int d = 1; d <= dayCount; d++) {
+                if (isRange ? hasPartition(d) : isLate[d]) {
+                    firstDay = firstDay == 0 ? d : firstDay;
+                    lastDay = d;
+                }
+            }
+            int gapStart = 0;
+            boolean isGapWithViewRows = false;
+            for (int d = firstDay + 1; d <= lastDay; d++) {
+                if (!hasPartition(d)) {
+                    if (gapStart == 0) {
+                        gapStart = d;
+                        isGapWithViewRows = false;
+                    }
+                    isGapWithViewRows |= isDropped[d];
+                } else if (gapStart > 0) {
+                    if (isGapWithViewRows == hasViewRows) {
+                        gapStarts.add(gapStart);
+                    }
+                    gapStart = 0;
+                }
+            }
+        }
+
+        // How the interrupted refresh ends, as MatViewRefreshJob.insertAsSelect() and its callers handle the failure.
+        private Outcome computeOutcome() {
+            // the refresh retries in the call: with a halved step, while the step spans more than one bucket, or with its
+            // SQL compiled again, either while it has retries left
+            if (failure == Failure.OUT_OF_MEMORY && !isOneBucketStep && !isZeroRetryBudget
+                    || failure == Failure.STALE_REFERENCE && !isZeroRetryBudget) {
+                return Outcome.COMPLETED;
+            }
+            if (isRange()) {
+                return failure == Failure.SHUTDOWN ? Outcome.SHUTDOWN : Outcome.RANGE_ERROR;
+            }
+            return switch (failure) {
+                case NON_RETRIABLE, CANCEL -> Outcome.INVALID;
+                case RETRIABLE, OUT_OF_MEMORY -> Outcome.RETRYING;
+                case STALE_REFERENCE -> Outcome.DEFERRED;
+                case SHUTDOWN -> Outcome.SHUTDOWN;
+            };
+        }
+
+        // Draws one of the recoveries of the outcome: a restart or none, and an action after it.
+        private void drawRecovery(Rnd rnd) {
+            restart = Restart.NONE;
+            recoveryAction = RecoveryAction.NONE;
+            switch (outcome) {
+                case COMPLETED -> {
+                }
+                case INVALID -> {
+                    restart = Restart.values()[rnd.nextInt(Restart.values().length)];
+                    recoveryAction = RecoveryAction.RESUME;
+                }
+                case RETRYING -> {
+                    switch (rnd.nextInt(4)) {
+                        case 0 -> recoveryAction = RecoveryAction.TIMER_REDRIVE;
+                        case 1 -> restart = Restart.AFTER_VIEW_WAL_APPLY;
+                        case 2 -> restart = Restart.BEFORE_VIEW_WAL_APPLY;
+                        default -> recoveryAction = RecoveryAction.INCREMENTAL;
+                    }
+                }
+                case RANGE_ERROR -> {
+                    final int index = rnd.nextInt(Restart.values().length + 1);
+                    if (index < Restart.values().length) {
+                        restart = Restart.values()[index];
+                        recoveryAction = RecoveryAction.RANGE_RERUN;
+                    } else {
+                        recoveryAction = RecoveryAction.INCREMENTAL;
+                    }
+                }
+                case DEFERRED -> {
+                    switch (rnd.nextInt(3)) {
+                        case 0 -> recoveryAction = RecoveryAction.NEXT_DRAIN;
+                        case 1 -> restart = Restart.AFTER_VIEW_WAL_APPLY;
+                        default -> restart = Restart.BEFORE_VIEW_WAL_APPLY;
+                    }
+                }
+                // Only a restart refreshes the view again, an IMMEDIATE one. A user then runs a RANGE again, or the
+                // incremental refresh.
+                case SHUTDOWN -> {
+                    restart = rnd.nextBoolean() ? Restart.AFTER_VIEW_WAL_APPLY : Restart.BEFORE_VIEW_WAL_APPLY;
+                    if (isRange()) {
+                        recoveryAction = rnd.nextBoolean() ? RecoveryAction.RANGE_RERUN : RecoveryAction.INCREMENTAL;
+                    }
+                }
+            }
+        }
+
+        // The partitions that base txn 2 drops, for DROP PARTITION LIST.
+        private String droppedPartitions() {
+            final StringBuilder partitions = new StringBuilder();
+            for (int d = 1; d <= dayCount; d++) {
+                if (isDropped[d]) {
+                    partitions.append(partitions.isEmpty() ? "'" : ", '").append(day(d)).append('\'');
+                }
+            }
+            return partitions.toString();
+        }
+
+        private boolean hasPartition(int day) {
+            return isWritten[day] && !isDropped[day] || isLate[day];
+        }
+
+        private boolean isRange() {
+            return refreshKind == RefreshKind.MANUAL_RANGE;
+        }
+
+        // The error of a failed user RANGE that the view reports once it caught up: the incremental refresh after the
+        // failed RANGE keeps it, while a RANGE that succeeds and a restart clear it.
+        private String lastRefreshError() {
+            return outcome == Outcome.RANGE_ERROR && recoveryAction == RecoveryAction.INCREMENTAL ? failureMessage(failure, throwAt) : "";
+        }
+
+        // The rows of the late commit, base txn 3: ten times the price, at 00:20, from the last day back.
+        private String lateRows() {
+            final StringBuilder rows = new StringBuilder();
+            for (int d = dayCount; d > 0; d--) {
+                if (isLate[d]) {
+                    appendRow(rows, 10 * d, day(d) + "T00:20:00.000000Z");
+                }
+            }
+            return rows.toString();
+        }
+
+        // A user RANGE over all the days.
+        private String rangeRefreshSql() {
+            return "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00:00.000000Z' TO '" + day(dayCount + 1) + "T00:00:00.000000Z'";
+        }
+
+        // The commits before a gap that the interrupted run makes: those up to the throw gap's, and then all of them
+        // again when the refresh retries in the call.
+        private int seamCalls() {
+            return outcome == Outcome.COMPLETED ? throwAt + refreshGapStarts.size() : throwAt;
+        }
+
+        // The view's rows, in the buckets at 00:00: ten times the price on the late days before the given day, and the
+        // price on the other days that base txn 1 wrote, dropped or not.
+        private String viewRows(int lateBeforeDay) {
+            final StringBuilder rows = new StringBuilder("ts\tsym\tprice\n");
+            for (int d = 1; d <= dayCount; d++) {
+                final int price = isLate[d] && d < lateBeforeDay ? 10 * d : isWritten[d] ? d : 0;
+                if (price > 0) {
+                    rows.append(day(d)).append("T00:00:00.000000Z\ta\t").append(price).append(".0\n");
+                }
+            }
+            return rows.toString();
+        }
+
+        // The rows of base txn 1: the price of a day is the day, at 00:10.
+        private String writtenRows() {
+            final StringBuilder rows = new StringBuilder();
+            for (int d = 1; d <= dayCount; d++) {
+                if (isWritten[d]) {
+                    appendRow(rows, d, day(d) + "T00:10:00.000000Z");
+                }
+            }
+            return rows.toString();
         }
     }
 }
