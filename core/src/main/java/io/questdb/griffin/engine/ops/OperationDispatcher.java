@@ -32,9 +32,13 @@ import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.Os;
 import io.questdb.std.WeakSelfReturningObjectPool;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -107,11 +111,21 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             try {
                 alter.authorize();
                 final TableToken tableToken = alter.getTableToken();
-                final long structureVersion = engine.validateDeltaTableSwitch(tableToken);
-                if (sqlExecutionContext.isValidationOnly() || engine.isDeltaTableSwitchComplete(tableToken, -1)) {
-                    return doneFuture.of(0);
+                final long deadline = engine.getConfiguration().getMillisecondClock().getTicks()
+                        + engine.getConfiguration().getWriterAsyncCommandMaxTimeout();
+                long switchTxn;
+                while (true) {
+                    final long structureVersion = engine.validateDeltaTableSwitch(tableToken);
+                    if (sqlExecutionContext.isValidationOnly() || engine.isDeltaTableSwitchComplete(tableToken, -1)) {
+                        return doneFuture.of(0);
+                    }
+                    switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(tableToken, structureVersion);
+                    if (switchTxn != TableSequencerAPI.DELTA_SWITCH_SCHEMA_PENDING) {
+                        break;
+                    }
+                    // the pending changes may make the table unsupported: validate it again once they apply
+                    awaitSchemaChangesApplied(tableToken, deadline);
                 }
-                long switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(tableToken, structureVersion);
                 if (switchTxn == 0) {
                     return doneFuture.of(0);
                 }
@@ -299,6 +313,23 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             return apply(operation, writer);
         } finally {
             lock.unlock();
+        }
+    }
+
+    private void awaitSchemaChangesApplied(TableToken tableToken, long deadline) {
+        final long acceptedTxn = engine.getTableSequencerAPI().lastTxn(tableToken);
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+        final MillisecondClock clock = engine.getConfiguration().getMillisecondClock();
+        while (tracker.getWriterTxn() < acceptedTxn) {
+            if (tracker.isSuspended()) {
+                throw CairoException.nonCritical().put("cannot convert a suspended table to Delta, resume WAL first [table=")
+                        .put(tableToken.getTableName()).put(", error=").put(tracker.getErrorMessage()).put(']');
+            }
+            if (clock.getTicks() > deadline) {
+                throw CairoException.nonCritical().put("table has unapplied schema changes, retry Delta conversion after they are applied [table=")
+                        .put(tableToken.getTableName()).put(']');
+            }
+            Os.sleep(1);
         }
     }
 

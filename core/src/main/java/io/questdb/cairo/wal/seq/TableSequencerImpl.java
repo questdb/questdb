@@ -994,8 +994,7 @@ public class TableSequencerImpl implements TableSequencer {
         }
         checkHardSuspended();
         if (metadata.getMetadataVersion() != validatedMetadataVersion) {
-            throw CairoException.nonCritical().put("table has unapplied schema changes, retry Delta conversion after they are applied [validatedMetadataVersion=")
-                    .put(validatedMetadataVersion).put(", metadataVersion=").put(metadata.getMetadataVersion()).put(']');
+            return TableSequencerAPI.DELTA_SWITCH_SCHEMA_PENDING;
         }
         final long previousTxn = lastTxn();
         final long timestamp = microClock.getTicks();

@@ -63,6 +63,11 @@ import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
 
 public class TableSequencerAPI implements QuietCloseable {
+    /**
+     * Returned by {@link #beginDeltaTableSwitch} while the table has accepted schema changes that are not applied
+     * yet, so the table the caller validated is not the one the switch would convert.
+     */
+    public static final long DELTA_SWITCH_SCHEMA_PENDING = -1;
     private static final Log LOG = LogFactory.getLog(TableSequencerAPI.class);
     // The header bytes the WAL table scan reads: the format version, the max txn and the flushed-through txn, at
     // the same offsets in both log formats.
