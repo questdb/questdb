@@ -10377,31 +10377,19 @@ public final class IntervalUtils {
     }
 
     /**
-     * Applies tick calendar filter by intersecting query intervals with trading schedule.
-     * The trading schedule is obtained from {@link TickCalendarService} and contains
-     * [lo, hi] pairs representing trading sessions in microseconds.
+     * Applies tick calendar filter by intersecting query intervals with trading schedule, where the
+     * intervals in [{@code startIndex}, {@code mergedEnd}) already form the sorted, non-overlapping,
+     * non-adjacent output of an earlier union (see {@link #unionAppendedIntervals(LongList, int, int)}).
+     * {@link TickCalendarService} provides the trading schedule as [lo, hi] pairs representing
+     * trading sessions in microseconds.
      *
      * @param timestampDriver the timestamp driver for unit conversion
      * @param schedule        the trading schedule as [lo, hi] pairs (in microseconds)
      * @param out             the interval list to filter
      * @param startIndex      index to start filtering from
-     */
-    static void applyTickCalendarFilter(
-            TimestampDriver timestampDriver,
-            LongList schedule,
-            LongList out,
-            int startIndex
-    ) {
-        applyTickCalendarFilter(timestampDriver, schedule, out, startIndex, startIndex);
-    }
-
-    /**
-     * Applies tick calendar filter by intersecting query intervals with trading schedule, where the
-     * intervals in [{@code startIndex}, {@code mergedEnd}) are already the sorted, non-overlapping,
-     * non-adjacent output of an earlier union (see {@link #unionAppendedIntervals(LongList, int, int)}).
-     *
+     * @param mergedEnd       exclusive end index of the already-merged prefix starting at {@code startIndex}
      * @return the number of intervals that the pre-intersection union sorted, merged, moved, or
-     * compared, or {@code 0} when no union was needed
+     * compared, or {@code 0} when the filter skips the union
      */
     static int applyTickCalendarFilter(
             TimestampDriver timestampDriver,
