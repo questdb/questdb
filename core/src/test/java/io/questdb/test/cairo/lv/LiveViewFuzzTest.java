@@ -32,7 +32,6 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
-import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointAnchorPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointCaptureLedger;
@@ -85,7 +84,6 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.cairo.fuzz.AbstractFuzzTest;
-import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -104,7 +102,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Differential fuzz test for live views.
@@ -3755,7 +3752,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 }
                 if (isClearedHeadDeparture) {
                     hooks(job).setSimulateResumeHeadSealStart(null);
-                    checkpointFaults.disarmTheViewTableRead();
+                    checkpointFaults.stopFailingViewTableReads();
                 }
             }
             if (isClearedHeadDeparture) {
@@ -5069,7 +5066,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         Assert.assertEquals("the head-miss rebuild repairs the departure", headMissRepairsBefore + 1, countHeadMissRepairs(job));
         if (isClearedHeadDeparture) {
             hooks(job).setSimulateHeadMissHeadSealStart(null);
-            checkpointFaults.disarmTheViewTableRead();
+            checkpointFaults.stopFailingViewTableReads();
         }
         if (isOwedRootDeparture) {
             hooks(job).setSimulateHeadMissHeadSealStart(null);
@@ -5255,7 +5252,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
      * @return false when the departure's closing seal re-stamped nothing, so the arm failed no read
      */
     private boolean awaitTheClearedHead(LiveViewRefreshJob job, LiveViewInstance instance, boolean isHeadMiss) throws Exception {
-        final int failedReads = checkpointFaults.consumeFailedViewTableReads();
+        final int failedReads = checkpointFaults.consumeFailedTxnOpens();
         Assert.assertTrue("the arm fails one read at most", failedReads <= 1);
         if (failedReads == 0) {
             return false;
@@ -5326,7 +5323,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             if (ladder.size() > 0
                     && ladder.getQuick(ladder.size() - 2) == maxTs
                     && ladder.getQuick(ladder.size() - 1) == rows) {
-                checkpointFaults.failTheNextViewTableRead(instance);
+                checkpointFaults.failTheNextViewTableRead(engine, instance);
             }
         }
     }
@@ -12106,7 +12103,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
      * sibling, so the marker outlives a {@code _timeline} a retire removes. Once armed, fails the
      * check of whether {@code _timeline} exists that follows its next unlink, refused or not.
      */
-    private static final class CheckpointFaults extends TestFilesFacadeImpl {
+    private static final class CheckpointFaults extends LiveViewTableReadFault {
         // -1 disarmed; otherwise the base WAL timestamp column opens still to let through before the one that raises
         // the engine's closing flag.
         private final AtomicInteger closingCountdown = new AtomicInteger(-1);
@@ -12114,9 +12111,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         private final AtomicInteger markerRenames = new AtomicInteger();
         private final AtomicInteger refusedMarkerUnlinks = new AtomicInteger();
         private final AtomicInteger refusedTimelineUnlinks = new AtomicInteger();
-        private final AtomicInteger failedViewTableReads = new AtomicInteger();
-        // The directory of the view whose table's next _txn open fails, or null.
-        private final AtomicReference<String> failedViewTableDir = new AtomicReference<>();
         // The directory of the base whose WAL reads armClosingAtBaseWalRead counts.
         private volatile String closingBaseDir;
         private volatile boolean hasCrashed;
@@ -12145,14 +12139,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
         @Override
         public long openRO(LPSZ name) {
-            final String viewDir = failedViewTableDir.get();
-            if (viewDir != null
-                    && Utf8s.containsAscii(name, Files.SEPARATOR + viewDir + Files.SEPARATOR)
-                    && Utf8s.endsWithAscii(name, Files.SEPARATOR + TableUtils.TXN_FILE_NAME)
-                    && failedViewTableDir.compareAndSet(viewDir, null)) {
-                failedViewTableReads.incrementAndGet();
-                return -1;
-            }
             final String dir = closingBaseDir;
             if (dir != null
                     && closingCountdown.get() >= 0
@@ -12267,26 +12253,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         void failTheTimelineCheckAfterItsNextUnlink() {
             isFailingTheNextTimelineCheck = false;
             isFailingTheCheckAfterTheNextTimelineUnlink = true;
-        }
-
-        // The reads of a view's table failTheNextViewTableRead failed since the last call, which
-        // forgets them.
-        int consumeFailedViewTableReads() {
-            return failedViewTableReads.getAndSet(0);
-        }
-
-        // Disarms the fault failTheNextViewTableRead armed, if it has not fired.
-        void disarmTheViewTableRead() {
-            failedViewTableDir.set(null);
-        }
-
-        // Fails the next read of the view's table: evicts its pooled readers, which would serve the
-        // read without opening a file, and fails the next open of the table's _txn. The caller holds
-        // no reader of the view's table.
-        void failTheNextViewTableRead(LiveViewInstance instance) {
-            Assert.assertTrue("no reader of the view's table may be in use", engine.lockReadersByTableToken(instance.getLiveViewToken()));
-            engine.unlockReaders(instance.getLiveViewToken());
-            failedViewTableDir.set(instance.getLiveViewToken().getDirName());
         }
 
         // Whether the crash was taken since the last call, which forgets it.
