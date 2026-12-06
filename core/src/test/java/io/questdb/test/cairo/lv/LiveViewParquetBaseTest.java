@@ -25,10 +25,15 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
+import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.std.LongList;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
@@ -375,6 +380,31 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testSeedSkipCostFailsASkipOnAnotherCursor() {
+        // A skip by count on a cursor other than the base scan's page-frame cursor, such as a wrapper whose skipRows()
+        // walks the rows, costs what the recorder cannot read, so the recorder fails it.
+        final LiveViewSeedSkipCost seedSkipCost = new LiveViewSeedSkipCost();
+        seedSkipCost.accept(EmptyTableRecordCursor.INSTANCE);
+        final AssertionError error = Assert.assertThrows(AssertionError.class, seedSkipCost::assertSkipsReadNoRow);
+        Assert.assertEquals(
+                "seed skip by count 1 of 1 ran on " + EmptyTableRecordCursor.class.getName()
+                        + ", not on the base scan's page-frame cursor",
+                error.getMessage()
+        );
+    }
+
+    @Test
+    public void testSeedSkipCostPassesASkipByCountAndFailsAWalkInNative() throws Exception {
+        // A native partition decodes no frame, so only the rows the walk yields through hasNext() tell it from the skip.
+        assertSeedSkipCostPassesASkipByCountAndFailsAWalk(false);
+    }
+
+    @Test
+    public void testSeedSkipCostPassesASkipByCountAndFailsAWalkInParquetRowGroups() throws Exception {
+        assertSeedSkipCostPassesASkipByCountAndFailsAWalk(true);
+    }
+
+    @Test
     public void testUnfilteredSeedTieGroupInNative() throws Exception {
         // 1_000 rows at one timestamp in a native partition and ten on 2026-01-02, ten rows a turn, without a filter:
         // every turn after the first skips the rows the turns before it fed there by their count, without reading
@@ -589,6 +619,77 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             assertNoRefreshFaults("lv");
         }
         assertTieViewEquals(TIE_SELECT + oracleWhere);
+    }
+
+    // 1_000 rows at TIE_TS, whose x is their row number, and ten on 2026-01-02 under a view without a filter, with
+    // 2026-01-01 a parquet partition of row groups of 100 rows when isParquet. On the view's own base scan, opened at
+    // TIE_TS and rewound as a seed turn opens it, a skip by count of 550 rows yields no row through hasNext() and
+    // decodes only the parquet frame it lands in, which the recorder passes. On a fresh scan, 550 calls of hasNext(),
+    // the walk a skip that regressed would take, yield those rows and decode the parquet row groups they pass, which
+    // the recorder fails. Both land on the row whose x is 551.
+    private void assertSeedSkipCostPassesASkipByCountAndFailsAWalk(boolean isParquet) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            createTieBase();
+            insertTieRows(TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            drainWalQueue();
+            if (isParquet) {
+                execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+                drainWalQueue();
+            }
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // The seed compiles the view's plan, whose base scan the seed turns open.
+                driveSeedTurns(job, "lv", new LongList());
+                final PageFrameRecordCursorFactory scanFactory = engine.getLiveViewRegistry().getViewInstance("lv")
+                        .getCompiledPlan()
+                        .getPageFrameFactory();
+                final int xIndex = scanFactory.getMetadata().getColumnIndex("x");
+                final long tieTs = MicrosTimestampDriver.floor(TIE_TS);
+                final LiveViewSeedSkipCost seedSkipCost = new LiveViewSeedSkipCost();
+                try (RecordCursor cursor = scanFactory.getCursorFromTimestamp(sqlExecutionContext, tieTs)) {
+                    final PageFrameRecordCursorImpl scan = (PageFrameRecordCursorImpl) cursor;
+                    scan.toTop();
+                    final RecordCursor.Counter rowCount = new RecordCursor.Counter();
+                    rowCount.set(550);
+                    scan.skipRows(rowCount, RecordCursor.UNBOUNDED_ROW_COUNT);
+                    Assert.assertEquals(0, rowCount.get());
+                    Assert.assertEquals(0, scan.getRowsProducedSinceSkip());
+                    Assert.assertEquals(isParquet ? 1 : 0, scan.getFrameMemoryPool().getCachedFrameCount());
+                    seedSkipCost.accept(scan);
+                    seedSkipCost.assertSkipsReadNoRow(1);
+                    Assert.assertTrue(scan.hasNext());
+                    Assert.assertEquals(551, scan.getRecord().getLong(xIndex));
+                    Assert.assertEquals(1, scan.getRowsProducedSinceSkip());
+                }
+                try (RecordCursor cursor = scanFactory.getCursorFromTimestamp(sqlExecutionContext, tieTs)) {
+                    final PageFrameRecordCursorImpl scan = (PageFrameRecordCursorImpl) cursor;
+                    scan.toTop();
+                    for (int row = 0; row < 550; row++) {
+                        Assert.assertTrue(scan.hasNext());
+                    }
+                    Assert.assertEquals(550, scan.getRowsProducedSinceSkip());
+                    final int decodedFrames = scan.getFrameMemoryPool().getCachedFrameCount();
+                    if (isParquet) {
+                        // The walk decoded the five row groups it passed and the one it stopped in, as many of them
+                        // as the pool keeps.
+                        Assert.assertTrue("decoded parquet frames: " + decodedFrames, decodedFrames > 1);
+                    } else {
+                        Assert.assertEquals(0, decodedFrames);
+                    }
+                    seedSkipCost.accept(scan);
+                    final AssertionError error = Assert.assertThrows(AssertionError.class, seedSkipCost::assertSkipsReadNoRow);
+                    Assert.assertEquals(
+                            "seed skip by count 2 of 2 read the base scan [rowsThroughHasNext=550, decodedParquetFrames="
+                                    + decodedFrames + ']',
+                            error.getMessage()
+                    );
+                    Assert.assertTrue(scan.hasNext());
+                    Assert.assertEquals(551, scan.getRecord().getLong(xIndex));
+                }
+            }
+        });
     }
 
     private void assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(boolean isParquet, boolean isFiltered) throws Exception {
