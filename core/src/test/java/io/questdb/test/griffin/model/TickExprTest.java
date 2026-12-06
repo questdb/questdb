@@ -19389,18 +19389,34 @@ public class TickExprTest {
         }
     }
 
-    private static void appendRandomDateVariableExpr(Rnd rnd, StringSink sink) {
-        sink.put(pick(rnd, FUZZ_VARIABLES));
+    /**
+     * Appends a random date variable or date-variable range and returns whether the appended
+     * expression is a valid range between two points in time.
+     */
+    private static boolean appendRandomDateVariableExpr(Rnd rnd, StringSink sink) {
+        final String variable = pick(rnd, FUZZ_VARIABLES);
+        sink.put(variable);
+        boolean isStartPointInTime = "$now".equalsIgnoreCase(variable);
         if (rnd.nextInt(10) == 0) {
             sink.put(pick(rnd, FUZZ_UNKNOWN_UNIT_SHIFTS));
+            isStartPointInTime = false;
         } else if (rnd.nextBoolean()) {
-            sink.put(pick(rnd, FUZZ_SHIFTS));
+            final String shift = pick(rnd, FUZZ_SHIFTS);
+            sink.put(shift);
+            final char unit = shift.charAt(shift.length() - 1);
+            isStartPointInTime |= unit != 'd' && unit != 'D' && unit != 'w' && unit != 'M' && unit != 'y';
         }
         if (rnd.nextInt(3) == 0) {
-            sink.put("..").put(
-                    rnd.nextInt(8) == 0 ? pick(rnd, FUZZ_UNKNOWN_UNIT_RANGE_ENDS) : pick(rnd, FUZZ_RANGE_ENDS)
-            );
+            sink.put("..");
+            if (rnd.nextInt(8) == 0) {
+                sink.put(pick(rnd, FUZZ_UNKNOWN_UNIT_RANGE_ENDS));
+                return false;
+            }
+            final String end = pick(rnd, FUZZ_RANGE_ENDS);
+            sink.put(end);
+            return isStartPointInTime && end.regionMatches(true, 0, "$now", 0, 4);
         }
+        return false;
     }
 
     /**
@@ -19420,10 +19436,12 @@ public class TickExprTest {
                 if (i > 0) {
                     sink.put(rnd.nextBoolean() ? "," : ", ");
                 }
+                final boolean isPointInTimeRange;
                 if (rnd.nextInt(4) == 0) {
                     sink.put(pick(rnd, FUZZ_STATIC_ELEMENTS));
+                    isPointInTimeRange = false;
                 } else {
-                    appendRandomDateVariableExpr(rnd, sink);
+                    isPointInTimeRange = appendRandomDateVariableExpr(rnd, sink);
                 }
                 // an element with a suffix of its own
                 switch (rnd.nextInt(10)) {
@@ -19444,6 +19462,13 @@ public class TickExprTest {
                     // does not parse, which counts as well-formed, see DateVariableDetectionChecker
                     case 4 ->
                             sink.put(pick(rnd, FUZZ_ELEMENT_ZONES_BEFORE_DAY_FILTER)).put(pick(rnd, FUZZ_ELEMENT_DAY_FILTERS));
+                    // give point-in-time ranges extra coverage with an unknown day filter so
+                    // reversed ranges with #Xyz occur reliably without skewing other shapes
+                    case 5, 6 -> {
+                        if (isPointInTimeRange) {
+                            sink.put(pick(rnd, FUZZ_ELEMENT_ZONES_BEFORE_DAY_FILTER)).put(FUZZ_UNKNOWN_DAY_FILTER);
+                        }
+                    }
                     default -> {
                     }
                 }
