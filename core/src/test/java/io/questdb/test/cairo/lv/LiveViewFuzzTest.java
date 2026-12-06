@@ -481,6 +481,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final long SEED_RESUME_ROW_GROUP_SALT1 = 0x880355F21E6D1965L;
     // The shapes runSeedResumeFuzz records, which testFuzzSeedResumeShapes pins. A DECLINED shape is a removal, a
     // restart or a commit the generator drew and did not run.
+    private static final int SEED_RESUME_SHAPE_COMMIT_ABOVE_TIE_BEFORE_RESUME_AFTER_REMOVAL = 19;
     private static final int SEED_RESUME_SHAPE_COMMIT_THROUGH_TIE_GROUP = 14;
     private static final int SEED_RESUME_SHAPE_DECLINED_REMOVAL = 0;
     private static final int SEED_RESUME_SHAPE_DECLINED_REMOVAL_BEFORE_RESUME_OVER_TIE = 15;
@@ -508,9 +509,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a removal declined before a restarted view's resume that meets a commit that ties the newest row before CREATE",
             "a commit that ties the newest row before CREATE declined after a removal, before a restarted view's resume that meets it",
             "a removal and a commit that ties the newest row before CREATE both made before a restarted view's resume over a view below that row",
-            "a removal and a commit that ties the newest row before CREATE both made with no resume walk to come over a view that reaches that row"
+            "a removal and a commit that ties the newest row before CREATE both made with no resume walk to come over a view that reaches that row",
+            "a commit above the newest row before CREATE made after a removal, before a restarted view's resume over a view that reaches that row",
+            "a commit that ties the newest row before CREATE made with nothing removed, before a restarted view's resume that meets it",
+            "a removal made before a restarted view's resume over a view that reaches the newest row before CREATE, with no commit that ties that row made"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
+    private static final int SEED_RESUME_SHAPE_REMOVAL_BEFORE_RESUME_WITHOUT_TIE = 21;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
     private static final int SEED_RESUME_SHAPE_RESTART_AFTER_BACKDATED_ROW = 4;
     private static final int SEED_RESUME_SHAPE_RESTART_AFTER_CONVERSION = 5;
@@ -520,7 +525,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // Seed pairs for testFuzzSeedResumeShapes, with the shapes each runs.
     private static final long[][] SEED_RESUME_SHAPE_SEEDS = {
             // a filtered seeding view restarted after a removal and after a parquet conversion, on a base that lost
-            // rows below its root, and a removal declined over rows the root does not cover
+            // rows below its root, a removal declined over rows the root does not cover, and a commit above the
+            // newest row before CREATE made after a removal, before a restarted view's resume over a view that reaches
+            // that row
             {2034430160084314129L, -7220959879031033356L},
             // a seeding view restarted after a back-dated row, whose resume rebuilt the view from the base
             {-356908657081000576L, -2387037750133764849L},
@@ -549,11 +556,20 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // a removal and a commit that ties the newest row before CREATE both made with no resume walk to come over
             // a view that reaches that row: the run drops a day, restarts the seeding view, and makes the commit once
             // the next pass set the resume up and walked the base
-            {6747857001146968824L, 8735289393764983427L}
+            {6747857001146968824L, 8735289393764983427L},
+            // a commit that ties the newest row before CREATE made with nothing removed, before a restarted view's
+            // resume that meets it: the run restarts the seeding view once its sweep reached that row, makes the
+            // commit, and the resume rebuilds the view from the base
+            {-9033588173440734263L, -3751101159904070226L},
+            // a removal made before a restarted view's resume over a view that reaches the newest row before CREATE,
+            // with no commit that ties that row made: the run restarts the seeding view once its sweep reached that
+            // row, drops a day, and declines that commit before the next pass
+            {6744943339905154047L, 4247029871978188624L}
     };
     private static final int SEED_RESUME_SHAPE_SHIFTED = 8;
     private static final int SEED_RESUME_SHAPE_TIE_AND_REMOVAL_BEFORE_RESUME_BELOW_TIE = 17;
     private static final int SEED_RESUME_SHAPE_TIE_AND_REMOVAL_WITHOUT_RESUME_AT_TIE = 18;
+    private static final int SEED_RESUME_SHAPE_TIE_BEFORE_RESUME_WITHOUT_REMOVAL = 20;
     private static final int SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS = 9;
     private static final String[] SYMBOLS = {
             "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH",
@@ -1638,10 +1654,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // re-open the base in a turn at a timestamp where the sweep fed or the filter rejected more rows than the
         // one it fed last, under a filter both running it again over those rows and skipping them by count, past a
         // whole page frame of a scan the pushdown prunes too. And the removals, the restart and the commit the
-        // generator declines, the removal or the commit that ties the newest row before CREATE it makes after the
-        // other, where only one check of the guard on the two lets it through, and a commit after CREATE that runs
-        // on to the end of the rows at the timestamp its drawn rows end at. A generator change that stops producing
-        // a shape fails here.
+        // generator declines, a removal and a commit it makes where only one check of the guard on a removal and the
+        // commit that ties the newest row before CREATE lets them through, and a commit after CREATE that runs on to
+        // the end of the rows at the timestamp its drawn rows end at. A generator change that stops producing a shape
+        // fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
             for (int s = 0; s < SEED_RESUME_SHAPE_SEEDS.length; s++) {
@@ -2936,6 +2952,26 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             shapes.add(SEED_RESUME_SHAPE_TIE_AND_REMOVAL_WITHOUT_RESUME_AT_TIE);
         }
         return false;
+    }
+
+    // Records shape when isSeedResumeWalkPendingAt would answer true: a seeding view's resume is still to walk the base
+    // over a view whose newest row sits at or above ts. runSeedResumeFuzz asks where the guard on a removal and the
+    // commit that ties the newest row before CREATE lets an operation through on one of its other checks alone: a
+    // commit above that row or with nothing removed, or a removal before that commit. The view's table holds no rows
+    // before the view's first pass, and its newest timestamp then reads as Long.MIN_VALUE.
+    private static void recordIfSeedResumeWalkPendingAt(
+            LiveViewInstance instance,
+            long ts,
+            int shape,
+            IntHashSet shapes
+    ) {
+        if (!instance.isSeedResumeAttempted()) {
+            try (TableReader reader = engine.getReader(instance.getLiveViewToken())) {
+                if (reader.getMaxTimestamp() >= ts) {
+                    shapes.add(shape);
+                }
+            }
+        }
     }
 
     // The newest timestamp of the rows of the day starting at dayTs that the mask marks committed.
@@ -9995,10 +10031,21 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         // draw makes it. Checked after the draw, so a run draws as it did.
                         if (posted < postOrder.length) {
                             final int drawnTo = Math.min(postOrder.length, posted + 1 + rnd.nextInt(5));
-                            if (isRemoved && tsv[postOrder[posted]] == tsv[preCount - 1]
+                            final boolean isTieCommit = tsv[postOrder[posted]] == tsv[preCount - 1];
+                            if (isRemoved && isTieCommit
                                     && isSeedResumeWalkPendingAt(instance, tsv[preCount - 1], shapes)) {
                                 shapes.add(SEED_RESUME_SHAPE_DECLINED_TIE_BEFORE_RESUME_AFTER_REMOVAL);
                             } else {
+                                // A commit the guard lets through only because it is above the newest row before
+                                // CREATE, or only because nothing is removed, before a restarted view's resume over a
+                                // view that reaches that row.
+                                if (isRemoved && !isTieCommit) {
+                                    recordIfSeedResumeWalkPendingAt(instance, tsv[preCount - 1],
+                                            SEED_RESUME_SHAPE_COMMIT_ABOVE_TIE_BEFORE_RESUME_AFTER_REMOVAL, shapes);
+                                } else if (!isRemoved && isTieCommit) {
+                                    recordIfSeedResumeWalkPendingAt(instance, tsv[preCount - 1],
+                                            SEED_RESUME_SHAPE_TIE_BEFORE_RESUME_WITHOUT_REMOVAL, shapes);
+                                }
                                 int to = drawnTo;
                                 while (to < postOrder.length && tsv[postOrder[to]] == tsv[postOrder[to - 1]]) {
                                     to++;
@@ -10044,10 +10091,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             if (dayMaxTs < tsv[preCount - 1] && isCoveredBySeedRoot(instance, restartedSeedRootTs, dayMaxTs)) {
                                 // Nor after the commit that ties the newest row before CREATE, before a restarted
                                 // view's resume that meets that commit (see case 2).
-                                if (isCreateTieCommitted(tsv, preCount, postOrder, posted)
-                                        && isSeedResumeWalkPendingAt(instance, tsv[preCount - 1], shapes)) {
+                                final boolean isTieCommitted = isCreateTieCommitted(tsv, preCount, postOrder, posted);
+                                if (isTieCommitted && isSeedResumeWalkPendingAt(instance, tsv[preCount - 1], shapes)) {
                                     shapes.add(SEED_RESUME_SHAPE_DECLINED_REMOVAL_BEFORE_RESUME_OVER_TIE);
                                 } else {
+                                    // A removal the guard lets through only because that commit is not made, before a
+                                    // restarted view's resume over a view that reaches the newest row before CREATE.
+                                    if (!isTieCommitted) {
+                                        recordIfSeedResumeWalkPendingAt(instance, tsv[preCount - 1],
+                                                SEED_RESUME_SHAPE_REMOVAL_BEFORE_RESUME_WITHOUT_TIE, shapes);
+                                    }
                                     execute("ALTER TABLE base DROP PARTITION LIST '" + Micros.toString(day).substring(0, 10) + "'");
                                     drainWalQueue();
                                     isRemoved = true;
