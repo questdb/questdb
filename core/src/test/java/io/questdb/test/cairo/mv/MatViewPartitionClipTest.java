@@ -2947,7 +2947,11 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     // holds later transactions.
     private void assertViewWalAppliedUpTo(long seqTxn) throws Exception {
         Assert.assertEquals(seqTxn, appliedViewSeqTxn());
-        Assert.assertTrue(walTxnCount("price_1h") > seqTxn);
+        assertQuery("SELECT count() > " + seqTxn + " AS has_later FROM wal_transactions('price_1h')")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("has_later\ntrue\n");
     }
 
     // Asserts the number of the view's WAL transactions, as wal_transactions() lists them.
