@@ -2122,7 +2122,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // column, so its type needs a copier conversion to the new column's, RecordToRowCopierUtils.isCopierConvertible(),
     // as refresh checks it. A SQL that does not compile, say after a base table change, skips that check, so that the
     // view can take the column its fixed SQL will produce. The SQL is the one the statement's WAL entry applies after,
-    // see awaitMatViewDefinition().
+    // see awaitMatViewDefinition(). The operation keeps the mapping of the SQL's columns that the check built, which
+    // the view's WAL writer publishes when the view's sequencer takes the change, see
+    // AlterOperation.publishMatViewColumnMapping().
     private void alterMatViewAddColumn(
             SqlExecutionContext executionContext,
             int matViewNamePosition,
@@ -2143,7 +2145,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     .$(", column=").$safe(columnName)
                     .$(", error=").$safe(matViewSqlValidator.getError())
                     .I$();
-            setMatViewColumnMappingSummary(executionContext, matViewToken, null);
+            compiledQuery.getAlterOperation().withMatViewColumnChange(null);
             return;
         }
         final RecordMetadata queryMetadata = matViewSqlValidator.getQueryMetadata();
@@ -2159,11 +2161,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         .put(", to=").put(columnName).put(']');
             }
         }
-        setMatViewColumnMappingSummary(
-                executionContext,
-                matViewToken,
-                MatViewColumnMapping.summarize(queryMetadata, viewMetadata, columnName)
-        );
+        compiledQuery.getAlterOperation().withMatViewColumnChange(MatViewColumnMapping.summarize(queryMetadata, viewMetadata, columnName));
     }
 
     // ALTER MATERIALIZED VIEW v [WITH BASE b] AS (<select>): replaces the view's SQL and, with WITH BASE naming another
@@ -2328,7 +2326,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // ALTER MATERIALIZED VIEW v DROP COLUMN c: ALTER TABLE's DROP COLUMN, one column per statement and not the
     // designated timestamp, on a view whose SQL names its columns, as the definition the statement's WAL entry applies
     // after has it, see awaitMatViewDefinition(). Refresh then ignores the query column of the name. The statement only
-    // parses the SQL, which reads no table, and takes the column out of the mapping of the SQL's last compile.
+    // parses the SQL, which reads no table. When the view's sequencer takes the change, the view's WAL writer takes the
+    // column out of the mapping of the SQL's last compile, see AlterOperation.publishMatViewColumnMapping().
     private void alterMatViewDropColumn(
             SqlExecutionContext executionContext,
             int matViewNamePosition,
@@ -2338,17 +2337,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         alterTableDropColumn(executionContext, matViewNamePosition, matViewToken, viewMetadata, true);
         final MatViewDefinition viewDefinition = awaitMatViewDefinition(executionContext, matViewToken, matViewNamePosition);
         validateMatViewColumnChange(executionContext, matViewNamePosition, viewDefinition, false);
-        if (executionContext.isValidationOnly()) {
-            return;
-        }
-        final MatViewState viewState = engine.getMatViewStateStore().getViewState(matViewToken);
-        if (viewState != null) {
-            viewState.setColumnMappingSummary(MatViewColumnMapping.summarizeWithoutViewColumn(
-                    viewState.getColumnMappingSummary(),
-                    viewMetadata,
-                    alterOperationBuilder.getExtraStrInfo().getQuick(0)
-            ));
-        }
+        compiledQuery.getAlterOperation().withMatViewColumnChange(null);
     }
 
     // With isMatView set, the statement adds one column, see MAT_VIEW_ONE_COLUMN_PER_STATEMENT.
@@ -8426,23 +8415,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     .put(tableToken.getTableName())
                     .put(", partition=").put(formatPartitionName(reader, logicalTimestamp))
                     .put(']');
-        }
-    }
-
-    // Keeps the column mapping that a view's ADD COLUMN check built, or null for a check whose compile failed, in the
-    // view's state, for materialized_views(). A statement that is only validated changes nothing, and a view that a
-    // concurrent DROP removed has no state.
-    private void setMatViewColumnMappingSummary(
-            SqlExecutionContext executionContext,
-            TableToken matViewToken,
-            @Nullable MatViewColumnMapping.Summary summary
-    ) {
-        if (executionContext.isValidationOnly()) {
-            return;
-        }
-        final MatViewState viewState = engine.getMatViewStateStore().getViewState(matViewToken);
-        if (viewState != null) {
-            viewState.setColumnMappingSummary(summary);
         }
     }
 

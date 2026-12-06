@@ -35,7 +35,9 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.mv.MatViewColumnMapping;
 import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.api.MemoryA;
@@ -124,8 +126,13 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     // see verifyCompiledState()
     private String checkedExpiryPredicate;
     private short command;
+    // The column mapping that a materialized view ADD COLUMN's check built from the view's SQL it compiled, null when
+    // that SQL did not compile and for DROP COLUMN, see publishMatViewColumnMapping()
+    private @Nullable MatViewColumnMapping.Summary compiledMatViewColumnMapping;
     private MemoryFCRImpl deserializeMem;
     private boolean isExpiryPolicyChecked;
+    // a materialized view ADD or DROP COLUMN, see withMatViewColumnChange()
+    private boolean isMatViewColumnChange;
 
     public AlterOperation() {
         this(new LongList(), new ObjList<>());
@@ -281,6 +288,9 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         alterOperation.init(this.getCmdType(), this.getCommandName(), this.tableToken, this.getTableId(), this.getTableVersion(), this.tableNamePosition);
         alterOperation.isExpiryPolicyChecked = this.isExpiryPolicyChecked;
         alterOperation.checkedExpiryPredicate = this.checkedExpiryPredicate;
+        alterOperation.isMatViewColumnChange = this.isMatViewColumnChange;
+        // the summary is immutable, so the clone shares it
+        alterOperation.compiledMatViewColumnMapping = this.compiledMatViewColumnMapping;
         return alterOperation;
     }
 
@@ -478,6 +488,33 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         extraStrInfo.strings.add(toTableName);
     }
 
+    /**
+     * Publishes the column mapping of a materialized view ADD or DROP COLUMN in the view's state, for
+     * {@code materialized_views()}. The view's WAL writer calls it once the view's sequencer has taken the change,
+     * which applies to the view from then on, with its metadata, which still has the view's columns before the
+     * change. ADD COLUMN maps the query columns of the view SQL that its check compiled, see
+     * {@link #withMatViewColumnChange}; DROP COLUMN, which compiles no SQL, takes the column out of the mapping that
+     * the view's state holds. A view whose state a concurrent DROP removed is skipped, and any other operation
+     * publishes nothing.
+     *
+     * @param viewMetadata the metadata of the view's WAL writer, before the writer applies the change to itself
+     */
+    public void publishMatViewColumnMapping(RecordMetadata viewMetadata) {
+        if (!isMatViewColumnChange) {
+            return;
+        }
+        final MatViewState viewState = getCairoEngine().getMatViewStateStore().getViewState(getTableToken());
+        if (viewState == null) {
+            return;
+        }
+        final CharSequence columnName = getChangedColumnName(0);
+        viewState.setColumnMappingSummary(
+                command == ADD_COLUMN
+                        ? MatViewColumnMapping.summarizeWithViewColumn(compiledMatViewColumnMapping, viewMetadata, columnName)
+                        : MatViewColumnMapping.summarizeWithoutViewColumn(viewState.getColumnMappingSummary(), viewMetadata, columnName)
+        );
+    }
+
     @Override
     public void serialize(TableWriterTask event) {
         super.serialize(event);
@@ -570,6 +607,19 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         assert command == DROP_COLUMN;
         isExpiryPolicyChecked = true;
         checkedExpiryPredicate = expiryPredicate;
+    }
+
+    /**
+     * Marks this ADD or DROP COLUMN as a materialized view's, whose column mapping the view's WAL writer publishes
+     * once the view's sequencer takes the change, see {@link #publishMatViewColumnMapping(RecordMetadata)}.
+     *
+     * @param compiledColumnMapping for ADD COLUMN, the mapping that its check built from the view's SQL, null when
+     *                              that SQL did not compile; null for DROP COLUMN
+     */
+    public void withMatViewColumnChange(@Nullable MatViewColumnMapping.Summary compiledColumnMapping) {
+        assert command == ADD_COLUMN || command == DROP_COLUMN;
+        isMatViewColumnChange = true;
+        compiledMatViewColumnMapping = compiledColumnMapping;
     }
 
     private void applyAddColumn(MetadataService svc) {
@@ -920,6 +970,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     private void clearCheckedState() {
         isExpiryPolicyChecked = false;
         checkedExpiryPredicate = null;
+        isMatViewColumnChange = false;
+        compiledMatViewColumnMapping = null;
     }
 
     private void doApply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {

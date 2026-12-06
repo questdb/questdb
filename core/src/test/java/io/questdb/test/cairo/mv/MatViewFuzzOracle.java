@@ -88,6 +88,8 @@ final class MatViewFuzzOracle {
     private boolean isBacklogLostMarkerUnpersisted;
     private boolean isFullPending;
     private boolean isGapAccepted;
+    // see isMappingOfSkippedDefinition()
+    private boolean isMappingOfSkippedDefinition;
     private boolean isNeedsBackfill;
     // no operation since the last ALTER ... AS the view took touched the buckets of postAlterRows but the refreshes
     private boolean isPostAlterRowsChecked;
@@ -255,6 +257,13 @@ final class MatViewFuzzOracle {
         return isGapAccepted;
     }
 
+    // Whether materialized_views() may report the column mapping of the SQL of an ALTER ... AS whose definition event
+    // RESUME WAL FROM TXN skipped, which it does until the SQL the view kept compiles again: a known limitation. The
+    // FULL refresh that runOperationsFuzzFull() runs compiles it, and a restart forgets the mapping.
+    boolean isMappingOfSkippedDefinition() {
+        return isMappingOfSkippedDefinition;
+    }
+
     boolean isNeedsBackfill() {
         return isNeedsBackfill;
     }
@@ -313,6 +322,11 @@ final class MatViewFuzzOracle {
         isPostAlterRowsChecked = true;
     }
 
+    // RESUME WAL FROM TXN skipped the definition event of an ALTER ... AS, see isMappingOfSkippedDefinition().
+    void onDefinitionSkipped() {
+        isMappingOfSkippedDefinition = true;
+    }
+
     // The queues drained: the WAL apply published every range task and the refresh job ran them. A FULL on an invalid
     // view waits for the view's own WAL, which a drain applies after the refresh job ran, so a FULL can outlive the
     // drain; the caller passes whether the view still holds one.
@@ -324,6 +338,7 @@ final class MatViewFuzzOracle {
     }
 
     void onFullCompleted() {
+        isMappingOfSkippedDefinition = false;
         frozenRows.clear();
         for (int d = 0; d < dayCount; d++) {
             isSuspect[d] = false;
@@ -387,8 +402,9 @@ final class MatViewFuzzOracle {
         isPendingRange[day] = false;
     }
 
-    // A restart loses the range tasks that have not run.
+    // A restart loses the range tasks that have not run, and the column mapping, see isMappingOfSkippedDefinition().
     void onRestart() {
+        isMappingOfSkippedDefinition = false;
         for (int d = 0; d < dayCount; d++) {
             if (isPendingRange[d]) {
                 isRangeLost[d] = true;

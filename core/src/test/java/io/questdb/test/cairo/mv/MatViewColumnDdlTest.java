@@ -28,21 +28,33 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.DefaultDdlListener;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
+import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.std.Chars;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -53,6 +65,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * ALTER MATERIALIZED VIEW ... ADD COLUMN and DROP COLUMN change a view's columns in place, one column per
@@ -64,8 +77,18 @@ import java.util.concurrent.atomic.AtomicInteger;
  * symbol's base rows within the hour.
  */
 public class MatViewColumnDdlTest extends AbstractCairoTest {
+    // VIEW_SQL and the highest price of the bucket, hi
+    private static final String HI_VIEW_SQL = "SELECT ts, sym, last(price) AS price, last(amount) AS amount, max(price) AS hi FROM base SAMPLE BY 1h";
     private static final String RENAME_HINT = "cannot modify materialized view: renaming materialized view columns is not supported; "
             + "add the new column, change the view SQL with ALTER MATERIALIZED VIEW ... AS, then drop the old column";
+    // the columns of the view that VIEW_SQL creates, as assertColumns() prints them
+    private static final String VIEW_COLUMNS = """
+            column\ttype
+            ts\tTIMESTAMP
+            sym\tSYMBOL
+            price\tDOUBLE
+            amount\tDOUBLE
+            """;
     private static final String VIEW_SQL = "SELECT ts, sym, last(price) AS price, last(amount) AS amount FROM base SAMPLE BY 1h";
 
     @Test
@@ -1161,6 +1184,608 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMappingAfterRestartIgnoresOnlyCompiledColumnChange() throws Exception {
+        // A column change that compiled and never executed leaves nothing behind: the restarted server maps the view's
+        // columns, which do not have the column, once the view's SQL compiles.
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration conf = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public int getCommitMode() {
+                    return configuration.getCommitMode();
+                }
+            };
+            try (CairoEngine first = new CairoEngine(conf)) {
+                first.load();
+                first.execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                first.execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+                first.execute("INSERT INTO base VALUES ('a', 1.5, 10.0, '2024-01-01T00:10:00.000000Z')");
+                drainWalAndMatViewQueues(first);
+                first.execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT");
+                drainWalAndMatViewQueues(first);
+                assertMapping(first, "price_1h", "extra", "");
+                try (
+                        SqlCompiler compiler = first.getSqlCompiler();
+                        SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(first, 1)
+                ) {
+                    compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN note INT", context);
+                }
+                assertMapping(first, "price_1h", "extra", "");
+            }
+            try (CairoEngine second = new CairoEngine(conf)) {
+                second.load();
+                second.hydrateMatViewStateStore();
+                assertMapping(second, "price_1h", null, null);
+                second.execute("INSERT INTO base VALUES ('b', 2.5, 20.0, '2024-01-01T01:10:00.000000Z')");
+                drainWalAndMatViewQueues(second);
+                assertMapping(second, "price_1h", "extra", "");
+                assertColumns(second, "price_1h", VIEW_COLUMNS + "extra\tINT\n");
+            }
+        });
+    }
+
+    @Test
+    public void testMappingKeptWhenAddColumnOnlyCompiledOverFailingSql() throws Exception {
+        // An ADD COLUMN whose check could not compile the view's SQL leaves the mapping unknown once it executes, and
+        // as it is before.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            final TableToken baseToken = engine.verifyTableName("base");
+            final AllowAllSecurityContext failOnBaseRead = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                    if (tableToken.equals(baseToken)) {
+                        throw CairoException.nonCritical().put("could not open base");
+                    }
+                }
+            };
+            try (
+                    SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(failOnBaseRead);
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                final CompiledQuery addColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT", context);
+                assertMapping("price_1h", "", "");
+                executeCompiled(addColumn, context);
+            }
+            assertMappingUnknown("price_1h");
+            drainWalQueue();
+            assertColumns("price_1h", VIEW_COLUMNS + "extra\tINT\n");
+            // FULL compiles the view's SQL itself
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "extra", "");
+        });
+    }
+
+    @Test
+    public void testMappingKeptWhenColumnChangeOnlyCompiled() throws Exception {
+        // A view ADD or DROP COLUMN that compiles and does not execute, as pg-wire Parse and Describe compile a
+        // statement, leaves the mapping as it is, also through an incremental refresh, which keeps its copier while the
+        // view's columns stay. The mapping changes when the compiled statement executes, and a FULL refresh, which
+        // compiles the view's SQL for the view's columns, agrees. Each case has a view of its own.
+        assertMemoryLeak(() -> {
+            createBase();
+            insertBaseRows();
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW add_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW drop_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW hi_1h AS (" + HI_VIEW_SQL + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            // the SQL of hi_1h produces hi, which the view drops; the refresh after builds the copier for the view's
+            // new columns
+            execute("ALTER MATERIALIZED VIEW hi_1h DROP COLUMN hi");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('b', 5.5, 50.0, '2024-01-01T01:20:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            assertColumnChangeOnlyCompiled("add_1h", "ADD COLUMN extra INT", "", "", "extra", "", VIEW_COLUMNS, VIEW_COLUMNS + "extra\tINT\n");
+            assertColumnChangeOnlyCompiled("drop_1h", "DROP COLUMN price", "", "", "", "price", VIEW_COLUMNS, """
+                    column\ttype
+                    ts\tTIMESTAMP
+                    sym\tSYMBOL
+                    amount\tDOUBLE
+                    """);
+            // the SQL's hi maps to the column again
+            assertColumnChangeOnlyCompiled("hi_1h", "ADD COLUMN hi DOUBLE", "", "hi", "", "", VIEW_COLUMNS, VIEW_COLUMNS + "hi\tDOUBLE\n");
+        });
+    }
+
+    @Test
+    public void testMappingKeptWhenColumnChangeRefusedOnReadOnlyNode() throws Exception {
+        // A node that turned read-only between a statement's compile and its execution refuses the execution, which
+        // writes nothing and leaves the mapping as it is. Executed once the node takes writes again, the statement
+        // publishes its mapping.
+        assertMemoryLeak(() -> {
+            final AtomicBoolean isReadOnly = new AtomicBoolean();
+            final DefaultTestCairoConfiguration conf = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public int getCommitMode() {
+                    return configuration.getCommitMode();
+                }
+            };
+            try (
+                    CairoEngine node = new CairoEngine(conf) {
+                        @Override
+                        public boolean isReadOnlyMode() {
+                            return isReadOnly.get();
+                        }
+                    };
+                    SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(node, 1);
+                    SqlCompiler compiler = node.getSqlCompiler()
+            ) {
+                node.load();
+                node.execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                node.execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+                node.execute("INSERT INTO base VALUES ('a', 1.5, 10.0, '2024-01-01T00:10:00.000000Z')");
+                drainWalAndMatViewQueues(node);
+                assertMapping(node, "price_1h", "", "");
+                final TableToken viewToken = node.verifyTableName("price_1h");
+                final long seqTxn = node.getTableSequencerAPI().lastTxn(viewToken);
+
+                final CompiledQuery addColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT", context);
+                isReadOnly.set(true);
+                try {
+                    executeCompiled(addColumn, context);
+                    Assert.fail("a read-only node must refuse the statement");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isReadOnlyAccessRefusal());
+                    TestUtils.assertEquals("replica access is read-only", e.getFlyweightMessage());
+                } finally {
+                    isReadOnly.set(false);
+                }
+                Assert.assertEquals(seqTxn, node.getTableSequencerAPI().lastTxn(viewToken));
+                assertMapping(node, "price_1h", "", "");
+
+                executeCompiled(addColumn, context);
+                assertMapping(node, "price_1h", "extra", "");
+                drainWalAndMatViewQueues(node);
+                assertColumns(node, "price_1h", VIEW_COLUMNS + "extra\tINT\n");
+            }
+        });
+    }
+
+    @Test
+    public void testMappingKeptWhenColumnChangeUnauthorizedAtExecution() throws Exception {
+        // The view's WAL writer authorizes a compiled statement again when it executes it, so a context that may not
+        // change the view's columns fails the statement there: nothing reaches the view's WAL, and the mapping stays as
+        // it is. The same statement executed under a context that may change them publishes its mapping.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            final AllowAllSecurityContext noColumnChange = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeAlterTableAddColumn(TableToken tableToken) {
+                    throw CairoException.authorization().put("no ADD COLUMN");
+                }
+
+                @Override
+                public void authorizeAlterTableDropColumn(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                    throw CairoException.authorization().put("no DROP COLUMN");
+                }
+            };
+            try (SqlExecutionContext denied = new SqlExecutionContextImpl(engine, 1).with(noColumnChange)) {
+                assertColumnChangeUnauthorizedAtExecution(denied, "ADD COLUMN extra INT", "no ADD COLUMN", "extra", "", VIEW_COLUMNS + "extra\tINT\n");
+                recreateView();
+                assertColumnChangeUnauthorizedAtExecution(denied, "DROP COLUMN price", "no DROP COLUMN", "", "price", """
+                        column\ttype
+                        ts\tTIMESTAMP
+                        sym\tSYMBOL
+                        amount\tDOUBLE
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testMappingKeptWhenDropColumnRefusedByExpiryPolicyChange() throws Exception {
+        // A compiled DROP COLUMN that executes after the view's EXPIRE ROWS policy changed asks for a fresh compile,
+        // and drops nothing: the mapping keeps the column. Once the policy is the one the statement compiled against,
+        // the statement executes and publishes its mapping.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra DOUBLE");
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "extra", "");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery dropColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h DROP COLUMN extra", sqlExecutionContext);
+                execute("ALTER MATERIALIZED VIEW price_1h SET EXPIRE ROWS WHEN extra > 100.0");
+                drainWalAndMatViewQueues();
+                final long seqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+                try {
+                    executeCompiled(dropColumn, sqlExecutionContext);
+                    Assert.fail("the compiled DROP COLUMN must ask for a fresh compile after the policy changed");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertEquals(
+                            "cached statement cannot be used because the EXPIRE ROWS policy of the materialized view has changed [view=price_1h]",
+                            e.getFlyweightMessage()
+                    );
+                }
+                Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(viewToken));
+                assertMapping("price_1h", "extra", "");
+                drainWalQueue();
+                assertColumns("price_1h", VIEW_COLUMNS + "extra\tDOUBLE\n");
+
+                execute("ALTER MATERIALIZED VIEW price_1h DROP EXPIRE");
+                drainWalAndMatViewQueues();
+                executeCompiled(dropColumn, sqlExecutionContext);
+                assertMapping("price_1h", "", "");
+            }
+            drainWalQueue();
+            assertColumns("price_1h", VIEW_COLUMNS);
+        });
+    }
+
+    @Test
+    public void testMappingKeptWhenStaleWriterFailsToCatchUpBeforeSequencing() throws Exception {
+        // A pooled WAL writer of the view that another writer's ADD COLUMN left behind catches up with the view's
+        // columns when a statement takes it from the pool. A catch-up that fails, here to open the column file of the
+        // other writer's column, fails the statement before it reaches the view's sequencer: the view does not gain the
+        // column, and the mapping stays as it is. The statement executed again publishes its mapping.
+        final AtomicBoolean isColumnFileFailureArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (isWalSegmentFile(name, "extra.d") && isColumnFileFailureArmed.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            engine.releaseIdleWalWriters();
+            try (WalWriter heldWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
+                // the statement takes another writer of the view, as this one is checked out
+                Assert.assertEquals(0, heldWriter.getSegmentRowCount());
+                execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT");
+                assertMapping("price_1h", "extra", "");
+            }
+            // back in the pool, the first writer has the view's columns before extra, and the next statement takes it
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery addColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN note INT", sqlExecutionContext);
+                assertMapping("price_1h", "extra", "");
+                isColumnFileFailureArmed.set(true);
+                assertExecutionFails(addColumn, "could not open read-write", Files.SEPARATOR + "0" + Files.SEPARATOR + "extra.d");
+                Assert.assertFalse(isColumnFileFailureArmed.get());
+                assertMapping("price_1h", "extra", "");
+                drainWalAndMatViewQueues();
+                assertColumns("price_1h", VIEW_COLUMNS + "extra\tINT\n");
+
+                executeCompiled(addColumn, sqlExecutionContext);
+                assertMapping("price_1h", "extra,note", "");
+            }
+            drainWalAndMatViewQueues();
+            assertColumns("price_1h", VIEW_COLUMNS + "extra\tINT\nnote\tINT\n");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "extra,note", "");
+            assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testMappingKeptWhenViewRecreatedBeforeExecution() throws Exception {
+        // A statement compiled for a view that DROP and CREATE replaced since fails as it executes, and leaves the new
+        // view's mapping and columns as they are.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery addColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT", sqlExecutionContext);
+                execute("DROP MATERIALIZED VIEW price_1h");
+                drainWalAndMatViewQueues();
+                createView();
+                drainWalAndMatViewQueues();
+                assertMapping("price_1h", "", "");
+                try {
+                    executeCompiled(addColumn, sqlExecutionContext);
+                    Assert.fail("the statement compiled for the dropped view must not change the new one");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cached query plan cannot be used because table schema has changed [table=price_1h");
+                }
+            }
+            assertMapping("price_1h", "", "");
+            drainWalQueue();
+            assertColumns("price_1h", VIEW_COLUMNS);
+        });
+    }
+
+    @Test
+    public void testMappingOfColumnChangeCompiledBeforeAlterAs() throws Exception {
+        // A view column change compiled before ALTER ... AS replaced the view's SQL executes after it. DROP COLUMN takes
+        // the column out of the mapping that the view's state holds when the change applies, the new SQL's. ADD COLUMN
+        // maps the SQL that its check compiled, the one before ALTER ... AS, as its cast check does; the next refresh
+        // maps the new SQL.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery dropColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h DROP COLUMN price", sqlExecutionContext);
+                assertMapping("price_1h", "", "");
+                execute("ALTER MATERIALIZED VIEW price_1h AS (" + HI_VIEW_SQL + ")");
+                // the new SQL produces hi, which the view lacks
+                assertMapping("price_1h", "", "hi");
+                executeCompiled(dropColumn, sqlExecutionContext);
+                assertMapping("price_1h", "", "price,hi");
+            }
+            drainWalAndMatViewQueues();
+            assertColumns("price_1h", """
+                    column\ttype
+                    ts\tTIMESTAMP
+                    sym\tSYMBOL
+                    amount\tDOUBLE
+                    """);
+            execute("INSERT INTO base VALUES ('b', 5.5, 50.0, '2024-01-01T01:20:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "", "price,hi");
+
+            recreateView();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery addColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN note INT", sqlExecutionContext);
+                assertMapping("price_1h", "", "");
+                execute("ALTER MATERIALIZED VIEW price_1h AS (" + HI_VIEW_SQL + ")");
+                assertMapping("price_1h", "", "hi");
+                executeCompiled(addColumn, sqlExecutionContext);
+                assertMapping("price_1h", "note", "");
+            }
+            drainWalAndMatViewQueues();
+            assertColumns("price_1h", VIEW_COLUMNS + "note\tINT\n");
+            execute("INSERT INTO base VALUES ('b', 6.5, 60.0, '2024-01-01T01:30:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "note", "hi");
+            assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testMappingOfColumnChangeExecutedAfterRefresh() throws Exception {
+        // A FULL refresh between a column change's compile and its execution maps the view's columns without the
+        // change; the change publishes its mapping as it executes.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            assertColumnChangeExecutedAfterRefresh("ADD COLUMN extra INT", "extra", "", VIEW_COLUMNS + "extra\tINT\n");
+            recreateView();
+            assertColumnChangeExecutedAfterRefresh("DROP COLUMN price", "", "price", """
+                    column\ttype
+                    ts\tTIMESTAMP
+                    sym\tSYMBOL
+                    amount\tDOUBLE
+                    """);
+        });
+    }
+
+    @Test
+    public void testMappingOfColumnChangeSequencedAfterWriterCatchUp() throws Exception {
+        // A WAL writer that another writer's column change left behind learns of it when the view's sequencer turns its
+        // own change down, catches up with the view's columns and sequences the change again: the mapping counts the
+        // column that the other writer added.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            assertColumnChangeSequencedAfterWriterCatchUp("ADD COLUMN y INT", "x,y", "", VIEW_COLUMNS + "x\tINT\ny\tINT\n");
+            recreateView();
+            assertColumnChangeSequencedAfterWriterCatchUp("DROP COLUMN price", "x", "price", """
+                    column\ttype
+                    ts\tTIMESTAMP
+                    sym\tSYMBOL
+                    amount\tDOUBLE
+                    x\tINT
+                    """);
+        });
+    }
+
+    @Test
+    public void testMappingOfColumnChangesCompiledBeforeEitherExecutes() throws Exception {
+        // Two column changes compiled before either executes map the view's columns as each change applies to them,
+        // not as they were when it compiled: the second change counts the first one's column.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            assertColumnChangesCompiledBeforeEitherExecutes(
+                    "ADD COLUMN x INT",
+                    "ADD COLUMN y INT",
+                    "x",
+                    "",
+                    "x,y",
+                    "",
+                    VIEW_COLUMNS + "x\tINT\ny\tINT\n"
+            );
+            recreateView();
+            assertColumnChangesCompiledBeforeEitherExecutes(
+                    "DROP COLUMN price",
+                    "DROP COLUMN amount",
+                    "",
+                    "price",
+                    "",
+                    "price,amount",
+                    """
+                            column\ttype
+                            ts\tTIMESTAMP
+                            sym\tSYMBOL
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testMappingStaysUnknownWhenColumnChangeOnlyCompiled() throws Exception {
+        // Before the first compile of the view's SQL in this process, the mapping is unknown, and a column change that
+        // only compiles leaves it so. The first refresh maps the view's columns, which the changes did not touch.
+        assertMemoryLeak(() -> {
+            createBase();
+            createView();
+            assertMappingUnknown("price_1h");
+            compileOnly("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT");
+            assertMappingUnknown("price_1h");
+            compileOnly("ALTER MATERIALIZED VIEW price_1h DROP COLUMN amount");
+            assertMappingUnknown("price_1h");
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "", "");
+            assertColumns("price_1h", VIEW_COLUMNS);
+        });
+    }
+
+    @Test
+    public void testMappingUpdatedWhenDdlListenerFailsAfterSequencing() throws Exception {
+        // The engine's DDL listener, with which Enterprise keeps column permissions, runs when the statement's WAL
+        // writer applies a column change to itself, after the view's sequencer took the change. A listener that fails
+        // there fails the statement, and the change still applies: the mapping follows it.
+        assertMemoryLeak(() -> {
+            final AtomicReference<Thread> addFailureThread = new AtomicReference<>();
+            final AtomicReference<Thread> dropFailureThread = new AtomicReference<>();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onColumnAdded(SecurityContext securityContext, TableToken tableToken, CharSequence columnName) {
+                    if (addFailureThread.compareAndSet(Thread.currentThread(), null)) {
+                        throw CairoException.nonCritical().put("listener failure");
+                    }
+                }
+
+                @Override
+                public void onColumnDropped(TableToken tableToken, CharSequence columnName) {
+                    if (dropFailureThread.compareAndSet(Thread.currentThread(), null)) {
+                        throw CairoException.nonCritical().put("listener failure");
+                    }
+                }
+            });
+            try {
+                createBase();
+                createView();
+                insertBaseRows();
+                drainWalAndMatViewQueues();
+
+                // a WAL writer takes the engine's listener when it is built
+                freshIdleViewWriter();
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery addColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT", sqlExecutionContext);
+                    assertMapping("price_1h", "", "");
+                    addFailureThread.set(Thread.currentThread());
+                    // The statement reports the listener's failure although the change applies, as any structural WAL
+                    // ALTER does when its writer fails after the sequencer took the change; this turns into a success
+                    // once such an ALTER reports the committed change instead.
+                    assertExecutionFails(addColumn, "listener failure");
+                }
+                Assert.assertNull(addFailureThread.get());
+                assertMapping("price_1h", "extra", "");
+                assertSequencedColumnChangeApplied(VIEW_COLUMNS + "extra\tINT\n", "extra", "");
+                execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra2 INT");
+                assertMapping("price_1h", "extra,extra2", "");
+
+                recreateView();
+                freshIdleViewWriter();
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery dropColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h DROP COLUMN price", sqlExecutionContext);
+                    assertMapping("price_1h", "", "");
+                    dropFailureThread.set(Thread.currentThread());
+                    // as for ADD COLUMN above
+                    assertExecutionFails(dropColumn, "listener failure");
+                }
+                Assert.assertNull(dropFailureThread.get());
+                assertMapping("price_1h", "", "price");
+                assertSequencedColumnChangeApplied("""
+                        column\ttype
+                        ts\tTIMESTAMP
+                        sym\tSYMBOL
+                        amount\tDOUBLE
+                        """, "", "price");
+                execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN price DOUBLE");
+                assertMapping("price_1h", "", "");
+            } finally {
+                engine.setDdlListener(DefaultDdlListener.INSTANCE);
+            }
+        });
+    }
+
+    @Test
+    public void testMappingUpdatedWhenWriterFailsToApplySequencedColumnChange() throws Exception {
+        // A view ADD or DROP COLUMN applies to the view once the view's sequencer took it, also when the statement's WAL
+        // writer then fails to apply the change to itself: here to open the new column's file in its segment, or to
+        // write the segment's _meta without the dropped column. The mapping follows the change from then on.
+        final AtomicBoolean isColumnFileFailureArmed = new AtomicBoolean();
+        final AtomicBoolean isSegmentMetaFailureArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if ((isWalSegmentFile(name, "extra.d") && isColumnFileFailureArmed.compareAndSet(true, false))
+                        || (isWalSegmentFile(name, "_meta") && isSegmentMetaFailureArmed.compareAndSet(true, false))) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            createView();
+            insertBaseRows();
+            drainWalAndMatViewQueues();
+
+            freshIdleViewWriter();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery addColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT", sqlExecutionContext);
+                assertMapping("price_1h", "", "");
+                isColumnFileFailureArmed.set(true);
+                // The statement reports the writer's failure although the change applies, as any structural WAL ALTER
+                // does when its writer fails after the sequencer took the change; this turns into a success once such
+                // an ALTER reports the committed change instead.
+                assertExecutionFails(addColumn, "could not open read-write", "extra.d");
+            }
+            Assert.assertFalse(isColumnFileFailureArmed.get());
+            // the view has extra, which its SQL does not produce
+            assertMapping("price_1h", "extra", "");
+            assertSequencedColumnChangeApplied(VIEW_COLUMNS + "extra\tINT\n", "extra", "");
+            // the view takes the next column change
+            execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra2 INT");
+            assertMapping("price_1h", "extra,extra2", "");
+
+            recreateView();
+            freshIdleViewWriter();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery dropColumn = compiler.compile("ALTER MATERIALIZED VIEW price_1h DROP COLUMN price", sqlExecutionContext);
+                assertMapping("price_1h", "", "");
+                // the idle writer opened its segment's _meta when it was built, so the next open is the apply's rewrite
+                isSegmentMetaFailureArmed.set(true);
+                // as for ADD COLUMN above
+                assertExecutionFails(dropColumn, "could not open read-write", "_meta");
+            }
+            Assert.assertFalse(isSegmentMetaFailureArmed.get());
+            // the SQL's price goes to no view column
+            assertMapping("price_1h", "", "price");
+            assertSequencedColumnChangeApplied("""
+                    column\ttype
+                    ts\tTIMESTAMP
+                    sym\tSYMBOL
+                    amount\tDOUBLE
+                    """, "", "price");
+            // the SQL's price maps to the column again
+            execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN price DOUBLE");
+            assertMapping("price_1h", "", "");
+        });
+    }
+
+    @Test
     public void testOneColumnPerStatement() throws Exception {
         // A materialized view is a WAL table, and a WAL table takes one structural change per statement.
         assertMemoryLeak(() -> {
@@ -1322,11 +1947,176 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
         return isWaitSeen;
     }
 
+    // Compiles the column change of the view and holds the statement without executing it, as pg-wire Parse and
+    // Describe do, through an incremental refresh, which keeps its copier while the view's columns stay. Then executes
+    // the statement, and runs a FULL refresh, whose own compile of the view's SQL agrees with the mapping the statement
+    // published.
+    private void assertColumnChangeOnlyCompiled(
+            String viewName,
+            String columnChange,
+            String unmappedBefore,
+            String ignoredBefore,
+            String unmappedAfter,
+            String ignoredAfter,
+            String columnsBefore,
+            String columnsAfter
+    ) throws Exception {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final CompiledQuery compiledQuery = compiler.compile("ALTER MATERIALIZED VIEW " + viewName + ' ' + columnChange, sqlExecutionContext);
+            assertMapping(viewName, unmappedBefore, ignoredBefore);
+            execute("INSERT INTO base VALUES ('a', 6.5, 60.0, '2024-01-01T01:30:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping(viewName, unmappedBefore, ignoredBefore);
+            assertColumns(viewName, columnsBefore);
+            executeCompiled(compiledQuery, sqlExecutionContext);
+            assertMapping(viewName, unmappedAfter, ignoredAfter);
+        }
+        drainWalAndMatViewQueues();
+        assertColumns(viewName, columnsAfter);
+        assertMapping(viewName, unmappedAfter, ignoredAfter);
+        execute("REFRESH MATERIALIZED VIEW " + viewName + " FULL");
+        drainWalAndMatViewQueues();
+        assertMapping(viewName, unmappedAfter, ignoredAfter);
+        assertViewValid(viewName);
+    }
+
+    // Compiles the column change of price_1h, runs a FULL refresh, which maps the view's columns without the change,
+    // then executes the change.
+    private void assertColumnChangeExecutedAfterRefresh(
+            String columnChange,
+            String unmappedViewColumns,
+            String ignoredQueryColumns,
+            String columnsAfter
+    ) throws Exception {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final CompiledQuery compiledQuery = compiler.compile("ALTER MATERIALIZED VIEW price_1h " + columnChange, sqlExecutionContext);
+            execute("INSERT INTO base VALUES ('b', 5.5, 50.0, '2024-01-01T01:20:00.000000Z')");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            assertMapping("price_1h", "", "");
+            executeCompiled(compiledQuery, sqlExecutionContext);
+            assertMapping("price_1h", unmappedViewColumns, ignoredQueryColumns);
+        }
+        drainWalQueue();
+        assertColumns("price_1h", columnsAfter);
+    }
+
+    // Holds a WAL writer of price_1h while another writer adds the column x, then applies the compiled column change
+    // with the held writer, whose column structure version the view's sequencer has moved past. A FULL refresh agrees
+    // with the mapping the change published.
+    private void assertColumnChangeSequencedAfterWriterCatchUp(
+            String columnChange,
+            String unmappedViewColumns,
+            String ignoredQueryColumns,
+            String columnsAfter
+    ) throws Exception {
+        final String sql = "ALTER MATERIALIZED VIEW price_1h " + columnChange;
+        try (
+                SqlCompiler compiler = engine.getSqlCompiler();
+                WalWriter staleWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))
+        ) {
+            final AlterOperation alterOperation = compiler.compile(sql, sqlExecutionContext).getAlterOperation();
+            assertMapping("price_1h", "", "");
+            // the statement takes another writer of the view, as this one is checked out
+            execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN x INT");
+            assertMapping("price_1h", "x", "");
+            alterOperation.withContext(sqlExecutionContext);
+            alterOperation.withSqlStatement(sql);
+            staleWriter.apply(alterOperation, true);
+            assertMapping("price_1h", unmappedViewColumns, ignoredQueryColumns);
+        }
+        drainWalQueue();
+        assertColumns("price_1h", columnsAfter);
+        execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+        drainWalAndMatViewQueues();
+        assertMapping("price_1h", unmappedViewColumns, ignoredQueryColumns);
+    }
+
+    // Compiles the column change of price_1h, executes it under a context that may not change the view's columns, which
+    // fails, then under one that may.
+    private void assertColumnChangeUnauthorizedAtExecution(
+            SqlExecutionContext deniedContext,
+            String columnChange,
+            String refusal,
+            String unmappedViewColumns,
+            String ignoredQueryColumns,
+            String columnsAfter
+    ) throws Exception {
+        final TableToken viewToken = engine.verifyTableName("price_1h");
+        final long seqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final CompiledQuery compiledQuery = compiler.compile("ALTER MATERIALIZED VIEW price_1h " + columnChange, sqlExecutionContext);
+            try {
+                executeCompiled(compiledQuery, deniedContext);
+                Assert.fail("the view's WAL writer must authorize the statement: " + columnChange);
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isAuthorizationError());
+                TestUtils.assertEquals(refusal, e.getFlyweightMessage());
+            }
+            Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(viewToken));
+            assertMapping("price_1h", "", "");
+            executeCompiled(compiledQuery, sqlExecutionContext);
+            assertMapping("price_1h", unmappedViewColumns, ignoredQueryColumns);
+        }
+        drainWalQueue();
+        assertColumns("price_1h", columnsAfter);
+    }
+
+    // Compiles two column changes of price_1h, each with a compiler of its own, before either executes, then executes
+    // them in order. A FULL refresh agrees with the mapping the second change published.
+    private void assertColumnChangesCompiledBeforeEitherExecutes(
+            String firstChange,
+            String secondChange,
+            String unmappedAfterFirst,
+            String ignoredAfterFirst,
+            String unmappedAfterBoth,
+            String ignoredAfterBoth,
+            String columnsAfterBoth
+    ) throws Exception {
+        try (SqlCompiler firstCompiler = engine.getSqlCompiler(); SqlCompiler secondCompiler = engine.getSqlCompiler()) {
+            final CompiledQuery first = firstCompiler.compile("ALTER MATERIALIZED VIEW price_1h " + firstChange, sqlExecutionContext);
+            final CompiledQuery second = secondCompiler.compile("ALTER MATERIALIZED VIEW price_1h " + secondChange, sqlExecutionContext);
+            assertMapping("price_1h", "", "");
+            executeCompiled(first, sqlExecutionContext);
+            assertMapping("price_1h", unmappedAfterFirst, ignoredAfterFirst);
+            executeCompiled(second, sqlExecutionContext);
+            assertMapping("price_1h", unmappedAfterBoth, ignoredAfterBoth);
+        }
+        drainWalQueue();
+        assertColumns("price_1h", columnsAfterBoth);
+        execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+        drainWalAndMatViewQueues();
+        assertMapping("price_1h", unmappedAfterBoth, ignoredAfterBoth);
+    }
+
     private void assertColumns(String viewName, String expected) throws Exception {
         assertQuery("SELECT \"column\", type FROM table_columns('" + viewName + "')")
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns(expected);
+    }
+
+    private void assertColumns(CairoEngine engine, String viewName, String expected) throws Exception {
+        try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1)) {
+            assertQuery("SELECT \"column\", type FROM table_columns('" + viewName + "')")
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expected);
+        }
+    }
+
+    // Executes the compiled statement, which must fail with a CairoException whose message holds each of the texts.
+    private static void assertExecutionFails(CompiledQuery compiledQuery, String... texts) throws SqlException {
+        try {
+            executeCompiled(compiledQuery, sqlExecutionContext);
+            Assert.fail("the statement must fail");
+        } catch (CairoException e) {
+            for (String text : texts) {
+                TestUtils.assertContains(e.getFlyweightMessage(), text);
+            }
+        }
     }
 
     private void assertGeneratedNamesRefused(String viewName, String dropColumnName) throws Exception {
@@ -1380,11 +2170,40 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
         }
     }
 
+    // Asserts what a column change that the view's sequencer took leaves once the view's WAL applies it, after the
+    // statement failed: the view's columns, a valid view whose WAL is not suspended, and the mapping, also after an
+    // incremental and a FULL refresh, which compile the view's SQL for the view's columns.
+    private void assertSequencedColumnChangeApplied(
+            String columns,
+            String unmappedViewColumns,
+            String ignoredQueryColumns
+    ) throws Exception {
+        drainWalAndMatViewQueues();
+        assertColumns("price_1h", columns);
+        assertViewValid("price_1h");
+        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("price_1h")));
+        assertMapping("price_1h", unmappedViewColumns, ignoredQueryColumns);
+        execute("INSERT INTO base VALUES ('b', 5.5, 50.0, '2024-01-01T01:20:00.000000Z')");
+        drainWalAndMatViewQueues();
+        assertMapping("price_1h", unmappedViewColumns, ignoredQueryColumns);
+        execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+        drainWalAndMatViewQueues();
+        assertMapping("price_1h", unmappedViewColumns, ignoredQueryColumns);
+        assertViewValid("price_1h");
+    }
+
     private void assertViewValid(String viewName) throws Exception {
         assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = '" + viewName + "'")
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("view_status\tinvalidation_reason\nvalid\t\n");
+    }
+
+    // Compiles the statement and closes it without executing it, as pg-wire Parse and Describe do.
+    private static void compileOnly(String sql) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            compiler.compile(sql, sqlExecutionContext);
+        }
     }
 
     private static void createBase() throws SqlException {
@@ -1398,6 +2217,22 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
     private static void denySelectOnBase(TableToken tableToken, TableToken baseToken) {
         if (tableToken.equals(baseToken)) {
             throw CairoException.authorization().put("no SELECT on base");
+        }
+    }
+
+    // Executes the compiled statement, and keeps it for another execution.
+    private static void executeCompiled(CompiledQuery compiledQuery, SqlExecutionContext context) throws SqlException {
+        try (OperationFuture future = compiledQuery.execute(context, null, false)) {
+            future.await();
+        }
+    }
+
+    // Leaves one WAL writer of price_1h idle in the pool, which the next statement takes: its segment holds no rows, so
+    // it applies a column change to its segment files at once.
+    private static void freshIdleViewWriter() {
+        engine.releaseIdleWalWriters();
+        try (WalWriter writer = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
+            Assert.assertEquals(0, writer.getSegmentRowCount());
         }
     }
 
@@ -1415,5 +2250,20 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
                 ('a', 3.5, 30.0, '2024-01-01T00:40:00.000000Z'),
                 ('a', 4.5, 40.0, '2024-01-01T01:10:00.000000Z')
                 """);
+    }
+
+    // Whether the path names the file of a WAL segment, wal<N>/<segment>/<fileName>.
+    private static boolean isWalSegmentFile(LPSZ path, String fileName) {
+        return Utf8s.containsAscii(path, Files.SEPARATOR + "wal") && Utf8s.endsWithAscii(path, Files.SEPARATOR + fileName);
+    }
+
+    // Drops price_1h and creates it again over the base rows, which its first refresh maps in full.
+    private void recreateView() throws Exception {
+        execute("DROP MATERIALIZED VIEW price_1h");
+        drainWalAndMatViewQueues();
+        createView();
+        drainWalAndMatViewQueues();
+        assertMapping("price_1h", "", "");
+        assertColumns("price_1h", VIEW_COLUMNS);
     }
 }

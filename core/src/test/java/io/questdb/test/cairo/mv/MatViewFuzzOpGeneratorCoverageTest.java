@@ -50,6 +50,9 @@ import org.junit.Test;
  *     then a RESTART and an invalidation that the view check recovers while the SQL copies past a dropped slot;</li>
  *     <li>a view ADD COLUMN, DROP COLUMN and ALTER ... AS, accepted and refused, while the definition event of an
  *     earlier ALTER ... AS waits in the view's WAL, which the statement waits for;</li>
+ *     <li>in the rounds of {@link MatViewFuzzOpGenerator#withColumnChangeForms()}, a view ADD and DROP COLUMN, accepted
+ *     and refused, that only compiles, and one whose WAL writer fails to apply the change to itself after the view's
+ *     sequencer took it;</li>
  *     <li>the refresh job while such an event waits: after the apply of the base's WAL alone, twice for one event, and
  *     while the view's WAL is suspended; an ALTER ... AS after such a refresh, and one refused while the view's WAL is
  *     suspended short of the event; RESUME WAL while the event waits, after which the WAL apply wakes the refresh, and
@@ -92,6 +95,10 @@ public class MatViewFuzzOpGeneratorCoverageTest {
     // MatViewFuzzTest checks the view after every sixth operation, and the check catches a period view up with an
     // incremental refresh
     private static final int CHECK_STEPS = 6;
+    // each form of testColumnChangeForms(), accepted, and refused, in ROUNDS rounds, half of them of
+    // withColumnChangeForms(): at most half the form's minimum count over 20 seeds, so a change of the draws keeps it
+    private static final int COLUMN_CHANGE_FORM_ACCEPTED_MIN = 45;
+    private static final int COLUMN_CHANGE_FORM_REFUSED_MIN = 3;
     private static final int DAY_COUNT = 6;
     // each outcome of a view column change and of an ALTER ... AS while a definition event waits in the view's WAL, in
     // SCALED_MIN_ROUNDS rounds
@@ -202,6 +209,77 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(DAY_COUNT, false);
         Assert.assertEquals(generator.initView(rnd), generator.getViewColumns());
         Assert.assertFalse(generator.isCreatedWithColumnList());
+    }
+
+    @Test
+    public void testColumnChangeForms() {
+        // The rounds of MatViewFuzzOpGenerator.withColumnChangeForms(), which half of the rounds of
+        // MatViewFuzzTest#testViewAndBaseOperations() run, draw a view ADD and DROP COLUMN, accepted and refused, that
+        // only compiles, which leaves the view's columns as they are, and one whose WAL writer fails to apply the change
+        // to itself after the view's sequencer took it, which changes them as the executed form does. The other rounds
+        // draw the executed form only, so their draws stay those the other tests of this class pin.
+        final Rnd rnd = new Rnd(42, 42);
+        final int[] addCompiledOnly = new int[2];
+        final int[] dropCompiledOnly = new int[2];
+        final int[] addWriterApplyFailing = new int[2];
+        final int[] dropWriterApplyFailing = new int[2];
+        final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
+        for (int round = 0; round < ROUNDS; round++) {
+            final boolean isColumnChangeFormRound = round % 2 == 0;
+            final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(DAY_COUNT, false);
+            if (isColumnChangeFormRound) {
+                generator.withColumnChangeForms();
+            }
+            generator.initView(rnd);
+            for (int day = 0; day < DAY_COUNT; day++) {
+                generator.initRows(rnd, day, op);
+            }
+            boolean isViewColumnAdded = false;
+            for (int step = 0; step < STEPS_PER_ROUND; step++) {
+                final ObjList<String> viewColumnsBefore = new ObjList<>();
+                viewColumnsBefore.addAll(generator.getViewColumns());
+                final boolean wasDefinitionPending = generator.isDefinitionPending();
+                final boolean wasViewWalSuspended = generator.isViewWalSuspended();
+                generator.next(rnd, op);
+                if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN || op.kind == MatViewFuzzOpGenerator.Kind.VIEW_DROP_COLUMN) {
+                    // the view's columns change exactly when the statement is not refused and executes
+                    final ObjList<String> viewColumns = new ObjList<>();
+                    viewColumns.addAll(viewColumnsBefore);
+                    if (!op.isRefused && op.columnChangeForm != MatViewFuzzOpGenerator.COLUMN_CHANGE_COMPILED_ONLY) {
+                        if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN) {
+                            viewColumns.add(op.column);
+                        } else {
+                            viewColumns.remove(viewColumns.indexOf(op.column));
+                        }
+                    }
+                    Assert.assertEquals(op.kind + " in the form " + op.columnChangeForm, viewColumns, generator.getViewColumns());
+                    final int outcome = op.isRefused ? 1 : 0;
+                    final boolean isAdd = op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN;
+                    switch (op.columnChangeForm) {
+                        case MatViewFuzzOpGenerator.COLUMN_CHANGE_COMPILED_ONLY -> (isAdd ? addCompiledOnly : dropCompiledOnly)[outcome]++;
+                        case MatViewFuzzOpGenerator.COLUMN_CHANGE_WRITER_APPLY_FAILING ->
+                                (isAdd ? addWriterApplyFailing : dropWriterApplyFailing)[outcome]++;
+                        default -> Assert.assertEquals(MatViewFuzzOpGenerator.COLUMN_CHANGE_EXECUTED, op.columnChangeForm);
+                    }
+                    if (!isColumnChangeFormRound) {
+                        Assert.assertEquals(MatViewFuzzOpGenerator.COLUMN_CHANGE_EXECUTED, op.columnChangeForm);
+                    }
+                }
+                if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_RESUME_WAL && op.isSkipDefinition) {
+                    generator.onDefinitionSkipped();
+                }
+                trackDefinitionPending(rnd, generator, op, wasDefinitionPending, wasViewWalSuspended, isViewColumnAdded, step);
+                isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && op.isColumnChanged();
+            }
+        }
+        assertShare("view ADD COLUMN accepted that only compiles", addCompiledOnly[0], COLUMN_CHANGE_FORM_ACCEPTED_MIN);
+        assertShare("view ADD COLUMN refused that only compiles", addCompiledOnly[1], COLUMN_CHANGE_FORM_REFUSED_MIN);
+        assertShare("view DROP COLUMN accepted that only compiles", dropCompiledOnly[0], COLUMN_CHANGE_FORM_ACCEPTED_MIN);
+        assertShare("view DROP COLUMN refused that only compiles", dropCompiledOnly[1], COLUMN_CHANGE_FORM_REFUSED_MIN);
+        assertShare("view ADD COLUMN accepted whose WAL writer fails to apply it", addWriterApplyFailing[0], COLUMN_CHANGE_FORM_ACCEPTED_MIN);
+        assertShare("view ADD COLUMN refused in the form whose WAL writer fails to apply it", addWriterApplyFailing[1], COLUMN_CHANGE_FORM_REFUSED_MIN);
+        assertShare("view DROP COLUMN accepted whose WAL writer fails to apply it", dropWriterApplyFailing[0], COLUMN_CHANGE_FORM_ACCEPTED_MIN);
+        assertShare("view DROP COLUMN refused in the form whose WAL writer fails to apply it", dropWriterApplyFailing[1], COLUMN_CHANGE_FORM_REFUSED_MIN);
     }
 
     @Test

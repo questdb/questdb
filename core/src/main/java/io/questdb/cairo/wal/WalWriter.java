@@ -1592,6 +1592,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
         // Apply to itself.
         try {
+            // The sequencer has taken the change, which applies to the table even when this writer fails to apply it to
+            // itself below, and the writer's metadata is still the one the change applies to.
+            alterOp.publishMatViewColumnMapping(metadata);
             alterOp.apply(metaWriterSvc, true);
             LOG.info().$("committed structural metadata change [wal=").$(path).$(Files.SEPARATOR).$(segmentId)
                     .$(", segmentTxn=").$(lastSegmentTxn)

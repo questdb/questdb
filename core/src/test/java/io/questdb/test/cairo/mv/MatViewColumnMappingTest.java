@@ -1062,6 +1062,42 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSummaryWithViewColumn() throws Exception {
+        // A name mapping keeps its query's columns, so a view column add updates it without a compile: the added column
+        // joins the unmapped ones, after the view's columns, unless the query has a column of its name, which then leaves
+        // the ignored ones. Names compare without regard to case, and the slot that a dropped column keeps is no view
+        // column. A positional copy knows no query column names, and an unknown mapping stays unknown.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE v (ts TIMESTAMP, a INT, b INT, extra INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE v_no_b (ts TIMESTAMP, a INT, b INT, extra INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE v_no_b DROP COLUMN b");
+            execute("CREATE TABLE v_no_extra (ts TIMESTAMP, a INT, b INT, extra INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE v_no_extra DROP COLUMN extra");
+            try (
+                    RecordCursorFactory factory = select("SELECT x AS y, x::INT AS b, x::INT AS A, timestamp_sequence(0, 1) AS ts FROM long_sequence(1)");
+                    TableWriter writer = getWriter("v");
+                    TableWriter noBWriter = getWriter("v_no_b");
+                    TableWriter noExtraWriter = getWriter("v_no_extra")
+            ) {
+                final RecordMetadata queryMetadata = factory.getMetadata();
+                final RecordMetadata viewMetadata = writer.getMetadata();
+                final MatViewColumnMapping.Summary summary = MatViewColumnMapping.summarize(queryMetadata, viewMetadata, false);
+                assertSummary("extra", "y", summary);
+                assertSummary("extra,note", "y", MatViewColumnMapping.summarizeWithViewColumn(summary, viewMetadata, "note"));
+                // the query's y goes to the added Y
+                assertSummary("extra", "", MatViewColumnMapping.summarizeWithViewColumn(summary, viewMetadata, "Y"));
+                // the query's b goes to the added B, past the slot of the dropped b
+                assertSummary("extra", "y", MatViewColumnMapping.summarizeWithViewColumn(summary, noBWriter.getMetadata(), "B"));
+                // the slot of the dropped extra is no view column
+                assertSummary("note", "y", MatViewColumnMapping.summarizeWithViewColumn(summary, noExtraWriter.getMetadata(), "note"));
+                Assert.assertNull(MatViewColumnMapping.summarizeWithViewColumn(null, viewMetadata, "note"));
+                final MatViewColumnMapping.Summary positional = MatViewColumnMapping.summarize(queryMetadata, viewMetadata, true);
+                Assert.assertNull(MatViewColumnMapping.summarizeWithViewColumn(positional, viewMetadata, "note"));
+            }
+        });
+    }
+
+    @Test
     public void testSummaryWithoutViewColumn() throws Exception {
         // A name mapping keeps its query's columns, so a view column drop updates it without a compile: the query
         // column of the dropped name joins the ignored ones, in query order, and a view column the query lacks leaves

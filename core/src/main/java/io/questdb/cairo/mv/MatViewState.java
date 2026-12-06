@@ -247,8 +247,8 @@ public class MatViewState implements QuietCloseable {
     private volatile int baseTableId = BASE_TABLE_ID_UNKNOWN;
     // What the column mapping that the last compile of the view's SQL built leaves out, for materialized_views():
     // null before the first such compile in this process and after one that failed. Refresh writes it under the
-    // latch, view ADD COLUMN's check without it, and the catalogue reads it, so it is one volatile reference to an
-    // immutable summary. Kept in memory only.
+    // latch, a view column change's WAL writer without it, and the catalogue reads it, so it is one volatile reference
+    // to an immutable summary. Kept in memory only.
     private volatile MatViewColumnMapping.Summary columnMappingSummary;
     // Set once the owner store tears this state down (e.g. a role demote frees
     // the discarded store). A refresh worker that holds the latch across the
@@ -1010,9 +1010,10 @@ public class MatViewState implements QuietCloseable {
     /**
      * Returns what the column mapping that the last compile of the view's SQL built leaves out: the view columns the
      * SQL does not produce and the SQL's columns the view lacks. Returns null before the first such compile in this
-     * process and after one that failed. Refresh compiles the SQL, and so does view ADD COLUMN's check. View DROP
-     * COLUMN takes the column out of the mapping of the last compile, see
-     * {@link MatViewColumnMapping#summarizeWithoutViewColumn}.
+     * process and after one that failed. Refresh compiles the SQL, and so does view ADD COLUMN's check. View ADD and
+     * DROP COLUMN update the mapping when the view's sequencer takes the change, see
+     * {@link io.questdb.griffin.engine.ops.AlterOperation#publishMatViewColumnMapping}: ADD COLUMN maps the SQL its
+     * check compiled, and DROP COLUMN takes the column out of the mapping of the last compile.
      */
     public @Nullable MatViewColumnMapping.Summary getColumnMappingSummary() {
         return columnMappingSummary;

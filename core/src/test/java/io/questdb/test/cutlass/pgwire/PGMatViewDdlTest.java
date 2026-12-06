@@ -55,6 +55,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * ALTER TABLE does on a table, and the connection stays usable.
  */
 public class PGMatViewDdlTest extends BasePGTest {
+    // the columns of the view mv, as table_columns() returns them over the connection
+    private static final String VIEW_COLUMNS = """
+            column[VARCHAR],type[VARCHAR]
+            ts,TIMESTAMP
+            sym,SYMBOL
+            price,DOUBLE
+            """;
     private static final String VIEW_ROWS = """
             ts[TIMESTAMP],sym[VARCHAR],price[DOUBLE]
             2024-01-01 00:00:00.0,a,1.0
@@ -306,6 +313,37 @@ public class PGMatViewDdlTest extends BasePGTest {
     }
 
     @Test
+    public void testColumnDdlDescribedWithoutExecutionKeepsMapping() throws Exception {
+        // pgjdbc's PreparedStatement.getMetaData() sends Parse and Describe, which compile the statement, and no Execute.
+        // A view column change described so leaves the mapping and the view's columns as they are, also through an
+        // incremental refresh; executed, it publishes its mapping, and a FULL refresh agrees. With the server-side
+        // statement that a prepare threshold of -1 makes, and with the unnamed one of the default threshold.
+        for (int prepareThreshold : new int[]{-1, -2}) {
+            assertWithPgServer(Mode.EXTENDED, true, prepareThreshold, (connection, _, _, _) -> {
+                createBaseAndView();
+                assertColumnDdlDescribedWithoutExecution(connection, "mv", "ADD COLUMN extra INT", "", "", "extra", "", VIEW_COLUMNS, VIEW_COLUMNS + "extra,INT\n");
+                execute("CREATE MATERIALIZED VIEW mv_drop AS (SELECT ts, sym, sum(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+                assertColumnDdlDescribedWithoutExecution(connection, "mv_drop", "DROP COLUMN price", "", "", "", "price", VIEW_COLUMNS, """
+                        column[VARCHAR],type[VARCHAR]
+                        ts,TIMESTAMP
+                        sym,SYMBOL
+                        """);
+                // the view's SQL produces hi, which the view drops; the refresh after builds the copier for the view's
+                // new columns
+                execute("CREATE MATERIALIZED VIEW mv_hi AS (SELECT ts, sym, sum(price) AS price, max(price) AS hi FROM base SAMPLE BY 1h) PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW mv_hi DROP COLUMN hi");
+                drainWalAndMatViewQueues();
+                execute("INSERT INTO base VALUES ('a', 5.0, '2024-01-05T00:10:00.000000Z')");
+                drainWalAndMatViewQueues();
+                // the SQL's hi maps to the column again
+                assertColumnDdlDescribedWithoutExecution(connection, "mv_hi", "ADD COLUMN hi DOUBLE", "", "hi", "", "", VIEW_COLUMNS, VIEW_COLUMNS + "hi,DOUBLE\n");
+            });
+        }
+    }
+
+    @Test
     public void testColumnDdlExecutedTwiceExtended() throws Exception {
         // A re-executed prepared ADD COLUMN reaches the WAL writer, which refuses the existing column; a re-executed
         // DROP COLUMN reaches it the same way. ALTER TABLE on a WAL table behaves the same.
@@ -324,6 +362,32 @@ public class PGMatViewDdlTest extends BasePGTest {
                 "column 'extra' already exists",
                 "Invalid column: extra"
         ));
+    }
+
+    @Test
+    public void testColumnDdlPreparedBeforeEitherExecutes() throws Exception {
+        // Two view column changes prepared and described before either executes map the view's columns as each change
+        // applies to them: the second change counts the first one's column.
+        assertWithPgServer(Mode.EXTENDED, true, -1, (connection, _, _, _) -> {
+            createBaseAndView();
+            try (
+                    PreparedStatement addX = connection.prepareStatement("ALTER MATERIALIZED VIEW mv ADD COLUMN x INT");
+                    PreparedStatement addY = connection.prepareStatement("ALTER MATERIALIZED VIEW mv ADD COLUMN y INT")
+            ) {
+                addX.getMetaData();
+                addY.getMetaData();
+                assertMapping("mv", "", "");
+                addX.execute();
+                assertMapping("mv", "x", "");
+                addY.execute();
+                assertMapping("mv", "x,y", "");
+            }
+            drainWalAndMatViewQueues();
+            assertQueryResult(connection, "SELECT \"column\", type FROM table_columns('mv')", VIEW_COLUMNS + "x,INT\ny,INT\n");
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "x,y", "");
+        });
     }
 
     @Test
@@ -468,6 +532,44 @@ public class PGMatViewDdlTest extends BasePGTest {
                     2024-01-01 00:00:00.0,9.0,1.0
                     2024-01-01 01:00:00.0,6.0,2.0
                     """);
+        });
+    }
+
+    @Test
+    public void testPreparedColumnDdlReExecutedUpdatesMapping() throws Exception {
+        // The server keeps the statement a server-side prepared view column change compiled, and executes it again
+        // without a compile; each execution publishes its mapping, for the view's columns as the change applies to them.
+        assertWithPgServer(Mode.EXTENDED, true, -1, (connection, _, _, _) -> {
+            createBaseAndView();
+            execute("ALTER MATERIALIZED VIEW mv ADD COLUMN extra DOUBLE");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "extra", "");
+            try (PreparedStatement drop = connection.prepareStatement("ALTER MATERIALIZED VIEW mv DROP COLUMN extra")) {
+                drop.execute();
+                assertMapping("mv", "", "");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW mv ADD COLUMN extra DOUBLE");
+                assertMapping("mv", "extra", "");
+                drainWalAndMatViewQueues();
+                drop.execute();
+                assertMapping("mv", "", "");
+                drainWalAndMatViewQueues();
+            }
+            try (PreparedStatement add = connection.prepareStatement("ALTER MATERIALIZED VIEW mv ADD COLUMN note INT")) {
+                add.execute();
+                assertMapping("mv", "note", "");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW mv DROP COLUMN note");
+                assertMapping("mv", "", "");
+                drainWalAndMatViewQueues();
+                add.execute();
+                assertMapping("mv", "note", "");
+                drainWalAndMatViewQueues();
+            }
+            assertQueryResult(connection, "SELECT \"column\", type FROM table_columns('mv')", VIEW_COLUMNS + "note,INT\n");
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "note", "");
         });
     }
 
@@ -757,10 +859,45 @@ public class PGMatViewDdlTest extends BasePGTest {
         });
     }
 
-    private static void assertColumnDdlExecutedTwice(Connection connection, String addError, String dropError) throws Exception {
+    // Describes the view's column change without executing it, then executes it, see
+    // testColumnDdlDescribedWithoutExecutionKeepsMapping().
+    private void assertColumnDdlDescribedWithoutExecution(
+            Connection connection,
+            String viewName,
+            String columnDdl,
+            String unmappedBefore,
+            String ignoredBefore,
+            String unmappedAfter,
+            String ignoredAfter,
+            String columnsBefore,
+            String columnsAfter
+    ) throws Exception {
+        final String columnsSql = "SELECT \"column\", type FROM table_columns('" + viewName + "')";
+        assertQueryResult(connection, columnsSql, columnsBefore);
+        try (PreparedStatement statement = connection.prepareStatement("ALTER MATERIALIZED VIEW " + viewName + ' ' + columnDdl)) {
+            statement.getMetaData();
+            assertMapping(viewName, unmappedBefore, ignoredBefore);
+            drainWalAndMatViewQueues();
+            assertQueryResult(connection, columnsSql, columnsBefore);
+            // an incremental refresh keeps its copier while the view's columns stay
+            execute("INSERT INTO base VALUES ('a', 6.0, '2024-01-06T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping(viewName, unmappedBefore, ignoredBefore);
+            statement.execute();
+            assertMapping(viewName, unmappedAfter, ignoredAfter);
+        }
+        drainWalAndMatViewQueues();
+        assertQueryResult(connection, columnsSql, columnsAfter);
+        execute("REFRESH MATERIALIZED VIEW " + viewName + " FULL");
+        drainWalAndMatViewQueues();
+        assertMapping(viewName, unmappedAfter, ignoredAfter);
+    }
+
+    private void assertColumnDdlExecutedTwice(Connection connection, String addError, String dropError) throws Exception {
         createBaseAndView();
         try (PreparedStatement add = connection.prepareStatement("ALTER MATERIALIZED VIEW mv ADD COLUMN extra INT")) {
             add.execute();
+            assertMapping("mv", "extra", "");
             drainWalAndMatViewQueues();
             try {
                 add.execute();
@@ -768,6 +905,7 @@ public class PGMatViewDdlTest extends BasePGTest {
             } catch (PSQLException e) {
                 TestUtils.assertContains(e.getMessage(), addError);
             }
+            assertMapping("mv", "extra", "");
             drainWalAndMatViewQueues();
         }
         assertQueryResult(connection, "SELECT \"column\", type FROM table_columns('mv')", """
@@ -779,6 +917,7 @@ public class PGMatViewDdlTest extends BasePGTest {
                 """);
         try (PreparedStatement drop = connection.prepareStatement("ALTER MATERIALIZED VIEW mv DROP COLUMN extra")) {
             drop.execute();
+            assertMapping("mv", "", "");
             drainWalAndMatViewQueues();
             try {
                 drop.execute();
@@ -786,6 +925,7 @@ public class PGMatViewDdlTest extends BasePGTest {
             } catch (PSQLException e) {
                 TestUtils.assertContains(e.getMessage(), dropError);
             }
+            assertMapping("mv", "", "");
             drainWalAndMatViewQueues();
         }
         assertQueryResult(connection, "SELECT \"column\", type FROM table_columns('mv')", """
@@ -800,6 +940,17 @@ public class PGMatViewDdlTest extends BasePGTest {
         assertQueryResult(connection, "SELECT view_status, suspended FROM materialized_views() JOIN wal_tables() ON view_name = name",
                 "view_status[VARCHAR],suspended[BIT]\nvalid,false\n");
         assertQueryResult(connection, "SELECT * FROM mv ORDER BY ts", VIEW_ROWS + "2024-01-05 00:00:00.0,a,5.0\n");
+        assertMapping("mv", "", "");
+    }
+
+    // Asserts the column mapping materialized_views() reports for the view, through the engine.
+    private void assertMapping(String viewName, String unmappedViewColumns, String ignoredQueryColumns) throws Exception {
+        assertQuery("SELECT unmapped_view_columns, ignored_query_columns, unmapped_view_columns IS NULL unmapped_is_null, "
+                + "ignored_query_columns IS NULL ignored_is_null FROM materialized_views() WHERE view_name = '" + viewName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("unmapped_view_columns\tignored_query_columns\tunmapped_is_null\tignored_is_null\n"
+                        + unmappedViewColumns + '\t' + ignoredQueryColumns + "\tfalse\tfalse\n");
     }
 
     // The error a fresh compile of the statement returns over the connection.

@@ -96,6 +96,8 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                     );
                 }
                 Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(viewToken));
+                // the refused statement leaves the view's mapping as it was
+                assertMapping("mv", "", "");
                 // the fresh compile refuses the column
                 assertDropColumnRefused("mv", "w", 2);
                 assertColumns("mv", """
@@ -112,6 +114,8 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                 try (OperationFuture future = dropColumn.execute(sqlExecutionContext, null, false)) {
                     future.await();
                 }
+                // the view's SQL, SELECT *, still produces w, which no view column takes from now on
+                assertMapping("mv", "", "w");
                 drainWalAndMatViewQueues();
                 assertColumns("mv", """
                         column\ttype
@@ -842,6 +846,16 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns(expected);
+    }
+
+    // Asserts the column mapping materialized_views() reports for the view.
+    private void assertMapping(String viewName, String unmappedViewColumns, String ignoredQueryColumns) throws Exception {
+        assertQuery("SELECT unmapped_view_columns, ignored_query_columns, unmapped_view_columns IS NULL unmapped_is_null, "
+                + "ignored_query_columns IS NULL ignored_is_null FROM materialized_views() WHERE view_name = '" + viewName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("unmapped_view_columns\tignored_query_columns\tunmapped_is_null\tignored_is_null\n"
+                        + unmappedViewColumns + '\t' + ignoredQueryColumns + "\tfalse\tfalse\n");
     }
 
     private void assertExpireClause(String expected) throws Exception {

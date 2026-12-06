@@ -247,6 +247,23 @@ public final class MatViewColumnMapping {
     }
 
     /**
+     * Returns what the name mapping that {@code summary} describes leaves out once the view gains the column
+     * {@code addedViewColumnName}: the query columns stay those of the mapping's compile, and the view has the
+     * columns of {@code viewMetadata} and the added one. Returns null, an unknown mapping, when {@code summary} is
+     * null or describes a positional copy, which knows no query column names.
+     */
+    public static @Nullable Summary summarizeWithViewColumn(
+            @Nullable Summary summary,
+            RecordMetadata viewMetadata,
+            CharSequence addedViewColumnName
+    ) {
+        if (summary == null || summary.queryColumnNames == null) {
+            return null;
+        }
+        return summarize(summary.queryColumnNames, viewMetadata, addedViewColumnName, null);
+    }
+
+    /**
      * Returns what the name mapping that {@code summary} describes leaves out once the view loses the column
      * {@code droppedViewColumnName}: the query columns stay those of the mapping's compile, and the view has the
      * columns of {@code viewMetadata} but the dropped one. Returns null, an unknown mapping, when {@code summary} is
@@ -360,7 +377,8 @@ public final class MatViewColumnMapping {
      * it: the view columns no query column names, which get NULL, and the query columns no view column names, which
      * refresh ignores. Each is a comma-separated list of names, in column order, and empty when there is none. A
      * positional copy leaves nothing out. A name mapping keeps its query's column names, so that a view column
-     * change can update it without a compile, see {@link #summarizeWithoutViewColumn}.
+     * change can update it without a compile, see {@link #summarizeWithViewColumn} and
+     * {@link #summarizeWithoutViewColumn}.
      */
     public static final class Summary {
         public static final Summary EMPTY = new Summary("", "", null);
