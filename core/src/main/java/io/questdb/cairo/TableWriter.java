@@ -24504,18 +24504,20 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         closeActivePartition(size, false);
     }
 
-    // Routes a parquet index rebuild's seal-purges into the same deferred path
-    // the native reseal uses, so the post-commit publishDeferredPostingSealPurges
-    // and the scoreboard-gated PostingSealPurgeJob reclaim the superseded .pv when
-    // no reader is pinned in its [from, to) txn window. Unlike the native reseal,
-    // updateParquetIndexes runs on parallel O3 workers and frees its pooled writer
-    // before the commit -- without this its outbox is discarded by close().
-    // publishPendingPurges only touches the thread-safe global queue and the
-    // writer's own outbox (lock-free); drainPendingFuturePurges mutates the shared
-    // deferredPostingSealPurges list and task pool under parquetSealPurgeLock -- the
-    // same lock every writer-side list/pool access now also takes.
+    // Drains finite future seal-purge entries from transient O3 worker writers
+    // (O3CopyJob, O3PartitionJob) into deferredPostingSealPurges under
+    // parquetSealPurgeLock so commitTxWriter() publishes them after
+    // txWriter.commit() advances the table txn, and rollback discards them on
+    // failure. Unlike native reseals, these workers free their writers before
+    // commit -- without this drain, close() drops valid superseded-file purges.
+    // Every caller arms setNextTxnAtSeal(getTxn() + 1L) and skips the recovery
+    // walk, so legitimate superseded entries all carry toTableTxn > currentTableTxn.
+    // Do NOT call publishPendingPurges() here: a post-switch, pre-publish fault
+    // poisons the writer with a [0, Long.MAX_VALUE) orphan entry whose sealTxn
+    // never updated .pk's genCounter. Clamping Long.MAX_VALUE to currentTableTxn
+    // and queueing it before commit lets PostingSealPurgeOperator unlink the
+    // retry's live .pv.{sealTxn} mid-reencode before publishToChain() publishes it.
     void deferParquetPostingSealPurges(IndexWriter writer, long currentTableTxn) {
-        writer.publishPendingPurges(messageBus, tableToken, partitionBy, timestampType, currentTableTxn);
         synchronized (parquetSealPurgeLock) {
             writer.drainPendingFuturePurges(
                     deferredPostingSealPurges,

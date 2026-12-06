@@ -42,6 +42,8 @@ import io.questdb.cairo.frm.file.ContiguousFileIndexedFrameColumn;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingIndexChainHeader;
+import io.questdb.cairo.idx.PostingIndexKeyFileView;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RowCursor;
@@ -54,6 +56,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -62,6 +65,8 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
@@ -666,6 +671,17 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompositePlanRollbackReencodePostSwitchFailureDoesNotPublishOrphanPurge() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, String.valueOf(256L << 20));
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, String.valueOf(512L * 1024));
+        setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, "16");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, String.valueOf(50L << 20));
+        assertRollbackPostSwitchDoesNotPublishOrphanPurge(true, false);
+    }
+
+    @Test
     public void testCopySquashWithoutPreExistingDirAndWithoutPostingIndex() throws Exception {
         assertMemoryLeak(() -> {
             // Table 1: WITH posting index, copy-squash into a clean non-existing target dir.
@@ -713,6 +729,226 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                             4
                             """);
         });
+    }
+
+    @Test
+    public void testO3CopyJobInlineSealPostSwitchFailureDoesNotPublishOrphanPurge() throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, "1");
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, "4096");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, String.valueOf(50L << 20));
+
+        final AtomicReference<PostingSealPurgeJob> purgeJobRef = new AtomicReference<>();
+        final AtomicLong trackedPkFd = new AtomicLong(-1L);
+        final AtomicReference<String> trackedPkPath = new AtomicReference<>("");
+        final AtomicLong trackedNewPvFd = new AtomicLong(-1L);
+        final AtomicBoolean isPostSwitchPkFailArmed = new AtomicBoolean(false);
+        final AtomicInteger newPvMmapCount = new AtomicInteger(0);
+        final AtomicBoolean isPostSwitchFaultFired = new AtomicBoolean(false);
+        final AtomicBoolean isFaultInSeal = new AtomicBoolean(false);
+        final AtomicBoolean isRetryPurgeArmed = new AtomicBoolean(false);
+        final AtomicBoolean isInPurgeHook = new AtomicBoolean(false);
+        final AtomicBoolean hasPurgeHookRun = new AtomicBoolean(false);
+        final AtomicReference<String> targetPvSuffix = new AtomicReference<>("");
+        final AtomicLong targetSealTxn = new AtomicLong(0L);
+
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isPostSwitchPkFailArmed.get() && fd == trackedNewPvFd.get() && fd >= 0) {
+                    // 1st mmap opens the staged seal value file; 2nd mmap switches it into valueMem.
+                    newPvMmapCount.incrementAndGet();
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                if (isPostSwitchPkFailArmed.get() && newPvMmapCount.get() >= 2 && fd == trackedPkFd.get() && fd >= 0) {
+                    final long curHead;
+                    try (Path tmp = new Path()) {
+                        curHead = PostingIndexUtils.readSealTxnFromKeyFile(FilesFacadeImpl.INSTANCE, tmp.of(trackedPkPath.get()).$());
+                    }
+                    if (curHead < targetSealTxn.get()
+                            && currentStackContains("O3CopyJob.updateIndex")
+                            && isPostSwitchFaultFired.compareAndSet(false, true)) {
+                        isFaultInSeal.set(currentStackContains("PostingIndexWriter.seal"));
+                        isPostSwitchPkFailArmed.set(false);
+                        return -1L;
+                    }
+                }
+                return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd >= 0 && name != null && Utf8s.containsAscii(name, DAY_DIR)) {
+                    if (Utf8s.endsWithAscii(name, "sym.pk")) {
+                        trackedPkFd.set(fd);
+                        trackedPkPath.set(lpszToString(name));
+                    } else if (isPostSwitchPkFailArmed.get() && Utf8s.containsAscii(name, "sym.pv.")) {
+                        final String pathStr = lpszToString(name);
+                        final int dot = pathStr.lastIndexOf('.');
+                        if (dot > 0) {
+                            final long sealTxn = Long.parseLong(pathStr.substring(dot + 1));
+                            if (sealTxn > targetSealTxn.get()) {
+                                targetSealTxn.set(sealTxn);
+                                trackedNewPvFd.set(fd);
+                                newPvMmapCount.set(0);
+                            }
+                        }
+                    } else if (isRetryPurgeArmed.get()
+                            && !targetPvSuffix.get().isEmpty()
+                            && Utf8s.endsWithAscii(name, targetPvSuffix.get())
+                            && isInPurgeHook.compareAndSet(false, true)) {
+                        try {
+                            hasPurgeHookRun.set(true);
+                            isRetryPurgeArmed.set(false);
+                            final PostingSealPurgeJob job = purgeJobRef.get();
+                            if (job != null) {
+                                runPurgeJob(job, 3);
+                            }
+                        } finally {
+                            isInPurgeHook.set(false);
+                        }
+                    }
+                }
+                return fd;
+            }
+
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                final String suffix = targetPvSuffix.get();
+                if (name != null && !suffix.isEmpty() && Utf8s.endsWithAscii(name, suffix)) {
+                    return FilesFacadeImpl.INSTANCE.removeQuiet(name);
+                }
+                return super.removeQuiet(name);
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                purgeJobRef.set(purgeJob);
+                execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                        ('2022-02-24T00:00:00.000000Z', 'A', 1),
+                        ('2022-02-24T00:00:01.000000Z', 'B', 2),
+                        ('2022-02-25T00:00:00.000000Z', 'Z', 100)
+                        """);
+
+                final TableToken token = engine.verifyTableName("t");
+                final long dayTs = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+                final long pageSize = Files.PAGE_SIZE;
+                final long targetSlackLo = (127L * 48L) % pageSize;
+                int expectedACount = 1;
+                try (Path dir = partitionPath(token, dayTs, getPartitionNameTxn(token, dayTs))) {
+                    final int dLen = dir.size();
+                    for (int s = 0; s < 1_000; s++) {
+                        final long[] meta = readPkMeta(dir.trimTo(dLen).concat("sym.pk"));
+                        final long slack = meta[0] - meta[1];
+                        if (slack >= targetSlackLo && slack <= targetSlackLo + 96) {
+                            break;
+                        }
+                        final long sec = 2L + s;
+                        final String ts = String.format("2022-02-24T%02d:%02d:%02d.000000Z", (int) (sec / 3600), (int) ((sec % 3600) / 60), (int) (sec % 60));
+                        execute("INSERT INTO t VALUES ('" + ts + "', 'A', " + (10 + s) + ")");
+                        expectedACount++;
+                    }
+                }
+                runPurgeJob(purgeJob, 3);
+
+                // Pin a reader at T-1 and advance txn to T so an orphan [0, T) purge would defer for retry.
+                try (TableReader pinnedReader = engine.getReader(token)) {
+                    execute("INSERT INTO t VALUES ('2022-02-25T00:00:01.000000Z', 'Z', 101)");
+                    isPostSwitchPkFailArmed.set(true);
+                    try {
+                        execute("""
+                                INSERT INTO t
+                                SELECT
+                                    '2022-02-24T01:00:00.000000Z'::timestamp + x * 10,
+                                    ('K' || (x % 8))::symbol,
+                                    x::int
+                                FROM long_sequence(1_000_000)
+                                """);
+                        fail("expected inline seal post-switch mremap failure");
+                    } catch (CairoException expected) {
+                        assertTrue("post-switch mremap fault did not fire", isPostSwitchFaultFired.get());
+                        assertTrue("fault did not fire inside PostingIndexWriter.seal", isFaultInSeal.get());
+                    } finally {
+                        isPostSwitchPkFailArmed.set(false);
+                    }
+                    targetPvSuffix.set("sym.pv." + targetSealTxn.get());
+                    runPurgeJob(purgeJob, 2);
+                    assertNotNull(pinnedReader);
+                }
+                engine.releaseInactive();
+
+                final long reusedSeal = targetSealTxn.get();
+                assertQuery("SELECT count() FROM \"sys.posting_seal_purge_log\" WHERE seal_txn = " + reusedSeal)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n0\n");
+
+                isRetryPurgeArmed.set(true);
+                execute("INSERT INTO t VALUES ('2022-02-24T01:00:00.000000Z', 'A', 777)");
+                expectedACount++;
+                assertTrue("retry did not open reused sym.pv." + reusedSeal, hasPurgeHookRun.get());
+
+                execute("INSERT INTO t VALUES ('2022-02-24T05:00:00.000000Z', 'A', 778)");
+                expectedACount++;
+                execute("INSERT INTO t VALUES ('2022-02-25T01:00:00.000000Z', 'Z', 102)");
+
+                assertQuery("SELECT count() FROM t WHERE sym = 'A'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + expectedACount + "\n");
+
+                engine.releaseAllReaders();
+                runPurgeJob(purgeJob, 4);
+                assertQuery("SELECT count() FROM \"sys.posting_seal_purge_log\" WHERE seal_txn = " + reusedSeal)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n0\n");
+                try (Path dir = partitionPath(token, dayTs, getPartitionNameTxn(token, dayTs))) {
+                    final int dLen = dir.size();
+                    assertTrue(
+                            "reused live sym.pv." + reusedSeal + " must survive",
+                            FilesFacadeImpl.INSTANCE.exists(dir.trimTo(dLen).concat("sym.pv." + reusedSeal).$())
+                    );
+                    assertFalse(
+                            "superseded sym.pv." + (reusedSeal - 1) + " must be purged after commit",
+                            FilesFacadeImpl.INSTANCE.exists(dir.trimTo(dLen).concat("sym.pv." + (reusedSeal - 1)).$())
+                    );
+                }
+            } finally {
+                purgeJobRef.set(null);
+            }
+        });
+    }
+
+    @Test
+    public void testO3CopyJobRollbackReencodePostSwitchFailureDoesNotPublishOrphanPurge() throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, String.valueOf(256L << 20));
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, String.valueOf(512L * 1024));
+        setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, "16");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, String.valueOf(50L << 20));
+        assertRollbackPostSwitchDoesNotPublishOrphanPurge(false, false);
+    }
+
+    @Test
+    public void testO3CopyJobRollbackReencodePostSwitchFailureWithPinnedReaderDoesNotPublishOrphanPurge() throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, String.valueOf(256L << 20));
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, String.valueOf(512L * 1024));
+        setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, "16");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, String.valueOf(50L << 20));
+        assertRollbackPostSwitchDoesNotPublishOrphanPurge(false, true);
     }
 
     @Test
@@ -1323,6 +1559,327 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
         for (int i = 0; i < expectedRowIds.length; i++) {
             assertEquals("pinned reader rowId[" + i + "] mismatch", expectedRowIds[i], actual.getQuick(i));
         }
+    }
+
+    private static boolean currentStackContains(String classAndMethod) {
+        for (StackTraceElement e : Thread.currentThread().getStackTrace()) {
+            if ((e.getClassName() + "." + e.getMethodName()).contains(classAndMethod)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String lpszToString(LPSZ name) {
+        final StringSink ss = new StringSink();
+        Utf8s.utf8ToUtf16(name, ss);
+        return ss.toString();
+    }
+
+    private static long[] readPkMeta(Path pkPath) {
+        final FilesFacade rawFf = FilesFacadeImpl.INSTANCE;
+        final long len = rawFf.length(pkPath.$());
+        final long fd = rawFf.openRO(pkPath.$());
+        assertTrue("openRO failed for " + pkPath, fd >= 0);
+        try (PostingIndexKeyFileView view = new PostingIndexKeyFileView()) {
+            final PostingIndexChainHeader.Snapshot hdr = new PostingIndexChainHeader.Snapshot();
+            view.of(rawFf, fd, len);
+            assertTrue("header unreadable", PostingIndexChainHeader.readUnderSeqlock(view, hdr));
+            final long headSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(rawFf, pkPath.$());
+            return new long[]{len, hdr.regionLimit, hdr.generationCounter, headSealTxn};
+        } finally {
+            rawFf.close(fd);
+        }
+    }
+
+    private void assertRollbackPostSwitchDoesNotPublishOrphanPurge(boolean compositeWal, boolean useReaderPin) throws Exception {
+        final String expectedSite = compositeWal ? "O3PartitionJob.executeCompositePlan" : "O3CopyJob.updateIndex";
+        final AtomicReference<PostingSealPurgeJob> purgeJobRef = new AtomicReference<>();
+        final AtomicBoolean isFailSealPkOpen = new AtomicBoolean(false);
+        final AtomicLong trackedPkFd = new AtomicLong(-1L);
+        final AtomicReference<String> trackedPkPath = new AtomicReference<>("");
+        final AtomicLong trackedNewPvFd = new AtomicLong(-1L);
+        final AtomicBoolean isPostSwitchPkFailArmed = new AtomicBoolean(false);
+        final AtomicInteger newPvMmapCount = new AtomicInteger(0);
+        final AtomicBoolean isPostSwitchFaultFired = new AtomicBoolean(false);
+        final AtomicBoolean isFaultInExpectedSite = new AtomicBoolean(false);
+        final AtomicBoolean isRetryPurgeArmed = new AtomicBoolean(false);
+        final AtomicBoolean isInPurgeHook = new AtomicBoolean(false);
+        final AtomicBoolean hasPurgeHookRun = new AtomicBoolean(false);
+        final AtomicReference<String> targetPvSuffix = new AtomicReference<>("");
+        final AtomicLong targetSealTxn = new AtomicLong(-1L);
+
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isPostSwitchPkFailArmed.get() && fd == trackedNewPvFd.get() && fd >= 0) {
+                    newPvMmapCount.incrementAndGet();
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                if (isPostSwitchPkFailArmed.get() && newPvMmapCount.get() >= 2 && fd == trackedPkFd.get() && fd >= 0) {
+                    final long curHead;
+                    try (Path tmp = new Path()) {
+                        curHead = PostingIndexUtils.readSealTxnFromKeyFile(FilesFacadeImpl.INSTANCE, tmp.of(trackedPkPath.get()).$());
+                    }
+                    if (curHead < targetSealTxn.get() && isPostSwitchFaultFired.compareAndSet(false, true)) {
+                        isFaultInExpectedSite.set(currentStackContains(expectedSite));
+                        isPostSwitchPkFailArmed.set(false);
+                        return -1L;
+                    }
+                }
+                return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (name != null && Utf8s.containsAscii(name, DAY_DIR) && Utf8s.endsWithAscii(name, "sym.pk")) {
+                    if (isFailSealPkOpen.get() && currentStackContains("sealPostingIndexForPartition")) {
+                        isFailSealPkOpen.set(false);
+                        return -1L;
+                    }
+                    final long fd = super.openRW(name, opts);
+                    trackedPkFd.set(fd);
+                    trackedPkPath.set(lpszToString(name));
+                    return fd;
+                }
+                final long fd = super.openRW(name, opts);
+                if (fd >= 0 && name != null && Utf8s.containsAscii(name, DAY_DIR)) {
+                    final String suffix = targetPvSuffix.get();
+                    if (isPostSwitchPkFailArmed.get() && !suffix.isEmpty() && Utf8s.endsWithAscii(name, suffix)) {
+                        trackedNewPvFd.set(fd);
+                        newPvMmapCount.set(0);
+                    } else if (isRetryPurgeArmed.get()
+                            && !suffix.isEmpty()
+                            && Utf8s.endsWithAscii(name, suffix)
+                            && isInPurgeHook.compareAndSet(false, true)) {
+                        try {
+                            hasPurgeHookRun.set(true);
+                            isRetryPurgeArmed.set(false);
+                            final PostingSealPurgeJob job = purgeJobRef.get();
+                            if (job != null) {
+                                runPurgeJob(job, 3);
+                            }
+                        } finally {
+                            isInPurgeHook.set(false);
+                        }
+                    }
+                }
+                return fd;
+            }
+
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                final String suffix = targetPvSuffix.get();
+                if (name != null && !suffix.isEmpty() && Utf8s.endsWithAscii(name, suffix)) {
+                    return FilesFacadeImpl.INSTANCE.removeQuiet(name);
+                }
+                return super.removeQuiet(name);
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                purgeJobRef.set(purgeJob);
+                execute(compositeWal
+                        ? "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL"
+                        : "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                        ('2022-02-24T00:00:00.000000Z', 'A', 1),
+                        ('2022-02-24T00:00:05.000000Z', 'B', 2),
+                        ('2022-02-25T00:00:00.000000Z', 'Z', 100)
+                        """);
+                if (compositeWal) {
+                    drainWalQueue();
+                    execute("INSERT INTO t VALUES ('2022-02-24T00:00:02.000000Z', 'C', 3)");
+                    drainWalQueue();
+                }
+
+                final TableToken token = engine.verifyTableName("t");
+                final long dayTs = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+                final long baseSec = 10L;
+                int expectedACount = 1;
+                int step = 0;
+                while (true) {
+                    final long nameTxn = getPartitionNameTxn(token, dayTs);
+                    final long slack;
+                    try (Path dir = partitionPath(token, dayTs, nameTxn)) {
+                        final long[] meta = readPkMeta(dir.concat("sym.pk"));
+                        slack = meta[0] - meta[1];
+                    }
+                    // Step A's 1-gen extend adds 48 bytes; leaving [56, 104] bytes puts Step B's
+                    // appendNewEntry across the OS page boundary so mremap fires post-switch.
+                    if (slack >= 56 && slack <= 104) {
+                        break;
+                    }
+                    final String ts;
+                    if (compositeWal) {
+                        ts = String.format("2022-02-24T00:00:03.%06dZ", 999_000 - step);
+                    } else {
+                        final long s = baseSec + step;
+                        ts = String.format("2022-02-24T%02d:%02d:%02d.000000Z", (int) (s / 3600), (int) ((s % 3600) / 60), (int) (s % 60));
+                    }
+                    execute("INSERT INTO t VALUES ('" + ts + "', 'A', " + (10 + step) + ")");
+                    if (compositeWal) {
+                        drainWalQueue();
+                    }
+                    expectedACount++;
+                    step++;
+                    if (step > 10_000) {
+                        fail("did not reach OS page boundary; last slack=" + slack);
+                    }
+                }
+
+                runPurgeJob(purgeJob, 3);
+                engine.releaseInactive();
+
+                TableReader pinnedReader = useReaderPin ? engine.getReader(token) : null;
+                try {
+                    if (useReaderPin) {
+                        execute("INSERT INTO t VALUES ('2022-02-25T00:00:01.000000Z', 'Z', 101)");
+                    }
+
+                    // Step A: fail sealPostingIndexForPartition's reopen of sym.pk so the transient
+                    // O3 writer leaves an uncommitted stale tail at or above the committed row count.
+                    isFailSealPkOpen.set(true);
+                    try {
+                        if (compositeWal) {
+                            execute("INSERT INTO t VALUES ('2022-02-24T00:00:04.000000Z', 'D', 9001)");
+                            drainWalQueue();
+                            assertTrue("WAL table must suspend in Step A", engine.getTableSequencerAPI().isSuspended(token));
+                        } else {
+                            execute("INSERT INTO t VALUES ('2022-02-24T02:00:00.000000Z', 'D', 9001)");
+                            fail("expected Step A failure");
+                        }
+                    } catch (CairoException expected) {
+                        assertFalse(compositeWal);
+                    } finally {
+                        isFailSealPkOpen.set(false);
+                    }
+                    engine.releaseInactive();
+
+                    final long dayNameTxn = getPartitionNameTxn(token, dayTs);
+                    final long oldSeal;
+                    final long nextSeal;
+                    try (Path dir = partitionPath(token, dayTs, dayNameTxn)) {
+                        final long[] metaAfterA = readPkMeta(dir.concat("sym.pk"));
+                        oldSeal = metaAfterA[3];
+                        nextSeal = metaAfterA[2] + 1L;
+                    }
+
+                    // Step B: rollbackConditionally re-encodes into sym.pv.{nextSeal}, switches valueMem,
+                    // then hits mremap failure in publishToChain, poisoning the writer.
+                    targetSealTxn.set(nextSeal);
+                    targetPvSuffix.set("sym.pv." + nextSeal);
+                    isPostSwitchPkFailArmed.set(true);
+                    try {
+                        if (compositeWal) {
+                            execute("ALTER TABLE t RESUME WAL");
+                            drainWalQueue();
+                            assertTrue("WAL table must suspend in Step B", engine.getTableSequencerAPI().isSuspended(token));
+                        } else {
+                            try {
+                                execute("INSERT INTO t VALUES ('2022-02-24T02:00:01.000000Z', 'E', 9002)");
+                                fail("expected Step B post-switch mremap failure");
+                            } catch (CairoException ignored) {
+                            }
+                        }
+                    } finally {
+                        isPostSwitchPkFailArmed.set(false);
+                    }
+                    assertTrue("post-switch mremap fault did not fire", isPostSwitchFaultFired.get());
+                    assertTrue("fault did not fire inside " + expectedSite, isFaultInExpectedSite.get());
+
+                    if (useReaderPin) {
+                        runPurgeJob(purgeJob, 2);
+                    }
+                    if (pinnedReader != null) {
+                        pinnedReader.close();
+                        pinnedReader = null;
+                    }
+                    engine.releaseInactive();
+
+                    // deferParquetPostingSealPurges must not publish the poisoned writer's [0, MAX) orphan.
+                    if (useReaderPin) {
+                        assertQuery("SELECT count() FROM \"sys.posting_seal_purge_log\" WHERE seal_txn = " + nextSeal)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n0\n");
+                    }
+
+                    // Step C: retry reuses nextSeal; run PostingSealPurgeJob mid-reencode before publishToChain.
+                    isRetryPurgeArmed.set(true);
+                    if (compositeWal) {
+                        execute("ALTER TABLE t RESUME WAL");
+                        drainWalQueue();
+                        assertFalse("WAL retry must succeed without suspending", engine.getTableSequencerAPI().isSuspended(token));
+                    } else {
+                        try (TableWriter writer = getWriter("t")) {
+                            final TableWriter.Row row = writer.newRow(MicrosFormatUtils.parseTimestamp("2022-02-24T02:00:02.000000Z"));
+                            row.putSym(1, "F");
+                            row.putInt(2, 9003);
+                            row.append();
+                            writer.commit();
+                            assertFalse("writer must not be distressed after retry", writer.isDistressed());
+                        }
+                    }
+                    assertTrue("retry did not open reused sym.pv." + nextSeal, hasPurgeHookRun.get());
+                    assertQuery("SELECT count() FROM \"sys.posting_seal_purge_log\" WHERE seal_txn = " + nextSeal)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n0\n");
+
+                    // Subsequent O3 write into day 1 and index queries before and after advancing txn must succeed.
+                    execute("INSERT INTO t VALUES ('2022-02-24T05:00:00.000000Z', 'A', 9004)");
+                    if (compositeWal) {
+                        drainWalQueue();
+                    }
+                    expectedACount++;
+                    assertQuery("SELECT count() FROM t WHERE sym = 'A'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n" + expectedACount + "\n");
+
+                    execute("INSERT INTO t VALUES ('2022-02-25T01:00:00.000000Z', 'Z', 102)");
+                    if (compositeWal) {
+                        drainWalQueue();
+                    }
+                    assertQuery("SELECT count() FROM t WHERE sym = 'A'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n" + expectedACount + "\n");
+
+                    // Post-commit purge must keep live sym.pv.{nextSeal} and still reclaim superseded oldSeal.
+                    engine.releaseAllReaders();
+                    runPurgeJob(purgeJob, 4);
+                    try (Path dir = partitionPath(token, dayTs, getPartitionNameTxn(token, dayTs))) {
+                        final int dLen = dir.size();
+                        assertTrue(
+                                "reused live sym.pv." + nextSeal + " must survive",
+                                FilesFacadeImpl.INSTANCE.exists(dir.trimTo(dLen).concat("sym.pv." + nextSeal).$())
+                        );
+                        assertFalse(
+                                "superseded sym.pv." + oldSeal + " must be purged after commit",
+                                FilesFacadeImpl.INSTANCE.exists(dir.trimTo(dLen).concat("sym.pv." + oldSeal).$())
+                        );
+                    }
+                } finally {
+                    if (pinnedReader != null) {
+                        pinnedReader.close();
+                    }
+                }
+            } finally {
+                purgeJobRef.set(null);
+            }
+        });
     }
 
     private long getColumnNameTxn(TableToken token, long partitionTs, String colName) {
