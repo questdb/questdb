@@ -28,9 +28,11 @@ import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -365,14 +367,23 @@ public class ExpContentDispositionTest extends AbstractTest {
             }
         });
 
-        // When even the default Parquet header exceeds a tiny send buffer, NoSpaceLeftInResponseBufferException
-        // must propagate to the outer handler and close the connection rather than returning an internal 400 error.
-        getSimpleTester().withSendBufferSize(128).run((_, _) -> new SendAndReceiveRequestBuilder()
-                .withExpectReceiveDisconnect(true)
-                .execute(
-                        "GET /exp?query=select+1+x&fmt=parquet HTTP/1.1\r\n" + RequestHeaders,
-                        ""
-                ));
+        // The default Parquet header is 251 bytes and the JSON 400 error header is 192 bytes.
+        // At 224 bytes the Parquet header overflows while the 400 response fits, so this test
+        // fails if QUERY_PARQUET_EXPORT_DATA catches NoSpaceLeftInResponseBufferException as
+        // Throwable instead of letting the outer handler close the connection with no bytes.
+        getSimpleTester().withSendBufferSize(224).run((_, _) -> {
+            try (Socket socket = new Socket("127.0.0.1", 9001)) {
+                socket.setSoTimeout(30_000);
+                final String request = "GET /exp?query=select+1+x&fmt=parquet HTTP/1.1\r\n" + RequestHeaders;
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                final byte[] buf = new byte[512];
+                final int n = socket.getInputStream().read(buf);
+                if (n != -1) {
+                    final String received = new String(buf, 0, n, StandardCharsets.ISO_8859_1);
+                    Assert.fail("expected disconnect with no response bytes, got " + n + " bytes: " + received);
+                }
+            }
+        });
     }
 
     @Test
