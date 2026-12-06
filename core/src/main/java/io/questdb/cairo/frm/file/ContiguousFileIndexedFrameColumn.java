@@ -31,6 +31,8 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -62,16 +64,24 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
     @Override
     public void appendNulls(long rowCount, long sourceColumnTop, int commitMode) {
         super.appendNulls(rowCount, sourceColumnTop, commitMode);
-        // Must come BEFORE rollbackConditionally, which can publish. See append().
-        if (upcomingTableTxn >= 0) {
-            indexWriter.setNextTxnAtSeal(upcomingTableTxn);
+        if (sourceColumnTop > 0) {
+            // Must come BEFORE rollbackConditionally, which can publish. See append().
+            if (upcomingTableTxn >= 0) {
+                indexWriter.setNextTxnAtSeal(upcomingTableTxn);
+            }
+            if (rowCount == getColumnTop()
+                    && indexWriter instanceof PostingIndexWriter pw
+                    && pw.hasIndexedRowsAtOrAbove(rowCount)) {
+                pw.discardForRebuild();
+            } else {
+                indexWriter.rollbackConditionally(rowCount);
+            }
+            for (long i = 0; i < sourceColumnTop; i++) {
+                indexWriter.add(0, rowCount + i);
+            }
+            indexWriter.setMaxValue(rowCount + sourceColumnTop - 1);
+            indexWriter.commit();
         }
-        indexWriter.rollbackConditionally(rowCount);
-        for (long i = 0; i < sourceColumnTop; i++) {
-            indexWriter.add(0, rowCount + i);
-        }
-        indexWriter.setMaxValue(rowCount + sourceColumnTop - 1);
-        indexWriter.commit();
     }
 
     @Override
@@ -79,6 +89,10 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
         Misc.free(indexWriter);
         upcomingTableTxn = -1L;
         super.close();
+    }
+
+    public IndexWriter getIndexWriter() {
+        return indexWriter;
     }
 
     @Override
@@ -136,7 +150,23 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
                 this.indexType = indexType;
                 this.indexWriter = IndexFactory.createWriter(indexType, configuration);
             }
-            indexWriter.of(partitionPath, columnName, columnTxn, isEmpty ? indexBlockCapacity : 0);
+            final boolean isInit;
+            if (isEmpty && columnTop > 0 && IndexType.isPosting(indexType)) {
+                // On a live existing partition whose row count shrank to (or stayed at) columnTop,
+                // an earlier write may already have published a .pk chain and pending seal purges.
+                // Preserve any existing .pk instead of unlinking and resetting sealTxn to 0.
+                final int plen = partitionPath.size();
+                try {
+                    isInit = !configuration.getFilesFacade().exists(
+                            PostingIndexUtils.keyFileName(partitionPath, columnName, columnTxn)
+                    );
+                } finally {
+                    partitionPath.trimTo(plen);
+                }
+            } else {
+                isInit = isEmpty;
+            }
+            indexWriter.of(partitionPath, columnName, columnTxn, isInit ? indexBlockCapacity : 0);
         } catch (Throwable e) {
             close();
             throw e;
@@ -172,6 +202,11 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
         throw new UnsupportedOperationException();
     }
 
+    public void setPartitionContext(long partitionTimestamp, long partitionNameTxn) {
+        assert indexWriter != null;
+        indexWriter.setPartitionContext(partitionTimestamp, partitionNameTxn);
+    }
+
     @Override
     public void setUpcomingTableTxn(long upcomingTableTxn) {
         this.upcomingTableTxn = upcomingTableTxn;
@@ -189,7 +224,13 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
         if (upcomingTableTxn >= 0) {
             indexWriter.setNextTxnAtSeal(upcomingTableTxn);
         }
-        indexWriter.rollbackConditionally(appendOffsetRowCount);
+        if (appendOffsetRowCount == getColumnTop()
+                && indexWriter instanceof PostingIndexWriter pw
+                && pw.hasIndexedRowsAtOrAbove(appendOffsetRowCount)) {
+            pw.discardForRebuild();
+        } else {
+            indexWriter.rollbackConditionally(appendOffsetRowCount);
+        }
         for (long i = 0; i < rowCount; i++) {
             indexWriter.add(TableUtils.toIndexKey(Unsafe.getInt(mappedAddress + (i << shl))), appendOffsetRowCount + i);
         }

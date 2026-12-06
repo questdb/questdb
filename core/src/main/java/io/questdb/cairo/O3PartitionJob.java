@@ -846,8 +846,14 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 // current one, and droppable by the recovery walk if the commit never gets there.
                 indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L, tableWriter.getPostingSealSavePointCover());
                 // A no-op on the normal path; it only acts on a stale tail an earlier failure left at or
-                // above lo, which has to go before the same rows are recorded again.
-                indexWriter.rollbackConditionally(lo);
+                // above lo, which has to go before the same rows are recorded again. When rewriting from
+                // the column top, rotate sealTxn via discardForRebuild() so rollbackConditionally() does
+                // not truncate an existing .pk chain in place.
+                if (hasStaleIndexedTail && lo == columnTop) {
+                    ((PostingIndexWriter) indexWriter).discardForRebuild();
+                } else {
+                    indexWriter.rollbackConditionally(lo);
+                }
                 final LPSZ dataFile = dFile(partitionDir.trimTo(dirLen), colName, colNameTxn);
                 final long fd = openRO(ff, dataFile, LOG);
                 try {
@@ -983,6 +989,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 source = cacheEntry.getSource();
             } else {
                 target = frameFactory.openRW(partitionPath, partitionTimestamp, metadata, transientVersions, columnTopSink, partitionE);
+                target.setPartitionNameTxn(srcNameTxn);
                 // Covering posting columns are indexed afterwards by the caller, once every column of the
                 // partition is on disk - see publishCoveredIndexesForAppend.
                 target.setDeferCoveredIndexing(true);
@@ -1217,6 +1224,14 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             target.sync();
             success = true;
         } finally {
+            if (target != null) {
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    final IndexWriter iw = target.getKeptIndexWriter(i);
+                    if (iw != null && IndexType.isPosting(iw.getIndexType())) {
+                        tableWriter.deferParquetPostingSealPurges(iw, tableWriter.getTxn());
+                    }
+                }
+            }
             if (cacheEntry != null) {
                 if (!cacheEntry.isPopulated()) {
                     // The open failed before the frames were handed to the cache: they are still this plan's own.
@@ -1300,6 +1315,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     Frame target = frameFactory.openRW(stagingPath, partitionTimestamp, metadata, ctx.transientVersions, ctx, 0);
                     Frame source = frameFactory.openRO(sourcePath, partitionTimestamp, metadata, ctx.srcColumnVersions, sourceExtent)
             ) {
+                // Scratch staging holds column data for the merge below until cleanup removes the directory
+                // before publish; defer posting indexing so staging skips index builds completely.
+                target.setDeferPostingIndexing(true);
                 // One piece after another into the same files: open each column file once, not once per piece.
                 target.setKeepColumnsOpen(true);
                 source.setKeepColumnsOpen(true);

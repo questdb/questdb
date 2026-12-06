@@ -316,6 +316,7 @@ public class PostingIndexWriter implements IndexWriter {
     private boolean isLastSealSnapshotDeferred;
     private boolean isLastSealStreaming;
     private boolean isLastSidecarInfoHeaderWritten;
+    private boolean isO3CtxExistingPartition;
     private boolean isPoisoned;
     // Asked before a seal waits for a value or cover file; see setNextTxnAtSeal(long, BooleanSupplier).
     private BooleanSupplier isSealCoveredBySavePoint = SEAL_NOT_COVERED;
@@ -332,6 +333,8 @@ public class PostingIndexWriter implements IndexWriter {
     // chain.updateHeadMaxValue between flushes).
     private long maxValue;
     private long o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+    private long o3CtxPartitionNameTxn = -1L;
+    private long o3CtxPartitionTimestamp = Long.MIN_VALUE;
     private long o3CtxUpcomingTxn = -1L;
     private long packedResidualsAddr;
     private int packedResidualsCapacity;
@@ -1656,9 +1659,28 @@ public class PostingIndexWriter implements IndexWriter {
         // of() internally calls close(), which resets o3CtxUpcomingTxn to -1.
         // The other o3Ctx fields survive close() because of() reads `name` from
         // o3CtxName mid-call; this method clears them after of() returns.
-        long upcomingTxn = o3CtxUpcomingTxn;
+        final long upcomingTxn = o3CtxUpcomingTxn;
+        final long ctxPartitionTs = o3CtxPartitionTimestamp;
+        final long ctxPartitionNameTxn = o3CtxPartitionNameTxn;
+        final boolean isExistingPartition = isO3CtxExistingPartition;
         try {
-            of(p, o3CtxName, o3CtxColumnNameTxn, isInit);
+            boolean isEffectiveInit = isInit;
+            if (isInit && isExistingPartition) {
+                // On an existing partition whose row count shrank back to (or stayed at) columnTop,
+                // an earlier write may already have published a .pk chain and pending seal purges.
+                // Reopen the existing .pk so sealTxn stays monotonic instead of unlinking .pk and
+                // resetting sealTxn to 0.
+                final int plen = p.size();
+                try {
+                    isEffectiveInit = !ff.exists(PostingIndexUtils.keyFileName(p, o3CtxName, o3CtxColumnNameTxn));
+                } finally {
+                    p.trimTo(plen);
+                }
+            }
+            of(p, o3CtxName, o3CtxColumnNameTxn, isEffectiveInit);
+            if (ctxPartitionTs != Long.MIN_VALUE) {
+                setPartitionContext(ctxPartitionTs, ctxPartitionNameTxn);
+            }
             if (upcomingTxn >= 0) {
                 setNextTxnAtSeal(upcomingTxn);
             }
@@ -1666,6 +1688,9 @@ public class PostingIndexWriter implements IndexWriter {
             o3CtxName.clear();
             o3CtxPartitionPath.clear();
             o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+            o3CtxPartitionTimestamp = Long.MIN_VALUE;
+            o3CtxPartitionNameTxn = -1L;
+            isO3CtxExistingPartition = false;
         }
     }
 
@@ -2283,7 +2308,15 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     @Override
-    public void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn) {
+    public void setO3PathContext(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            long upcomingTxn,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            boolean isExistingPartition
+    ) {
         assert !keyMem.isOpen();
         o3CtxPartitionPath.clear();
         o3CtxPartitionPath.put(path);
@@ -2291,6 +2324,9 @@ public class PostingIndexWriter implements IndexWriter {
         o3CtxName.put(name);
         o3CtxColumnNameTxn = columnNameTxn;
         o3CtxUpcomingTxn = upcomingTxn;
+        o3CtxPartitionTimestamp = partitionTimestamp;
+        o3CtxPartitionNameTxn = partitionNameTxn;
+        isO3CtxExistingPartition = isExistingPartition;
     }
 
     @Override

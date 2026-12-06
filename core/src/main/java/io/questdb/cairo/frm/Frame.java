@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.frm;
 
+import io.questdb.cairo.idx.IndexWriter;
 import io.questdb.std.LongList;
 import org.jetbrains.annotations.Nullable;
 
@@ -72,6 +73,12 @@ public interface Frame extends Closeable {
      */
     default void setDeferPostingIndexing(boolean deferPostingIndexing) {
     }
+
+    /**
+     * Returns the kept-open {@link IndexWriter} for {@code columnIndex}, or {@code null} when the column is not
+     * kept open or carries no index writer.
+     */
+    @Nullable IndexWriter getKeptIndexWriter(int columnIndex);
 
     /**
      * How many of this frame's rows are LIVE - rows something still points at - as opposed to
@@ -179,6 +186,12 @@ public interface Frame extends Closeable {
     void setLiveRowCount(long liveRowCount);
 
     void setOffset(long offset);
+
+    /**
+     * Records the partition name transaction on this frame so posting index writers opened through it carry full
+     * partition context for deferred seal-purge tasks. Scoped to the open that set it.
+     */
+    void setPartitionNameTxn(long partitionNameTxn);
 
     void setRowCount(long rowCount);
 

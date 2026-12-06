@@ -405,6 +405,23 @@ public interface IndexWriter extends Closeable, Mutable {
      * that follows in {@link #openFromO3Context}.
      */
     default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn) {
+        setO3PathContext(path, name, columnNameTxn, upcomingTxn, Long.MIN_VALUE, -1L, false);
+    }
+
+    /**
+     * Installs full partition and mode context that the next {@link #openFromO3Context} call consumes.
+     * When {@code isExistingPartition} is true, the writer preserves any pre-existing key file instead
+     * of wiping it and resetting its seal transaction counter when opening at {@code isInit == true}.
+     */
+    default void setO3PathContext(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            long upcomingTxn,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            boolean isExistingPartition
+    ) {
     }
 
     /**
