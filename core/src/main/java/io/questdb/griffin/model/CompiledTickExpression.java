@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.model;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -224,7 +225,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final TimeZoneRules tzRules;
     // Private per-instance UTC clip windows reused across clipped days when hasPerSlotZones holds.
     private final LongList utcClipWindows;
-    // Assertion-gated observability: cumulative intervals sorted, merged, moved, or compared by the
+    // Paranoia-gated observability: cumulative intervals sorted, merged, moved, or compared by the
     // pre-calendar union in applyTickCalendarFilter() across evaluations of this expression.
     private long calendarUnionIntervalCount;
     // the checks that evaluate() runs, see IntervalUtils.TICK_CHECK_ALL
@@ -624,7 +625,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     /**
      * Returns the cumulative number of {@link #evaluate(LongList)} invocations since class load.
      * Tests capture the count before an operation and assert on the delta afterwards. Only calls
-     * with assertions enabled are counted.
+     * inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this counter.
      */
     @TestOnly
     public static long getEvaluateCallCountForTesting() {
@@ -634,7 +635,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     /**
      * Returns the cumulative number of {@link #validate(long, LongList)} invocations since class
      * load. Tests capture the count before a compile and assert on the delta afterwards. Only
-     * calls with assertions enabled are counted.
+     * calls inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this
+     * counter.
      */
     @TestOnly
     public static long getValidateCallCountForTesting() {
@@ -842,7 +844,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * evaluation is lenient, and there the IR evaluates it as it always has where the parse fails.
      */
     public void evaluate(LongList outIntervals) {
-        assert recordEvaluateCallForTesting();
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            evaluateCallCount.incrementAndGet();
+        }
         evaluatedWorkUnits = 0;
         if (ir == null || isProbeOnly) {
             parse(outIntervals);
@@ -893,11 +897,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                             mergedEnd,
                             mergedEnd
                     );
-                    assert recordCalendarUnionIntervalCount(calendarUnionCount);
+                    if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                        calendarUnionIntervalCount += calendarUnionCount;
+                    }
                 }
                 if (hasDurationWithExchange && mergedEnd > outStart && outIntervals.size() > mergedEnd) {
                     final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
-                    assert recordCalendarUnionIntervalCount(mergeCount);
+                    if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                        calendarUnionIntervalCount += mergeCount;
+                    }
                 }
                 if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart, maxExpandedLeaves)) {
                     return;
@@ -911,7 +919,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                             mergedEnd,
                             mergedEnd
                     );
-                    assert recordCalendarUnionIntervalCount(calendarUnionCount);
+                    if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                        calendarUnionIntervalCount += calendarUnionCount;
+                    }
                     if (canApplyCalendarDurationEarly
                             && outIntervals.size() > mergedEnd
                             && !IntervalUtils.applyMonotoneForwardFixedDuration(outIntervals, mergedEnd, fixedDurationDelta, fixedDurationMaxTimestamp)) {
@@ -922,7 +932,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (pendingSegStart < pendingSegEnd) {
                     if (mergedEnd > outStart && outIntervals.size() > mergedEnd) {
                         final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
-                        assert recordCalendarUnionIntervalCount(mergeCount);
+                        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                            calendarUnionIntervalCount += mergeCount;
+                        }
                     }
                     mergedEnd = foldPendingPreIntersectedSegments(
                             outIntervals,
@@ -939,7 +951,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (hasDurationWithExchange && !canApplyCalendarDurationEarly) {
                     if (mergedEnd > outStart && outIntervals.size() > mergedEnd) {
                         final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
-                        assert recordCalendarUnionIntervalCount(mergeCount);
+                        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                            calendarUnionIntervalCount += mergeCount;
+                        }
                     }
                     checkIntervalLimit(outIntervals, outStart, "Bracket expansion");
                     if (!applyDurationToAllIntervals(outIntervals, outStart, maxExpandedLeaves)) {
@@ -955,7 +969,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                             outStart,
                             mergedEnd
                     );
-                    assert recordCalendarUnionIntervalCount(calendarUnionCount);
+                    if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                        calendarUnionIntervalCount += calendarUnionCount;
+                    }
                 }
                 mergedEnd = outIntervals.size();
                 if (pendingSegStart < pendingSegEnd) {
@@ -988,11 +1004,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 finalMergedEnd = mergedEnd;
             } else {
                 finalMergedEnd = outIntervals.size();
-                assert exchangeSchedule.size() == 0 || isSortedAndDisjoint(outIntervals, outStart);
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    assert exchangeSchedule.size() == 0 || isSortedAndDisjoint(outIntervals, outStart);
+                }
             }
-            assert countUnsortedMerge(outIntervals, finalMergedEnd);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                countUnsortedMerge(outIntervals, finalMergedEnd);
+            }
             final int finalUnionCount = unionAndCheckLimit(outIntervals, outStart, finalMergedEnd, "Bracket expansion");
-            assert recordFinalUnionIntervalCount(finalUnionCount);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                finalUnionIntervalCount += finalUnionCount;
+            }
         }
     }
 
@@ -1000,7 +1022,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * Returns the cumulative number of intervals sorted, merged, moved, or compared by the
      * pre-intersection union in {@link IntervalUtils#applyTickCalendarFilter} and any pre-duration
      * merge of pre-intersected static and dynamic intervals over all evaluations of this expression.
-     * Only evaluations with assertions enabled count them.
+     * Only evaluations inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) count
+     * them.
      */
     @TestOnly
     public long getCalendarUnionIntervalCountForTesting() {
@@ -1031,7 +1054,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     /**
      * Returns the cumulative number of intervals sorted, merged, moved, or compared by the final
      * union in {@link #evaluate(LongList)} over all evaluations of this expression. Only
-     * evaluations with assertions enabled count them.
+     * evaluations inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) count them.
      */
     @TestOnly
     public long getFinalUnionIntervalCountForTesting() {
@@ -1261,7 +1284,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     /**
      * Returns the number of intervals that the days of date ranges sorted for their merges, as a day
      * with more than one interval does, and that the merges sorted, merged, moved or compared to find
-     * where the new ones land, over all evaluations of this expression.
+     * where the new ones land, over all evaluations of this expression. Only evaluations inside
+     * JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) count them.
      */
     @TestOnly
     public long getRangeMergeIntervalCountForTesting() {
@@ -1276,7 +1300,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     /**
      * Returns the number of merges after the days of date ranges, and of final unions, whose new
      * intervals were out of order, which their sort then had to reorder, over all evaluations of
-     * this expression. Only evaluations with assertions enabled count them.
+     * this expression. Only evaluations inside JUnit/Surefire
+     * ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) count them.
      */
     @TestOnly
     public long getUnsortedMergeCountForTesting() {
@@ -1399,16 +1424,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 }
             }
         }
-        return true;
-    }
-
-    private static boolean recordEvaluateCallForTesting() {
-        evaluateCallCount.incrementAndGet();
-        return true;
-    }
-
-    private static boolean recordValidateCallForTesting() {
-        validateCallCount.incrementAndGet();
         return true;
     }
 
@@ -2022,15 +2037,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     // Counts a merge whose new intervals, after mergedEnd, are out of order, see
-    // getUnsortedMergeCountForTesting(). It returns true, so that only an assertion calls it.
-    private boolean countUnsortedMerge(LongList out, int mergedEnd) {
+    // getUnsortedMergeCountForTesting(). Callers gate it on ParanoiaState.TICK_EXPR_PARANOIA_MODE.
+    private void countUnsortedMerge(LongList out, int mergedEnd) {
         for (int i = mergedEnd + 2, n = out.size(); i < n; i += 2) {
             if (IntervalUtils.isGroupBefore(out.getQuick(i), out.getQuick(i + 1), out.getQuick(i - 2), out.getQuick(i - 1))) {
                 unsortedMergeCount++;
                 break;
             }
         }
-        return true;
     }
 
     private boolean emitDayInterval(long dayStart, LongList out) {
@@ -2039,7 +2053,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             for (int j = 0; j < timeOverrideCount; j++) {
                 long offset = ir.getQuick(toOff + j * 3);
                 long width = ir.getQuick(toOff + j * 3 + 1);
-                assert ir.getQuick(toOff + j * 3 + 2) == ZONE_INHERIT_GLOBAL : "time slot with its own timezone";
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    assert ir.getQuick(toOff + j * 3 + 2) == ZONE_INHERIT_GLOBAL : "time slot with its own timezone";
+                }
                 long anchor = dayStart + offset;
                 long lo = anchor;
                 long hi;
@@ -2337,7 +2353,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 currentDay = nextDay;
                 continue;
             }
-            assert countUnsortedMerge(out, mergedEnd);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                countUnsortedMerge(out, mergedEnd);
+            }
             if (hasCalendarMergedPrefix) {
                 mergedEnd = flushCalendarRangeBatch(out, outStart, mergedEnd);
                 if (mergedEnd < 0) {
@@ -2348,7 +2366,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             } else {
                 assert out.size() > outStart;
                 final long lastLo = out.getQuick(out.size() - 2);
-                rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
+                final int mergedCount = IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    rangeMergeIntervalCount += mergedCount;
+                }
                 if ((out.size() - outStart) / 2 + (long) pendingRawStaticCount > maxIntervals) {
                     if (isCalendarRange) {
                         // Lazy calendar flush: raw range intervals exceeded maxIntervals, so
@@ -2492,7 +2513,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     // the intervals of each day keeps the days of a merge in order, which its sort
                     // then only scans
                     LongGroupSort.quickSort(2, out, dayStart / 2, out.size() / 2);
-                    rangeMergeIntervalCount += daySize / 2;
+                    if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                        rangeMergeIntervalCount += daySize / 2;
+                    }
                 }
                 if (out.size() >= mergeSize) {
                     return currentDay;
@@ -2860,7 +2883,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     if (mergedEnd > outStart
                             && outIntervals.size() > mergedEnd
                             && seg.rawMergedCount > (outIntervals.size() - mergedEnd) / 2) {
-                        rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
+                        final int mergedCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
+                        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                            rangeMergeIntervalCount += mergedCount;
+                        }
                         mergedEnd = outIntervals.size();
                     }
                     appendStaticSegment(outIntervals, seg);
@@ -2939,7 +2965,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 outStart,
                 out.size()
         );
-        assert recordCalendarUnionIntervalCount(calUnion);
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            calendarUnionIntervalCount += calUnion;
+        }
         if (canApplyCalendarDurationEarly
                 && out.size() > outStart
                 && !IntervalUtils.applyMonotoneForwardFixedDuration(out, outStart, fixedDurationDelta, fixedDurationMaxTimestamp)) {
@@ -2959,7 +2987,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 outStart,
                 out.size()
         );
-        assert recordCalendarUnionIntervalCount(calUnion);
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            calendarUnionIntervalCount += calUnion;
+        }
         final int mergedEnd = foldPendingPreIntersectedSegments(out, outStart, out.size(), false, false, true);
         assert mergedEnd >= outStart;
         if (canApplyCalendarDurationEarly
@@ -2974,7 +3004,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
     private int flushCalendarRangeBatch(LongList out, int outStart, int mergedEnd) {
         if (out.size() > mergedEnd + 2) {
-            rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, mergedEnd, mergedEnd);
+            final int tailMergedCount = IntervalUtils.unionAppendedIntervals(out, mergedEnd, mergedEnd);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                rangeMergeIntervalCount += tailMergedCount;
+            }
         }
         if (out.size() > mergedEnd) {
             final int calUnion = IntervalUtils.applyTickCalendarFilter(
@@ -2984,7 +3017,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     mergedEnd,
                     out.size()
             );
-            assert recordCalendarUnionIntervalCount(calUnion);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                calendarUnionIntervalCount += calUnion;
+            }
             if (canApplyCalendarDurationEarly
                     && out.size() > mergedEnd
                     && !IntervalUtils.applyMonotoneForwardFixedDuration(out, mergedEnd, fixedDurationDelta, fixedDurationMaxTimestamp)) {
@@ -2993,7 +3028,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
         if (mergedEnd > outStart && out.size() > mergedEnd) {
-            rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
+            final int prefixMergedCount = IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                rangeMergeIntervalCount += prefixMergedCount;
+            }
         }
         mergedEnd = out.size();
         if (pendingSegStart < pendingSegEnd) {
@@ -3064,10 +3102,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 break;
             }
             final int mergeCount = IntervalUtils.unionAppendedIntervals(out, outStart, mergeBoundary);
-            if (isRecordedAsRangeMerge) {
-                rangeMergeIntervalCount += mergeCount;
-            } else {
-                assert recordCalendarUnionIntervalCount(mergeCount);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                if (isRecordedAsRangeMerge) {
+                    rangeMergeIntervalCount += mergeCount;
+                } else {
+                    calendarUnionIntervalCount += mergeCount;
+                }
             }
             mergedEnd = out.size();
         }
@@ -3189,16 +3229,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return outStart + staticLen;
     }
 
-    private boolean recordCalendarUnionIntervalCount(int count) {
-        calendarUnionIntervalCount += count;
-        return true;
-    }
-
-    private boolean recordFinalUnionIntervalCount(int count) {
-        finalUnionIntervalCount += count;
-        return true;
-    }
-
     private CairoException tickEvaluationException(int pos) {
         return (checks & IntervalUtils.TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0
                 ? CairoException.partitionManipulationRecoverable().position(pos)
@@ -3229,7 +3259,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private void validate0(long now, LongList outIntervals) throws SqlException {
-        assert recordValidateCallForTesting();
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            validateCallCount.incrementAndGet();
+        }
         this.now = now;
         isLenient = false;
         checks = IntervalUtils.TICK_CHECK_INTERVAL_LIMIT;

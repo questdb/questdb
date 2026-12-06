@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.model;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -181,9 +182,16 @@ public final class IntervalUtils {
     // Day filter bitmask constants (bit 0 = Monday, bit 6 = Sunday)
     private static final int DAY_FILTER_WORKDAY = (1 << (MONDAY - 1)) | (1 << (TUESDAY - 1)) | (1 << (WEDNESDAY - 1))
             | (1 << (THURSDAY - 1)) | (1 << (FRIDAY - 1)); // Mon-Fri
+    // Test-only observability counters gated on ParanoiaState.TICK_EXPR_PARANOIA_MODE so
+    // production builds (which run with -ea) eliminate all counter updates via C2 constant folding.
+    private static final AtomicLong compileStaticMergeIntervalCount = new AtomicLong();
+    private static final AtomicLong dateVarRangeMergeIntervalCount = new AtomicLong();
     private static final AtomicLong durationValidateCallCount = new AtomicLong();
+    private static final AtomicLong finalMergeSortedIntervalCount = new AtomicLong();
     private static final AtomicLong staticElementCompileCallCount = new AtomicLong();
+    private static final AtomicLong staticOwnExtentMergeIntervalCount = new AtomicLong();
     private static final AtomicLong timeSuffixValidateCallCount = new AtomicLong();
+    private static final AtomicLong unionRangeMergeIntervalCount = new AtomicLong();
     private static final FiberLocal<ObjectStackPool<BracketExpansionCache>> tlBracketCaches =
             new FiberLocal<>(() -> new ObjectStackPool<>(BracketExpansionCache::new, 2));
     // compileTickExpr thread-locals (3 sinks + 2 LongLists + 1 LongLongHashSet):
@@ -225,30 +233,6 @@ public final class IntervalUtils {
     // Scratch output buffer for out-of-order merges in unionAppendedIntervals() so out never grows
     // past its pre-merge size during incremental unions.
     private static final FiberLocal<LongList> tlUnionScratch = new FiberLocal<>(LongList::new);
-    // Test-only observability: the intervals that compile-time static segment merges in
-    // checkStaticIntervalCount() and flushStaticIntervals() sorted, merged, moved or compared
-    // via unionAppendedIntervals(), see getCompileStaticMergeIntervalCountForTesting(). Tests
-    // read it on the thread that compiled and assert on deltas, so a plain static suffices.
-    private static long compileStaticMergeIntervalCount;
-    // Test-only observability: the intervals that the incremental merges of
-    // expandDateVariableRange() sorted, merged, moved or compared, see
-    // getDateVarRangeMergeIntervalCountForTesting(). Tests read it on the thread that parsed or
-    // evaluated and assert on deltas, so a plain static suffices.
-    private static long dateVarRangeMergeIntervalCount;
-    // Test-only observability: the number of intervals passed to LongGroupSort in the final merge
-    // of parseTickExpr() (mergeAndValidateIntervals() and the top-level bracket/time-list path),
-    // see getFinalMergeSortedIntervalCountForTesting(). Tests read it on the thread that parsed
-    // and assert on deltas, so a plain static suffices.
-    private static long finalMergeSortedIntervalCount;
-    // Test-only observability: the intervals that the merges of the own extents of the dates of a list
-    // with a tick calendar and a duration sorted, merged, moved or compared, see
-    // getStaticOwnExtentMergeIntervalCountForTesting(). Tests read it on the thread that compiled or
-    // evaluated and assert on deltas, so a plain static suffices.
-    private static long staticOwnExtentMergeIntervalCount;
-    // Test-only observability: the intervals that unionRange() sorted, merged, moved or compared
-    // via unionAppendedIntervals(), see getUnionRangeMergeIntervalCountForTesting(). Tests read it
-    // on the thread that parsed or evaluated and assert on deltas, so a plain static suffices.
-    private static long unionRangeMergeIntervalCount;
 
     /**
      * Formats a timestamp as "YYYY-MM-DD" into the given sink.
@@ -513,12 +497,12 @@ public final class IntervalUtils {
     /**
      * Returns the number of intervals that compile-time static segment merges in
      * {@link #checkStaticIntervalCount} and {@link #flushStaticIntervals} sorted, merged, moved or
-     * compared via {@link #unionAppendedIntervals} since class load. Capture it before compiling on
-     * the same thread and assert on the delta afterwards.
+     * compared via {@link #unionAppendedIntervals} since class load. Only calls inside
+     * JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this counter.
      */
     @TestOnly
     public static long getCompileStaticMergeIntervalCountForTesting() {
-        return compileStaticMergeIntervalCount;
+        return compileStaticMergeIntervalCount.get();
     }
 
     /**
@@ -533,12 +517,12 @@ public final class IntervalUtils {
 
     /**
      * Returns the number of intervals that the incremental merges of {@link #expandDateVariableRange}
-     * sorted, merged, moved or compared since the class loaded. Capture it before a parse or an
-     * evaluation on the same thread and assert on the delta afterwards.
+     * sorted, merged, moved or compared since class load. Only calls inside JUnit/Surefire
+     * ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this counter.
      */
     @TestOnly
     public static long getDateVarRangeMergeIntervalCountForTesting() {
-        return dateVarRangeMergeIntervalCount;
+        return dateVarRangeMergeIntervalCount.get();
     }
 
     /**
@@ -559,8 +543,8 @@ public final class IntervalUtils {
     /**
      * Returns the cumulative number of {@link #validateDuration} invocations since class load.
      * Tests capture the count before a parse, compile, or query and assert on the delta afterwards.
-     * The assertion in {@link #validateDuration} increments this counter only when assertions are
-     * enabled.
+     * Only calls inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment
+     * this counter.
      */
     @TestOnly
     public static long getDurationValidateCallCountForTesting() {
@@ -579,12 +563,12 @@ public final class IntervalUtils {
 
     /**
      * Returns the number of intervals passed to {@link LongGroupSort} by the final merge of
-     * {@link #parseTickExpr} since class load. Capture it before a parse on the same thread and
-     * assert on the delta afterwards.
+     * {@link #parseTickExpr} since class load. Only calls inside JUnit/Surefire
+     * ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this counter.
      */
     @TestOnly
     public static long getFinalMergeSortedIntervalCountForTesting() {
-        return finalMergeSortedIntervalCount;
+        return finalMergeSortedIntervalCount.get();
     }
 
     /**
@@ -690,8 +674,8 @@ public final class IntervalUtils {
     /**
      * Returns the cumulative number of {@link #compileStaticElement} invocations since class load.
      * Tests capture the count before compiling a tick expression and assert on the delta afterwards.
-     * The assertion in {@link #compileStaticElement} increments this counter only when assertions
-     * are enabled.
+     * Only calls inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment
+     * this counter.
      */
     @TestOnly
     public static long getStaticElementCompileCallCountForTesting() {
@@ -700,14 +684,15 @@ public final class IntervalUtils {
 
     /**
      * Returns the number of intervals that the merges of own extents sorted, merged, moved or compared
-     * since the class loaded: of the fixed dates of a list with a tick calendar and a duration, as
+     * since class load: of the fixed dates of a list with a tick calendar and a duration, as
      * {@link #compileTickExpr} expands them, and of the dates of such a list that
-     * {@link CompiledTickExpression} parses first, see {@link PendingSteps#isAppendedUnion}. Capture it before
-     * a compile or an evaluation on the same thread and assert on the delta afterwards.
+     * {@link CompiledTickExpression} parses first, see {@link PendingSteps#isAppendedUnion}. Only
+     * calls inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this
+     * counter.
      */
     @TestOnly
     public static long getStaticOwnExtentMergeIntervalCountForTesting() {
-        return staticOwnExtentMergeIntervalCount;
+        return staticOwnExtentMergeIntervalCount.get();
     }
 
     /**
@@ -722,12 +707,12 @@ public final class IntervalUtils {
 
     /**
      * Returns the number of intervals that {@link #unionRange} sorted, merged, moved or compared
-     * since the class loaded. Capture it before a parse or an evaluation on the same thread and
-     * assert on the delta afterwards.
+     * since class load. Only calls inside JUnit/Surefire
+     * ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this counter.
      */
     @TestOnly
     public static long getUnionRangeMergeIntervalCountForTesting() {
-        return unionRangeMergeIntervalCount;
+        return unionRangeMergeIntervalCount.get();
     }
 
     /**
@@ -742,7 +727,8 @@ public final class IntervalUtils {
     /**
      * Returns the cumulative number of {@link #validateTimeSuffix} invocations since class load.
      * Tests capture the count before a parse or query and assert on the delta afterwards. Only
-     * calls with assertions enabled are counted.
+     * calls inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this
+     * counter.
      */
     @TestOnly
     public static long getTimeSuffixValidateCallCountForTesting() {
@@ -3073,7 +3059,9 @@ public final class IntervalUtils {
             if (pending > 0) {
                 assert staticIntervals.size() > 2;
                 final int mergedCount = unionAppendedIntervals(staticIntervals, 0, mergeRange.mergedLim);
-                compileStaticMergeIntervalCount += mergedCount;
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    compileStaticMergeIntervalCount.addAndGet(mergedCount);
+                }
                 mergeRange.merged(staticIntervals);
                 final int intervalCount = staticIntervals.size() / 2;
                 mergeRange.updateWorkDebt(Math.max(0, mergedCount - pending), pending, intervalCount, false);
@@ -3906,7 +3894,9 @@ public final class IntervalUtils {
             MergeRange compileMergeRange,
             @Nullable ParsedIntervalSuffix listSuffix
     ) throws SqlException {
-        assert recordStaticElementCompileCallForTesting();
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            staticElementCompileCallCount.incrementAndGet();
+        }
         // When the date has month or year precision and a time override follows,
         // expand to individual days first so each day receives the correct time.
         // Without this, "2024-01T09:30" would reach parseInterval which only
@@ -3924,7 +3914,9 @@ public final class IntervalUtils {
         }
 
         // Build the date + time override without copying the list-level duration suffix.
-        assert Chars.indexOf(effectiveSeq, timeLo, timeHi, '[') < 0;
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            assert Chars.indexOf(effectiveSeq, timeLo, timeHi, '[') < 0;
+        }
         parseSink.clear();
         parseSink.put(effectiveSeq, es, ee);
         if (timeLo < timeHi) {
@@ -6788,7 +6780,9 @@ public final class IntervalUtils {
                     sink.put(seq, suffixStart, suffixHeadEnd);
                 }
                 dateLim = sink.length();
-                assert findDurationSemicolonOutsideBrackets(sink, 0, dateLim) < 0;
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    assert findDurationSemicolonOutsideBrackets(sink, 0, dateLim) < 0;
+                }
 
                 // Check for brackets in the date+time prefix
                 boolean foundBrackets = false;
@@ -7019,7 +7013,10 @@ public final class IntervalUtils {
                         hasDeferredFlush = false;
                         final long lastLo = out.getQuick(out.size() - 2);
                         if (out.size() > outSizeBeforeExpansion + 2) {
-                            dateVarRangeMergeIntervalCount += unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
+                            final int mergedCount = unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
+                            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                                dateVarRangeMergeIntervalCount.addAndGet(mergedCount);
+                            }
                         }
                         mergeRange.merged(out);
                         final int intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
@@ -7068,7 +7065,10 @@ public final class IntervalUtils {
             assert !mergeRange.hasCalendarMergedPrefix;
             final int mergedEnd = mergeRange.mergedLim;
             assert out.size() > mergedEnd && out.size() > outSizeBeforeExpansion + 2;
-            dateVarRangeMergeIntervalCount += unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
+            final int mergedCount = unionAppendedIntervals(out, outSizeBeforeExpansion, mergedEnd);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                dateVarRangeMergeIntervalCount.addAndGet(mergedCount);
+            }
             mergeRange.merged(out);
             mergeRange.clampWorkDebt((out.size() - outSizeBeforeExpansion) / 2);
             assert !isLimitChecked || (out.size() - outSizeBeforeExpansion) / 2 <= intervalLimit;
@@ -8143,12 +8143,14 @@ public final class IntervalUtils {
             prefixMergedCount = unionAppendedIntervals(out, outStart, mergedEnd);
         }
         final int mergedCount = tailMergedCount + prefixMergedCount;
-        if (isDateVarRange) {
-            dateVarRangeMergeIntervalCount += mergedCount;
-        } else {
-            unionRangeMergeIntervalCount += mergedCount;
-            if (isAppendedUnion) {
-                staticOwnExtentMergeIntervalCount += mergedCount;
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            if (isDateVarRange) {
+                dateVarRangeMergeIntervalCount.addAndGet(mergedCount);
+            } else {
+                unionRangeMergeIntervalCount.addAndGet(mergedCount);
+                if (isAppendedUnion) {
+                    staticOwnExtentMergeIntervalCount.addAndGet(mergedCount);
+                }
             }
         }
         mergeRange.merged(out);
@@ -8211,13 +8213,19 @@ public final class IntervalUtils {
             // The window fallback pass of a calendar list builds window intervals for lenient
             // fallback only: union overlapping windows before a range so later segments do not trip
             // the cumulative cap.
-            compileStaticMergeIntervalCount += unionAppendedIntervals(staticIntervals, 0, compileMergeRange.mergedLim);
+            final int mergedCount = unionAppendedIntervals(staticIntervals, 0, compileMergeRange.mergedLim);
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                compileStaticMergeIntervalCount.addAndGet(mergedCount);
+            }
             compileMergeRange.merged(staticIntervals);
         }
         int segmentCount = staticIntervals.size() / 2;
         if (flushedStaticCount > 0 && flushedStaticCount + segmentCount > maxIntervalsAfterMerge) {
             if (staticIntervals.size() > 2 && staticIntervals.size() > compileMergeRange.mergedLim) {
-                compileStaticMergeIntervalCount += unionAppendedIntervals(staticIntervals, 0, compileMergeRange.mergedLim);
+                final int mergedCount = unionAppendedIntervals(staticIntervals, 0, compileMergeRange.mergedLim);
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    compileStaticMergeIntervalCount.addAndGet(mergedCount);
+                }
                 compileMergeRange.merged(staticIntervals);
                 segmentCount = staticIntervals.size() / 2;
             }
@@ -8754,7 +8762,9 @@ public final class IntervalUtils {
             int errorPos
     ) throws SqlException {
         if (out.size() > startIndex + 2) {
-            finalMergeSortedIntervalCount += (out.size() - mergedEnd) / 2;
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                finalMergeSortedIntervalCount.addAndGet((out.size() - mergedEnd) / 2);
+            }
             unionAppendedIntervals(out, startIndex, mergedEnd);
             int intervalCount = (out.size() - startIndex) / 2;
             final long intervalLimit = effectiveIntervalLimit(configuration, checks);
@@ -9601,21 +9611,6 @@ public final class IntervalUtils {
         throw SqlException.$(position, "Invalid day name: ").put(seq, lo, hi);
     }
 
-    private static boolean recordDurationValidateCallForTesting() {
-        durationValidateCallCount.incrementAndGet();
-        return true;
-    }
-
-    private static boolean recordStaticElementCompileCallForTesting() {
-        staticElementCompileCallCount.incrementAndGet();
-        return true;
-    }
-
-    private static boolean recordTimeSuffixValidateCallForTesting() {
-        timeSuffixValidateCallCount.incrementAndGet();
-        return true;
-    }
-
     private static void releaseOversizedScratch(FiberLocal<LongList> local, LongList list) {
         list.clear();
         if (list.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
@@ -9852,9 +9847,11 @@ public final class IntervalUtils {
         // the steps may drop every new interval, and the union needs at least two intervals
         if (out.size() > mergeBase + 2) {
             mergedCount = unionAppendedIntervals(out, mergeBase, mergeRange.mergedLim);
-            unionRangeMergeIntervalCount += mergedCount;
-            if (isAppendedUnion) {
-                staticOwnExtentMergeIntervalCount += mergedCount;
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                unionRangeMergeIntervalCount.addAndGet(mergedCount);
+                if (isAppendedUnion) {
+                    staticOwnExtentMergeIntervalCount.addAndGet(mergedCount);
+                }
             }
         }
         mergeRange.merged(out);
@@ -9908,7 +9905,9 @@ public final class IntervalUtils {
             int position,
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
-        assert recordDurationValidateCallForTesting();
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            durationValidateCallCount.incrementAndGet();
+        }
         int numStart = lo;
         int partCount = 0;
         for (int i = lo; i < lim; i++) {
@@ -10125,7 +10124,9 @@ public final class IntervalUtils {
             MergeRange parentMergeRange
     ) throws SqlException {
         assert !(parsedSuffix != null && isAnyFormatDateOnly);
-        assert recordTimeSuffixValidateCallForTesting();
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            timeSuffixValidateCallCount.incrementAndGet();
+        }
         final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
         final StringSink timeSink = sinks.next();
         final LongList intervals = tlTimeSuffixIntervals.get();
@@ -10138,7 +10139,9 @@ public final class IntervalUtils {
                 timeSink.put(date, dateLo, dateHi);
             }
             final int timeStartInSink = timeSink.length();
-            assert Chars.indexOf(timeSink, '[') < 0;
+            if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                assert Chars.indexOf(timeSink, '[') < 0;
+            }
             timeSink.put(seq, timeLo, timeHi);
             final int dateLim = timeSink.length();
             intervals.clear();
@@ -10409,7 +10412,9 @@ public final class IntervalUtils {
         // the one of the last interval.
         long queryLo = out.getQuick(startIndex);
         long queryHi = out.getQuick(out.size() - 1);
-        assert isMaxHi(out, startIndex, queryHi);
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            assert isMaxHi(out, startIndex, queryHi);
+        }
 
         // Find the sub-range of the schedule that overlaps with [queryLo, queryHi].
         // Schedule is sorted chronologically as [lo0, hi0, lo1, hi1, ...] in microseconds.
@@ -10815,7 +10820,9 @@ public final class IntervalUtils {
         final boolean isNanos = timestampDriver == NanosTimestampDriver.INSTANCE;
         final long queryLo = out.getQuick(0);
         final long queryHi = out.getQuick(out.size() - 1);
-        assert isMaxHi(out, 0, queryHi);
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            assert isMaxHi(out, 0, queryHi);
+        }
         final long range = findTickCalendarScheduleRange(isNanos, schedule, queryLo, queryHi);
         final int schedStart = Numbers.decodeLowInt(range);
         final int schedEnd = Numbers.decodeHighInt(range);
