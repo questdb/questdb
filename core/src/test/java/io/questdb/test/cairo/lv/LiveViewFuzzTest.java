@@ -481,6 +481,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final long SEED_RESUME_ROW_GROUP_SALT1 = 0x880355F21E6D1965L;
     // The shapes runSeedResumeFuzz records, which testFuzzSeedResumeShapes pins. A DECLINED shape is a removal or a
     // restart the generator drew and did not run.
+    private static final int SEED_RESUME_SHAPE_COMMIT_THROUGH_TIE_GROUP = 14;
     private static final int SEED_RESUME_SHAPE_DECLINED_REMOVAL = 0;
     private static final int SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE = 1;
     private static final int SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED = 10;
@@ -500,7 +501,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a filtered sweep turn that ran the filter again over the rows it skipped, to count them",
             "a filtered sweep turn that skipped rows the filter rejected by their count, without the filter",
             "a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned",
-            "a filtered sweep turn whose skip by count passed a whole page frame of a scan the pushdown prunes"
+            "a filtered sweep turn whose skip by count passed a whole page frame of a scan the pushdown prunes",
+            "a commit after CREATE that ran past its drawn rows to the end of the rows at the timestamp it ended at"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
@@ -521,7 +523,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned
             {-9215457530176785074L, -2411719764940844883L},
             // a filtered sweep turn whose skip by count passed whole native and parquet page frames under the pushdown
-            {-6724512268421525018L, 8746944171092503090L}
+            {-6724512268421525018L, 8746944171092503090L},
+            // a commit after CREATE that ran past its drawn rows to the end of the rows at the timestamp it ended at,
+            // in a run that drops a day and restarts the seeding view once its sweep reached that timestamp: a commit
+            // that stopped inside the group would leave the rest of it to a later commit, which the resume meets at
+            // the view's newest row, and the restatement guard refuses the rebuild that follows
+            {6916300001023629556L, 5141571475851070968L}
     };
     private static final int SEED_RESUME_SHAPE_SHIFTED = 8;
     private static final int SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS = 9;
@@ -1607,7 +1614,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // pushdown pruned, resume on a base that lost rows below the root, rebuild the view from the base, and
         // re-open the base in a turn at a timestamp where the sweep fed or the filter rejected more rows than the
         // one it fed last, under a filter both running it again over those rows and skipping them by count, past a
-        // whole page frame of a scan the pushdown prunes too. And the removal and restart the generator declines. A
+        // whole page frame of a scan the pushdown prunes too. And the removal and restart the generator declines, and
+        // a commit after CREATE that runs on to the end of the rows at the timestamp its drawn rows end at. A
         // generator change that stops producing a shape fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
@@ -9877,7 +9885,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertNotNull(instance);
                 Assert.assertFalse("[reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
-                Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+                Assert.assertFalse("[reason=" + instance.getCheckpointRecoveryReason() + ']', instance.isCheckpointRecoveryBlocked());
                 if (instance.getStateReader().getSeedState() != LiveViewState.SEED_STATE_SEEDING) {
                     break;
                 }
@@ -9893,7 +9901,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     case 2 -> {
                         // A post-CREATE row that ties the newest row before CREATE is a commit at or below the
                         // view's newest row once the sweep reaches that timestamp: the resume rebuilds, which the
-                        // guard refuses after a removal.
+                        // guard refuses after a removal. Case 3 commits whole groups of rows at one timestamp, so
+                        // that commit is the only one after CREATE that ties a row of the base, and the guard
+                        // checks only it.
                         final boolean isOverTie = isRemoved && isCreateTieCommitted(tsv, preCount, postOrder, posted);
                         if (isOverTie) {
                             shapes.add(SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE);
@@ -9920,9 +9930,20 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         }
                     }
                     case 3 -> {
-                        // Rows above every row of the base, in timestamp order.
+                        // Rows above every row of the base, in timestamp order, through the end of the group of rows
+                        // at the timestamp the drawn rows end at. A commit that left part of a group to the next one
+                        // would put a row at the newest timestamp of a base the sweep may have read through, and a
+                        // resume after a restart meets that commit at the view's newest row (see case 2). So only
+                        // the first commit can tie a row of the base: the newest row before CREATE.
                         if (posted < postOrder.length) {
-                            final int to = Math.min(postOrder.length, posted + 1 + rnd.nextInt(5));
+                            final int drawnTo = Math.min(postOrder.length, posted + 1 + rnd.nextInt(5));
+                            int to = drawnTo;
+                            while (to < postOrder.length && tsv[postOrder[to]] == tsv[postOrder[to - 1]]) {
+                                to++;
+                            }
+                            if (to > drawnTo) {
+                                shapes.add(SEED_RESUME_SHAPE_COMMIT_THROUGH_TIE_GROUP);
+                            }
                             insertCommit(sink, postOrder, posted, to, tsv, rows.symIdx, rows.iv, rows.xv, rows.xNull, null);
                             execute(shadowInsert(sink));
                             drainWalQueue();
@@ -9988,7 +10009,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
         Assert.assertNotNull(instance);
         Assert.assertFalse("[reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
-        Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+        Assert.assertFalse("[reason=" + instance.getCheckpointRecoveryReason() + ']', instance.isCheckpointRecoveryBlocked());
         Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
         assertNoRefreshFaults("lv");
         TestUtils.assertSqlCursors(

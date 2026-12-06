@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -1671,6 +1672,21 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testRowAtTheFrontierRebuildsTheView() throws Exception {
+        // A row lands at the timestamp of the view's newest row. The walk counts a commit that ties that row as a
+        // change, because the row may sit anywhere among the rows at that timestamp, so the resume rebuilds the
+        // view from the base.
+        assertRestartAfterARowAt("2026-01-03T00:00:10.000000Z", 1);
+    }
+
+    @Test
+    public void testRowJustAboveTheFrontierIsNotAChange() throws Exception {
+        // A row lands one microsecond above the view's newest row: the resume does not rebuild, and the sweep reads
+        // the row after the rows the view holds.
+        assertRestartAfterARowAt("2026-01-03T00:00:10.000001Z", 0);
+    }
+
+    @Test
     public void testTruncateAndRefillAboveTheSweptRows() throws Exception {
         // Two-row turns over one day of twelve rows: a root at the eighth row, and eight rows on disk. The base
         // is truncated and refilled with ten rows on the next day. The view keeps the rows it read, and sweeps
@@ -1919,6 +1935,29 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
                 Assert.assertEquals("the resume swept again from the first row", 1, instance.getSeedDataOffset());
                 finish(job);
                 Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                assertNoRefreshFaults("lv");
+            }
+            assertViewEquals("base", "");
+        });
+    }
+
+    // Seven rows on disk past a root at the fifth, the newest at 2026-01-03T00:00:10. A row lands at timestamp and
+    // the view restarts: the resume rebuilds the view from the base expectedRebuilds times, and the view equals its
+    // SELECT over the base.
+    private void assertRestartAfterARowAt(String timestamp, long expectedRebuilds) throws Exception {
+        oneRowTurns();
+        assertMemoryLeak(() -> {
+            createViewOverThreeDays("");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = driveSeedToOffset(job, 7);
+                try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
+                    Assert.assertEquals(ts("2026-01-03T00:00:10.000000Z"), lvReader.getMaxTimestamp());
+                }
+                executeOnBaseAndShadow("INSERT INTO %s VALUES ('" + timestamp + "', 'b', 100)");
+                drainWalQueue();
+                restart();
+                finish(job);
+                Assert.assertEquals(expectedRebuilds, job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
                 assertNoRefreshFaults("lv");
             }
             assertViewEquals("base", "");
