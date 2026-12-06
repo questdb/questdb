@@ -77,7 +77,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * in memory and on disk.</li>
  * <li>A failed state file write that would persist a new bucket end alone stops the backfill's apply until RESUME
  * WAL.</li>
- * <li>The WAL apply of a node without live state reuses the bucket sampler that the view definition keeps.</li>
+ * <li>The WAL apply of a node without live state keeps its bucket sampler on the view definition that the view graph
+ * holds: it builds the sampler at the first backfill it applies under the definition, or reuses the one the definition
+ * keeps.</li>
  * </ul>
  * The engine's state store forwards to a delegate that a demote swaps for the no-op store and a promote for a store
  * that {@link CairoEngine#hydrateMatViewStateStore(MatViewStateStore)} loads, as the enterprise role switch does.
@@ -463,6 +465,46 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
             Assert.assertEquals(ts("2024-09-12T19:00:00"), viewState().getBackfillFrontier());
             refreshFullBehindOldClock();
             assertViewRows(ROWS_WITH_BACKFILL);
+        });
+    }
+
+    @Test
+    public void testStatelessApplyBuildsBucketSamplerOnce() throws Exception {
+        // The node is demoted before b applies, so the first bucket sampler of the view's definition comes from an
+        // apply without live state: b's apply builds it and keeps it on the definition that the view graph holds, and
+        // b1's apply reuses it. b at D-3 18:00: bucket end D-3 19:00, frontier anchor D-1 19:00; b1 at D-2 05:00:
+        // bucket end D-2 06:00, anchor D 06:00. The SQL gate refuses a write into a view without state, so b1 comes
+        // through a WAL writer that the node opened as a primary. The promote loads b1's records.
+        assertMemoryLeak(() -> {
+            createViewWithAcceptedBackfill();
+            try (
+                    ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0);
+                    WalWriter writer = engine.getWalWriter(viewToken())
+            ) {
+                demote();
+                final MatViewDefinition definition = engine.getDependentViewGraph().getViewDefinition(viewToken());
+                Assert.assertNotNull(definition);
+                Assert.assertNull(definition.getWalApplyBucketSampler());
+                drainWalQueue(job);
+                Assert.assertSame(definition, engine.getDependentViewGraph().getViewDefinition(viewToken()));
+                final TimestampSampler sampler = definition.getWalApplyBucketSampler();
+                Assert.assertNotNull(sampler);
+                assertBackfillRecords(readStateFile());
+                appendViewRow(writer, "b1", "2024-09-11T05:00:00");
+                writer.commit();
+                drainWalQueue(job);
+                Assert.assertSame(definition, engine.getDependentViewGraph().getViewDefinition(viewToken()));
+                Assert.assertSame(sampler, definition.getWalApplyBucketSampler());
+                assertStateFileRecords(ts("2024-09-13T06:00:00"), ts("2024-09-11T06:00:00"));
+            }
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-10T18:00:00.000000Z
+                    b1\t99.0\t2024-09-11T05:00:00.000000Z
+                    """);
+            promote();
+            Assert.assertEquals(ts("2024-09-13T06:00:00"), viewState().getBackfillFrontier());
+            Assert.assertEquals(ts("2024-09-11T06:00:00"), viewState().getBackfillBucketEnd());
         });
     }
 
