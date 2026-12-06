@@ -48,6 +48,7 @@ import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.IdentityHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -272,9 +273,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             TimeZoneRules tzRules,
             DateLocale dateLocale,
             LongList exchangeSchedule,
-            LongList scratch
+            LongList scratch,
+            SqlExecutionCircuitBreaker circuitBreaker
     ) {
-        this(timestampDriver, configuration, ir, expression, position, tzRules, dateLocale, exchangeSchedule, scratch, 0L);
+        this(timestampDriver, configuration, ir, expression, position, tzRules, dateLocale, exchangeSchedule, scratch, 0L, circuitBreaker);
     }
 
     CompiledTickExpression(
@@ -287,8 +289,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             DateLocale dateLocale,
             LongList exchangeSchedule,
             LongList scratch,
-            long probeRepeatEncoded
+            long probeRepeatEncoded,
+            SqlExecutionCircuitBreaker circuitBreaker
     ) {
+        assert circuitBreaker != null;
         this.timestampDriver = timestampDriver;
         this.configuration = configuration;
         this.ir = ir;
@@ -321,6 +325,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         boolean hasPerSlotZones = false;
         if (!isProbeOnly && timeOverrideCount > 0) {
             for (int j = 0; j < timeOverrideCount; j++) {
+                if (((j + 1) & IntervalUtils.CIRCUIT_BREAKER_PART_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
                 if (ir.getQuick(toOff + j * 3 + 2) != ZONE_INHERIT_GLOBAL) {
                     hasPerSlotZones = true;
                     break;
@@ -333,7 +340,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             final long[] offsets = new long[timeOverrideCount];
             final ObjList<TimeZoneRules> rulesList = new ObjList<>(timeOverrideCount);
             final ObjList<long[]> dstCaches = new ObjList<>(timeOverrideCount);
+            TimeZoneRules firstDstRules = null;
+            long[] firstDstCache = null;
+            IdentityHashMap<TimeZoneRules, long[]> dstCacheByRules = null;
             for (int j = 0; j < timeOverrideCount; j++) {
+                if (((j + 1) & IntervalUtils.CIRCUIT_BREAKER_PART_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
                 final long zoneMatch = ir.getQuick(toOff + j * 3 + 2);
                 if (zoneMatch == ZONE_INHERIT_GLOBAL) {
                     offsets[j] = numericTzOffset;
@@ -355,15 +368,24 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         dstCaches.add(null);
                     } else if (slotRules == tzRules) {
                         dstCaches.add(nextDstCache);
+                    } else if (slotRules == firstDstRules) {
+                        dstCaches.add(firstDstCache);
+                    } else if (firstDstRules == null) {
+                        firstDstRules = slotRules;
+                        firstDstCache = new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L};
+                        dstCaches.add(firstDstCache);
+                    } else if (dstCacheByRules == null && j + 1 == timeOverrideCount) {
+                        dstCaches.add(new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L});
                     } else {
-                        long[] sharedCache = null;
-                        for (int k = 0; k < j; k++) {
-                            if (rulesList.getQuick(k) == slotRules) {
-                                sharedCache = dstCaches.getQuick(k);
-                                break;
-                            }
+                        if (dstCacheByRules == null) {
+                            dstCacheByRules = new IdentityHashMap<>(8);
                         }
-                        dstCaches.add(sharedCache != null ? sharedCache : new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L});
+                        long[] sharedCache = dstCacheByRules.get(slotRules);
+                        if (sharedCache == null) {
+                            sharedCache = new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L};
+                            dstCacheByRules.put(slotRules, sharedCache);
+                        }
+                        dstCaches.add(sharedCache);
                     }
                 }
             }
@@ -437,6 +459,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             long minOffset = Long.MAX_VALUE;
             long maxOffset = Long.MIN_VALUE;
             for (int j = 0; j < timeOverrideCount; j++) {
+                if (((j + 1) & IntervalUtils.CIRCUIT_BREAKER_PART_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
                 final long offset = ir.getQuick(toOff + j * 3);
                 if (offset < minOffset) {
                     minOffset = offset;
@@ -470,6 +495,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             boolean isRunSortedDisjoint = true;
             long prevHi = Long.MIN_VALUE;
             for (int i = 0; i < elemCount; i++) {
+                if (((i + 1) & IntervalUtils.CIRCUIT_BREAKER_PART_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
                 final long word = ir.getQuick(p);
                 final long tag = word & TAG_MASK;
                 if (tag == TAG_STATIC) {
@@ -544,7 +572,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             this.preMergedStatic = seg.intervals;
             this.staticSegments = null;
         } else if (qualifyingStaticRuns > 0) {
-            final ObjList<StaticSegment> segments = buildStaticSegments(qualifyingStaticRuns, scratch);
+            final ObjList<StaticSegment> segments = buildStaticSegments(qualifyingStaticRuns, scratch, circuitBreaker);
             boolean hasAnyPreIntersected = false;
             for (int i = 0, n = segments.size(); i < n; i++) {
                 if (segments.getQuick(i).isPreIntersected) {
@@ -1292,6 +1320,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return rangeMergeIntervalCount;
     }
 
+    /**
+     * Returns the DST transition cache array assigned to time override slot {@code slotIndex},
+     * or {@code null} when this expression has no per-slot zones or the slot needs no DST cache.
+     */
+    @TestOnly
+    public @Nullable long[] getSlotNextDstCacheForTesting(int slotIndex) {
+        return slotNextDstCaches != null ? slotNextDstCaches.getQuick(slotIndex) : null;
+    }
+
     @Override
     public int getType() {
         return ColumnType.UNDEFINED;
@@ -1619,7 +1656,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return new StaticSegment(runStart, runCount, isPreIntersected, intervals, rawMergedCount, rawMinLo, rawMaxHi);
     }
 
-    private ObjList<StaticSegment> buildStaticSegments(int qualifyingStaticRuns, LongList scratch) {
+    private ObjList<StaticSegment> buildStaticSegments(
+            int qualifyingStaticRuns,
+            LongList scratch,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
         final boolean hasCalendar = exchangeSchedule != null && exchangeSchedule.size() > 0;
         int remainingPreIntersectBudget = hasCalendar ? configuration.getSqlIntervalMaxIntervalsAfterMerge() : 0;
         int remainingPreIntersectSegments = hasCalendar ? MAX_PRE_INTERSECT_SEGMENTS : 0;
@@ -1631,6 +1672,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         boolean isRunSortedDisjoint = true;
         long prevHi = Long.MIN_VALUE;
         for (int i = 0; i <= elemCount; i++) {
+            if (i < elemCount && ((i + 1) & IntervalUtils.CIRCUIT_BREAKER_PART_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             final long tag = i < elemCount ? (ir.getQuick(p) & TAG_MASK) : -1L;
             if (tag == TAG_STATIC) {
                 if (runStart < 0) {

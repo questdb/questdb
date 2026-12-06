@@ -21540,6 +21540,267 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompileTickExprTimeListCircuitBreakerAndSlotDstCacheDedup() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration raisedCapCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4_096;
+            }
+        };
+
+        // 1. Default-cap (1,024) two-zone per-slot list (~25 KB) polls the circuit breaker.
+        final StringBuilder twoZone1024 = new StringBuilder("[$today]T[");
+        for (int i = 0; i < 1_024; i++) {
+            if (i > 0) {
+                twoZone1024.append(',');
+            }
+            twoZone1024.append(i < 512 ? "09:00:00@Europe/London" : "14:00:00@America/New_York");
+        }
+        twoZone1024.append(']');
+        final String twoZone1024Expr = twoZone1024.toString();
+
+        // 2. Short-text (< 16,384 chars) 1,024-slot lists isolate part-mask polling in
+        //    compileTimeOverrideBracketList() and CompiledTickExpression's constructor.
+        final String shortZoned1024 = "[$today]T[" + "09:00@UTC,".repeat(1_023) + "09:00@UTC]";
+        final String shortZonedDur1024 = shortZoned1024 + ";1h";
+        final String shortZoneless1024 = "[$today]T[" + "09:00,".repeat(1_023) + "09:00]";
+        final String bareOverCap1025 = "$todayT[" + "09:00,".repeat(1_024) + "09:00]";
+        final String dupDateVars1024 = "[" + "$today,".repeat(1_023) + "$today]";
+
+        // 3. 2,048-slot per-slot list tested under both default cap (over-cap path) and raised cap.
+        final StringBuilder twoZone2048 = new StringBuilder("[$today]T[");
+        for (int i = 0; i < 2_048; i++) {
+            if (i > 0) {
+                twoZone2048.append(',');
+            }
+            twoZone2048.append(i < 1_024 ? "09:00@Europe/London" : "14:00@America/New_York");
+        }
+        twoZone2048.append(']');
+        final String twoZone2048Expr = twoZone2048.toString();
+
+        // 4. Wide-whitespace inputs (> 16,384 chars) exercise char-mask polling in compileMode(),
+        //    compileTimeOverrideBracketList(), and compileBracketListElements0().
+        final String wideTimeList = "[$today]T[" + " ".repeat(17_000) + "09:00@Europe/London]";
+        final String wideTimeListTrailing = "[$today]T[09:00]" + " ".repeat(17_000);
+        final String wideDateListLeading = "[" + " ".repeat(17_000) + "$today]T[09:00]";
+        final String wideDateListMid = "[$today," + " ".repeat(17_000) + "$today]T[09:00]";
+
+        // 5. 1,024-element date lists exercise constructor elemCount and buildStaticSegments polling.
+        final StringBuilder vars1024 = new StringBuilder("[");
+        for (int i = 0; i < 1_024; i++) {
+            if (i > 0) {
+                vars1024.append(',');
+            }
+            vars1024.append("$today+").append(i).append('d');
+        }
+        vars1024.append(']');
+        final String vars1024Expr = vars1024.toString();
+
+        final StringBuilder staticSegVars1024 = new StringBuilder("[2024-01-01,2024-01-02,$today..$today");
+        for (int i = 1; i <= 1_021; i++) {
+            staticSegVars1024.append(",$today+").append(i).append('d');
+        }
+        staticSegVars1024.append(']');
+        final String staticSegVars1024Expr = staticSegVars1024.toString();
+
+        for (boolean isCancel : new boolean[]{true, false}) {
+            assertCompileBreakerTrips(configuration, twoZone1024Expr, 1, isCancel);
+            // check #1: compileTimeOverrideBracketList part-mask; #2: constructor per-slot loop;
+            // #3: constructor min/max time offset loop (when duration is present)
+            assertCompileBreakerTrips(configuration, shortZoned1024, 1, isCancel);
+            assertCompileBreakerTrips(configuration, shortZoned1024, 2, isCancel);
+            assertCompileBreakerTrips(configuration, shortZonedDur1024, 3, isCancel);
+            // check #1: compileTimeOverrideBracketList; #2: constructor hasPerSlotZones scan
+            assertCompileBreakerTrips(configuration, shortZoneless1024, 2, isCancel);
+            // check #1: compileTimeOverrideBracketList; #2: compileElements bare over-cap merge loop
+            assertCompileBreakerTrips(configuration, bareOverCap1025, 2, isCancel);
+            // check #1: compileBracketListElements0 part-mask
+            assertCompileBreakerTrips(configuration, dupDateVars1024, 1, isCancel);
+            // Over-cap under default cap (1,024) and in-cap under raised cap (4,096)
+            assertCompileBreakerTrips(configuration, twoZone2048Expr, 1, isCancel);
+            assertCompileBreakerTrips(raisedCapCfg, twoZone2048Expr, 1, isCancel);
+            // Wide whitespace char-mask polls:
+            // compileMode T[...] scan (#1), isTimeListBracket (#2), bracketEnd scan (#3), slot loop (#4)
+            assertCompileBreakerTrips(configuration, wideTimeList, 1, isCancel);
+            assertCompileBreakerTrips(configuration, wideTimeList, 2, isCancel);
+            assertCompileBreakerTrips(configuration, wideTimeList, 3, isCancel);
+            assertCompileBreakerTrips(configuration, wideTimeList, 4, isCancel);
+            // compileMode trailing whitespace scan
+            assertCompileBreakerTrips(configuration, wideTimeListTrailing, 1, isCancel);
+            // compileMode elemList scan (#1) and compileBracketListElements0 char-mask (#2)
+            assertCompileBreakerTrips(configuration, wideDateListLeading, 1, isCancel);
+            assertCompileBreakerTrips(configuration, wideDateListLeading, 2, isCancel);
+            assertCompileBreakerTrips(configuration, wideDateListMid, 2, isCancel);
+            // Constructor elemCount scan (#2) and buildStaticSegments scan (#3)
+            assertCompileBreakerTrips(configuration, vars1024Expr, 2, isCancel);
+            assertCompileBreakerTrips(configuration, staticSegVars1024Expr, 3, isCancel);
+        }
+
+        // Short expressions (< 1,024 slots, < 16,384 chars) perform zero breaker polls.
+        final TrippingCircuitBreaker shortBreaker = new TrippingCircuitBreaker(1, true);
+        final String shortExpr = "[$today]T[09:00@Europe/London,14:00@America/New_York]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, shortExpr, 0, shortExpr.length(), 0, shortBreaker)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+        }
+        Assert.assertEquals(0, shortBreaker.checkCount);
+
+        // Non-tripping passes through every poll site verify normal completion and exact parity.
+        for (String expr : new String[]{
+                twoZone1024Expr,
+                shortZoned1024,
+                shortZonedDur1024,
+                shortZoneless1024,
+                bareOverCap1025,
+                dupDateVars1024,
+                wideTimeList,
+                wideDateListLeading,
+                wideDateListMid,
+                vars1024Expr,
+                staticSegVars1024Expr
+        }) {
+            final TrippingCircuitBreaker passingBreaker = new TrippingCircuitBreaker(100, true);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    driver, configuration, expr, 0, expr.length(), 0, passingBreaker)) {
+                Assert.assertTrue("expected >= 1 breaker poll for len=" + expr.length(), passingBreaker.checkCount >= 1);
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                assertCompiledMatchesParsed(compiled, expr, mondayNow());
+            }
+        }
+        final TrippingCircuitBreaker trailingSpaceBreaker = new TrippingCircuitBreaker(100, true);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, wideTimeListTrailing, 0, wideTimeListTrailing.length(), 0, trailingSpaceBreaker)) {
+            Assert.assertEquals(1, trailingSpaceBreaker.checkCount);
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            out.clear();
+            compiled.evaluate(out, mondayNow());
+            Assert.assertEquals(2, out.size());
+        }
+        // Cover both compileMode() short-circuit branches on isTimeListBracket() line:
+        // unclosed T[... and numeric bracket T[09,10]:00 (non-time-list without ':' or '..').
+        final String unclosedTimeList = "[$today]T[09:00";
+        try {
+            IntervalUtils.compileTickExpr(driver, configuration, unclosedTimeList, 0, unclosedTimeList.length(), 0);
+            Assert.fail("Expected unclosed time list error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed '[' in time list");
+        }
+        final String numericBracketExpr = "[$today]T[09,10]:00";
+        try (CompiledTickExpression numericBracket = IntervalUtils.compileTickExpr(
+                driver, configuration, numericBracketExpr, 0, numericBracketExpr.length(), 0)) {
+            Assert.assertTrue(numericBracket.isParsedOnEvaluation());
+            assertCompiledMatchesParsed(numericBracket, numericBracketExpr, mondayNow());
+        }
+
+        // 6. Verify exact slotNextDstCaches sharing and cross-instance isolation across all
+        //    constructor branches (zoneless, numeric, fixed-offset, global-matching, first-DST
+        //    inline fast path, 2-slot last-slot fast path, and 20-zone IdentityHashMap growth).
+        final String zonelessExpr = "[$today]T[09:00]";
+        try (CompiledTickExpression zoneless = IntervalUtils.compileTickExpr(
+                driver, configuration, zonelessExpr, 0, zonelessExpr.length(), 0)) {
+            Assert.assertNull(zoneless.getSlotNextDstCacheForTesting(0));
+        }
+        final String mixedSingleDst = "[$today]T[09:00,10:00@+01:00,11:00@UTC,12:00@America/New_York,13:00@Europe/London,14:00@Europe/London]@America/New_York";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, mixedSingleDst, 0, mixedSingleDst.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            Assert.assertNotNull(compiled.getSlotNextDstCacheForTesting(0));
+            Assert.assertNull(compiled.getSlotNextDstCacheForTesting(1));
+            Assert.assertNull(compiled.getSlotNextDstCacheForTesting(2));
+            Assert.assertSame(compiled.getSlotNextDstCacheForTesting(0), compiled.getSlotNextDstCacheForTesting(3));
+            Assert.assertNotNull(compiled.getSlotNextDstCacheForTesting(4));
+            Assert.assertSame(compiled.getSlotNextDstCacheForTesting(4), compiled.getSlotNextDstCacheForTesting(5));
+            Assert.assertNotSame(compiled.getSlotNextDstCacheForTesting(0), compiled.getSlotNextDstCacheForTesting(4));
+            assertCompiledMatchesParsed(compiled, mixedSingleDst, mondayNow());
+        }
+        // 2-slot distinct DST zones hit the last-slot no-map fast path.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, configuration, shortExpr, 0, shortExpr.length(), 0)) {
+            Assert.assertNotNull(compiled.getSlotNextDstCacheForTesting(0));
+            Assert.assertNotNull(compiled.getSlotNextDstCacheForTesting(1));
+            Assert.assertNotSame(compiled.getSlotNextDstCacheForTesting(0), compiled.getSlotNextDstCacheForTesting(1));
+            assertCompiledMatchesParsed(compiled, shortExpr, mondayNow());
+        }
+        // 20 distinct non-fixed DST zones in contiguous blocks + repeated interleaved tail
+        // exercise IdentityHashMap allocation, cache hits, misses, and rehash past capacity 8.
+        final String[] twentyDstZones = {
+                "Europe/London", "America/New_York", "Europe/Paris", "Europe/Berlin",
+                "America/Chicago", "America/Denver", "America/Los_Angeles", "Australia/Sydney",
+                "Australia/Melbourne", "Pacific/Auckland", "America/Toronto", "America/Vancouver",
+                "Europe/Madrid", "Europe/Rome", "Europe/Amsterdam", "Europe/Zurich",
+                "Europe/Warsaw", "Europe/Athens", "Europe/Dublin", "Europe/Vienna"
+        };
+        final int blockSize = 4;
+        final StringBuilder twentyZoneSb = new StringBuilder("[$today]T[");
+        for (int z = 0; z < twentyDstZones.length; z++) {
+            for (int r = 0; r < blockSize; r++) {
+                if (z > 0 || r > 0) {
+                    twentyZoneSb.append(',');
+                }
+                final int sec = z * blockSize + r;
+                twentyZoneSb.append("09:");
+                if (sec / 60 < 10) {
+                    twentyZoneSb.append('0');
+                }
+                twentyZoneSb.append(sec / 60).append(':');
+                if (sec % 60 < 10) {
+                    twentyZoneSb.append('0');
+                }
+                twentyZoneSb.append(sec % 60).append('@').append(twentyDstZones[z]);
+            }
+        }
+        for (int z = 0; z < twentyDstZones.length; z++) {
+            twentyZoneSb.append(",14:");
+            if (z < 10) {
+                twentyZoneSb.append('0');
+            }
+            twentyZoneSb.append(z).append(":00@").append(twentyDstZones[z]);
+        }
+        twentyZoneSb.append(']');
+        final String twentyZoneExpr = twentyZoneSb.toString();
+        final long ukSpring = driver.parseFloorLiteral("2024-03-31T01:30:00.000000Z");
+        final long ukFallback = driver.parseFloorLiteral("2024-10-27T01:30:00.000000Z");
+        try (
+                CompiledTickExpression c1 = IntervalUtils.compileTickExpr(driver, configuration, twentyZoneExpr, 0, twentyZoneExpr.length(), 0);
+                CompiledTickExpression c2 = IntervalUtils.compileTickExpr(driver, configuration, twentyZoneExpr, 0, twentyZoneExpr.length(), 0)
+        ) {
+            Assert.assertFalse(c1.isParsedOnEvaluation());
+            final int tailStart = twentyDstZones.length * blockSize;
+            for (int z = 0; z < twentyDstZones.length; z++) {
+                final long[] firstCache = c1.getSlotNextDstCacheForTesting(z * blockSize);
+                Assert.assertNotNull(twentyDstZones[z], firstCache);
+                for (int r = 1; r < blockSize; r++) {
+                    Assert.assertSame(twentyDstZones[z], firstCache, c1.getSlotNextDstCacheForTesting(z * blockSize + r));
+                }
+                Assert.assertSame(twentyDstZones[z], firstCache, c1.getSlotNextDstCacheForTesting(tailStart + z));
+                Assert.assertNotSame("independent compiled instances must not alias DST caches", firstCache, c2.getSlotNextDstCacheForTesting(z * blockSize));
+                for (int other = z + 1; other < twentyDstZones.length; other++) {
+                    Assert.assertNotSame(firstCache, c1.getSlotNextDstCacheForTesting(other * blockSize));
+                }
+            }
+            assertCompiledMatchesParsed(c1, twentyZoneExpr, mondayNow());
+            assertCompiledMatchesParsed(c1, twentyZoneExpr, ukSpring);
+            assertCompiledMatchesParsed(c1, twentyZoneExpr, ukFallback);
+        }
+
+        // Raised-cap 2,048-slot 2-zone list compiles to executable IR and evaluates identically.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, raisedCapCfg, twoZone2048Expr, 0, twoZone2048Expr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            Assert.assertSame(compiled.getSlotNextDstCacheForTesting(0), compiled.getSlotNextDstCacheForTesting(1_023));
+            Assert.assertSame(compiled.getSlotNextDstCacheForTesting(1_024), compiled.getSlotNextDstCacheForTesting(2_047));
+            Assert.assertNotSame(compiled.getSlotNextDstCacheForTesting(0), compiled.getSlotNextDstCacheForTesting(1_024));
+            out.clear();
+            compiled.evaluate(out, mondayNow());
+            Assert.assertEquals(2, out.size() / 2);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testUnionAppendedIntervalsScratchAndMergeCadence() throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
 
@@ -25971,6 +26232,24 @@ public class TickExprTest {
                 "slice reads exceeded O(sliceLen) for " + expectedExpr + ": reads=" + counted.trailingReads + ", limit=" + maxAllowed,
                 counted.trailingReads <= maxAllowed
         );
+    }
+
+    private void assertCompileBreakerTrips(
+            CairoConfiguration cfg,
+            String expr,
+            int tripAtCheck,
+            boolean isCancel
+    ) throws SqlException {
+        final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(tripAtCheck, isCancel);
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(
+                timestampType.getDriver(), cfg, expr, 0, expr.length(), 0, breaker)) {
+            Assert.fail("Expected compileTickExpr circuit-breaker interruption for len=" + expr.length()
+                    + " at check " + tripAtCheck + " (actual checks=" + breaker.checkCount + ")");
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isInterruption());
+            Assert.assertEquals(isCancel, e.isCancellation());
+        }
+        Assert.assertEquals(tripAtCheck, breaker.checkCount);
     }
 
     private void assertTickBreakerTrips(

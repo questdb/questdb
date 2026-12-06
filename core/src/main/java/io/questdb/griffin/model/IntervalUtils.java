@@ -114,6 +114,8 @@ public final class IntervalUtils {
      */
     public static final byte TICK_EVAL_STRICT = 1;
 
+    static final int CIRCUIT_BREAKER_CHAR_MASK = 0x3FFF;
+    static final int CIRCUIT_BREAKER_PART_MASK = 0x3FF;
     static final String MAX_EXPANDED_LEAVES_ERROR_PREFIX = "Interval expansion exceeds maximum leaf count";
     static final int PRE_INTERSECT_OK = 1;
     static final int PRE_INTERSECT_OVERFLOW = -1;
@@ -3229,14 +3231,21 @@ public final class IntervalUtils {
         // total STATIC entries flushed across earlier segments, or -1 after a multi-segment cap overflow
         int flushedStaticCount = 0;
         int elemCount = 0;
+        int parsedElemCount = 0;
         boolean hasUnknownUnit = false;
         int depth = 0;
         int elementStart = elemListLo;
         while (elementStart < elemListHi && Chars.isAsciiWhitespace(effectiveSeq.charAt(elementStart))) {
             elementStart++;
+            if (((elementStart - elemListLo) & CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                compileMergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
         }
 
         for (int elementEnd = elementStart; elementEnd <= elemListHi; elementEnd++) {
+            if (((elementEnd - elemListLo) & CIRCUIT_BREAKER_CHAR_MASK) == 0 && elementEnd > elemListLo) {
+                compileMergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             char c = elementEnd < elemListHi ? effectiveSeq.charAt(elementEnd) : ',';
 
             if (c == '[') {
@@ -3244,6 +3253,9 @@ public final class IntervalUtils {
             } else if (c == ']') {
                 depth--;
             } else if (c == ',' && depth == 0) {
+                if ((++parsedElemCount & CIRCUIT_BREAKER_PART_MASK) == 0) {
+                    compileMergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
                 int es = elementStart;
                 int ee = elementEnd;
                 while (es < ee && Chars.isAsciiWhitespace(effectiveSeq.charAt(es))) {
@@ -3510,7 +3522,7 @@ public final class IntervalUtils {
             LongList irList,
             StringSink parseSink,
             LongList tmp,
-            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+            SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         if (isBareVar) {
             final int elementLo = irList.size();
@@ -3561,6 +3573,9 @@ public final class IntervalUtils {
                 }
                 tmp.clear();
                 for (int j = 0; j < timeOverrideCount; j++) {
+                    if (((j + 1) & CIRCUIT_BREAKER_PART_MASK) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     final int slot = irTimeOverridesLo + j * 3;
                     final long offset = irList.getQuick(slot);
                     if (applyDuration) {
@@ -4234,7 +4249,8 @@ public final class IntervalUtils {
                 timeHi,
                 durationSemicolon,
                 durationHi,
-                exchangeSchedule != null
+                exchangeSchedule != null,
+                effectiveCircuitBreaker
         );
         if (mode == COMPILE_NONE) {
             // The expression parses when it evaluates, against the "now" of the query: whether a
@@ -4312,7 +4328,7 @@ public final class IntervalUtils {
                 final boolean hasDurationForTime = durationSemicolon >= 0 && (isBareVar || exchangeSchedule == null);
                 timeOverrideCount = compileTimeOverrides(
                         timestampDriver, configuration, effectiveSeq,
-                        timeLo, timeHi, hasDurationForTime, position, irList, parseSink, tmp
+                        timeLo, timeHi, hasDurationForTime, position, irList, parseSink, tmp, effectiveCircuitBreaker
                 );
                 if (timeOverrideCount < 0) {
                     // A time override that parseInterval() rejects but parseFloor()/parseAnyFormat()
@@ -4356,7 +4372,7 @@ public final class IntervalUtils {
                         elemListLo, elemListHi,
                         timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                        position, irList, parseSink, tmp, true, true, isDurationValidated, circuitBreaker
+                        position, irList, parseSink, tmp, true, true, isDurationValidated, effectiveCircuitBreaker
                 );
                 if (elemCount == COMPILE_OWN_EXTENT_OVERFLOW && durationWordCount >= 0) {
                     // Any unknown duration unit already failed on the first valid leaf above.
@@ -4378,7 +4394,7 @@ public final class IntervalUtils {
                                 elemListLo, elemListHi,
                                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                                position, irList, parseSink, tmp, false, false, true, circuitBreaker
+                                position, irList, parseSink, tmp, false, false, true, effectiveCircuitBreaker
                         );
                         isParseFirst = true;
                     } catch (SqlException e) {
@@ -4399,7 +4415,7 @@ public final class IntervalUtils {
                         timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationWordCount,
                         tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                        position, irList, parseSink, tmp, circuitBreaker
+                        position, irList, parseSink, tmp, effectiveCircuitBreaker
                 );
             }
         } catch (SqlException e) {
@@ -4434,7 +4450,8 @@ public final class IntervalUtils {
                 tzRules,
                 configuration.getDefaultDateLocale(),
                 exchangeSchedule,
-                tmp
+                tmp,
+                effectiveCircuitBreaker
         );
     }
 
@@ -4455,10 +4472,14 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         int bracketEnd = -1;
         for (int i = tContentLo + 1; i < timeHi; i++) {
+            if (((i - tContentLo) & CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             if (effectiveSeq.charAt(i) == ']') {
                 bracketEnd = i;
                 break;
@@ -4472,13 +4493,18 @@ public final class IntervalUtils {
         boolean hasUncompilableTime = false;
         int elemStart = tContentLo + 1;
         for (int i = tContentLo + 1; i <= bracketEnd; i++) {
+            if (((i - tContentLo) & CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             char c = i < bracketEnd ? effectiveSeq.charAt(i) : ',';
             if (c == ',') {
                 hasUncompilableTime |= !compileOneTimeOverride(
                         timestampDriver, configuration, effectiveSeq,
                         elemStart, i, hasDuration, position, irList, parseSink, tmp
                 );
-                timeOverrideCount++;
+                if ((++timeOverrideCount & CIRCUIT_BREAKER_PART_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
                 elemStart = i + 1;
             }
         }
@@ -4502,7 +4528,8 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         if (effectiveSeq.charAt(timeLo) != 'T') {
             throw SqlException.$(position, "Expected 'T' time override, got: ").put(effectiveSeq.charAt(timeLo));
@@ -4515,7 +4542,7 @@ public final class IntervalUtils {
         if (effectiveSeq.charAt(tContentLo) == '[') {
             return compileTimeOverrideBracketList(
                     timestampDriver, configuration, effectiveSeq,
-                    tContentLo, timeHi, hasDuration, position, irList, parseSink, tmp
+                    tContentLo, timeHi, hasDuration, position, irList, parseSink, tmp, circuitBreaker
             );
         }
 
@@ -4642,7 +4669,8 @@ public final class IntervalUtils {
                     configuration.getDefaultDateLocale(),
                     exchangeSchedule,
                     tmp,
-                    probeRepeatEncoded
+                    probeRepeatEncoded,
+                    circuitBreaker
             );
         } catch (SqlException | NumericException e) {
             return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
@@ -8412,7 +8440,8 @@ public final class IntervalUtils {
             int timeHi,
             int durationSemicolon,
             int durationHi,
-            boolean hasTickCalendar
+            boolean hasTickCalendar,
+            SqlExecutionCircuitBreaker circuitBreaker
     ) {
         if (durationSemicolon >= 0 && compileFindCharOrNeg1(seq, durationSemicolon + 1, durationHi, ';') >= 0) {
             // repeating interval suffix (e.g. ";1h;1d;3") or malformed extra ';' — parse on evaluation
@@ -8428,6 +8457,9 @@ public final class IntervalUtils {
                 }
                 int bracketEnd = -1;
                 for (int j = i + 1; j < timeHi; j++) {
+                    if (((j - i) & CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     final char c = seq.charAt(j);
                     if (c == ']') {
                         bracketEnd = j;
@@ -8440,12 +8472,15 @@ public final class IntervalUtils {
                         hasPerSlotZone = true;
                     }
                 }
-                if (bracketEnd < 0 || !isTimeListBracket(seq, i, bracketEnd)) {
+                if (bracketEnd < 0 || !isTimeListBracket(seq, i, bracketEnd, circuitBreaker)) {
                     // an unclosed bracket without per-slot zones fails either way, and a bracket
                     // without ':' is a numeric expansion
                     return !hasPerSlotZone && bracketEnd < 0 ? COMPILE_IR : COMPILE_NONE;
                 }
                 for (int j = bracketEnd + 1; j < timeHi; j++) {
+                    if (((j - bracketEnd) & CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     if (!Chars.isAsciiWhitespace(seq.charAt(j))) {
                         return COMPILE_NONE;
                     }
@@ -8461,6 +8496,9 @@ public final class IntervalUtils {
         int depth = 0;
         int elementStart = elemListLo;
         for (int i = elemListLo; i <= elemListHi; i++) {
+            if (((i - elemListLo) & CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > elemListLo) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             final char c = i < elemListHi ? seq.charAt(i) : ',';
             if (c == '[') {
                 depth++;
@@ -8741,10 +8779,6 @@ public final class IntervalUtils {
      * @param bracketEnd   position of the closing ']'
      * @return true if this is a time list bracket, false if it's numeric expansion
      */
-    private static boolean isTimeListBracket(CharSequence seq, int bracketStart, int bracketEnd) {
-        return isTimeListBracket(seq, bracketStart, bracketEnd, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
-    }
-
     private static boolean isTimeListBracket(
             CharSequence seq,
             int bracketStart,
@@ -11660,8 +11694,8 @@ public final class IntervalUtils {
      * lazily allocated list.
      */
     private static final class ParsedIntervalSuffix implements Mutable {
-        private static final int CIRCUIT_BREAKER_CHAR_MASK = 0x3FFF;
-        private static final int CIRCUIT_BREAKER_PART_MASK = 0x3FF;
+        private static final int CIRCUIT_BREAKER_CHAR_MASK = IntervalUtils.CIRCUIT_BREAKER_CHAR_MASK;
+        private static final int CIRCUIT_BREAKER_PART_MASK = IntervalUtils.CIRCUIT_BREAKER_PART_MASK;
         private static final int TAIL_COUNT = 2;
         private static final int TAIL_PERIOD_COUNT = 1;
         private static final int TAIL_RAW = 3;
