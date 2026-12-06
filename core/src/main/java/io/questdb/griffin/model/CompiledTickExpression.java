@@ -136,6 +136,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     static final int IR_TIME_OVERRIDE_COUNT_INDEX = 3;
     static final int IR_TZ_OFFSET_INDEX = 1;
 
+    private static final int DAY_DROP_CONTIGUOUS = 2;
+    private static final int DAY_DROP_DISJOINT = 1;
+    private static final int DAY_DROP_NONE = 0;
+    private static final int DAY_FILTER_ALL_DAYS = 0x7F;
     // Immutable empty list shared by expressions whose pre-merged static run has no calendar overlap;
     // callers must never mutate preMergedStatic after construction.
     private static final LongList EMPTY_INTERVALS = new LongList(0);
@@ -163,6 +167,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean canApplyCalendarDurationEarly;
     // the interval limits, and the parser for an expression without IR
     private final CairoConfiguration configuration;
+    // Compile-time single-day dropped-interval summary for day-filtered ranges with non-decreasing
+    // slot offsets and non-negative fixed (or absent) duration: relative bounds [dayDropFirstLo,
+    // dayDropLastHi], unioned count per day, and whether consecutive days stay disjoint or coalesce.
+    private final long dayDropFirstLo;
+    private final long dayDropLastHi;
+    private final long dayDropLastLo;
+    private final int dayDropMode;
+    private final int dayDropUnionedCount;
     private final int dayFilterMask;
     private final int durationOff;
     private final int durationStepCount;
@@ -181,6 +193,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean hasDurationWithExchange;
     private final boolean hasElementSteps;
     private final boolean hasFixedDurationDelta;
+    private final boolean hasNonDecreasingTimeOffsets;
     private final boolean hasPerSlotZones;
     private final boolean hasPreIntersectedStatic;
     private final boolean hasPreMergedStaticRun;
@@ -455,9 +468,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 && hasFixedDurationDelta
                 && fixedDurationDelta >= 0L
                 && fixedDurationMinTimestamp == Long.MIN_VALUE + 1L;
-        if (durationWordCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
+        if (timeOverrideCount > 0) {
             long minOffset = Long.MAX_VALUE;
             long maxOffset = Long.MIN_VALUE;
+            long prevOffset = Long.MIN_VALUE;
+            boolean isNonDecreasing = true;
             for (int j = 0; j < timeOverrideCount; j++) {
                 if (((j + 1) & IntervalUtils.CIRCUIT_BREAKER_PART_MASK) == 0) {
                     circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
@@ -469,12 +484,75 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (offset > maxOffset) {
                     maxOffset = offset;
                 }
+                if (offset < prevOffset) {
+                    isNonDecreasing = false;
+                }
+                prevOffset = offset;
             }
-            this.minTimeOffset = minOffset;
-            this.maxTimeOffset = maxOffset;
+            this.minTimeOffset = (durationWordCount > 0 && !hasDurationWithExchange) ? minOffset : 0L;
+            this.maxTimeOffset = (durationWordCount > 0 && !hasDurationWithExchange) ? maxOffset : 0L;
+            this.hasNonDecreasingTimeOffsets = isNonDecreasing;
         } else {
             this.minTimeOffset = 0L;
             this.maxTimeOffset = 0L;
+            this.hasNonDecreasingTimeOffsets = true;
+        }
+        final boolean isNonNegativeFixedOrNoDuration = durationWordCount == 0
+                || hasDurationWithExchange
+                || (hasFixedDurationDelta && fixedDurationDelta >= 0L);
+        if (!isProbeOnly
+                && !hasPerSlotZones
+                && dayFilterMask != 0
+                && dayFilterMask != DAY_FILTER_ALL_DAYS
+                && hasNonDecreasingTimeOffsets
+                && isNonNegativeFixedOrNoDuration
+                && (durationWordCount == 0 || maxTimeOffset <= fixedDurationMaxTimestamp)) {
+            assert exchangeSchedule == null && !hasDurationWithExchange;
+            assert durationWordCount == 0 || minTimeOffset >= fixedDurationMinTimestamp;
+            scratch.clear();
+            final boolean emitted = emitDayInterval(0L, scratch);
+            assert emitted;
+            for (int i = 0, n = scratch.size(); i < n; i += 2) {
+                final long lo = scratch.getQuick(i);
+                if (scratch.getQuick(i + 1) < lo) {
+                    scratch.setQuick(i + 1, lo);
+                }
+            }
+            if (scratch.size() > 2) {
+                IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
+            }
+            final int n = scratch.size();
+            assert n >= 2;
+            final long firstLo = scratch.getQuick(0);
+            final long lastLo = scratch.getQuick(n - 2);
+            final long lastHi = scratch.getQuick(n - 1);
+            final long dayTicks = timestampDriver.fromDays(1);
+            scratch.clear();
+            if (lastHi - dayTicks < firstLo - 1L) {
+                this.dayDropMode = DAY_DROP_DISJOINT;
+                this.dayDropFirstLo = firstLo;
+                this.dayDropLastLo = lastLo;
+                this.dayDropLastHi = lastHi;
+                this.dayDropUnionedCount = n / 2;
+            } else if (n == 2) {
+                this.dayDropMode = DAY_DROP_CONTIGUOUS;
+                this.dayDropFirstLo = firstLo;
+                this.dayDropLastLo = lastLo;
+                this.dayDropLastHi = lastHi;
+                this.dayDropUnionedCount = 1;
+            } else {
+                this.dayDropMode = DAY_DROP_NONE;
+                this.dayDropFirstLo = 0L;
+                this.dayDropLastLo = 0L;
+                this.dayDropLastHi = 0L;
+                this.dayDropUnionedCount = 0;
+            }
+        } else {
+            this.dayDropMode = DAY_DROP_NONE;
+            this.dayDropFirstLo = 0L;
+            this.dayDropLastLo = 0L;
+            this.dayDropLastHi = 0L;
+            this.dayDropUnionedCount = 0;
         }
 
         // Scan elements to identify contiguous runs of non-empty TAG_STATIC entries and count
@@ -626,6 +704,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.hasDurationWithExchange = false;
         this.hasElementSteps = false;
         this.hasFixedDurationDelta = false;
+        this.hasNonDecreasingTimeOffsets = true;
         this.hasPerSlotZones = false;
         this.hasPreIntersectedStatic = false;
         this.hasPreMergedStaticRun = false;
@@ -634,6 +713,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.preMergedStaticOff = -1;
         this.preMergedStaticCount = 0;
         this.staticSegments = null;
+        this.dayDropFirstLo = 0L;
+        this.dayDropLastHi = 0L;
+        this.dayDropLastLo = 0L;
+        this.dayDropMode = DAY_DROP_NONE;
+        this.dayDropUnionedCount = 0;
         this.dayFilterMask = 0;
         this.numericTzOffset = Long.MIN_VALUE;
         this.nextDstCache = null;
@@ -1464,6 +1548,126 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
+    private boolean accountSkippedDayFilterDays(
+            long firstSkippedDay,
+            int firstSkippedDow,
+            int skippedDays,
+            boolean isBusinessDay,
+            long activeDayWorkUnits,
+            int maxIntervals,
+            long maxDropped,
+            int maxExpandedLeaves,
+            long dayTicks,
+            LongList out,
+            int outStart,
+            @Nullable IntervalUtils.MergeRange dropTarget
+    ) {
+        assert skippedDays >= 1 && skippedDays <= 6;
+        final int droppedDays;
+        final long skippedWorkUnits;
+        if (isBusinessDay) {
+            droppedDays = Integer.bitCount(
+                    IntervalUtils.createDayRangeMask(firstSkippedDow, skippedDays) & IntervalUtils.DAY_FILTER_WORKDAY
+            );
+            skippedWorkUnits = (skippedDays - droppedDays) + (long) droppedDays * activeDayWorkUnits;
+        } else {
+            droppedDays = skippedDays;
+            skippedWorkUnits = (long) skippedDays * activeDayWorkUnits;
+        }
+
+        final long upperNewDrops = dayDropMode == DAY_DROP_DISJOINT
+                ? (long) droppedDays * dayDropUnionedCount
+                : 1L;
+        if (skippedWorkUnits <= (long) maxExpandedLeaves - evaluatedWorkUnits
+                && (dropTarget == null || dropTarget.monotoneDroppedCount() + upperNewDrops <= maxDropped)) {
+            final boolean charged = chargeWorkUnits(skippedWorkUnits, maxExpandedLeaves, out, outStart);
+            assert charged;
+            if (dropTarget != null && droppedDays > 0) {
+                if (dayDropMode == DAY_DROP_DISJOINT) {
+                    long firstDropped = firstSkippedDay;
+                    long lastDropped = firstSkippedDay + (skippedDays - 1L) * dayTicks;
+                    if (isBusinessDay) {
+                        int d = firstSkippedDow;
+                        while (d >= 5) {
+                            firstDropped += dayTicks;
+                            d = d == 6 ? 0 : d + 1;
+                        }
+                        int ld = (firstSkippedDow + skippedDays - 1) % 7;
+                        while (ld >= 5) {
+                            lastDropped -= dayTicks;
+                            ld--;
+                        }
+                    }
+                    dropTarget.addMonotoneDisjointDrops(
+                            firstDropped + dayDropFirstLo,
+                            lastDropped + dayDropLastLo,
+                            lastDropped + dayDropLastHi,
+                            (long) droppedDays * dayDropUnionedCount
+                    );
+                } else {
+                    assert !isBusinessDay;
+                    final long lastSkipped = firstSkippedDay + (skippedDays - 1L) * dayTicks;
+                    dropTarget.addDropped(firstSkippedDay + dayDropFirstLo, lastSkipped + dayDropLastHi);
+                }
+                dropTarget.hasUncheckedDrops = false;
+            }
+            return true;
+        }
+
+        // Either maxExpandedLeaves or maxDropped may trip inside these <= 6 days: step one day at
+        // a time so chargeWorkUnits() vs checkDroppedLimit() precedence matches emitRangeUntilMerge().
+        long day = firstSkippedDay;
+        int dow = firstSkippedDow;
+        for (int i = 0; i < skippedDays; i++) {
+            final boolean isSkippedWeekend = isBusinessDay && dow >= 5;
+            if (!chargeWorkUnits(isSkippedWeekend ? 1L : activeDayWorkUnits, maxExpandedLeaves, out, outStart)) {
+                return false;
+            }
+            if (!isSkippedWeekend && dropTarget != null) {
+                if (dayDropMode == DAY_DROP_DISJOINT) {
+                    dropTarget.addMonotoneDisjointDrops(
+                            day + dayDropFirstLo,
+                            day + dayDropLastLo,
+                            day + dayDropLastHi,
+                            dayDropUnionedCount
+                    );
+                } else {
+                    dropTarget.addDropped(day + dayDropFirstLo, day + dayDropLastHi);
+                }
+                if (dropTarget.hasUncheckedDrops) {
+                    final long exceededLimit = dropTarget.checkDroppedLimit(configuration, checks, maxIntervals, false);
+                    if (exceededLimit >= 0) {
+                        out.setPos(outStart);
+                        throw tickEvaluationException(position)
+                                .put("Date range expansion produces too many intervals (max ").put(exceededLimit).put(')');
+                    }
+                }
+            }
+            day += dayTicks;
+            dow = dow == 6 ? 0 : dow + 1;
+        }
+        return true;
+    }
+
+    private @Nullable IntervalUtils.MergeRange acquireRangeDropTarget(long startWord, long endWord) {
+        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) == 0) {
+            return null;
+        }
+        final boolean isClipped = !DateVariableExpr.isDayLevel(startWord) || !DateVariableExpr.isDayLevel(endWord);
+        if (!hasElementSteps && !isClipped) {
+            return null;
+        }
+        final boolean isMonotone = !hasPerSlotZones && (
+                timeOverrideCount <= 1
+                        || (!isClipped
+                                && hasNonDecreasingTimeOffsets
+                                && (durationWordCount == 0
+                                        || hasDurationWithExchange
+                                        || (hasFixedDurationDelta && fixedDurationDelta >= 0L)))
+        );
+        return isMonotone ? IntervalUtils.acquireMonotoneMergeRange() : IntervalUtils.acquireMergeRange();
+    }
+
     private long addFixedPeriodExact(long base, char unit, int value) {
         if (unit == 0 || value == 0) {
             return base;
@@ -1541,7 +1745,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         if (!hasElementSteps) {
             return;
         }
-        if (dayFilterMask != 0 && exchangeSchedule == null) {
+        if (dayFilterMask != 0 && dayFilterMask != DAY_FILTER_ALL_DAYS) {
+            assert exchangeSchedule == null;
             applyDayFilter(out, startIndex, dropTarget);
         }
         applyTimezone(numericTzOffset, tzRules, out, startIndex, nextDstCache, dropTarget);
@@ -2091,6 +2296,171 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
     }
 
+    private long emitDayFilteredRangeUntilMerge(
+            long currentDay,
+            long endDay,
+            boolean isBusinessDay,
+            LongList out,
+            int outStart,
+            long mergeThresholdSize,
+            long mergeSize,
+            int maxIntervals,
+            int maxExpandedLeaves,
+            @Nullable IntervalUtils.MergeRange dropTarget
+    ) {
+        assert DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay);
+        assert dayDropMode != DAY_DROP_NONE;
+        assert !isBusinessDay || dayDropMode == DAY_DROP_DISJOINT;
+        assert !hasCalendarMergedPrefix;
+        assert dropTarget == null || dropTarget.isMonotoneDropsOnly();
+
+        assert !hasDurationWithExchange;
+        final long dayTicks = timestampDriver.fromDays(1);
+        final long perIntervalWork = durationWordCount > 0 ? Math.max(1, durationStepCount) : 1L;
+        final long activeDayWorkUnits = (long) Math.max(1, timeOverrideCount) * perIntervalWork;
+        final long maxDropped = IntervalUtils.DROPPED_INTERVAL_LIMIT_MULTIPLIER * maxIntervals;
+        final int effectiveMask = isBusinessDay ? (dayFilterMask & IntervalUtils.DAY_FILTER_WORKDAY) : dayFilterMask;
+        final boolean hasTimezone = numericTzOffset != Long.MIN_VALUE || tzRules != null;
+
+        long remainingDays = endDay / dayTicks - currentDay / dayTicks;
+        int dow = timestampDriver.getDayOfWeek(currentDay) - 1;
+
+        if (effectiveMask == 0) {
+            assert isBusinessDay && dayDropMode == DAY_DROP_DISJOINT;
+            final long totalDays = remainingDays + 1L;
+            final long fullWeeks = totalDays / 7L;
+            final int remDays = (int) (totalDays - fullWeeks * 7L);
+            final long weekdays = fullWeeks * 5L
+                    + (remDays > 0 ? Integer.bitCount(IntervalUtils.createDayRangeMask(dow, remDays) & IntervalUtils.DAY_FILTER_WORKDAY) : 0L);
+            final long weekends = totalDays - weekdays;
+            final long workUnits = weekends + weekdays * activeDayWorkUnits;
+            final long drops = weekdays * dayDropUnionedCount;
+            assert drops > 0L;
+            if (workUnits <= (long) maxExpandedLeaves - evaluatedWorkUnits
+                    && (dropTarget == null || dropTarget.monotoneDroppedCount() + drops <= maxDropped)) {
+                final boolean charged = chargeWorkUnits(workUnits, maxExpandedLeaves, out, outStart);
+                assert charged;
+                if (dropTarget != null) {
+                    long firstWeekday = currentDay;
+                    if (dow >= 5) {
+                        firstWeekday += (7 - dow) * dayTicks;
+                    }
+                    long lastWeekday = endDay;
+                    final int lastDow = (dow + remDays + 6) % 7;
+                    if (lastDow >= 5) {
+                        lastWeekday -= (lastDow - 4) * dayTicks;
+                    }
+                    assert firstWeekday <= lastWeekday;
+                    dropTarget.addMonotoneDisjointDrops(
+                            firstWeekday + dayDropFirstLo,
+                            lastWeekday + dayDropLastLo,
+                            lastWeekday + dayDropLastHi,
+                            drops
+                    );
+                    dropTarget.hasUncheckedDrops = false;
+                }
+                return timestampDriver.addDays(endDay, 1);
+            }
+            return emitRangeUntilMerge(
+                    currentDay,
+                    endDay,
+                    true,
+                    false,
+                    Long.MIN_VALUE,
+                    Long.MAX_VALUE,
+                    out,
+                    outStart,
+                    outStart,
+                    mergeThresholdSize,
+                    mergeSize,
+                    maxIntervals,
+                    maxExpandedLeaves,
+                    dropTarget
+            );
+        }
+
+        int stride = IntervalUtils.daysToFirstMatch(dow, effectiveMask);
+        while (true) {
+            if (stride > 0) {
+                final int skippedDays = (int) Math.min(stride, remainingDays + 1L);
+                if (!accountSkippedDayFilterDays(
+                        currentDay,
+                        dow,
+                        skippedDays,
+                        isBusinessDay,
+                        activeDayWorkUnits,
+                        maxIntervals,
+                        maxDropped,
+                        maxExpandedLeaves,
+                        dayTicks,
+                        out,
+                        outStart,
+                        dropTarget
+                )) {
+                    return Numbers.LONG_NULL;
+                }
+                if (stride > remainingDays) {
+                    return timestampDriver.addDays(endDay, 1);
+                }
+                currentDay += stride * dayTicks;
+                remainingDays -= stride;
+                dow += stride;
+                if (dow >= 7) {
+                    dow -= 7;
+                }
+            }
+
+            if (!chargeWorkUnits(activeDayWorkUnits, maxExpandedLeaves, out, outStart)) {
+                return Numbers.LONG_NULL;
+            }
+            final int dayStart = out.size();
+            final boolean emitted = emitDayInterval(currentDay, out);
+            assert emitted : "unexpected overflow on pre-validated day-filtered range";
+            assert (dayFilterMask & (1 << (timestampDriver.getDayOfWeek(out.getQuick(dayStart)) - 1))) != 0;
+            if (hasTimezone) {
+                applyTimezone(numericTzOffset, tzRules, out, dayStart, nextDstCache, dropTarget);
+                if (dropTarget != null && dropTarget.hasUncheckedDrops) {
+                    final long exceededLimit = dropTarget.checkDroppedLimit(configuration, checks, maxIntervals, false);
+                    if (exceededLimit >= 0) {
+                        out.setPos(outStart);
+                        throw tickEvaluationException(position)
+                                .put("Date range expansion produces too many intervals (max ").put(exceededLimit).put(')');
+                    }
+                }
+            }
+            if (out.size() >= mergeThresholdSize) {
+                final int daySize = out.size() - dayStart;
+                if (daySize == 2) {
+                    if (dayStart > outStart) {
+                        final long prevLo = out.getQuick(dayStart - 2);
+                        final long prevHi = out.getQuick(dayStart - 1);
+                        final long lo = out.getQuick(dayStart);
+                        if (lo >= prevLo && (lo <= prevHi || lo == prevHi + 1)) {
+                            out.setQuick(dayStart - 1, Math.max(prevHi, out.getQuick(dayStart + 1)));
+                            out.setPos(dayStart);
+                        }
+                    }
+                } else if (daySize > 2) {
+                    LongGroupSort.quickSort(2, out, dayStart / 2, out.size() / 2);
+                    if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                        rangeMergeIntervalCount += daySize / 2;
+                    }
+                }
+                if (out.size() >= mergeSize) {
+                    return currentDay;
+                }
+            }
+
+            if (remainingDays == 0L) {
+                return timestampDriver.addDays(endDay, 1);
+            }
+            currentDay += dayTicks;
+            remainingDays--;
+            dow = dow == 6 ? 0 : dow + 1;
+            stride = IntervalUtils.daysToFirstMatch(dow, effectiveMask);
+        }
+    }
+
     private boolean emitDayInterval(long dayStart, LongList out) {
         assert !hasPerSlotZones;
         if (timeOverrideCount > 0) {
@@ -2146,7 +2516,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             @Nullable IntervalUtils.MergeRange dropTarget
     ) {
         assert hasPerSlotZones && timeOverrideCount > 0;
-        final boolean isDayFiltered = dayFilterMask != 0;
+        final boolean isDayFiltered = dayFilterMask != 0 && dayFilterMask != DAY_FILTER_ALL_DAYS;
         for (int j = 0; j < timeOverrideCount; j++) {
             final int slot = toOff + j * 3;
             final long offset = ir.getQuick(slot);
@@ -2357,25 +2727,42 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long mergeSize = hasCalendarMergedPrefix
                 ? IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false) - 2L * pendingRawStaticCount
                 : IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, (long) maxIntervals - pendingRawStaticCount, isLimitChecked);
+        final boolean isDayFilterStride = dayDropMode != DAY_DROP_NONE
+                && !isClipped
+                && !(isBusinessDay && dayDropMode == DAY_DROP_CONTIGUOUS)
+                && isRangeDurationOverflowFree(startDay, endDay, isBusinessDay);
         int coalesceIdx = -1;
         long currentDay = startDay;
         while (currentDay <= endDay) {
-            currentDay = emitRangeUntilMerge(
-                    currentDay,
-                    endDay,
-                    isBusinessDay,
-                    isClipped,
-                    clipLo,
-                    clipHi,
-                    out,
-                    outStart,
-                    hasCalendarMergedPrefix ? mergedEnd : outStart,
-                    mergeThresholdSize,
-                    mergeSize,
-                    maxIntervals,
-                    maxExpandedLeaves,
-                    dropTarget
-            );
+            currentDay = isDayFilterStride
+                    ? emitDayFilteredRangeUntilMerge(
+                            currentDay,
+                            endDay,
+                            isBusinessDay,
+                            out,
+                            outStart,
+                            mergeThresholdSize,
+                            mergeSize,
+                            maxIntervals,
+                            maxExpandedLeaves,
+                            dropTarget
+                    )
+                    : emitRangeUntilMerge(
+                            currentDay,
+                            endDay,
+                            isBusinessDay,
+                            isClipped,
+                            clipLo,
+                            clipHi,
+                            out,
+                            outStart,
+                            hasCalendarMergedPrefix ? mergedEnd : outStart,
+                            mergeThresholdSize,
+                            mergeSize,
+                            maxIntervals,
+                            maxExpandedLeaves,
+                            dropTarget
+                    );
             if (currentDay == Numbers.LONG_NULL) {
                 return -1;
             }
@@ -2858,10 +3245,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             } else {
                 hasRangeAppliedDuration = false;
                 final long endWord = ir.getQuick(pos + 1);
-                final IntervalUtils.MergeRange dropTarget = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0
-                        && (hasElementSteps || !DateVariableExpr.isDayLevel(word) || !DateVariableExpr.isDayLevel(endWord))
-                        ? IntervalUtils.acquireMergeRange()
-                        : null;
+                final IntervalUtils.MergeRange dropTarget = acquireRangeDropTarget(word, endWord);
                 try {
                     mergedEnd = emitRange(word, endWord, outIntervals, outStart, mergedEnd, dropTarget);
                 } finally {
@@ -2951,10 +3335,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 pos += 3;
             } else {
                 final long endWord = ir.getQuick(pos + 1);
-                final IntervalUtils.MergeRange dropTarget = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0
-                        && (hasElementSteps || !DateVariableExpr.isDayLevel(word) || !DateVariableExpr.isDayLevel(endWord))
-                        ? IntervalUtils.acquireMergeRange()
-                        : null;
+                final IntervalUtils.MergeRange dropTarget = acquireRangeDropTarget(word, endWord);
                 try {
                     mergedEnd = emitRange(word, endWord, outIntervals, outStart, mergedEnd, dropTarget);
                 } finally {
@@ -3185,6 +3566,33 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
         return true;
+    }
+
+    private boolean isRangeDurationOverflowFree(long startDay, long endDay, boolean isBusinessDay) {
+        assert !hasDurationWithExchange;
+        if (durationWordCount == 0) {
+            return true;
+        }
+        assert hasFixedDurationDelta && fixedDurationDelta >= 0L;
+        long firstDay = startDay;
+        long lastDay = endDay;
+        if (isBusinessDay) {
+            final int firstDow = timestampDriver.getDayOfWeek(firstDay);
+            if (firstDow == SATURDAY) {
+                firstDay = timestampDriver.addDays(firstDay, 2);
+            } else if (firstDow == SUNDAY) {
+                firstDay = timestampDriver.addDays(firstDay, 1);
+            }
+            final int lastDow = timestampDriver.getDayOfWeek(lastDay);
+            if (lastDow == SATURDAY) {
+                lastDay = timestampDriver.addDays(lastDay, -1);
+            } else if (lastDow == SUNDAY) {
+                lastDay = timestampDriver.addDays(lastDay, -2);
+            }
+            assert firstDay <= lastDay;
+        }
+        return firstDay + minTimeOffset >= fixedDurationMinTimestamp
+                && lastDay + maxTimeOffset <= fixedDurationMaxTimestamp;
     }
 
     private int maxExpandedLeaves() {

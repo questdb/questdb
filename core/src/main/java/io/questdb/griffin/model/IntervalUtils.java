@@ -116,6 +116,12 @@ public final class IntervalUtils {
 
     static final int CIRCUIT_BREAKER_CHAR_MASK = 0x3FFF;
     static final int CIRCUIT_BREAKER_PART_MASK = 0x3FF;
+    // Day filter bitmask constants (bit 0 = Monday, bit 6 = Sunday)
+    static final int DAY_FILTER_WORKDAY = 0x1F; // Mon-Fri
+    // Multiplier on the interval cap for disjoint intervals dropped by local steps (day filters,
+    // DST spring-forward gaps and $now clips): a single-day filter like #mon can legitimately drop
+    // up to 6 non-matching days per matching day plus 6 on each boundary (at most 12 * max).
+    static final long DROPPED_INTERVAL_LIMIT_MULTIPLIER = 12L;
     static final String MAX_EXPANDED_LEAVES_ERROR_PREFIX = "Interval expansion exceeds maximum leaf count";
     static final int PRE_INTERSECT_OK = 1;
     static final int PRE_INTERSECT_OVERFLOW = -1;
@@ -128,10 +134,6 @@ public final class IntervalUtils {
     private static final int COMPILE_IR_PER_SLOT_ZONE = 2;
     private static final int COMPILE_NONE = 0;
     private static final int COMPILE_OWN_EXTENT_OVERFLOW = -2;
-    // Multiplier on the interval cap for disjoint intervals dropped by local steps (day filters,
-    // DST spring-forward gaps and $now clips): a single-day filter like #mon can legitimately drop
-    // up to 6 non-matching days per matching day plus 6 on each boundary (at most 12 * max).
-    private static final long DROPPED_INTERVAL_LIMIT_MULTIPLIER = 12L;
     // Duration handling modes for parseIntervalSuffix() / parseRange()
     private static final int DURATION_ANY_FORMAT_ONLY = 3;
     private static final int DURATION_APPLY = 0;
@@ -181,9 +183,6 @@ public final class IntervalUtils {
     private static final int THURSDAY = 4;
     private static final int TUESDAY = 2;
     private static final int WEDNESDAY = 3;
-    // Day filter bitmask constants (bit 0 = Monday, bit 6 = Sunday)
-    private static final int DAY_FILTER_WORKDAY = (1 << (MONDAY - 1)) | (1 << (TUESDAY - 1)) | (1 << (WEDNESDAY - 1))
-            | (1 << (THURSDAY - 1)) | (1 << (FRIDAY - 1)); // Mon-Fri
     // Test-only observability counters gated on ParanoiaState.TICK_EXPR_PARANOIA_MODE so
     // production builds (which run with -ea) eliminate all counter updates via C2 constant folding.
     private static final AtomicLong compileStaticMergeIntervalCount = new AtomicLong();
@@ -5028,40 +5027,6 @@ public final class IntervalUtils {
         return count;
     }
 
-    /**
-     * Creates a bitmask for a contiguous range of days-of-week.
-     * Handles wrap-around from Sunday (6) back to Monday (0).
-     *
-     * @param startDow starting day of week (0=Monday, 6=Sunday)
-     * @param length   number of consecutive days
-     * @return bitmask with bits set for each day in the range
-     */
-    private static int createDayRangeMask(int startDow, int length) {
-        if (startDow + length <= 7) {
-            // No wrap: bits from startDow to startDow + length - 1
-            return ((1 << length) - 1) << startDow;
-        } else {
-            // Wrap around: bits from startDow to 6, plus bits from 0 to wrap point
-            int highBits = ((1 << (7 - startDow)) - 1) << startDow;
-            int lowBits = (1 << (startDow + length - 7)) - 1;
-            return highBits | lowBits;
-        }
-    }
-
-    /**
-     * Computes days from startDow to the first matching day in the mask.
-     * Returns 0 if startDow itself matches.
-     * Uses bit manipulation to avoid array allocation.
-     */
-    private static int daysToFirstMatch(int startDow, int dayFilterMask) {
-        // If current day matches, return 0
-        if ((dayFilterMask & (1 << startDow)) != 0) {
-            return 0;
-        }
-        // Otherwise find next matching day
-        return nextMatchingDayStride(startDow, dayFilterMask);
-    }
-
     private static int determinePadWidth(CharSequence sink) {
         // Determine field width based on position in timestamp
         // For accurate analysis after prior bracket expansions, check the sink content
@@ -8962,23 +8927,6 @@ public final class IntervalUtils {
     }
 
     /**
-     * Computes the stride (days) from currentDow to the next matching day in the mask.
-     * Uses bit manipulation with a doubled mask to handle week wrap-around.
-     * <p>
-     * Example for Tue+Fri (mask = 0b0010010, bits 1=Tue, 4=Fri):
-     * - From Tue (dow=1): stride = 3 (to Fri)
-     * - From Fri (dow=4): stride = 4 (to next Tue)
-     */
-    private static int nextMatchingDayStride(int currentDow, int dayFilterMask) {
-        // Double the mask to handle wrap-around (7 days → 14 bits)
-        int doubleMask = dayFilterMask | (dayFilterMask << 7);
-        // Clear bits at and before currentDow
-        int cleared = doubleMask & -(1 << (currentDow + 1));
-        // Distance to next set bit
-        return Integer.numberOfTrailingZeros(cleared) - currentDow;
-    }
-
-    /**
      * Parses a day filter specification and returns a bitmask of allowed days.
      * Supported formats:
      * <ul>
@@ -10451,6 +10399,10 @@ public final class IntervalUtils {
         return tlMergeRanges.get().next().of(0);
     }
 
+    static MergeRange acquireMonotoneMergeRange() {
+        return tlMergeRanges.get().next().ofMonotone(0);
+    }
+
     static int append(LongList list, int writePoint, long lo, long hi) {
         if (writePoint > 0) {
             long prevHi = list.getQuick(2 * writePoint - 1) + 1;
@@ -10862,6 +10814,40 @@ public final class IntervalUtils {
         }
     }
 
+    /**
+     * Creates a bitmask for a contiguous range of days-of-week.
+     * Handles wrap-around from Sunday (6) back to Monday (0).
+     *
+     * @param startDow starting day of week (0=Monday, 6=Sunday)
+     * @param length   number of consecutive days
+     * @return bitmask with bits set for each day in the range
+     */
+    static int createDayRangeMask(int startDow, int length) {
+        if (startDow + length <= 7) {
+            // No wrap: bits from startDow to startDow + length - 1
+            return ((1 << length) - 1) << startDow;
+        } else {
+            // Wrap around: bits from startDow to 6, plus bits from 0 to wrap point
+            int highBits = ((1 << (7 - startDow)) - 1) << startDow;
+            int lowBits = (1 << (startDow + length - 7)) - 1;
+            return highBits | lowBits;
+        }
+    }
+
+    /**
+     * Computes days from startDow to the first matching day in the mask.
+     * Returns 0 if startDow itself matches.
+     * Uses bit manipulation to avoid array allocation.
+     */
+    static int daysToFirstMatch(int startDow, int dayFilterMask) {
+        // If current day matches, return 0
+        if ((dayFilterMask & (1 << startDow)) != 0) {
+            return 0;
+        }
+        // Otherwise find next matching day
+        return nextMatchingDayStride(startDow, dayFilterMask);
+    }
+
     // Returns the even index in [startIndex, endIndex) of the last interval whose lo <= targetLo,
     // or startIndex when all intervals start after targetLo. Fast-paths the tail (endIndex - 2)
     // so in-order ranges pay a single comparison.
@@ -10905,6 +10891,23 @@ public final class IntervalUtils {
         final long lo = out.getQuick(appendedIdx);
         // the two-clause check avoids targetHi + 1 wrapping around at Long.MAX_VALUE
         return lo >= targetLo && (lo <= targetHi || lo == targetHi + 1);
+    }
+
+    /**
+     * Computes the stride (days) from currentDow to the next matching day in the mask.
+     * Uses bit manipulation with a doubled mask to handle week wrap-around.
+     * <p>
+     * Example for Tue+Fri (mask = 0b0010010, bits 1=Tue, 4=Fri):
+     * - From Tue (dow=1): stride = 3 (to Fri)
+     * - From Fri (dow=4): stride = 4 (to next Tue)
+     */
+    static int nextMatchingDayStride(int currentDow, int dayFilterMask) {
+        // Double the mask to handle wrap-around (7 days -> 14 bits)
+        int doubleMask = dayFilterMask | (dayFilterMask << 7);
+        // Clear bits at and before currentDow
+        int cleared = doubleMask & -(1 << (currentDow + 1));
+        // Distance to next set bit
+        return Integer.numberOfTrailingZeros(cleared) - currentDow;
     }
 
     // The size of the list at which a date range merges the intervals after mergedEnd into the merged
@@ -11329,6 +11332,10 @@ public final class IntervalUtils {
         // zoneless date-variable range day, deferring root end merges until the day completes.
         private boolean isInRangeTimeListSlot;
         private boolean isMaxExpandedLeavesClampedToCap;
+        // True when the caller guarantees every dropped interval arrives with non-decreasing lo,
+        // letting MergeRange track the unioned dropped count and tail in 3 scalars without
+        // allocating droppedIntervals.
+        private boolean isMonotoneDropsOnly;
         // Interval limit cached by unionRange() or checkDroppedIntervals() to avoid duplicate
         // configuration reads across repeated drops.
         private long lastKnownIntervalLimit = LIMIT_UNREAD;
@@ -11342,6 +11349,9 @@ public final class IntervalUtils {
         private int mergeWorkDebt;
         // out.size() after the last union of the current merge range, or the start of the range
         private int mergedLim;
+        private long monotoneDroppedCount;
+        private long monotoneLastHi;
+        private long monotoneLastLo;
         // Count of outer-scope (ownMergeRangeDepth == 0) unions completed on this merge range
         private int outerMergeCount;
         // Unpaid non-append overhead from over-cap flushes that shrank back within the cap, so
@@ -11377,6 +11387,7 @@ public final class IntervalUtils {
             isDurationValidated = false;
             isInRangeTimeListSlot = false;
             isMaxExpandedLeavesClampedToCap = false;
+            isMonotoneDropsOnly = false;
             lastKnownIntervalLimit = LIMIT_UNREAD;
             leafCount = 0;
             listDurationDelta = 0L;
@@ -11389,6 +11400,9 @@ public final class IntervalUtils {
             mergeBase = 0;
             mergeWorkDebt = 0;
             mergedLim = 0;
+            monotoneDroppedCount = 0L;
+            monotoneLastHi = 0L;
+            monotoneLastLo = 0L;
             outerMergeCount = 0;
             overCapMergeDebt = 0;
             ownMergeRangeDepth = 0;
@@ -11483,6 +11497,28 @@ public final class IntervalUtils {
 
         void addDropped(long lo, long hi) {
             final long effectiveHi = hi < lo ? lo : hi;
+            if (isMonotoneDropsOnly) {
+                if (monotoneDroppedCount == 0L) {
+                    monotoneLastLo = lo;
+                    monotoneLastHi = effectiveHi;
+                    monotoneDroppedCount = 1L;
+                    hasUncheckedDrops = true;
+                    return;
+                }
+                assert lo >= monotoneLastLo : "non-monotone drop: " + lo + " < " + monotoneLastLo;
+                // The two-clause check avoids monotoneLastHi + 1 wrapping around at Long.MAX_VALUE.
+                if (lo <= monotoneLastHi || lo == monotoneLastHi + 1L) {
+                    if (effectiveHi > monotoneLastHi) {
+                        monotoneLastHi = effectiveHi;
+                    }
+                    return;
+                }
+                monotoneLastLo = lo;
+                monotoneLastHi = effectiveHi;
+                monotoneDroppedCount++;
+                hasUncheckedDrops = true;
+                return;
+            }
             LongList dropped = droppedIntervals;
             if (dropped == null) {
                 dropped = new LongList();
@@ -11515,6 +11551,19 @@ public final class IntervalUtils {
             hasUncheckedDrops = true;
         }
 
+        // Records disjointCount >= 1 strictly ascending, pairwise non-touching dropped intervals
+        // starting strictly after any previously recorded tail and ending with [lastLo, lastHi].
+        void addMonotoneDisjointDrops(long firstLo, long lastLo, long lastHi, long disjointCount) {
+            assert isMonotoneDropsOnly && disjointCount >= 1L && lastLo <= lastHi && firstLo <= lastLo;
+            assert monotoneDroppedCount == 0L
+                    || (firstLo > monotoneLastLo && monotoneLastHi < Long.MAX_VALUE && firstLo > monotoneLastHi + 1L)
+                    : "disjoint drop run overlaps tail: firstLo=" + firstLo + ", prevHi=" + monotoneLastHi;
+            monotoneLastLo = lastLo;
+            monotoneLastHi = lastHi;
+            monotoneDroppedCount += disjointCount;
+            hasUncheckedDrops = true;
+        }
+
         void checkDroppedIntervals(
                 CairoConfiguration configuration,
                 int checks,
@@ -11535,8 +11584,18 @@ public final class IntervalUtils {
                 long knownLimit,
                 boolean forceCheck
         ) {
-            assert hasUncheckedDrops && droppedIntervals != null && droppedIntervals.size() > 0;
             assert hasIntervalLimitCheck(checks);
+            if (isMonotoneDropsOnly) {
+                assert hasUncheckedDrops && monotoneDroppedCount > 0L;
+                assert knownLimit >= 0L;
+                lastKnownIntervalLimit = knownLimit;
+                if (monotoneDroppedCount > DROPPED_INTERVAL_LIMIT_MULTIPLIER * knownLimit) {
+                    return knownLimit;
+                }
+                hasUncheckedDrops = false;
+                return -1;
+            }
+            assert hasUncheckedDrops && droppedIntervals != null && droppedIntervals.size() > 0;
             final int size = droppedIntervals.size();
             final long limit;
             if (knownLimit >= 0) {
@@ -11577,12 +11636,21 @@ public final class IntervalUtils {
             return droppedIntervals != null ? droppedIntervals.capacity() : 0;
         }
 
+        boolean isMonotoneDropsOnly() {
+            return isMonotoneDropsOnly;
+        }
+
         // Every union of the current merge range calls this.
         void merged(LongList out) {
             mergedLim = out.size();
             if (ownMergeRangeDepth == 0) {
                 outerMergeCount++;
             }
+        }
+
+        long monotoneDroppedCount() {
+            assert isMonotoneDropsOnly;
+            return monotoneDroppedCount;
         }
 
         // Starts a drop-only merge range (used by CompiledTickExpression for dropped-interval tracking).
@@ -11595,7 +11663,9 @@ public final class IntervalUtils {
             assert listDurationSeq == null;
             assert listExchangeSchedule == null;
             assert droppedIntervals == null || droppedIntervals.size() == 0;
+            assert !isMonotoneDropsOnly;
             assert leafCount == 0;
+            assert monotoneDroppedCount == 0L;
             assert outerMergeCount == 0;
             this.mergeBase = base;
             this.mergedLim = base;
@@ -11618,6 +11688,12 @@ public final class IntervalUtils {
             this.isMaxExpandedLeavesClampedToCap = parent.isMaxExpandedLeavesClampedToCap;
             this.leafCount = parent.leafCount;
             this.maxExpandedLeaves = parent.maxExpandedLeaves;
+            return this;
+        }
+
+        MergeRange ofMonotone(int base) {
+            of(base);
+            this.isMonotoneDropsOnly = true;
             return this;
         }
 

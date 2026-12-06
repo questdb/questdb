@@ -23655,22 +23655,26 @@ public class TickExprTest {
         );
 
         // 3. CompiledTickExpression.evaluate() acquires a dropTarget MergeRange via acquireMergeRange()
-        //    and releases via releaseMergeRange(); verify it trims oversized droppedIntervals on release.
-        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                driver, highCapCfg, strictDropExpr, 0, strictDropExpr.length(), 0
-        )) {
-            parseOut.clear();
-            try {
-                compiled.evaluate(parseOut, monday);
-                Assert.fail("Expected compiled dropped-interval limit error");
-            } catch (CairoException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 2000)");
+        //    and releases via releaseMergeRange(); verify monotone ranges use zero dropped scratch and
+        //    non-monotone ranges trim oversized droppedIntervals on release.
+        final String strictDropReversedExpr = "[$today..$today+5000d]T[10:00,09:00,08:00,07:00,06:00,05:00,04:00,03:00,02:00,01:00]#Tue;1m";
+        for (String expr : new String[]{strictDropExpr, strictDropReversedExpr}) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    driver, highCapCfg, expr, 0, expr.length(), 0
+            )) {
+                parseOut.clear();
+                try {
+                    compiled.evaluate(parseOut, monday);
+                    Assert.fail("Expected compiled dropped-interval limit error for " + expr);
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 2000)");
+                }
             }
+            Assert.assertTrue(
+                    "compiled droppedIntervals retained > 32768 longs in pool: " + IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting(),
+                    IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting() <= 32_768
+            );
         }
-        Assert.assertTrue(
-                "compiled droppedIntervals retained > 32768 longs in pool: " + IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting(),
-                IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting() <= 32_768
-        );
 
         // 4. Multi-range date list reuses tailMergeRange across consecutive ranges and outer-merge resyncs
         //    (exercising MergeRange.resetChild() on both reuse paths).
@@ -24267,7 +24271,8 @@ public class TickExprTest {
         };
 
         // 1. 365d 8-slot #Sat (> 2048 dropped intervals): verify exact Saturday intervals against
-        //    independent java.time oracle, single mergeThreshold read, and retained dropped scratch.
+        //    independent java.time oracle, single mergeThreshold read, and zero dropped-scratch allocation
+        //    on a clean worker thread (monotone range tracks drops in scalars without allocating droppedIntervals).
         final String slots365d = "[$today-365d..$today]T[09:00,10:00,11:00,12:00,13:00,14:00,15:00,16:00]#Sat";
         expected.clear();
         for (LocalDate d = LocalDate.of(2026, 1, 5).minusDays(365); !d.isAfter(LocalDate.of(2026, 1, 5)); d = d.plusDays(1)) {
@@ -24279,46 +24284,65 @@ public class TickExprTest {
                 }
             }
         }
-        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, slots365d, 0, slots365d.length(), 0)) {
-            mergeThresholdCalls[0] = 0;
-            out.clear();
-            compiled.evaluate(out, now);
-            Assert.assertEquals(expected, out);
-            Assert.assertEquals("in-order drops must not re-read mergeThreshold per day", 1, mergeThresholdCalls[0]);
-            final int capAfterFirst = IntervalUtils.getDroppedIntervalsCapacityForTesting();
-            Assert.assertTrue("expected retained dropped capacity >= 4096 and <= 32768, got " + capAfterFirst,
-                    capAfterFirst >= 4_096 && capAfterFirst <= 32_768);
-
-            // Second evaluation reuses the retained buffer without discarding it.
-            out.clear();
-            compiled.evaluate(out, now);
-            Assert.assertEquals(expected, out);
-            Assert.assertEquals(capAfterFirst, IntervalUtils.getDroppedIntervalsCapacityForTesting());
-        }
-
-        // 2. 7000d T09:00#Sat;1h (~6,001 disjoint drops) and 12000bd T09:00#Sat;1h (~12,001 disjoint
-        //    drops, right under 12 * 1024 = 12,288): verify retention up to 32,768 longs (power of 2)
-        //    and single mergeThreshold read.
         final String expr7000d = "[$today-7000d..$today]T09:00#Sat;1h";
-        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, expr7000d, 0, expr7000d.length(), 0)) {
-            mergeThresholdCalls[0] = 0;
-            out.clear();
-            compiled.evaluate(out, now);
-            Assert.assertEquals(1_000, out.size() / 2);
-            Assert.assertEquals(1, mergeThresholdCalls[0]);
-            final int cap7000 = IntervalUtils.getDroppedIntervalsCapacityForTesting();
-            Assert.assertTrue("expected retained dropped capacity in [16384, 32768], got " + cap7000,
-                    cap7000 >= 16_384 && cap7000 <= 32_768);
-        }
-
         final String expr12000bd = "[$today..$today+12000bd]T09:00#Sat;1h";
-        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, expr12000bd, 0, expr12000bd.length(), 0)) {
-            mergeThresholdCalls[0] = 0;
-            out.clear();
-            compiled.evaluate(out, now);
-            Assert.assertEquals(0, out.size());
-            Assert.assertEquals(1, mergeThresholdCalls[0]);
-            Assert.assertEquals(32_768, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        final Throwable[] workerErr = {null};
+        final Thread worker = new Thread(() -> {
+            try {
+                final LongList tOut = new LongList();
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, slots365d, 0, slots365d.length(), 0)) {
+                    mergeThresholdCalls[0] = 0;
+                    tOut.clear();
+                    compiled.evaluate(tOut, now);
+                    Assert.assertEquals(expected, tOut);
+                    Assert.assertEquals("monotone day-filtered range must read mergeThreshold once", 1, mergeThresholdCalls[0]);
+                    Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+
+                    tOut.clear();
+                    compiled.evaluate(tOut, now);
+                    Assert.assertEquals(expected, tOut);
+                    Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+                }
+
+                // 2. 7000d T09:00#Sat;1h (~6,001 disjoint drops) and 12000bd T09:00#Sat;1h (~12,001 disjoint
+                //    drops, right under 12 * 1024 = 12,288): verify zero droppedIntervals scratch allocation
+                //    and single mergeThreshold read.
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, expr7000d, 0, expr7000d.length(), 0)) {
+                    mergeThresholdCalls[0] = 0;
+                    tOut.clear();
+                    compiled.evaluate(tOut, now);
+                    Assert.assertEquals(1_000, tOut.size() / 2);
+                    Assert.assertEquals(1, mergeThresholdCalls[0]);
+                    Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+                }
+
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, expr12000bd, 0, expr12000bd.length(), 0)) {
+                    mergeThresholdCalls[0] = 0;
+                    tOut.clear();
+                    compiled.evaluate(tOut, now);
+                    Assert.assertEquals(0, tOut.size());
+                    Assert.assertEquals(1, mergeThresholdCalls[0]);
+                    Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+                }
+            } catch (Throwable t) {
+                workerErr[0] = t;
+            }
+        }, "tick-monotone-dropped-zero-scratch-test");
+        worker.start();
+        try {
+            worker.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+        if (workerErr[0] != null) {
+            if (workerErr[0] instanceof Error e) {
+                throw e;
+            }
+            if (workerErr[0] instanceof SqlException e) {
+                throw e;
+            }
+            throw new AssertionError(workerErr[0]);
         }
 
         // 3. Whole-day adjacent drops (lo == prevHi + 1) and overlapping/contained drops (lo <= prevHi,
@@ -24339,8 +24363,9 @@ public class TickExprTest {
         IntervalUtils.parseTickExpr(driver, countingCfg, "[$today-10d..$today]T09:00#Sat;3h", 0, "[$today-10d..$today]T09:00#Sat;3h".length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
         Assert.assertEquals(expected, out);
 
-        // 4. Out-of-order reverse slots fall back to unionAppendedIntervals(), match ascending order
-        //    identically, and cache mergeThreshold in MergeRange (at most 2 reads: emitRange + MergeRange).
+        // 4. Out-of-order reverse slots fall back to MergeRange.droppedIntervals + unionAppendedIntervals(),
+        //    retain <= 32,768 longs across evaluations, match ascending order identically, and cache
+        //    mergeThreshold in MergeRange (at most 2 reads: emitRange + MergeRange).
         final String reverseSlots365d = "[$today-365d..$today]T[16:00,15:00,14:00,13:00,12:00,11:00,10:00,09:00]#Sat";
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, reverseSlots365d, 0, reverseSlots365d.length(), 0)) {
             mergeThresholdCalls[0] = 0;
@@ -24349,6 +24374,15 @@ public class TickExprTest {
             Assert.assertEquals(416, out.size() / 2);
             Assert.assertTrue("expected <= 2 mergeThreshold reads on reverse slots, got " + mergeThresholdCalls[0],
                     mergeThresholdCalls[0] <= 2);
+            final int capAfterReverse = IntervalUtils.getDroppedIntervalsCapacityForTesting();
+            Assert.assertTrue("expected retained dropped capacity >= 4096 and <= 32768, got " + capAfterReverse,
+                    capAfterReverse >= 4_096 && capAfterReverse <= 32_768);
+
+            // Second evaluation reuses the retained buffer without discarding it.
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(416, out.size() / 2);
+            Assert.assertEquals(capAfterReverse, IntervalUtils.getDroppedIntervalsCapacityForTesting());
 
             expected.clear();
             IntervalUtils.parseTickExpr(driver, countingCfg, reverseSlots365d, 0, reverseSlots365d.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
@@ -24430,14 +24464,31 @@ public class TickExprTest {
             }
         }
 
-        // 7. Oversized dropped scratch (> 32,768 longs under high cap) is trimmed immediately on release
-        //    on both success and error exits so idle fibers never retain > 256 KiB.
+        // 7. High-cap monotone ranges allocate no droppedIntervals scratch, while non-monotone ranges
+        //    that grow droppedIntervals past 32,768 longs trim it immediately on release on both
+        //    success and error exits so idle fibers never retain > 256 KiB.
         final CairoConfiguration highCapCfg = new DefaultCairoConfiguration(".") {
             @Override
             public int getSqlIntervalMaxIntervalsAfterMerge() {
                 return 2_000;
             }
         };
+        final String legalHighCapReversed = "[$today..$today+2500bd]T[16:00,15:00,14:00,13:00,12:00,11:00,10:00,09:00]#Sat";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, legalHighCapReversed, 0, legalHighCapReversed.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(0, out.size());
+            Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
+        final String failHighCapReversed = "[$today..$today+3500bd]T[16:00,15:00,14:00,13:00,12:00,11:00,10:00,09:00]#Sat";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, failHighCapReversed, 0, failHighCapReversed.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.fail("Expected over-cap exception for " + failHighCapReversed);
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 2000)");
+            Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
         final String legalHighCap = "[$today..$today+20000bd]T09:00#Sat;1h";
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, legalHighCap, 0, legalHighCap.length(), 0)) {
             out.clear();
@@ -24453,6 +24504,434 @@ public class TickExprTest {
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 2000)");
             Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDayFilteredRangeStrideAndZeroAllocMonotoneDrops() throws Exception {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final StringSink sink = new StringSink();
+        final LongList actual = new LongList();
+        final LongList expected = new LongList();
+
+        // 1. Exact parity against parseTickExpr across all 7 weekdays of "now" for single-day,
+        //    multi-day, workday, weekend, all-7-days (0x7F), contiguous, zero-duration, multi-slot,
+        //    overlapping, hybrid cross-day, negative-duration, calendar-duration, clipped, per-slot,
+        //    bd, and timezone shapes.
+        final String[] parityExprs = {
+                "[$today-45d..$today]T09:00#Sat;1h",
+                "[$today-45d..$today]T09:00#Mon,Wed,Fri;1h",
+                "[$today-45d..$today]T09:00#workday;1h",
+                "[$today-45d..$today]T09:00#weekend;1h",
+                "[$today-45d..$today]T09:00#Mon,Tue,Wed,Thu,Fri,Sat,Sun;1h",
+                "[$today-14d..$today]T[09:00@Europe/London,10:00@America/New_York]#Mon,Tue,Wed,Thu,Fri,Sat,Sun;1h",
+                "[$today-45d..$today]#Sat",
+                "[$today-45d..$today]T09:00#Sat;1d",
+                "[$today-45d..$today]T09:00#Sat;3d",
+                "[$today-45d..$today]T09:00#workday;3d",
+                "[$today-45d..$today]T09:00#Sat;0h",
+                "[$today-45d..$today]#Sat;0h",
+                "[$today-45d..$today]T[09:00,14:00]#Sat;1h",
+                "[$today-45d..$today]T[09:00,09:00,09:30,10:00]#Sat;2h",
+                "[$today-45d..$today]T[09:00,23:00]#Sat;10h",
+                "[$today-45d..$today]T[16:00,09:00]#Sat;1h",
+                "[$today-45d..$today]T[09:00,10:00]#Sat;-1h",
+                "[$today-45d..$today]T00:30#Sat;-2h",
+                "[$today-45d..$today]T09:00#Sat;-1d",
+                "[$today-45d..$today]T09:00#Sat;-2d",
+                "[$today-45d..$today]#Sat;-1d",
+                "[$today-45d..$today]T09:00#Sat;1M",
+                "[$today-45d..$today]T[01:00,23:00]#Sat;-1M",
+                "[$now-45d..$today]T09:00#Sat;1h",
+                "[$today-45d..$now]T09:00#Sat;1h",
+                "[$now-20d..$today]T[09:00,10:00]#Sat;1h",
+                "[$today-20d..$now]T[09:00,10:00]#Sat;1h",
+                "[$today..$today+30bd]T09:00#Mon,Thu;1h",
+                "[$today..$today+30bd]T09:00#Mon,Fri;1h",
+                "[$today..$today+30bd]T09:00#Tue;1h",
+                "[$today..$today+30bd]T09:00#workday;1h",
+                "[$today..$today+30bd]T09:00#Sat;1h",
+                "[$today..$today+30bd]T09:00#Mon;3d",
+                "[$today..$today+30bd]T09:00#Sat;3d",
+                "[$today-10d..$today+0bd]T09:00#Sat;1h",
+                "[$today-10d..$today+0bd]T09:00#Mon;1h",
+                "[$today-6d..$today+0bd]T09:00#Sat;1h",
+                "[$today-45d..$today]T09:00@+02:00#Sat;1h",
+                "[$today-45d..$today]T01:15@Europe/London#Sun;15m",
+                "[$today-45d..$today]T[01:45,01:15]@Europe/London#Sat;1m",
+                "[2025-01-04, 2025-01-11, $today-45d..$today]T09:00#Sat;1h"
+        };
+        // Low mergeThreshold (4) forces multiple mid-range merges with trailing non-matching days,
+        // and exercises both daySize == 2 coalescing (#workday;3d) and daySize > 2 sorting (T[09:00,14:00]).
+        final CairoConfiguration lowMergeCfg = leafLimitConfiguration(4, 1_024, 4_194_304);
+        // 2025-03-31 is Monday; span all 7 weekdays across the March/April boundary and Europe/London spring DST.
+        for (int dayOffset = 0; dayOffset < 7; dayOffset++) {
+            final long now = driver.parseFloorLiteral("2025-03-31T12:30:00.000000Z") + dayOffset * driver.fromDays(1);
+            for (String expr : parityExprs) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, lowMergeCfg, expr, 0, expr.length(), 0)) {
+                    actual.clear();
+                    expected.clear();
+                    compiled.evaluate(actual, now);
+                    IntervalUtils.parseTickExpr(driver, lowMergeCfg, expr, 0, expr.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+                    Assert.assertEquals("parity mismatch for " + expr + " (offset=" + dayOffset + ")", expected, actual);
+                }
+            }
+        }
+
+        // 2. Monotone addDropped() coalescing (contained effectiveHi <= lastHi, extending effectiveHi > lastHi,
+        //    touching lo == lastHi + 1, and disjoint) on non-stride monotone ranges.
+        final long baseNow = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final String[] monotoneCoalesceExprs = {
+                "[$today-14d..$today]T09:00#Sat;-3d",
+                "[$today-14d..$today]T09:00#Sat;-1d",
+                "[$today-14d..$today]T09:00#Sat;-1h",
+                "[$today-14d..$today]T[09:00,09:00,09:00:30]#Sat",
+                "[$today..$today+20000bd]#Sat"
+        };
+        for (String expr : monotoneCoalesceExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                actual.clear();
+                expected.clear();
+                compiled.evaluate(actual, baseNow);
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, expected, sink, baseNow, IntervalUtils.TICK_CHECK_ALL);
+                Assert.assertEquals("coalesce mismatch for " + expr, expected, actual);
+            }
+        }
+
+        // 3. Exact cap cliff (1,365 vs 1,366) and raised caps (4,096 / 100,000): zero steady-state
+        //    heap allocation and zero retained droppedIntervals scratch on a clean worker thread.
+        final CairoConfiguration cap1365 = leafLimitConfiguration(256, 1_365, 4_194_304);
+        final CairoConfiguration cap1366 = leafLimitConfiguration(256, 1_366, 4_194_304);
+        final CairoConfiguration cap4096 = leafLimitConfiguration(256, 4_096, 4_194_304);
+        final CairoConfiguration cap100k = leafLimitConfiguration(256, 100_000, 4_194_304);
+        final long friNow = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, cap1365, "[$today..$today+16379bd]T09:00#Sat;1h", 0, "[$today..$today+16379bd]T09:00#Sat;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, friNow);
+            Assert.assertEquals(0, actual.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, cap1365, "[$today..$today+16380bd]T09:00#Sat;1h", 0, "[$today..$today+16380bd]T09:00#Sat;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, friNow);
+            Assert.fail("Expected dropped-interval limit error at cap 1365");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1365)");
+        }
+
+        final String[] zeroAllocExprs = {
+                "[$today-7000d..$today]T09:00#Sat;1h",
+                "[$today..$today+16384bd]T09:00#Sat;1h",
+                "[$today-19200d..$today]T09:00#Sat;1h",
+                "[$today-28000d..$today]T09:00#Sat;1h",
+                "[$today-140000d..$today]T09:00#Sat;1h",
+                "[$today-19200d..$today]T09:00#Sat;3d",
+                "[$now-19200d..$today]T09:00#Sat;1h"
+        };
+        final CairoConfiguration[] zeroAllocCfgs = {
+                configuration,
+                cap1366,
+                cap4096,
+                cap4096,
+                cap100k,
+                cap4096,
+                cap4096
+        };
+        // Use 2100-01-22 (Friday) for 140000d (~383y) so the range stays inside TIMESTAMP_NS [1677..2262].
+        final long fri2100Now = driver.parseFloorLiteral("2100-01-22T12:00:00.000000Z");
+        final int[] zeroAllocExpectedCounts = {1_000, 0, 2_743, 4_000, 20_000, 2_743, 2_743};
+        final Throwable[] allocErr = {null};
+        final Thread allocWorker = new Thread(() -> {
+            try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                final ThreadMXBean bean = scope.getBean();
+                final long tid = Thread.currentThread().threadId();
+                final LongList tOut = new LongList();
+                for (int c = 0; c < zeroAllocExprs.length; c++) {
+                    final String expr = zeroAllocExprs[c];
+                    // Pre-size tOut so only evaluate() allocations are measured.
+                    final long evalNow = c == 4 ? fri2100Now : (friNow + (c == 2 || c == 6 ? driver.fromDays(1) : 0L));
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, zeroAllocCfgs[c], expr, 0, expr.length(), 0)) {
+                        for (int i = 0; i < 100; i++) {
+                            tOut.clear();
+                            compiled.evaluate(tOut, evalNow);
+                        }
+                        Assert.assertEquals("unexpected interval count for " + expr, zeroAllocExpectedCounts[c], tOut.size() / 2);
+                        Assert.assertEquals("droppedIntervals must stay unallocated for " + expr, 0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+
+                        long leastAllocated = Long.MAX_VALUE;
+                        for (int round = 0; round < 5; round++) {
+                            final long before = bean.getThreadAllocatedBytes(tid);
+                            for (int i = 0; i < 50; i++) {
+                                tOut.clear();
+                                compiled.evaluate(tOut, evalNow);
+                            }
+                            leastAllocated = Math.min(leastAllocated, bean.getThreadAllocatedBytes(tid) - before);
+                            if (leastAllocated == 0L) {
+                                break;
+                            }
+                        }
+                        Assert.assertTrue(
+                                "50 evaluate() calls on " + expr + " allocated at least " + leastAllocated + " bytes",
+                                leastAllocated < 1_024
+                        );
+                    }
+                }
+            } catch (Throwable t) {
+                allocErr[0] = t;
+            }
+        }, "tick-m1-zero-alloc-test");
+        allocWorker.start();
+        allocWorker.join();
+        if (allocErr[0] != null) {
+            if (allocErr[0] instanceof Error e) {
+                throw e;
+            }
+            throw new AssertionError(allocErr[0]);
+        }
+
+        // 4. Long.MAX_VALUE boundary: striding near max full day must not wrap, overflow on a
+        //    non-matching weekday must fail identically to parseTickExpr, and a negative-prefix
+        //    fixed duration invalid at epoch 0 falls back cleanly to DAY_DROP_NONE.
+        final long dayTicks = driver.fromDays(1);
+        final long maxFullDay = (Long.MAX_VALUE / dayTicks - 1L) * dayTicks;
+        final long maxFullDayNow = maxFullDay + driver.fromHours(12);
+        final String[] maxBoundExprs = {"[$today-20d..$today]T09:00#Mon;1h", "[$today-20d..$today]T09:00#Sat;1h"};
+        final int[] maxBoundTargetDow = {1, 6};
+        for (int idx = 0; idx < maxBoundExprs.length; idx++) {
+            final String boundExpr = maxBoundExprs[idx];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, boundExpr, 0, boundExpr.length(), 0)) {
+                actual.clear();
+                expected.clear();
+                compiled.evaluate(actual, maxFullDayNow);
+                for (int d = -20; d <= 0; d++) {
+                    final long day = maxFullDay + d * dayTicks;
+                    if (driver.getDayOfWeek(day) == maxBoundTargetDow[idx]) {
+                        final long lo = day + driver.fromHours(9);
+                        expected.add(lo, lo + driver.fromHours(1) - 1);
+                    }
+                }
+                Assert.assertEquals(expected, actual);
+                if (isNano) {
+                    expected.clear();
+                    IntervalUtils.parseTickExpr(driver, configuration, boundExpr, 0, boundExpr.length(), 0, expected, sink, maxFullDayNow, IntervalUtils.TICK_CHECK_ALL);
+                    Assert.assertEquals(expected, actual);
+                }
+            }
+        }
+        final String overflowNonMatch = "[$today-10d..$today]T09:00#Wed;10d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, overflowNonMatch, 0, overflowNonMatch.length(), 0)) {
+            actual.clear();
+            compiled.evaluate(actual, maxFullDayNow);
+            Assert.fail("Expected timestamp overflow on non-matching day near max full day");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "outside valid");
+        }
+        // Negative intermediate prefix overflows at timestamp 0 (day 0) while succeeding at year 2025.
+        final String negPrefixDur = isNano
+                ? "[$today-10d..$today]T09:00#Sat;-110000d110001d"
+                : "[$today-10d..$today]T09:00#Sat;-106755000d106755001d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, negPrefixDur, 0, negPrefixDur.length(), 0)) {
+            actual.clear();
+            expected.clear();
+            compiled.evaluate(actual, friNow);
+            IntervalUtils.parseTickExpr(driver, configuration, negPrefixDur, 0, negPrefixDur.length(), 0, expected, sink, friNow, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals(expected, actual);
+        }
+        // Huge positive fixed duration overflows at timestamp 0 + 09:00 (maxTimeOffset > fixedDurationMaxTimestamp)
+        // while succeeding on negative timestamps before epoch 0.
+        final String hugePosDur = isNano
+                ? "[$today-10d..$today]T09:00#Sat;106751d23h"
+                : "[$today-10d..$today]T09:00#Sat;106751991d23h";
+        final long preEpochNow = driver.parseFloorLiteral("1960-01-15T12:00:00.000000Z");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, hugePosDur, 0, hugePosDur.length(), 0)) {
+            actual.clear();
+            expected.clear();
+            compiled.evaluate(actual, preEpochNow);
+            IntervalUtils.parseTickExpr(driver, configuration, hugePosDur, 0, hugePosDur.length(), 0, expected, sink, preEpochNow, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals(expected, actual);
+        }
+        // Negative intermediate prefix overflows on the first day of a range near minFullDay.
+        final long minFullDayNow = -(Long.MAX_VALUE / dayTicks) * dayTicks + driver.fromHours(12);
+        final String minDayNegPrefix = "[$today..$today+10d]T09:00#Sat;-10d11d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, minDayNegPrefix, 0, minDayNegPrefix.length(), 0)) {
+            actual.clear();
+            compiled.evaluate(actual, minFullDayNow);
+            Assert.fail("Expected timestamp underflow on negative intermediate prefix near min full day");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "outside valid");
+        }
+
+        // 5. Slow-path error precedence in accountSkippedDayFilterDays() and emitDayFilteredRangeUntilMerge():
+        //    (a) maxExpandedLeaves trips inside a 6-day skip before maxDropped (strict & lenient).
+        final CairoConfiguration leafCap5 = leafLimitConfiguration(256, 2, 5);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap5, "[$today..$today+20d]T09:00#Sat;1h", 0, "[$today..$today+20d]T09:00#Sat;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z")); // Monday: Sat is 5 days away
+            Assert.fail("Expected maxExpandedLeaves inside skip");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "maximum leaf count (max 5)");
+        }
+        //    (b) maxExpandedLeaves trips on the matching day itself (strict & lenient).
+        final CairoConfiguration leafCap1 = leafLimitConfiguration(256, 1, 1);
+        final long satNow = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap1, "[$today..$today+7d]T09:00#Sat;1h", 0, "[$today..$today+7d]T09:00#Sat;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, satNow);
+            Assert.fail("Expected maxExpandedLeaves on matching day");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "maximum leaf count (max 1)");
+        }
+        //    (c) maxExpandedLeaves trips on matching day after a non-zero skip (Mon -> Sat = 5 skipped, 6th unit on Sat).
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap5, "[$today..$today+10d]T09:00#Sat;1h", 0, "[$today..$today+10d]T09:00#Sat;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z"));
+            Assert.fail("Expected maxExpandedLeaves on matching Saturday");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "maximum leaf count (max 5)");
+        }
+        //    (d) DAY_DROP_DISJOINT trips maxDropped inside a 6-day skip (cap=1 -> maxDropped=12).
+        final CairoConfiguration cap1Leaves100 = leafLimitConfiguration(256, 1, 100);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, cap1Leaves100, "[$today..$today+20d]T09:00#Sat;1h", 0, "[$today..$today+20d]T09:00#Sat;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z"));
+            Assert.fail("Expected maxDropped inside skip");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 1)");
+        }
+        //    (e) DAY_DROP_CONTIGUOUS (whole-day #Sat) trips maxDropped on week 13 (cap=1 -> maxDropped=12),
+        //        DAY_DROP_CONTIGUOUS (#Sat,Sun,Wed;2d) enters slow path at count == 12 on week 12 Thu-Fri
+        //        and coalesces without throwing (completing the slow-path loop), and ;3d enters slow path on
+        //        maxExpandedLeaves while coalescing day 1.
+        final long monNow = driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, cap1Leaves100, "[$today..$today+100d]#Sat", 0, "[$today..$today+100d]#Sat".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, monNow);
+            Assert.fail("Expected contiguous maxDropped inside skip");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 1)");
+        }
+        // With mergeThreshold=1, cap=2 (maxDropped=24), #Mon,Tue,Thu,Sat;2d keeps a single merged output
+        // interval across all 24 weeks (max kept gap == 2d) while dropped Wed+Fri+Sun merge within each week
+        // (gap == 2d) and stay disjoint across weeks (Sun->Wed gap == 3d). On week 24, dropped Fri and Sun
+        // enter the slow path at count==24, coalesce back into span 24, and finish without throwing.
+        final CairoConfiguration cap2Leaves500 = leafLimitConfiguration(1, 2, 500);
+        final long wedNow = driver.parseFloorLiteral("2025-01-22T12:00:00.000000Z");
+        final String coalesceSlowPathExpr = "[$today..$today+167d]T09:00#Mon,Tue,Thu,Sat;2d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, cap2Leaves500, coalesceSlowPathExpr, 0, coalesceSlowPathExpr.length(), 0
+        )) {
+            actual.clear();
+            expected.clear();
+            compiled.evaluate(actual, wedNow);
+            IntervalUtils.parseTickExpr(driver, cap2Leaves500, coalesceSlowPathExpr, 0, coalesceSlowPathExpr.length(), 0, expected, sink, wedNow, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals(2, actual.size());
+            Assert.assertEquals(expected, actual);
+        }
+        final CairoConfiguration leafCap3 = leafLimitConfiguration(256, 2, 3);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap3, "[$today..$today+20d]T09:00#Sat;3d", 0, "[$today..$today+20d]T09:00#Sat;3d".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, monNow);
+            Assert.fail("Expected maxExpandedLeaves inside contiguous ;3d skip");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "maximum leaf count (max 3)");
+        }
+        //    (f) isBusinessDay slow path crossing Sat/Sun (exercises isSkippedWeekend true & false).
+        final CairoConfiguration leafCap4 = leafLimitConfiguration(256, 2, 4);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap4, "[$today..$today+10bd]T09:00#Wed;1h", 0, "[$today..$today+10bd]T09:00#Wed;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, friNow); // Fri, Sat(skip), Sun(skip), Mon(drop), Tue(leaf 5 -> fail)
+            Assert.fail("Expected maxExpandedLeaves inside bd skip");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "maximum leaf count (max 4)");
+        }
+        //    (g) effectiveMask == 0 (bd + #Sat) hitting maxExpandedLeaves fallback.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap4, "[$today..$today+10bd]T09:00#Sat;1h", 0, "[$today..$today+10bd]T09:00#Sat;1h".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, friNow);
+            Assert.fail("Expected maxExpandedLeaves on bd + #Sat");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "maximum leaf count (max 4)");
+        }
+        //    (h) Matching-day DST spring-forward gap pushing monotoneDroppedCount over maxDropped.
+        //        2025-03-30 is Europe/London spring forward (01:00..02:00 missing).
+        //        Starting 2025-03-17 (Mon): 12 non-Sun days (Mon-Sat x2) -> 12 drops; 2025-03-23 Sun kept (1 out);
+        //        2025-03-30 Sun dropped by DST -> 13th drop > maxDropped=12 (cap=1)!
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, cap1Leaves100, "[$today..$today+13d]T01:15@Europe/London#Sun;15m",
+                0, "[$today..$today+13d]T01:15@Europe/London#Sun;15m".length(), 0
+        )) {
+            actual.clear();
+            compiled.evaluate(actual, driver.parseFloorLiteral("2025-03-17T12:00:00.000000Z"));
+            Assert.fail("Expected matching-day DST drop to trip maxDropped");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 1)");
+        }
+
+        // 6. Lenient mode (dropTarget == null): effectiveMask == 0, effectiveMask != 0 (with & without tz),
+        //    and leaf-limit aborts inside effectiveMask == 0 fallback, inside skip, and on a matching day.
+        final SqlExecutionContext lenientCtx = tickContext(friNow, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true);
+        for (String expr : new String[]{
+                "[$today..$today+30bd]T09:00#Sat;1h",
+                "[$today-45d..$today]T09:00#Sat;1h",
+                "[$today-45d..$today]T09:00@Europe/London#Sat;1h"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                compiled.init(null, lenientCtx);
+                actual.clear();
+                compiled.evaluate(actual);
+                expected.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, expected, sink, friNow, 0);
+                Assert.assertEquals("lenient mismatch for " + expr, expected, actual);
+            }
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap4, "[$today..$today+10bd]T09:00#Sat;1h", 0, "[$today..$today+10bd]T09:00#Sat;1h".length(), 0
+        )) {
+            compiled.init(null, lenientCtx);
+            actual.clear();
+            compiled.evaluate(actual);
+            Assert.assertEquals("lenient bd+#Sat leaf-limit abort must clear output", 0, actual.size());
+        }
+        final SqlExecutionContext lenientMonCtx = tickContext(monNow, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true);
+        for (String expr : new String[]{"[$today..$today+20d]T09:00#Sat;1h", "[$today..$today+10d]T09:00#Mon;1h"}) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, leafCap3, expr, 0, expr.length(), 0)) {
+                compiled.init(null, lenientMonCtx);
+                actual.clear();
+                compiled.evaluate(actual);
+                Assert.assertEquals("lenient leaf-limit abort must clear output for " + expr, 0, actual.size());
+            }
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, leafCap5, "[$today..$today+10d]T09:00#Sat;1h", 0, "[$today..$today+10d]T09:00#Sat;1h".length(), 0
+        )) {
+            compiled.init(null, lenientMonCtx);
+            actual.clear();
+            compiled.evaluate(actual);
+            Assert.assertEquals("lenient matching-day leaf-limit abort must clear output", 0, actual.size());
         }
 
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());

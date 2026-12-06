@@ -117,6 +117,22 @@ public final class TickExprParanoiaMain {
             throw new AssertionError("unexpected range interval count: " + (out.size() / 2));
         }
 
+        // 2b. Multi-slot day-filtered date range crossing mergeThreshold
+        final String dayFilteredExpr = "[$today..$today+2000d]T[09:30,14:30]#Sat;1h";
+        final CompiledTickExpression compiledDayFiltered = IntervalUtils.compileTickExpr(
+                MicrosTimestampDriver.INSTANCE,
+                configuration,
+                dayFilteredExpr,
+                0,
+                dayFilteredExpr.length(),
+                0
+        );
+        out.clear();
+        compiledDayFiltered.evaluate(out, now);
+        if (out.size() == 0) {
+            throw new AssertionError("expected non-empty day-filtered intervals");
+        }
+
         // 3. Per-row parse paths: validateDuration, validateTimeSuffix, date-var range, bracket union
         final String[] parseExprs = {
                 "$today#XNYS;1h",
@@ -162,6 +178,8 @@ public final class TickExprParanoiaMain {
         assertZero("range.finalUnionIntervalCount", compiledRange.getFinalUnionIntervalCountForTesting());
         assertZero("range.rangeMergeIntervalCount", compiledRange.getRangeMergeIntervalCountForTesting());
         assertZero("range.unsortedMergeCount", compiledRange.getUnsortedMergeCountForTesting());
+        assertZero("dayFiltered.rangeMergeIntervalCount", compiledDayFiltered.getRangeMergeIntervalCountForTesting());
+        assertZero("dayFiltered.unsortedMergeCount", compiledDayFiltered.getUnsortedMergeCountForTesting());
 
         Files.writeString(
                 Path.of(args[1]),
