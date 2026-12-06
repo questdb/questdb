@@ -60,6 +60,8 @@ public class WalEventReader implements Closeable {
         // Closing is also idempotent.
         Misc.free(eventIndexMem);
         Misc.free(eventMem);
+        // the reader's next user may read the WAL of another table
+        eventCursor.setUnknownTypeAccepted(false);
     }
 
     public WalEventCursor of(Path path, long segmentTxn) {
@@ -206,6 +208,14 @@ public class WalEventReader implements Closeable {
         } finally {
             path.trimTo(trimTo);
         }
+    }
+
+    /**
+     * Until the reader closes, reads an event of any type this version does not know as an
+     * unknown event, see {@link WalTxnTypeHandler#isUnknownWalTxnTypeAccepted}.
+     */
+    public void setUnknownTypeAccepted(boolean isUnknownTypeAccepted) {
+        eventCursor.setUnknownTypeAccepted(isUnknownTypeAccepted);
     }
 
     /**

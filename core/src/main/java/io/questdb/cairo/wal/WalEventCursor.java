@@ -63,6 +63,10 @@ public class WalEventCursor {
     private final SqlInfo sqlInfo = new SqlInfo();
     private final UnknownInfo unknownInfo = new UnknownInfo();
     private final ViewDefinitionInfo viewDefinitionInfo = new ViewDefinitionInfo();
+    // whether the current record is one of a type this version does not know, read with unknownInfo
+    private boolean isUnknownRecord;
+    // whether a record of any type this version does not know reads as unknown, see setUnknownTypeAccepted()
+    private boolean isUnknownTypeAccepted;
     private long memSize;
     private long nextOffset = Integer.BYTES;
     private long offset = Integer.BYTES; // skip wal meta version
@@ -147,7 +151,7 @@ public class WalEventCursor {
     }
 
     public UnknownInfo getUnknownInfo() {
-        if (!WalTxnType.isDownstreamType(type)) {
+        if (!isUnknownRecord) {
             throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not unknown, type=").put(type);
         }
         return unknownInfo;
@@ -186,6 +190,7 @@ public class WalEventCursor {
         nextOffset = WALE_HEADER_SIZE; // skip wal meta version
         txn = END_OF_EVENTS;
         type = WalTxnType.NONE;
+        isUnknownRecord = false;
     }
 
     /**
@@ -203,6 +208,7 @@ public class WalEventCursor {
         nextOffset = resumeOffset;
         txn = END_OF_EVENTS;
         type = WalTxnType.NONE;
+        isUnknownRecord = false;
     }
 
     /**
@@ -362,6 +368,7 @@ public class WalEventCursor {
 
     private void readRecord() {
         type = readByte();
+        isUnknownRecord = false;
         switch (type) {
             case DATA:
                 dataInfo.read();
@@ -384,11 +391,13 @@ public class WalEventCursor {
                 viewDefinitionInfo.read();
                 break;
             default:
-                // Only the reserved downstream range 64..127 is a valid unknown payload;
-                // any other unhandled byte is a corrupt record, not a custom event.
-                if (!WalTxnType.isDownstreamType(type)) {
+                // Only the reserved downstream range 64..127 is a valid unknown payload, unless
+                // the WAL may hold events of a later version; any other unhandled byte is a
+                // corrupt record, not a custom event.
+                if (!WalTxnType.isDownstreamType(type) && !(isUnknownTypeAccepted && type > NONE)) {
                     throw CairoException.critical(CairoException.METADATA_VALIDATION).put("Unsupported WAL event type: ").put(type);
                 }
+                isUnknownRecord = true;
                 unknownInfo.read();
                 break;
         }
@@ -468,6 +477,16 @@ public class WalEventCursor {
         final long symbolOffset = readStrOffset();
         entry.of(key, symbolOffset, eventMem);
         return entry;
+    }
+
+    /**
+     * Whether a record of a type this version does not know, below the downstream range too,
+     * reads as an unknown event rather than as a corrupt record: the WAL of a table that another
+     * database writes may hold events of its later version, see
+     * {@link WalTxnTypeHandler#isUnknownWalTxnTypeAccepted}.
+     */
+    void setUnknownTypeAccepted(boolean isUnknownTypeAccepted) {
+        this.isUnknownTypeAccepted = isUnknownTypeAccepted;
     }
 
     public class DataInfo implements SymbolMapDiffCursor {

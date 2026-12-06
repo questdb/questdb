@@ -4937,6 +4937,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (walTxnDetails == null) {
             // Lazy creation
             walTxnDetails = new WalTxnDetails(configuration, getWalMaxLagRows());
+            walTxnDetails.setUnknownWalTxnTypeAccepted(engine.getWalTxnTypeHandler().isUnknownWalTxnTypeAccepted(tableToken));
         }
         if (configuration.getWalApplyBlockSize() > 0) {
             walTxnDetails.setBlockLookaheadRows(getWalMaxBlockRows());

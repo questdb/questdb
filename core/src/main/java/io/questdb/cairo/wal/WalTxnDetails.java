@@ -92,6 +92,8 @@ public class WalTxnDetails implements QuietCloseable {
     // Whether the last calculateInsertTransactionBlock() call stopped at the row limit, i.e. more
     // transactions were loaded and a bigger limit would have made the block bigger.
     private boolean isLastBlockCutByRowLimit;
+    // Whether the WAL may hold events of a later version, see WalTxnTypeHandler.isUnknownWalTxnTypeAccepted().
+    private boolean isUnknownWalTxnTypeAccepted;
     // How many txns to load in the first batch of a look-ahead read, and how few loaded txns left over
     // make the apply job read more. Starts from cairo.wal.apply.look.ahead.txn.count; with
     // cairo.wal.apply.block.size positive, every read re-sizes it to one block's worth of txns.
@@ -558,6 +560,10 @@ public class WalTxnDetails implements QuietCloseable {
         return (isOutOfOrder & FLAG_IS_LAST_SEGMENT_USAGE) != 0;
     }
 
+    public boolean isUnknownWalTxnTypeAccepted() {
+        return isUnknownWalTxnTypeAccepted;
+    }
+
     public void prepareCopySegments(long startSeqTxn, int blockTransactionCount, TableWriterSegmentCopyInfo copyTasks, boolean hasSymbols) {
         copyTasks.initBlock(startSeqTxn, blockTransactionCount, hasSymbols);
         var sortedBySegmentTxnSlice = sortSliceByWalAndSegment(startSeqTxn, blockTransactionCount);
@@ -776,6 +782,10 @@ public class WalTxnDetails implements QuietCloseable {
         assert totalRowsLoadedToApply >= 0;
     }
 
+    public void setUnknownWalTxnTypeAccepted(boolean isUnknownWalTxnTypeAccepted) {
+        this.isUnknownWalTxnTypeAccepted = isUnknownWalTxnTypeAccepted;
+    }
+
     private long findFirstSymbolStringMemOffset(long symbolsOffset) {
         int i = (int) (symbolsOffset - currentSymbolIndexesStartOffset), n = (int) symbolIndexes.size();
         if (i < n) {
@@ -828,6 +838,7 @@ public class WalTxnDetails implements QuietCloseable {
         long totalRowsLoaded = 0;
 
         try (WalEventReader eventReader = walEventReader) {
+            eventReader.setUnknownTypeAccepted(isUnknownWalTxnTypeAccepted);
             WalEventCursor walEventCursor = null;
 
             txnOrder.clear();
