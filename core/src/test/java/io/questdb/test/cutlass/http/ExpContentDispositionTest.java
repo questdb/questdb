@@ -158,9 +158,38 @@ public class ExpContentDispositionTest extends AbstractTest {
                 executor.execute(csvRequest(exactEscapedFit), csvResponse("a".repeat(154) + "\\\".csv"));
                 executor.execute(csvRequest("a".repeat(155) + "%22"), FILE_NAME_TOO_LONG_RESPONSE);
 
+                // ExportQueryProcessor counts UTF-8 bytes rather than UTF-16 chars:
+                // 2-byte UTF-8: 78 * 2 == 156 fits; 157, 158 and 160 overflow.
+                executor.execute(csvRequest("%C3%A9".repeat(78)), csvResponse("é".repeat(78) + ".csv"));
+                executor.execute(csvRequest("%C3%A9".repeat(78) + "a"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%C3%A9".repeat(79)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%C3%A9".repeat(80)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%C3%A9".repeat(77) + "%22"), csvResponse("é".repeat(77) + "\\\".csv"));
+                executor.execute(csvRequest("%C3%A9".repeat(77) + "a%22"), FILE_NAME_TOO_LONG_RESPONSE);
+
+                // 3-byte UTF-8: 52 * 3 == 156 fits; 157, 159 and 162 overflow.
+                executor.execute(csvRequest("%E5%A0%B1".repeat(52)), csvResponse("報".repeat(52) + ".csv"));
+                executor.execute(csvRequest("%E5%A0%B1".repeat(52) + "a"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%E5%A0%B1".repeat(53)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%E5%A0%B1".repeat(54)), FILE_NAME_TOO_LONG_RESPONSE);
+
+                // 4-byte UTF-8 (UTF-16 surrogate pair): 39 * 4 == 156 fits; 157 and 160 overflow.
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(39)), csvResponse("\uD83D\uDE00".repeat(39) + ".csv"));
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(39) + "a"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(40)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(
+                        csvRequest("%F0%9F%98%80".repeat(38) + "aa%5C"),
+                        csvResponse("\uD83D\uDE00".repeat(38) + "aa\\\\.csv")
+                );
+                executor.execute(csvRequest("%F0%9F%98%80".repeat(38) + "aaa%5C"), FILE_NAME_TOO_LONG_RESPONSE);
+
                 // Parquet adds 7 bytes for Content-Type (30 vs 23) and 4 bytes for ".parquet", leaving 145 bytes.
                 executor.execute(parquetRequest("a".repeat(146)), FILE_NAME_TOO_LONG_RESPONSE);
                 executor.execute(parquetRequest("a".repeat(144) + "%5C"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%C3%A9".repeat(73)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%C3%A9".repeat(72) + "%5C"), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%E5%A0%B1".repeat(49)), FILE_NAME_TOO_LONG_RESPONSE);
+                executor.execute(parquetRequest("%F0%9F%98%80".repeat(37)), FILE_NAME_TOO_LONG_RESPONSE);
             });
             try (TestHttpClient client = new TestHttpClient()) {
                 final String exactParquet = "a".repeat(145);
@@ -175,6 +204,33 @@ public class ExpContentDispositionTest extends AbstractTest {
                         "a".repeat(143) + "\\",
                         false,
                         "attachment; filename=\"" + "a".repeat(143) + "\\\\.parquet\""
+                );
+                final String exactParquet2Byte = "é".repeat(72) + "a";
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet2Byte,
+                        false,
+                        "attachment; filename=\"" + exactParquet2Byte + ".parquet\""
+                );
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        "é".repeat(71) + "a\\",
+                        false,
+                        "attachment; filename=\"" + "é".repeat(71) + "a\\\\.parquet\""
+                );
+                final String exactParquet3Byte = "報".repeat(48) + "a";
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet3Byte,
+                        false,
+                        "attachment; filename=\"" + exactParquet3Byte + ".parquet\""
+                );
+                final String exactParquet4Byte = "\uD83D\uDE00".repeat(36) + "a";
+                assertParquetContentDisposition(
+                        client.getHttpClient(),
+                        exactParquet4Byte,
+                        false,
+                        "attachment; filename=\"" + exactParquet4Byte + ".parquet\""
                 );
             }
         });
@@ -334,6 +390,11 @@ public class ExpContentDispositionTest extends AbstractTest {
                     executor.execute(csvRequest(manyQuotes), FILE_NAME_TOO_LONG_RESPONSE);
                     executor.execute(parquetRequest(manyQuotes), FILE_NAME_TOO_LONG_RESPONSE);
                     executor.execute(parquetNoDelayRequest(manyQuotes), FILE_NAME_TOO_LONG_RESPONSE);
+                    // 150 2-byte UTF-8 chars expand to 300 bytes and exceed the 284-byte CSV / 273-byte Parquet budget.
+                    final String manyMultiByte = "%C3%A9".repeat(150);
+                    executor.execute(csvRequest(manyMultiByte), FILE_NAME_TOO_LONG_RESPONSE);
+                    executor.execute(parquetRequest(manyMultiByte), FILE_NAME_TOO_LONG_RESPONSE);
+                    executor.execute(parquetNoDelayRequest(manyMultiByte), FILE_NAME_TOO_LONG_RESPONSE);
                     // Keep-alive stream must stay intact for the next valid request.
                     executor.execute(csvRequest("ok2"), csvResponse("ok2.csv"));
                 });
