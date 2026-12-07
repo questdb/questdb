@@ -50,7 +50,10 @@ import java.util.regex.Pattern;
  * residuals, post-join filters, backward probes or negative limits would leave the operator's
  * paths for them unchecked while the run stays green. Also pins the band that
  * {@link QueryGenerator} carves for the shape out of the SIMPLE range: with the knob off, the
- * generator draws exactly what it drew before the band existed. And pins
+ * generator draws exactly what it drew before the band existed, and under the equi-join focus,
+ * every query comes from the equi-join bands that are on. Pins the swap focus too: with it on, every
+ * star whose first join is INNER reads two bare tables, and with it off, a seed draws what it drew
+ * before the focus existed. And pins
  * {@link EquiJoinClause#unwrapLimitForm(String)} and {@link EquiJoinClause#closing(String, int)},
  * through which this test and {@link EquiJoinStarShapeCoverageTest} read a query of a LIMIT form
  * and the parentheses of any query.
@@ -100,6 +103,100 @@ public class EquiJoinShapeCoverageTest {
         for (int i = 0; i < GENERATOR_DRAWS; i++) {
             Assert.assertNotEquals(QueryShape.EQUI_JOIN, QueryGenerator.generate(rnd, single, null, false, true, true, true, true, true, true, true, config).shape());
         }
+    }
+
+    @Test
+    public void testEquiJoinFocusDrawsTheEquiJoinBandsAlone() {
+        final ObjList<FuzzTable> tables = new ObjList<>();
+        tables.add(table("t0"));
+        tables.add(table("t1"));
+        final FuzzConfig config = config(FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true");
+        Assert.assertTrue(config.isEquiJoinFocusEnabled());
+        final Rnd rnd = new Rnd(0x5eed, 0xf0c5);
+        int equiJoins = 0;
+        int hashJoinGroupBys = 0;
+        for (int i = 0; i < GENERATOR_DRAWS; i++) {
+            final GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, i % 50 == 0, true, true, true, true, true, true, true, config);
+            if (query.shape() == QueryShape.EQUI_JOIN) {
+                equiJoins++;
+            } else {
+                Assert.assertEquals(query.sql(), QueryShape.HASH_JOIN_GROUP_BY, query.shape());
+                hashJoinGroupBys++;
+            }
+        }
+        // The two bands are five picks wide each.
+        final String counts = "equi-joins " + equiJoins + ", equi-join GROUP BYs " + hashJoinGroupBys;
+        Assert.assertTrue(counts, equiJoins > GENERATOR_DRAWS * 45 / 100 && equiJoins < GENERATOR_DRAWS * 55 / 100);
+        // With one band off, the other one takes every query.
+        for (int i = 0; i < GENERATOR_DRAWS; i++) {
+            Assert.assertEquals(QueryShape.EQUI_JOIN, QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, false, true, true, config).shape());
+            Assert.assertEquals(QueryShape.HASH_JOIN_GROUP_BY, QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, false, config).shape());
+        }
+    }
+
+    @Test
+    public void testEquiJoinFocusNeedsAnEquiJoinBand() {
+        try {
+            config(FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true", FuzzConfig.EQUI_JOIN_PROP, "false", FuzzConfig.HASH_JOIN_PROP, "false");
+            Assert.fail("the focus with both equi-join bands off");
+        } catch (IllegalArgumentException e) {
+            Assert.assertEquals(
+                    "-Dquestdb.fuzz.equijoin.focus=true needs -Dquestdb.fuzz.equijoin or -Dquestdb.fuzz.hashjoin on",
+                    e.getMessage()
+            );
+        }
+        Assert.assertTrue(config(FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true", FuzzConfig.HASH_JOIN_PROP, "false").isEquiJoinFocusEnabled());
+        Assert.assertTrue(config(FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true", FuzzConfig.EQUI_JOIN_PROP, "false").isEquiJoinFocusEnabled());
+        Assert.assertFalse(config().isEquiJoinFocusEnabled());
+    }
+
+    @Test
+    public void testSwapFocusLeavesTheFirstInnerJoinsInputsBare() {
+        final ObjList<FuzzTable> tables = new ObjList<>();
+        tables.add(table("t0"));
+        tables.add(table("t1"));
+        final FuzzTable left = tables.getQuick(0);
+        final FuzzTable right = tables.getQuick(1);
+        Assert.assertTrue(config(FuzzConfig.EQUI_JOIN_SWAP_PROP, "true").isEquiJoinSwapFocusEnabled());
+        Assert.assertFalse(config().isEquiJoinSwapFocusEnabled());
+        // The left input and the first join's, when the first join is INNER: a table that the
+        // query names bare, with no projection, sort or LIMIT over it.
+        final Pattern innerFirst = Pattern.compile(" l JOIN ");
+        final Pattern bareInputs = Pattern.compile(" FROM [^ (]+ l JOIN [^ (]+ r ON ");
+        final Rnd rnd = new Rnd(0x5eed, 0x5a9f);
+        int focusedInnerFirst = 0;
+        int plainInnerFirst = 0;
+        int plainBare = 0;
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final long s0 = rnd.nextLong();
+            final long s1 = rnd.nextLong();
+            final boolean isFault = i % 50 == 0;
+            final String focused = EquiJoinClause.generate(new Rnd(s0, s1), left, right, tables, null, isFault, true).sql();
+            final String plain = EquiJoinClause.generate(new Rnd(s0, s1), left, right, tables, null, isFault, false).sql();
+            // Off, the focus draws what the generator drew before it existed.
+            Assert.assertEquals(EquiJoinClause.generate(new Rnd(s0, s1), left, right, tables, null, isFault).sql(), plain);
+            if (isFault) {
+                // A fault query may put the fault into a join input's filter, see FAULT_SITES.
+                continue;
+            }
+            if (innerFirst.matcher(focused).find()) {
+                focusedInnerFirst++;
+                Assert.assertTrue(focused, bareInputs.matcher(focused).find());
+            }
+            if (innerFirst.matcher(plain).find()) {
+                plainInnerFirst++;
+                if (bareInputs.matcher(plain).find()) {
+                    plainBare++;
+                }
+            }
+        }
+        // About a third of the stars join INNER first.
+        Assert.assertTrue("INNER first joins " + focusedInnerFirst, focusedInnerFirst > CORPUS_SIZE / 4);
+        // Without the focus, a third of them read bare tables for certain, and the rest draw inputs
+        // that may be bare too.
+        final String counts = "bare " + plainBare + " of " + plainInnerFirst;
+        Assert.assertTrue(counts, plainBare > plainInnerFirst / 3);
+        Assert.assertTrue(counts, plainBare < plainInnerFirst);
     }
 
     @Test
@@ -687,6 +784,25 @@ public class EquiJoinShapeCoverageTest {
         Assert.assertEquals(sql, EquiJoinClause.hasLimit(query), EquiJoinClause.hasLimit(sql));
         Assert.assertEquals(sql, query, EquiJoinClause.unwrapLimitForm(sql));
         Assert.assertEquals(sql, text, EquiJoinClause.limitFormText(sql));
+    }
+
+    // A config whose constructor reads the given properties, each key followed by its value.
+    private static FuzzConfig config(String... keyValues) {
+        final String[] previous = new String[keyValues.length / 2];
+        for (int i = 0; i < keyValues.length; i += 2) {
+            previous[i / 2] = System.setProperty(keyValues[i], keyValues[i + 1]);
+        }
+        try {
+            return new FuzzConfig(new Rnd());
+        } finally {
+            for (int i = 0; i < keyValues.length; i += 2) {
+                if (previous[i / 2] == null) {
+                    System.clearProperty(keyValues[i]);
+                } else {
+                    System.setProperty(keyValues[i], previous[i / 2]);
+                }
+            }
+        }
     }
 
     private static String corpus() {

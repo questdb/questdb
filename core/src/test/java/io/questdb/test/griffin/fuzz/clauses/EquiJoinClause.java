@@ -282,6 +282,25 @@ public final class EquiJoinClause {
             BindContext ctx,
             boolean injectFaultFn
     ) {
+        return generate(rnd, left, right, tables, ctx, injectFaultFn, false);
+    }
+
+    /**
+     * Draws a star as {@link #generate(Rnd, FuzzTable, FuzzTable, ObjList, BindContext, boolean)}
+     * does. With {@code isSwapFocused}, every star whose first join is INNER reads two unfiltered
+     * tables, as a third of them do otherwise, so that its first join may swap its inputs. The
+     * flag draws nothing of its own, so with it off a seed draws the same queries as the overload
+     * without it.
+     */
+    public static GeneratedQuery generate(
+            Rnd rnd,
+            FuzzTable left,
+            FuzzTable right,
+            @Nullable ObjList<FuzzTable> tables,
+            BindContext ctx,
+            boolean injectFaultFn,
+            boolean isSwapFocused
+    ) {
         // The draws below depend neither on ctx nor on injectFaultFn, but for the fault's site, so
         // the bind variant, which a fault query never runs, regenerates the same tree.
         final Rnd formRnd = new Rnd(rnd.getSeed0() ^ 0x9E37_79B9_7F4A_7C15L, rnd.getSeed1() ^ 0xC2B2_AE3D_27D4_EB4FL);
@@ -290,7 +309,7 @@ public final class EquiJoinClause {
         // A third of a star's INNER first joins read two unfiltered tables, which the joins' order
         // decides whether to swap, and leave every filter of the two tables out of the query, since
         // a filtered input never swaps. Other queries filter their inputs too often to swap much.
-        final boolean isSwapProne = isStar && !isFirstLeftJoin && rnd.nextInt(3) == 0;
+        final boolean isSwapProne = isStar && !isFirstLeftJoin && (rnd.nextInt(3) == 0 || isSwapFocused);
         final Input l = isSwapProne ? tableInput(rnd, left) : pickInput(rnd, left, false, ctx);
         final ObjList<Join> joins = new ObjList<>();
         // The first join's right table is the left one now and then, so that the two inputs of a

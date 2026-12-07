@@ -70,6 +70,12 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
  * [70, 75) of the SIMPLE range, the shape the parallel hash join runs; disabling it
  * gives the band back to SIMPLE without an extra rnd draw.
  * <p>
+ * Under {@link FuzzConfig#isEquiJoinFocusEnabled()} the pick comes from the equi-join
+ * bands that are on, [65, 75) with both, so every query is an equi-join GROUP BY or a
+ * row-producing equi-join. The pick stays a single rnd call, so the driver's
+ * plain-spelling and bind regenerations of a query draw the same stream as its first
+ * generation.
+ * <p>
  * For non-join shapes the {@link FuzzSource} is usually a direct
  * reference to a real table, but occasionally wrapped in a subquery or
  * CTE, or replaced by a {@code long_sequence()} virtual table. Virtual
@@ -101,7 +107,7 @@ public final class QueryGenerator {
             boolean equiJoinEnabled,
             FuzzConfig config
     ) {
-        int pick = rnd.nextInt(100);
+        int pick = pickBand(rnd, config, hashJoinEnabled, equiJoinEnabled);
         FuzzTable t = tables.getQuick(rnd.nextInt(tables.size()));
 
         if (pick < 15 && tables.size() >= 2) {
@@ -145,7 +151,8 @@ public final class QueryGenerator {
         // any of the tables.
         if (equiJoinEnabled && pick >= 70 && pick < 75 && tables.size() >= 2) {
             FuzzTable other = pickOtherTable(rnd, tables, t);
-            return EquiJoinClause.generate(rnd, t, other, tables, ctx, injectFaultFn).withShape(QueryShape.EQUI_JOIN);
+            return EquiJoinClause.generate(rnd, t, other, tables, ctx, injectFaultFn, config.isEquiJoinSwapFocusEnabled())
+                    .withShape(QueryShape.EQUI_JOIN);
         }
 
         FuzzSource source = pickSource(rnd, t);
@@ -217,6 +224,19 @@ public final class QueryGenerator {
             other = tables.getQuick((tables.indexOf(t) + 1) % tables.size());
         }
         return other;
+    }
+
+    // The band of the query's shape, out of 100: any band, or, under the equi-join focus, one of
+    // the equi-join bands that are on, [65, 70) for the GROUP BY over a join and [70, 75) for the
+    // row-producing join. FuzzConfig refuses the focus with both bands off.
+    private static int pickBand(Rnd rnd, FuzzConfig config, boolean hashJoinEnabled, boolean equiJoinEnabled) {
+        if (!config.isEquiJoinFocusEnabled()) {
+            return rnd.nextInt(100);
+        }
+        final int lo = hashJoinEnabled ? 65 : 70;
+        final int hi = equiJoinEnabled ? 75 : 70;
+        assert lo < hi : "the equi-join focus with both equi-join bands off";
+        return lo + rnd.nextInt(hi - lo);
     }
 
     private static FuzzSource pickSource(Rnd rnd, FuzzTable realTable) {

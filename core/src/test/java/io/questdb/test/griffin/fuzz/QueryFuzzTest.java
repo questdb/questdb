@@ -1021,20 +1021,29 @@ public class QueryFuzzTest extends AbstractCairoTest {
         });
     }
 
+    // The parallel join axis tests below pin seeds, and draw every query from the equi-join bands
+    // (FuzzConfig.EQUI_JOIN_FOCUS_PROP) rather than one query in ten. The paths each test pins then
+    // come up on almost any seed, and no change to the generators of the other shapes moves the
+    // test's queries. Each pinned seed's tables met its test's assertions under eight query streams
+    // other than the seed's own, drawn after the tables were built, so a change to the equi-join
+    // generators, which moves the seed's queries, leaves the test green as a rule; when it does
+    // not, most seeds still meet the assertions, and another one serves.
+
     // Pins the first window of the parallel hash join's executions whose builds fan out, at the
     // default cap of a probe frame's 100,000 tuples per task. Frames of two rows and a ring budget of 192 bytes
     // give a stack of up to five joins a first window of two frames or more, up to the ring's
     // entries, which follow the host's query workers under the default dispatch limit; an execution
     // whose workers walk duplicate matches instead counts each task's tuples as the cap, and starts
-    // at one frame. A pinned seed's queries over native probe frames start there, and every axis
-    // compares their rows with the ordinary plan's.
+    // at one frame. The queries over native probe frames start there, and every axis compares their
+    // rows with the ordinary plan's.
     @Test
     public void testParallelJoinCapBoundFirstWindowAxis() throws Exception {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
-                        {"questdb.fuzz.s0", "1"},
-                        {"questdb.fuzz.s1", "100"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {"questdb.fuzz.s0", "8919"},
+                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "192"},
@@ -1050,26 +1059,31 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     // Pins what the frame pressure knobs make the generated equi-join queries do to the parallel
-    // hash join: with frames of two rows and a ring budget of four such frames of one join, a pinned
-    // seed's probes have more frames than the ring has entries, and the frames of duplicate matches
+    // hash join: with frames of two rows and a ring budget of four such frames of one join, the
+    // probes have more frames than the ring has entries, and the frames of duplicate matches
     // narrow the window, down to one frame. A cap of one tuple per task leaves frames to
     // continuations, and the partial reads of the cursor-verify axis then meet stacked, swapped and
     // continued executions, among them executions without a LIMIT whose first frame's task joined
     // its first row alone, as a third of the queries compile it, and whose consumer continued the
     // frame past it, as the window ramps up. A third of the queries run the stages' stepper copies
     // from the first task, and another third switch to them once their first execution collected a
-    // frame, within
-    // the first pass over the cursor for some: the copies run stacked joins in the query's
-    // orientation, and swapped ones, stacked among them, on copies defined as they compiled. Half of
-    // the queries open their cursors under the rows that a client reads first, which the parallel
-    // hash join whose rows are the query's own takes.
+    // frame, within the first pass over the cursor for some: the copies run stacked joins in the
+    // query's orientation, and swapped ones, stacked among them, on copies defined as they compiled.
+    // Half of the queries open their cursors under the rows that a client reads first, which the
+    // parallel hash join whose rows are the query's own takes. A swapped and stacked join that runs
+    // copies defined as it compiled is the rarest of these, so the test draws the row-producing
+    // equi-joins alone, with the fused GROUP BY's band off, and every star whose first join is INNER
+    // reads two unfiltered tables (FuzzConfig.EQUI_JOIN_SWAP_PROP), which lets that join swap.
     @Test
     public void testParallelJoinFramePressureAxis() throws Exception {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
-                        {"questdb.fuzz.s0", "74"},
-                        {"questdb.fuzz.s1", "4192"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {FuzzConfig.EQUI_JOIN_SWAP_PROP, "true"},
+                        {FuzzConfig.HASH_JOIN_PROP, "false"},
+                        {"questdb.fuzz.s0", "16838"},
+                        {"questdb.fuzz.s1", "240795"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "192"},
@@ -1127,17 +1141,18 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
     // Pins what the runner's timer re-arm pass meets: reads that a PostgreSQL client pauses past the
     // query timeout between two batches, see QueryRunner.checkParallelJoinTimerRearm(). With frames of
-    // two rows, a cap of one tuple per task and builds in rounds, the pinned seed's parallel hash joins
-    // dispatch probe frames, continue frames and run their builds' rounds after the pause, its fused
-    // GROUP BYs build after it, and its queries run as the slave of a CROSS JOIN and as side A of an
-    // INTERSECT too; every such read returns the rows of the read without the pause.
+    // two rows, a cap of one tuple per task and builds in rounds, the parallel hash joins dispatch
+    // probe frames, continue frames and run their builds' rounds after the pause, the fused GROUP BYs
+    // build after it, and the queries run as the slave of a CROSS JOIN and as side A of an INTERSECT
+    // too; every such read returns the rows of the read without the pause.
     @Test
     public void testParallelJoinTimerRearmAxis() throws Exception {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
-                        {"questdb.fuzz.s0", "5"},
-                        {"questdb.fuzz.s1", "630374"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {"questdb.fuzz.s0", "8919"},
+                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "192"},
@@ -1165,19 +1180,21 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     // Pins the probe frames of the parallel hash join under its own cap of a probe frame's rows, two
-    // rows, while the build scans keep the context's frames: the seed's probes have more frames than
-    // the ring has entries, which the frames in flight then share, and the cursor-verify axis reads
-    // them in part. A dispatch limit of four, the run's query workers, gives the ring four entries
-    // on any host, which a probe of nine rows or more outnumbers. Under the default, which follows
-    // the host's query workers up to 32, the seed's probes of 63 rows have 32 frames of two rows:
-    // more than a small host's entries, and no more than the 32 entries of a host of many cores.
+    // rows, while the build scans keep the context's frames: the probes have more frames than the
+    // ring has entries, which the frames in flight then share, and the cursor-verify axis reads them
+    // in part. A dispatch limit of four, the run's query workers, gives the ring four entries on any
+    // host, which a probe of nine rows or more outnumbers. Under the default, which follows the
+    // host's query workers up to 32, an unfiltered probe of a fuzz table's 60 rows or more has 30
+    // frames of two rows or more: more than a small host's entries, and about as many as the 32
+    // entries of a host of many cores.
     @Test
     public void testParallelJoinProbeFramesAxis() throws Exception {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
-                        {"questdb.fuzz.s0", "48514"},
-                        {"questdb.fuzz.s1", "630374"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {"questdb.fuzz.s0", "8919"},
+                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "0"},
@@ -1198,16 +1215,17 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // under an ASOF or LT join of which they are the master, under a UNION ALL and under a WHERE
     // that holds no column, which the rows that a client reads first reach through the operator,
     // as the parallel join axis compares the rows with the ordinary plan's. Frames of two rows leave
-    // a short first read fewer frames to dispatch than the probe has. One query in twenty is an
-    // equi-join, and one in about forty of those runs a form of an operator without a LIMIT under
-    // the rows a client reads first, so a seed of 600 queries draws a few such executions at most.
+    // a short first read fewer frames to dispatch than the probe has. Half of the queries are
+    // row-producing equi-joins, and one in about forty of those runs a form of an operator without a
+    // LIMIT under the rows a client reads first, so 600 queries draw several such executions.
     @Test
     public void testParallelJoinFirstReadFormsAxis() throws Exception {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "600"},
-                        {"questdb.fuzz.s0", "1"},
-                        {"questdb.fuzz.s1", "69"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {"questdb.fuzz.s0", "8919"},
+                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
@@ -1229,8 +1247,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "600"},
-                        {"questdb.fuzz.s0", "4"},
-                        {"questdb.fuzz.s1", "6362"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {"questdb.fuzz.s0", "8919"},
+                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
@@ -1243,9 +1262,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     // A ring budget below one frame's tuples leaves the ring one entry, and a dispatch limit of zero
-    // reduces every frame on the owner. A query of the pinned seed swaps its first join's inputs and
-    // defines the stages' stepper copies while it runs. The dispatch limit of zero holds for every
-    // query, not only the equi-join band's, whose pressure would otherwise lift it to the default,
+    // reduces every frame on the owner. Queries swap their first join's inputs and define the
+    // stages' stepper copies while they run. The dispatch limit of zero holds for every query, not
+    // only the row-producing equi-joins, whose pressure would otherwise lift it to the default,
     // which follows the host's query workers: two on a two-core host, which leaves rings of two
     // entries that the frames of the other queries share.
     @Test
@@ -1254,8 +1273,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
-                        {"questdb.fuzz.s0", "2"},
-                        {"questdb.fuzz.s1", "255"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {"questdb.fuzz.s0", "8919"},
+                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "3"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "1"},
@@ -1282,14 +1302,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // pinned seed's tables include a non-WAL and a non-partitioned table, column tops, in join keys
     // and in Parquet partitions of row groups of four rows, and a dropped column, and the parallel
     // join axis runs the operator over each of them, and the diff-shadow axis compares each with its
-    // plain shadow.
+    // plain shadow. The shapes come with the seed's tables, which no query generator draws.
     @Test
     public void testParallelJoinStorageAxes() throws Exception {
         withSystemProperties(
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "600"},
-                        {"questdb.fuzz.s0", "15"},
-                        {"questdb.fuzz.s1", "472"},
+                        {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
+                        {"questdb.fuzz.s0", "127704"},
+                        {"questdb.fuzz.s1", "1707001"},
                         {FuzzConfig.STORAGE_PROP, "true"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "4"},
                 },

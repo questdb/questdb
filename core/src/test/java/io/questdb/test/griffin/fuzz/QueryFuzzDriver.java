@@ -782,6 +782,9 @@ public final class QueryFuzzDriver {
      * compiling until whoever adds it declares whether a zero-query run is legitimate for it.
      */
     private static String describeUngeneratableShape(QueryShape shape, FuzzConfig config, ObjList<FuzzTable> tables) {
+        if (config.isEquiJoinFocusEnabled() && shape != QueryShape.EQUI_JOIN && shape != QueryShape.HASH_JOIN_GROUP_BY) {
+            return "-D" + FuzzConfig.EQUI_JOIN_FOCUS_PROP + "=true";
+        }
         return switch (shape) {
             case EQUI_JOIN -> config.isEquiJoinEnabled()
                     ? describeMissingJoinTables(tables)

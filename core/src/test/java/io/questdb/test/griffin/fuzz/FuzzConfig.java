@@ -41,7 +41,9 @@ public final class FuzzConfig {
     public static final String DIFF_SHADOW_PROP = "questdb.fuzz.diff.shadow";
     public static final String DIFF_STREAM_PROP = "questdb.fuzz.diff.stream";
     public static final String DUMP_PROP = "questdb.fuzz.dump";
+    public static final String EQUI_JOIN_FOCUS_PROP = "questdb.fuzz.equijoin.focus";
     public static final String EQUI_JOIN_PROP = "questdb.fuzz.equijoin";
+    public static final String EQUI_JOIN_SWAP_PROP = "questdb.fuzz.equijoin.swap";
     public static final String FAULTS_PROP = "questdb.fuzz.faults";
     public static final String FAULT_PARALLEL_PROP = "questdb.fuzz.fault.parallel";
     public static final String FAULT_PCT_PROP = "questdb.fuzz.fault.pct";
@@ -104,6 +106,8 @@ public final class FuzzConfig {
     private final boolean isDiffShadowEnabled;
     private final boolean isDiffStreamEnabled;
     private final boolean isEquiJoinEnabled;
+    private final boolean isEquiJoinFocusEnabled;
+    private final boolean isEquiJoinSwapFocusEnabled;
     private final boolean isFaultInjectionEnabled;
     private final boolean isGroupingSetsEnabled;
     private final boolean isHashJoinEnabled;
@@ -218,6 +222,20 @@ public final class FuzzConfig {
         // join runs, carve a band out of the SIMPLE range (see QueryGenerator). On by default; pass
         // -Dquestdb.fuzz.equijoin=false to drop them and give the band back to SIMPLE.
         this.isEquiJoinEnabled = Boolean.parseBoolean(System.getProperty(EQUI_JOIN_PROP, "true"));
+        // Draws every query from the two equi-join bands that are on, the fused GROUP BY over a
+        // join and the row-producing join (see QueryGenerator), instead of one query in ten. Off by
+        // default. A test that needs the parallel hash join's rarer paths passes
+        // -Dquestdb.fuzz.equijoin.focus=true, so that it meets them on almost any seed rather than
+        // on a seed that happened to draw them, which any later draw added to the generator moves.
+        this.isEquiJoinFocusEnabled = Boolean.parseBoolean(System.getProperty(EQUI_JOIN_FOCUS_PROP, "false"));
+        if (isEquiJoinFocusEnabled && !isEquiJoinEnabled && !isHashJoinEnabled) {
+            throw new IllegalArgumentException("-D" + EQUI_JOIN_FOCUS_PROP + "=true needs -D" + EQUI_JOIN_PROP
+                    + " or -D" + HASH_JOIN_PROP + " on");
+        }
+        // Makes every star of the row-producing equi-joins whose first join is INNER read two
+        // unfiltered tables, as a third of them do otherwise, so that its first join may swap its
+        // inputs (see EquiJoinClause). Off by default, and off it changes no draw of a seed.
+        this.isEquiJoinSwapFocusEnabled = Boolean.parseBoolean(System.getProperty(EQUI_JOIN_SWAP_PROP, "false"));
         // ROLLUP, CUBE and GROUPING SETS shapes also carve a band out of the GROUP BY range (see
         // QueryGenerator), and QueryRunner checks each against its UNION ALL rewrite. On by
         // default; pass -Dquestdb.fuzz.groupingsets=false to drop them.
@@ -439,6 +457,14 @@ public final class FuzzConfig {
 
     public boolean isEquiJoinEnabled() {
         return isEquiJoinEnabled;
+    }
+
+    public boolean isEquiJoinFocusEnabled() {
+        return isEquiJoinFocusEnabled;
+    }
+
+    public boolean isEquiJoinSwapFocusEnabled() {
+        return isEquiJoinSwapFocusEnabled;
     }
 
     public boolean isFaultInjectionEnabled() {
