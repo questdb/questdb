@@ -1670,6 +1670,16 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testIlpTcpViewDropWithUncommittedRows() throws Exception {
+        assertIlpTcpViewDropWithUncommittedRows(true);
+    }
+
+    @Test
+    public void testIlpTcpViewDropWithUncommittedRowsWithoutDisconnectOnError() throws Exception {
+        assertIlpTcpViewDropWithUncommittedRows(false);
+    }
+
+    @Test
     public void testIlpTcpViewLineWithoutTimestampRefusedAlone() throws Exception {
         // An ILP/TCP view line without a timestamp takes the server's time, which lies past every floor of the frozen
         // zone at every retry: the line is refused as it appends, as a bad line, logged as an error, not as critical.
@@ -2474,6 +2484,82 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         );
     }
 
+    // DROP MATERIALIZED VIEW drops view v while an ILP/TCP connection holds the view's WAL writer with a frozen-zone row,
+    // and the connection goes on with more rows of the view and a row of table t. The writer commits the view's rows at
+    // cairo.max.uncommitted.rows, 3 here, or, with fewer rows, as the connection closes. Either commit finds no state of
+    // the dropped view, which the view's validator lets through, and the sequencer refuses the commit as one into a
+    // dropped table. At the max-uncommitted-rows commit, the server closes the writer and goes on with the next line
+    // rather than refusing the line, so the row of t after it lands, under line.tcp.disconnect.on.error too. At the
+    // commit as the connection closes, the server logs no failure. The server logs no critical line, suspends no WAL
+    // table and releases every WAL writer of the connection, and no line creates a table named v.
+    private static void assertIlpTcpViewDropWithUncommittedRows(boolean isDisconnectOnError) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithoutIntervalCommits(
+                    null,
+                    PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS.getEnvVarName(), "3",
+                    PropertyKey.LINE_TCP_DISCONNECT_ON_ERROR.getEnvVarName(), Boolean.toString(isDisconnectOnError)
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                // set before v and t exist, so that it counts every take and release of their WAL writers
+                final HeldWalWriters heldWriters = new HeldWalWriters();
+                engine.setPoolListener(heldWriters);
+                createBackfillableView(serverMain, engine);
+                final long tableRowTsLo = parseFloorPartialTimestamp("2024-09-10");
+                // the rows sent to t so far: row x has x in column x, at x hours past tableRowTsLo
+                long tableRowCount = 0;
+                for (boolean isThresholdCommit : new boolean[]{true, false}) {
+                    if (!isThresholdCommit) {
+                        // v again, over the same base, as the previous case dropped it
+                        serverMain.execute("create materialized view v as (select sym, last(price) price, ts from base_price sample by 1h)");
+                        awaitRefreshed(engine, "v", 1, false);
+                        setRefreshLimit(serverMain, engine, "v", true);
+                        awaitRefreshed(engine, "v", 1, true);
+                    }
+                    capture.start();
+                    try (Sender sender = newTcpSender()) {
+                        writeViewRows(sender, "d", "07:00");
+                        tableRowCount++;
+                        sender.table("t").longColumn("x", tableRowCount).at(tableRowTsLo + tableRowCount * HOUR_MICROS, ChronoUnit.MICROS);
+                        sender.flush();
+                        // the connection took the writer of t for the line after the view row, so it holds the writer of v
+                        // with that row
+                        heldWriters.awaitHeld(1, 1);
+                        serverMain.execute("drop materialized view v");
+                        if (isThresholdCommit) {
+                            // 06:00 is row 3 of the writer, so its line meets the max-uncommitted-rows commit
+                            writeViewRows(sender, "d", "08:00", "06:00");
+                        } else {
+                            writeViewRows(sender, "d", "08:00");
+                        }
+                        tableRowCount++;
+                        sender.table("t").longColumn("x", tableRowCount).at(tableRowTsLo + tableRowCount * HOUR_MICROS, ChronoUnit.MICROS);
+                    }
+                    // the server released the connection's writers, and t applied the connection's rows
+                    heldWriters.awaitHeld(0, 0);
+                    serverMain.awaitTxn("t", isThresholdCommit ? 1 : 2);
+                    capture.drain();
+                    // the view's validator let the commit through, and the server refused no line
+                    assertLogCount(capture, "pre-commit check refused the transaction", 0);
+                    assertLogCount(capture, "could not process line data", 0);
+                    // the max-uncommitted-rows commit closed the writer, and the commit at the close logged nothing
+                    assertLogCount(
+                            capture,
+                            "Z I i\\.q\\.c\\.l\\.t\\.LineTcpMeasurementScheduler closing writer because table has been dropped \\(1\\) \\[table=v]",
+                            isThresholdCommit ? 1 : 0
+                    );
+                    assertLogCount(capture, "cannot commit writer transaction", 0);
+                    assertNoCriticalIlpLine(capture);
+                    serverMain.assertSql("select x from t", isThresholdCommit ? "x\n1\n2\n" : "x\n1\n2\n3\n4\n");
+                    serverMain.assertSql("select table_name from tables() where table_name = 'v'", "table_name\n");
+                    serverMain.assertSql("select name from wal_tables() where suspended", "name\n");
+                }
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
     // The commit interval logged the failed commit of view v's rows as a server fault: one critical line that quotes the
     // failure, with the stack trace, and no error line.
     private static void assertIntervalCommitCriticalLine(LogCapture capture, String failure) {
@@ -2979,6 +3065,45 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
             @Nullable String rendering,
             @Nullable String suppressedRendering
     ) {
+    }
+
+    // Counts the WAL writers of view v and of table t that threads hold: taken from their pool, which reports EV_CREATE
+    // the first time it fills a slot and EV_GET afterwards, and neither back in it nor expelled from it.
+    private static class HeldWalWriters implements PoolListener {
+        private final AtomicInteger tableHeldCount = new AtomicInteger();
+        private final AtomicInteger viewHeldCount = new AtomicInteger();
+
+        @Override
+        public void onEvent(byte factoryType, long thread, TableToken tableToken, short event, short segment, short position) {
+            if (factoryType != PoolListener.SRC_WAL_WRITER || tableToken == null) {
+                return;
+            }
+            final AtomicInteger heldCount;
+            if ("v".equals(tableToken.getTableName())) {
+                heldCount = viewHeldCount;
+            } else if ("t".equals(tableToken.getTableName())) {
+                heldCount = tableHeldCount;
+            } else {
+                return;
+            }
+            if (event == PoolListener.EV_CREATE || event == PoolListener.EV_GET) {
+                heldCount.incrementAndGet();
+            } else if (event == PoolListener.EV_RETURN || event == PoolListener.EV_OUT_OF_POOL_CLOSE) {
+                heldCount.decrementAndGet();
+            }
+        }
+
+        // Waits until threads hold exactly the counts of WAL writers of v and of t.
+        void awaitHeld(int expectedViewHeldCount, int expectedTableHeldCount) {
+            final long deadline = System.currentTimeMillis() + 60_000;
+            while (viewHeldCount.get() != expectedViewHeldCount || tableHeldCount.get() != expectedTableHeldCount) {
+                Assert.assertTrue(
+                        "held WAL writers [v=" + viewHeldCount.get() + ", t=" + tableHeldCount.get() + ']',
+                        System.currentTimeMillis() < deadline
+                );
+                Os.sleep(10);
+            }
+        }
     }
 
     // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
