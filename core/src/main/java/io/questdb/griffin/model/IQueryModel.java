@@ -122,7 +122,11 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
                     backupWhereClause(pool, m);
                 }
             }
-            current.setBackupWhereClause(ExpressionNode.deepClone(pool, current.getWhereClause()));
+            final ExpressionNode where = current.getWhereClause();
+            current.setBackupWhereClause(ExpressionNode.deepClone(pool, where));
+            if (where != null) {
+                walkWhereSubQueries(pool, where, false, 0);
+            }
             current = current.getNestedModel();
         }
     }
@@ -171,8 +175,71 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
                     restoreWhereClause(pool, m);
                 }
             }
-            current.setWhereClause(ExpressionNode.deepClone(pool, current.getBackupWhereClause()));
+            final ExpressionNode backup = current.getBackupWhereClause();
+            current.setWhereClause(ExpressionNode.deepClone(pool, backup));
+            if (backup != null) {
+                walkWhereSubQueries(pool, backup, true, 0);
+            }
             current = current.getNestedModel();
+        }
+    }
+
+    private static void walkWhereSubQueries(
+            final ObjectPool<ExpressionNode> pool,
+            final ExpressionNode node,
+            final boolean isRestore,
+            final int depth
+    ) {
+        if (depth >= ExpressionNode.ITERATIVE_TRAVERSAL_DEPTH) {
+            walkWhereSubQueriesIterative(pool, node, isRestore);
+            return;
+        }
+        if (node.queryModel != null) {
+            if (isRestore) {
+                restoreWhereClause(pool, node.queryModel);
+            } else {
+                backupWhereClause(pool, node.queryModel);
+            }
+        }
+        final int nextDepth = depth + 1;
+        if (node.lhs != null) {
+            walkWhereSubQueries(pool, node.lhs, isRestore, nextDepth);
+        }
+        if (node.rhs != null) {
+            walkWhereSubQueries(pool, node.rhs, isRestore, nextDepth);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            walkWhereSubQueries(pool, node.args.getQuick(i), isRestore, nextDepth);
+        }
+    }
+
+    private static void walkWhereSubQueriesIterative(
+            final ObjectPool<ExpressionNode> pool,
+            final ExpressionNode root,
+            final boolean isRestore
+    ) {
+        final ObjList<ExpressionNode> stack = new ObjList<>();
+        stack.add(root);
+        while (stack.size() > 0) {
+            final int top = stack.size() - 1;
+            final ExpressionNode n = stack.getQuick(top);
+            stack.setPos(top);
+            if (n.queryModel != null) {
+                if (isRestore) {
+                    restoreWhereClause(pool, n.queryModel);
+                } else {
+                    backupWhereClause(pool, n.queryModel);
+                }
+            }
+            if (n.lhs != null) {
+                stack.add(n.lhs);
+            }
+            if (n.rhs != null) {
+                stack.add(n.rhs);
+            }
+            for (int i = 0, size = n.args.size(); i < size; i++) {
+                stack.add(n.args.getQuick(i));
+            }
         }
     }
 

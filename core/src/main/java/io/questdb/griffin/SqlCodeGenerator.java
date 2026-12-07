@@ -4502,15 +4502,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return new WorkerFunctionLists(perWorkerGroupByFunctions, perWorkerKeyFunctions);
     }
 
-    private @Nullable ObjList<Function> compilePreparedSymbolPatternWorkerFilters(
+    private @NotNull ObjList<Function> compilePreparedSymbolPatternWorkerFilters(
             SqlExecutionContext executionContext,
             AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter filter,
             int sharedQueryWorkerCount,
             RecordMetadata metadata
     ) throws SqlException {
-        if (filter.isThreadSafe() || sharedQueryWorkerCount == 0) {
-            return null;
-        }
+        assert !filter.isThreadSafe() && sharedQueryWorkerCount > 0;
 
         final ExpressionNode providerExpression = filter.getProviderExpression();
         final ExpressionNode residualExpression = filter.getResidualExpression();
@@ -4564,15 +4562,33 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             @Nullable ExpressionNode filterExpr,
             RecordMetadata metadata
     ) throws SqlException {
-        if (filter instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter preparedFilter) {
-            return compilePreparedSymbolPatternWorkerFilters(
-                    executionContext,
-                    preparedFilter,
-                    sharedQueryWorkerCount,
-                    metadata
-            );
+        if (filter == null || filter.isThreadSafe() || sharedQueryWorkerCount <= 0) {
+            return null;
         }
-        if (filter != null && !filter.isThreadSafe() && sharedQueryWorkerCount > 0) {
+        // Compile per-worker filter clones with nested parallel operators disabled: a worker clone
+        // either inherits the owner's materialized sub-query state via offerStateTo() or runs inside
+        // an already-parallel worker, so spawning nested parallel factories inside it would both
+        // blow up compile time exponentially on nested sub-queries and risk re-entrant work-stealing
+        // deadlocks on PerWorkerLocks.
+        final boolean savedParallelFilter = executionContext.isParallelFilterEnabled();
+        final boolean savedParallelGroupBy = executionContext.isParallelGroupByEnabled();
+        final boolean savedParallelTopK = executionContext.isParallelTopKEnabled();
+        final boolean savedParallelHorizonJoin = executionContext.isParallelHorizonJoinEnabled();
+        final boolean savedParallelWindowJoin = executionContext.isParallelWindowJoinEnabled();
+        executionContext.setParallelFilterEnabled(false);
+        executionContext.setParallelGroupByEnabled(false);
+        executionContext.setParallelTopKEnabled(false);
+        executionContext.setParallelHorizonJoinEnabled(false);
+        executionContext.setParallelWindowJoinEnabled(false);
+        try {
+            if (filter instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter preparedFilter) {
+                return compilePreparedSymbolPatternWorkerFilters(
+                        executionContext,
+                        preparedFilter,
+                        sharedQueryWorkerCount,
+                        metadata
+                );
+            }
             assert filterExpr != null;
             ObjList<Function> workerFilters = new ObjList<>();
             try {
@@ -4587,8 +4603,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 throw th;
             }
             return workerFilters;
+        } finally {
+            executionContext.setParallelFilterEnabled(savedParallelFilter);
+            executionContext.setParallelGroupByEnabled(savedParallelGroupBy);
+            executionContext.setParallelTopKEnabled(savedParallelTopK);
+            executionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
+            executionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);
         }
-        return null;
     }
 
     private @Nullable ObjList<Function> compileWorkerFunctionsConditionally(
@@ -7779,8 +7800,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
 
         try {
-            // back up in case if the above factory steals the filter
-            model.setBackupWhereClause(deepClone(expressionNodePool, filterExpr));
+            // Preserve any outer backup of the full pre-extraction WHERE clause;
+            // only record the residual filter when no earlier backup exists.
+            if (model.getBackupWhereClause() == null) {
+                model.setBackupWhereClause(deepClone(expressionNodePool, filterExpr));
+            }
             model.setWhereClause(null);
         } catch (Throwable e) {
             Misc.free(filter, e);
@@ -14508,78 +14532,54 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             arrayColumnTypes.clear();
             tempKeyKinds.clear();
 
-            boolean pageFramingSupported = false;
-
             IQueryModel.backupWhereClause(expressionNodePool, model);
 
-            final IQueryModel nested = model.getNestedModel();
-            assert nested != null;
-
-            // check for special case time function aggregations
-            // check if underlying model has reference to hour(column) function
-            // condition - direct aggregation against table, e.g.
-            // 1. there is "hour(timestamp)" function somewhere
-            // 2. all other columns are functions that can be potentially resolved into known vector aggregate functions
-            // we also need to collect the index of the "hour(timestamp)" call so that we do not try to make it
-            // vector aggregate function and fail (or fallback to default impl)
-
-            int hourIndex = -1; // assume "hour(timestamp) does not exist
-            int timestampType = 0;
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                QueryColumn qc = columns.getQuick(i);
-                if (qc.getAst() == null || qc.getAst().type != FUNCTION) {
-                    // tough luck, no special case
-                    // reset hourIndex in case we found it before
-                    hourIndex = -1;
-                    break;
-
-                }
-                columnExpr = qc.getAst();
-
-                if (isHourKeyword(columnExpr.token) && columnExpr.paramCount == 1 && columnExpr.rhs.type == LITERAL) {
-                    // check the column type via aliasToColumnMap
-                    QueryColumn tableColumn = nested.getAliasToColumnMap().get(columnExpr.rhs.token);
-                    timestampType = tableColumn.getColumnType();
-                    if (isTimestamp(timestampType)) {
-                        hourIndex = i;
-                    }
-                }
-            }
-
-            if (hourIndex != -1) {
-                factory = generateSubQuery(model, executionContext);
-                pageFramingSupported = factory.supportsPageFrameCursor();
-                if (pageFramingSupported) {
-                    columnExpr = columns.getQuick(hourIndex).getAst();
-                    // find position of the hour() argument in the factory meta
-                    tempKeyIndexesInBase.add(SqlUtil.getColumnIndex(factory.getMetadata(), columnExpr.rhs.token));
-                    tempKeyIndex.add(hourIndex);
-                    // storage dimension for Rosti is INT when we use hour(). This function produces INT.
-                    tempKeyKinds.add(getTimestampDriver(timestampType).getGKKHourInt());
-                    arrayColumnTypes.add(INT);
-                } else {
-                    factory = Misc.free(factory);
-                }
-            }
-
-            if (factory == null) {
-                // we generated subquery for "hour" intrinsic, but that did not work out
-                if (hourIndex != -1) {
-                    IQueryModel.restoreWhereClause(expressionNodePool, model);
-                }
-                factory = generateSubQuery(model, executionContext);
-                pageFramingSupported = factory.supportsPageFrameCursor();
-            }
-
+            factory = generateSubQuery(model, executionContext);
             RecordMetadata baseMetadata = factory.getMetadata();
 
             boolean enableParallelGroupBy = executionContext.isParallelGroupByEnabled();
             // The vectorized (Rosti) group-by runs SIMD over raw page addresses with no
             // type-cast guard and no row-wise fallback, so it cannot read a column decoded
             // in its pre-conversion source type. Let the guarded Async group-by handle those.
-            boolean canVectorize = !factory.hasParquetConvertedColumns(executionContext);
+            final boolean canVectorize = !model.hasGroupingSets()
+                    && enableParallelGroupBy
+                    && factory.supportsPageFrameCursor()
+                    && !factory.hasParquetConvertedColumns(executionContext);
+
+            int hourIndex = -1;
+            int hourArgIndexInBase = -1;
+            int timestampType = 0;
+            if (canVectorize) {
+                // Check for special-case hour(timestamp) vector aggregation against a direct table scan:
+                // 1. every column is a FUNCTION (potential vector aggregate or hour(ts));
+                // 2. at least one column is hour(timestamp_col) referencing a timestamp column.
+                for (int i = 0, n = columns.size(); i < n; i++) {
+                    columnExpr = columns.getQuick(i).getAst();
+                    if (columnExpr.type != FUNCTION) {
+                        hourIndex = -1;
+                        break;
+                    }
+                    if (isHourKeyword(columnExpr.token) && columnExpr.paramCount == 1 && columnExpr.rhs.type == LITERAL) {
+                        final int colIdx = SqlUtil.getColumnIndex(baseMetadata, columnExpr.rhs.token);
+                        final int colType = baseMetadata.getColumnType(colIdx);
+                        if (isTimestamp(colType)) {
+                            timestampType = colType;
+                            hourIndex = i;
+                            hourArgIndexInBase = colIdx;
+                        }
+                    }
+                }
+                if (hourIndex != -1) {
+                    tempKeyIndexesInBase.add(hourArgIndexInBase);
+                    tempKeyIndex.add(hourIndex);
+                    // storage dimension for Rosti is INT when we use hour(). This function produces INT.
+                    tempKeyKinds.add(getTimestampDriver(timestampType).getGKKHourInt());
+                    arrayColumnTypes.add(INT);
+                }
+            }
+
             // Inspect model for possibility of vector aggregate intrinsics.
-            if (!model.hasGroupingSets() && canVectorize && enableParallelGroupBy && pageFramingSupported && assembleKeysAndFunctionReferences(columns, baseMetadata, hourIndex)) {
+            if (canVectorize && assembleKeysAndFunctionReferences(columns, baseMetadata, hourIndex)) {
                 // Create baseMetadata from everything we've gathered.
                 GenericRecordMetadata meta = new GenericRecordMetadata();
 
@@ -14681,17 +14681,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                 // Free the vector aggregate functions since we didn't use them.
                 Misc.freeObjList(tempVaf);
-            }
-
-            if (hourIndex != -1) {
-                // uh-oh, we had special case keys, but could not find implementation for the functions
-                // release factory we created unnecessarily
-                factory = Misc.free(factory);
-                // create factory on top level model
-                IQueryModel.restoreWhereClause(expressionNodePool, model);
-                factory = generateSubQuery(model, executionContext);
-                // and reset baseMetadata
-                baseMetadata = factory.getMetadata();
             }
 
             final int timestampIndex = getTimestampIndex(model, factory);
@@ -16801,7 +16790,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         GenericRecordMetadata dfcFactoryMeta = GenericRecordMetadata.copyOfNew(metadata);
         final int latestByColumnCount = prepareLatestByColumnIndexes(latestBy, queryMeta);
         final TableToken tableToken = metadata.getTableToken();
-        ExpressionNode withinExtracted;
 
         if (latestByColumnCount == 1 && !SqlUtil.containsWithin(model.getWhereClause(), sqlNodeStack)) {
             final int keyIndex = listColumnFilterA.getColumnIndexFactored(0);
@@ -16810,28 +16798,27 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
         }
 
+        prefixes.clear();
         if (latestByColumnCount > 0 && configuration.useWithinLatestByOptimisation()) {
-            withinExtracted = getWhereClauseParser().extractWithin(
-                    model,
-                    model.getWhereClause(),
-                    queryMeta,
-                    functionParser,
-                    executionContext,
-                    prefixes
-            );
-
             boolean allSymbolsAreIndexed = true;
-            if (prefixes.size() > 0) {
-                for (int i = 0; i < latestByColumnCount; i++) {
-                    int idx = listColumnFilterA.getColumnIndexFactored(i);
-                    if (!isSymbol(queryMeta.getColumnType(idx)) || !queryMeta.isColumnIndexed(idx)) {
-                        allSymbolsAreIndexed = false;
-                    }
+            for (int i = 0; i < latestByColumnCount; i++) {
+                int idx = listColumnFilterA.getColumnIndexFactored(i);
+                if (!isSymbol(queryMeta.getColumnType(idx)) || !queryMeta.isColumnIndexed(idx)) {
+                    allSymbolsAreIndexed = false;
+                    break;
                 }
             }
-
             if (allSymbolsAreIndexed) {
-                model.setWhereClause(withinExtracted);
+                model.setWhereClause(
+                        getWhereClauseParser().extractWithin(
+                                model,
+                                model.getWhereClause(),
+                                queryMeta,
+                                functionParser,
+                                executionContext,
+                                prefixes
+                        )
+                );
             }
         }
 

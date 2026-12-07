@@ -424,7 +424,7 @@ public final class WhereClauseParser implements Mutable {
                 }
             }
             applyKeyExclusions(translator, functionParser, metadata, executionContext, model);
-            model.filter = collapseIntrinsicNodes(root);
+            model.filter = collapseIntrinsicNodes(root, false);
             createKeyValueBindVariables(model, functionParser, executionContext);
             return model;
         } catch (Throwable th) {
@@ -1153,7 +1153,7 @@ public final class WhereClauseParser implements Mutable {
         }
         // special case for ts = (<subquery>) and similar cases
         if (a.type == ExpressionNode.LITERAL && isTimestamp(a) && b.type == ExpressionNode.QUERY) {
-            Function func = functionParser.parseFunction(b, m, executionContext);
+            Function func = parseScalarSubQueryBound(b, functionParser, m, executionContext);
             try {
                 if (checkCursorFunctionReturnsSingleTimestamp(func)) {
                     final Function ownedFunc = func;
@@ -2346,8 +2346,8 @@ public final class WhereClauseParser implements Mutable {
                 throw th;
             }
         } else if (compareWithNode.type == ExpressionNode.QUERY) {
-            // special case for ts = (<subquery>) and similar cases
-            Function func = functionParser.parseFunction(compareWithNode, metadata, executionContext);
+            // special case for ts > (<subquery>) and similar cases
+            Function func = parseScalarSubQueryBound(compareWithNode, functionParser, metadata, executionContext);
             try {
                 if (checkCursorFunctionReturnsSingleTimestamp(func)) {
                     final Function ownedFunc = func;
@@ -2415,8 +2415,8 @@ public final class WhereClauseParser implements Mutable {
                 throw th;
             }
         } else if (compareWithNode.type == ExpressionNode.QUERY) {
-            // special case for ts = (<subquery>) and similar cases
-            Function func = functionParser.parseFunction(compareWithNode, metadata, executionContext);
+            // special case for ts < (<subquery>) and similar cases
+            Function func = parseScalarSubQueryBound(compareWithNode, functionParser, metadata, executionContext);
             try {
                 if (checkCursorFunctionReturnsSingleTimestamp(func)) {
                     final Function ownedFunc = func;
@@ -2821,23 +2821,23 @@ public final class WhereClauseParser implements Mutable {
         state.tempKeyExcludedValueType.addAll(tempKeyExcludedValueType);
     }
 
-    // removes nodes extracted into special symbol/key or timestamp filters from given node
-    private ExpressionNode collapseIntrinsicNodes(ExpressionNode node) {
+    // removes nodes extracted into special symbol/key, timestamp, or within filters from given node
+    private ExpressionNode collapseIntrinsicNodes(ExpressionNode node, boolean isOrCollapsed) {
         if (node == null || node.intrinsicValue == IntrinsicModel.TRUE) {
             return null;
         }
         if (node.lhs == null && node.rhs == null) {
-            return collapseNulls0(node);
+            return collapseNulls0(node, isOrCollapsed);
         }
         ExpressionNode cur = node;
         try {
             outer:
             for (; ; ) {
                 for (; ; ) {
-                    final ExpressionNode lhs = collapseNulls0(cur.lhs);
+                    final ExpressionNode lhs = collapseNulls0(cur.lhs, isOrCollapsed);
                     if (lhs != null && lhs.intrinsicValue != IntrinsicModel.TRUE) {
                         if (lhs.lhs == null && lhs.rhs == null) {
-                            cur.lhs = collapseNulls0(lhs);
+                            cur.lhs = collapseNulls0(lhs, isOrCollapsed);
                             break;
                         }
                         nodeSearchStack.push(cur);
@@ -2849,10 +2849,10 @@ public final class WhereClauseParser implements Mutable {
                     }
                 }
                 for (; ; ) {
-                    final ExpressionNode rhs = collapseNulls0(cur.rhs);
+                    final ExpressionNode rhs = collapseNulls0(cur.rhs, isOrCollapsed);
                     if (rhs != null && rhs.intrinsicValue != IntrinsicModel.TRUE) {
                         if (rhs.lhs == null && rhs.rhs == null) {
-                            cur.rhs = collapseNulls0(rhs);
+                            cur.rhs = collapseNulls0(rhs, isOrCollapsed);
                         } else {
                             nodeSearchStack.push(cur);
                             nodeSearchState.add(1);
@@ -2862,7 +2862,7 @@ public final class WhereClauseParser implements Mutable {
                     } else {
                         cur.rhs = null;
                     }
-                    ExpressionNode result = collapseNulls0(cur);
+                    ExpressionNode result = collapseNulls0(cur, isOrCollapsed);
                     for (; ; ) {
                         final int topIdx = nodeSearchState.size() - 1;
                         if (topIdx < 0) {
@@ -2876,7 +2876,7 @@ public final class WhereClauseParser implements Mutable {
                             break;
                         }
                         cur.rhs = result;
-                        result = collapseNulls0(cur);
+                        result = collapseNulls0(cur, isOrCollapsed);
                     }
                 }
             }
@@ -2885,13 +2885,15 @@ public final class WhereClauseParser implements Mutable {
         }
     }
 
-    private ExpressionNode collapseNulls0(ExpressionNode node) {
+    private ExpressionNode collapseNulls0(ExpressionNode node, boolean isOrCollapsed) {
         if (node == null || node.intrinsicValue == IntrinsicModel.TRUE) {
             return null;
         }
-        // a column whose name spells "and" is a LITERAL without operands: collapsing it as an AND would
-        // replace it with its missing operand and drop it from the filter
-        if (node.queryModel == null && node.type != ExpressionNode.LITERAL && isAndKeyword(node.token)) {
+        // Columns named "and" or "or" are LITERAL nodes without operands; collapsing them as
+        // logical operators would replace them with a missing operand and drop them from the filter.
+        if (node.queryModel == null
+                && node.type != ExpressionNode.LITERAL
+                && (isAndKeyword(node.token) || (isOrCollapsed && isOrKeyword(node.token)))) {
             if (node.lhs == null || node.lhs.intrinsicValue == IntrinsicModel.TRUE) {
                 return node.rhs;
             }
@@ -2900,84 +2902,6 @@ public final class WhereClauseParser implements Mutable {
             }
         }
         return node;
-    }
-
-    private ExpressionNode collapseWithin0(ExpressionNode node) {
-        if (node == null || (isWithinKeyword(node.token))) {
-            return null;
-        }
-        if (node.queryModel == null && node.token != null && (isAndKeyword(node.token) || isOrKeyword(node.token))) {
-            if (node.lhs == null || (isWithinKeyword(node.lhs.token))) {
-                return node.rhs;
-            }
-            if (node.rhs == null || (isWithinKeyword(node.rhs.token))) {
-                return node.lhs;
-            }
-        }
-        return node;
-    }
-
-    private ExpressionNode collapseWithinNodes(ExpressionNode node) {
-        if (node == null || isWithinKeyword(node.token)) {
-            return null;
-        }
-        if (node.lhs == null && node.rhs == null) {
-            return collapseWithin0(node);
-        }
-        ExpressionNode cur = node;
-        try {
-            outer:
-            for (; ; ) {
-                for (; ; ) {
-                    final ExpressionNode lhs = collapseWithin0(cur.lhs);
-                    if (lhs != null && !isWithinKeyword(lhs.token)) {
-                        if (lhs.lhs == null && lhs.rhs == null) {
-                            cur.lhs = collapseWithin0(lhs);
-                            break;
-                        }
-                        nodeSearchStack.push(cur);
-                        nodeSearchState.add(0);
-                        cur = lhs;
-                    } else {
-                        cur.lhs = null;
-                        break;
-                    }
-                }
-                for (; ; ) {
-                    final ExpressionNode rhs = collapseWithin0(cur.rhs);
-                    if (rhs != null && !isWithinKeyword(rhs.token)) {
-                        if (rhs.lhs == null && rhs.rhs == null) {
-                            cur.rhs = collapseWithin0(rhs);
-                        } else {
-                            nodeSearchStack.push(cur);
-                            nodeSearchState.add(1);
-                            cur = rhs;
-                            continue outer;
-                        }
-                    } else {
-                        cur.rhs = null;
-                    }
-                    ExpressionNode result = collapseWithin0(cur);
-                    for (; ; ) {
-                        final int topIdx = nodeSearchState.size() - 1;
-                        if (topIdx < 0) {
-                            return result;
-                        }
-                        final int state = nodeSearchState.getQuick(topIdx);
-                        nodeSearchState.setPos(topIdx);
-                        cur = nodeSearchStack.pop();
-                        if (state == 0) {
-                            cur.lhs = result;
-                            break;
-                        }
-                        cur.rhs = result;
-                        result = collapseWithin0(cur);
-                    }
-                }
-            }
-        } finally {
-            clearNodeSearchStack();
-        }
     }
 
     /**
@@ -4014,7 +3938,7 @@ public final class WhereClauseParser implements Mutable {
             SqlExecutionContext executionContext,
             LongList prefixes) throws SqlException {
 
-        if (isWithinKeyword(node.token)) {
+        if (node.type != ExpressionNode.LITERAL && isWithinKeyword(node.token)) {
 
             if (prefixes.size() > 0) {
                 throw SqlException.$(node.position, "Multiple 'within' expressions not supported");
@@ -4059,6 +3983,7 @@ public final class WhereClauseParser implements Mutable {
                     processArgument(inArg, metadata, functionParser, executionContext, hashColumnType, prefixes);
                 }
             }
+            node.intrinsicValue = IntrinsicModel.TRUE;
             return true;
         } else {
             return false;
@@ -4483,14 +4408,14 @@ public final class WhereClauseParser implements Mutable {
         // see: http://en.wikipedia.org/wiki/Tree_traversal
 
         if (removeWithin(translator, node, metadata, functionParser, executionContext, prefixes)) {
-            return collapseWithinNodes(node);
+            return null;
         }
 
         ExpressionNode root = node;
         stack.clear();
         while (!stack.isEmpty() || node != null) {
             if (node != null) {
-                if (node.token != null && (isAndKeyword(node.token) || isOrKeyword(node.token))) {
+                if (node.type != ExpressionNode.LITERAL && node.token != null && (isAndKeyword(node.token) || isOrKeyword(node.token))) {
                     if (!removeWithin(translator, node.rhs, metadata, functionParser, executionContext, prefixes)) {
                         stack.push(node.rhs);
                     }
@@ -4503,7 +4428,7 @@ public final class WhereClauseParser implements Mutable {
             }
         }
 
-        return collapseWithinNodes(root);
+        return prefixes.size() == 0 ? root : collapseIntrinsicNodes(root, true);
     }
 
     private static final class SavedState {

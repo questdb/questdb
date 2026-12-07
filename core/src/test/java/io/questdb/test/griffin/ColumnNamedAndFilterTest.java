@@ -24,10 +24,12 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -268,6 +270,141 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
                     1\t1
                     3\t2
                     """);
+        });
+    }
+
+    @Test
+    public void testWithinLatestByOptimisationColumnsNamedAndOrWithin() throws Exception {
+        setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            Assert.assertTrue(configuration.useWithinLatestByOptimisation());
+            execute("""
+                    CREATE TABLE tw (
+                        k INT,
+                        "and" BOOLEAN,
+                        "or" BOOLEAN,
+                        "within" BOOLEAN,
+                        g GEOHASH(6c),
+                        s SYMBOL INDEX,
+                        s_plain SYMBOL,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO tw VALUES
+                    (1, true,  true,  true,  #u33d8b, 'a', 'a', '2024-01-01T00:00:00.000000Z'),
+                    (2, false, false, false, #u33d8b, 'a', 'a', '2024-01-02T00:00:00.000000Z'),
+                    (3, true,  true,  true,  #u33d8b, 'b', 'b', '2024-01-03T00:00:00.000000Z'),
+                    (4, false, false, false, #46swgj, 'b', 'b', '2024-01-04T00:00:00.000000Z')
+                    """);
+            execute("""
+                    CREATE TABLE ti (
+                        k INT,
+                        "and" INT,
+                        "or" INT,
+                        "within" INT,
+                        g GEOHASH(6c),
+                        s SYMBOL INDEX,
+                        s_plain SYMBOL,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO ti VALUES
+                    (1, 1, 1, 1, #u33d8b, 'a', 'a', '2024-01-01T00:00:00.000000Z'),
+                    (2, 2, 2, 2, #u33d8b, 'a', 'a', '2024-01-02T00:00:00.000000Z'),
+                    (3, 1, 1, 1, #u33d8b, 'b', 'b', '2024-01-03T00:00:00.000000Z'),
+                    (4, 2, 2, 2, #46swgj, 'b', 'b', '2024-01-04T00:00:00.000000Z')
+                    """);
+
+            // 1. Bare qualified BOOLEAN columns named "and", "or", "within" (and uppercase variants)
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"and\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"AND\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"OR\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"WITHIN\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+
+            // 2. Comparisons on non-BOOLEAN (INT) columns, qualified and unqualified
+            assertSizedRows("SELECT k FROM ti WHERE ti.\"and\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE ti.\"or\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE ti.\"within\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE \"and\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE \"or\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE \"within\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+
+            // 3. Nested conjunctions/disjunctions that previously dropped the column silently
+            assertSizedRows("SELECT k FROM tw WHERE (tw.k > 0 AND tw.\"or\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE (tw.k > 0 AND tw.\"and\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE (tw.k > 0 AND tw.\"within\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE (tw.k = 99 OR tw.\"or\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE (tw.k = 99 OR tw.\"and\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE (tw.k = 99 OR tw.\"within\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+
+            // 4. Combined with an actual WITHIN clause (on both sides of AND)
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND tw.\"or\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" AND g WITHIN (#u33) LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND tw.\"and\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND tw.\"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE g WITHIN (#u33) AND ti.\"or\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE g WITHIN (#u33) AND ti.\"and\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM ti WHERE g WITHIN (#u33) AND ti.\"within\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND (tw.k > 0 AND tw.\"or\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND (tw.k > 0 AND tw.\"within\") = true LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+
+            // 5. Bare WITHIN (root removed directly) and unextracted NOT (g WITHIN (...))
+            //    With query.within.latest.by.optimisation.enabled=true on indexed s:
+            //    latest row of 'a' is k=2 (#u33d8b -> matches #u33); latest row of 'b' is k=4 (#46swgj -> does not match #u33).
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) LATEST ON ts PARTITION BY s", "k\n2\n");
+            //    NOT (g WITHIN (#u33)) is not extracted; only row k=4 (#46swgj) satisfies it.
+            assertSizedRows("SELECT k FROM tw WHERE NOT (g WITHIN (#u33)) LATEST ON ts PARTITION BY s", "k\n4\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND NOT (g WITHIN (#46s)) LATEST ON ts PARTITION BY s", "k\n2\n3\n");
+
+            // 6. Non-indexed and non-SYMBOL LATEST ON with WITHIN + residual must not mutate WHERE in place
+            assertSizedRows("SELECT k FROM ti WHERE g WITHIN (#u33) AND ti.k > 0 LATEST ON ts PARTITION BY s_plain", "k\n2\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND tw.\"or\" LATEST ON ts PARTITION BY k", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" LATEST ON ts PARTITION BY s_plain", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"within\" LATEST ON ts PARTITION BY s_plain", "k\n1\n3\n");
+
+            // 7. Top-level OR with WITHIN and with columns named "and"/"or", plus tokenless sub-queries
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" OR tw.\"and\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) OR tw.\"or\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND (tw.k = 99 OR tw.\"or\") LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE s IN (SELECT s FROM tw WHERE tw.\"within\") LATEST ON ts PARTITION BY s", "k\n2\n4\n");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" AND (SELECT true) LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+
+            // 8. SqlUtil.containsWithin must ignore LITERAL column named "within" (allows key OR normalisation and JIT)
+            assertSizedRows("SELECT k FROM tw WHERE (s = 'a' OR s = 'b') AND tw.\"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+
+            // 8. Bind variables and JIT on/off
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            ObjList<BindVarTuple> bindCases = new ObjList<>();
+            bindCases.add(BindVarTuple.ok("1", "k\n1\n3\n", s -> s.setInt(0, 1)));
+            bindCases.add(BindVarTuple.ok("2", "k\n2\n4\n", s -> s.setInt(0, 2)));
+            assertQuery("SELECT k FROM ti WHERE ti.\"or\" = $1 LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(bindCases);
+
+            final int savedJit = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" AND tw.\"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(savedJit);
+            }
+
+            // 9. Parquet partitions and empty table
+            execute("ALTER TABLE tw CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
+            assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND tw.\"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+
+            execute("CREATE TABLE tw_empty (k INT, \"and\" BOOLEAN, \"or\" BOOLEAN, \"within\" BOOLEAN, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertSizedRows("SELECT k FROM tw_empty WHERE tw_empty.\"or\" LATEST ON ts PARTITION BY s", "k\n");
+            assertSizedRows("SELECT k FROM tw_empty WHERE tw_empty.\"within\" LATEST ON ts PARTITION BY s", "k\n");
         });
     }
 
