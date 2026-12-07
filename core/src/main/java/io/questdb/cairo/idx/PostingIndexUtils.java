@@ -1369,7 +1369,7 @@ public final class PostingIndexUtils {
      * Returns true when {@code path} (trimmed to {@code pathTrimTo}) holds at
      * least one {@code .pv} value file belonging to {@code (columnName, postingColumnNameTxn)}.
      * Ignores {@code .pc} covering sidecars to avoid host-token-0 aliasing with
-     * {@link #COLUMN_NAME_TXN_NONE}. Propagates {@link CairoException} when
+     * {@link TableUtils#COLUMN_NAME_TXN_NONE}. Propagates {@link CairoException} when
      * directory iteration fails, and leaves {@code path} trimmed to {@code pathTrimTo}.
      */
     public static boolean hasSealedValueFiles(
