@@ -231,10 +231,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     // COMPACTION_NONE because it must NOT earn the decline backoff: the next save point moves the pin, not time,
     // so the partition stays eligible for the first commit after it.
     private static final int COMPACTION_WAITING_FOR_SAVE_POINT = 7;
-    // A WAL block that writes delta-active partitions takes transactions of at most this many rows. The block sorts
-    // all its rows, 40 to 160 ns a row by how its transactions overlap, while Delta publishes one transaction's
-    // internally sorted rows without sorting them, for about 50 us a transaction: batching pays below a few hundred
-    // to a thousand rows a transaction.
+    // A WAL block that writes delta-active partitions takes transactions of at most this many rows, unless it applies
+    // without the sort. The block sorts all its rows, 40 to 160 ns a row by how its transactions overlap, while Delta
+    // publishes one transaction's internally sorted rows without sorting them, for about 50 us a transaction: batching
+    // pays below a few hundred to a thousand rows a transaction. A block of one WAL segment's transactions in
+    // timestamp order sorts nothing, so it takes larger transactions too.
     private static final int DELTA_BLOCK_MAX_TXN_ROWS = 500;
     private static final long IGNORE = -1L;
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
@@ -11113,12 +11114,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     /**
      * Ends a block that writes delta-active partitions before its first transaction of more than
-     * {@link #DELTA_BLOCK_MAX_TXN_ROWS} rows. A first transaction that large applies alone.
+     * {@link #DELTA_BLOCK_MAX_TXN_ROWS} rows, whose sort would cost more than the transaction's own publication. A
+     * block that applies without the sort takes such a transaction as it takes a small one: when the block's
+     * sort-free prefix holds the first large transaction, the block is that prefix, and ends where the sort would
+     * start. A first transaction that large applies alone otherwise.
      */
     private int endBlockAtLargeTxn(long seqTxn, int blockSize) {
         for (int k = 0; k < blockSize; k++) {
             if (walTxnDetails.getSegmentRowHi(seqTxn + k) - walTxnDetails.getSegmentRowLo(seqTxn + k) > DELTA_BLOCK_MAX_TXN_ROWS) {
-                return Math.max(k, 1);
+                final int sortFreeTxnCount = walTxnDetails.getLastBlockSortFreeTxnCount();
+                return k < sortFreeTxnCount ? sortFreeTxnCount : Math.max(k, 1);
             }
         }
         return blockSize;

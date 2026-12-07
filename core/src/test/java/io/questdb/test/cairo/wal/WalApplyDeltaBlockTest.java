@@ -262,17 +262,36 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLargeInOrderTransactionsApplyAsOneBlock() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("large_in_order");
+            // One WAL writer's transactions in timestamp order, larger than a sorted block takes: the block applies
+            // them without the sort, so it takes them all, and ends before the transaction that overlaps them,
+            // where the sort would start.
+            insertRows("large_in_order", 0, 501, 0);
+            insertRows("large_in_order", 1, 600, 501);
+            insertRows("large_in_order", 2, 700, 1_101);
+            insert("large_in_order", 3, 1);
+            drainWalQueue();
+            assertEquals(2, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 3, 1_801, applied);
+            assertPublication(publications.getQuick(1), applied + 4, applied + 4, 1, applied);
+        });
+    }
+
+    @Test
     public void testLargeTransactionsApplyAlone() throws Exception {
         assertMemoryLeak(() -> {
             final long applied = createTable("large");
-            // A transaction of more rows than a Delta block takes applies alone, as Delta publishes its sorted rows
-            // for less than a block sorts them. Blocks end around it; one of exactly the limit still joins.
+            // A transaction of more rows than a Delta block takes applies alone when the block sorts, as Delta
+            // publishes its sorted rows for less than a block sorts them: these transactions overlap. Blocks end
+            // around it; one of exactly the limit still joins.
             insertRows("large", 0, 501);
-            insert("large", 1, 10, 20);
+            insert("large", 1, 1, 2);
             insertRows("large", 2, 500);
             insertRows("large", 3, 501);
             insertRows("large", 4, 600);
-            insert("large", 5, 15);
+            insert("large", 5, 5);
             drainWalQueue();
             assertEquals(5, publications.size());
             assertPublication(publications.getQuick(0), applied + 1, applied + 1, 501, applied);
@@ -349,8 +368,14 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
 
     // One WAL transaction, the test's k-th, of rows a second apart from 2020-01-01T00:00:01; values name it.
     private static void insertRows(String table, int k, int rows) throws Exception {
+        insertRows(table, k, rows, 0);
+    }
+
+    // One WAL transaction, the test's k-th, of rows a second apart from the second after the given one of
+    // 2020-01-01; values name it.
+    private static void insertRows(String table, int k, int rows, long afterSecond) throws Exception {
         execute("INSERT INTO " + table + " SELECT (" + k * 100 + " + x % 100)::INT, (" + DAY_2020_01_01
-                + " + x * 1_000_000)::TIMESTAMP FROM long_sequence(" + rows + ")");
+                + " + (" + afterSecond + " + x) * 1_000_000)::TIMESTAMP FROM long_sequence(" + rows + ")");
     }
 
     private void assertLastPartitionTakesNoFastAppend() throws Exception {

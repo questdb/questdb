@@ -92,6 +92,10 @@ public class WalTxnDetails implements QuietCloseable {
     // Whether the last calculateInsertTransactionBlock() call stopped at the row limit, i.e. more
     // transactions were loaded and a bigger limit would have made the block bigger.
     private boolean isLastBlockCutByRowLimit;
+    // How many leading txns of the last calculateInsertTransactionBlock() block TableWriter would apply without the
+    // sort if the block ended after them: non-dedup, one WAL segment, each txn in order and not overlapping the txns
+    // before it.
+    private int lastBlockSortFreeTxnCount;
     // How many txns to load in the first batch of a look-ahead read, and how few loaded txns left over
     // make the apply job read more. Starts from cairo.wal.apply.look.ahead.txn.count; with
     // cairo.wal.apply.block.size positive, every read re-sizes it to one block's worth of txns.
@@ -346,6 +350,9 @@ public class WalTxnDetails implements QuietCloseable {
         // non-dedup, single WAL segment, every txn in order and not overlapping the
         // txns before it. Once false, it stays false for the rest of the block.
         boolean isSortFree = !isCommitDedupMode && getTxnInOrder(seqTxn);
+        // The length of the block's sort-free prefix. The loop counts a txn before it joins the block, so the end
+        // clamps the count to the block that a break or a trim leaves.
+        int sortFreeTxnCount = isSortFree ? 1 : 0;
         final long firstWalSegment = getWalSegment(seqTxn);
 
         if (getCommitToTimestamp(seqTxn) != FORCE_FULL_COMMIT && getDedupMode(seqTxn) != WAL_DEDUP_MODE_REPLACE_RANGE) {
@@ -356,6 +363,9 @@ public class WalTxnDetails implements QuietCloseable {
                         && getWalSegment(nextTxn) == firstWalSegment
                         && getTxnInOrder(nextTxn)
                         && getMinTimestamp(nextTxn) >= blockMaxTs;
+                if (isSortFree) {
+                    sortFreeTxnCount = blockSize + 1;
+                }
                 // TableWriter applies a non-dedup block of in-order, non-overlapping txns from
                 // one WAL segment without the sort, see prepareCopySegments(). Only a sorted
                 // block must fit the sort key. The check covers the whole block, including the
@@ -433,6 +443,7 @@ public class WalTxnDetails implements QuietCloseable {
             blockSize = maxBlockSize;
             totalRowCount = trimmedRowCount;
         }
+        lastBlockSortFreeTxnCount = Math.min(sortFreeTxnCount, blockSize);
         pressureControl.updateInflightTxnBlockLength(blockSize, totalRowCount);
         return blockSize;
     }
@@ -468,6 +479,15 @@ public class WalTxnDetails implements QuietCloseable {
             }
         }
         return toSeqTxn;
+    }
+
+    /**
+     * Returns how many leading transactions of the block the last {@code calculateInsertTransactionBlock()} call formed
+     * TableWriter would apply without the sort, if the block ended after them, see {@link #prepareCopySegments}: 0
+     * when the block's first transaction needs the sort.
+     */
+    public int getLastBlockSortFreeTxnCount() {
+        return lastBlockSortFreeTxnCount;
     }
 
     public long getLastSeqTxn() {
