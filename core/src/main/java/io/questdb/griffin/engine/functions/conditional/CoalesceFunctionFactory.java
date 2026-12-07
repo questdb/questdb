@@ -56,6 +56,7 @@ import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -82,10 +83,6 @@ public class CoalesceFunctionFactory implements FunctionFactory {
         if (args == null || args.size() < 2) {
             throw SqlException.$(position, "coalesce can be used with 2 or more arguments");
         }
-        if (args.size() > 2) {
-            // copy, args collection will be reused by sql parser
-            args = new ObjList<>(args);
-        }
 
         // Similar to CASE function.
         // compute return type in this loop
@@ -100,8 +97,14 @@ public class CoalesceFunctionFactory implements FunctionFactory {
             );
         }
 
+        // A cast can close the argument it replaces, so it replaces the argument in args: when this
+        // method throws, the caller closes the casts, not the arguments they replaced.
         for (int i = 0; i < argsSize; i++) {
             args.setQuick(i, CaseCommon.getCastToCommonTypeFunction(args.getQuick(i), argPositions.getQuick(i), returnType, configuration, sqlExecutionContext));
+        }
+        if (argsSize > 2) {
+            // copy, args collection will be reused by sql parser
+            args = new ObjList<>(args);
         }
 
         return switch (tagOf(returnType)) {
@@ -132,9 +135,14 @@ public class CoalesceFunctionFactory implements FunctionFactory {
             case VARCHAR ->
                     argsSize == 2 ? new TwoVarcharCoalesceFunction(args) : new VarcharCoalesceFunction(args, argsSize);
             case UUID -> argsSize == 2 ? new TwoUuidCoalesceFunction(args) : new UuidCoalesceFunction(args, argsSize);
-            case BOOLEAN, SHORT, BYTE, CHAR ->
-                // Null on these data types not supported
-                    args.getQuick(0);
+            case BOOLEAN, SHORT, BYTE, CHAR -> {
+                // coalesce() supports no NULL for these types and returns the first argument; close
+                // the others, which nothing reads
+                for (int i = 1; i < argsSize; i++) {
+                    args.setQuick(i, Misc.free(args.getQuick(i)));
+                }
+                yield args.getQuick(0);
+            }
             case DECIMAL8 ->
                     argsSize == 2 ? new TwoDecimal8CoalesceFunction(returnType, args) : new Decimal8CoalesceFunction(returnType, args, argsSize);
             case DECIMAL16 ->

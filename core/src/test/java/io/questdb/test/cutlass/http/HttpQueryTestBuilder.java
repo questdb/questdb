@@ -63,6 +63,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.nanotime.NanosecondClockImpl;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.mp.TestWorkerPool;
@@ -78,6 +79,7 @@ import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
 public class HttpQueryTestBuilder {
 
     private static final Log LOG = LogFactory.getLog(HttpQueryTestBuilder.class);
+    private MillisecondClock circuitBreakerClock;
     private String copyExportRoot;
     private String copyInputRoot;
     private FactoryProvider factoryProvider;
@@ -92,6 +94,8 @@ public class HttpQueryTestBuilder {
     private MicrosecondClock microsecondClock;
     private NanosecondClock nanosecondClock = NanosecondClockImpl.INSTANCE;
     private QueryFutureUpdateListener queryFutureUpdateListener;
+    // Per-query native memory limit (cairo.query.memory.limit.bytes); -1 keeps the default.
+    private long queryMemoryLimitBytes = -1;
     private long queryTimeout = -1;
     private SecurityContext securityContext = null;
     private int sendBufferSize = -1;
@@ -156,6 +160,11 @@ public class HttpQueryTestBuilder {
                 public @NotNull SqlExecutionCircuitBreakerConfiguration getCircuitBreakerConfiguration() {
                     return new DefaultSqlExecutionCircuitBreakerConfiguration() {
                         @Override
+                        public @NotNull MillisecondClock getClock() {
+                            return circuitBreakerClock != null ? circuitBreakerClock : super.getClock();
+                        }
+
+                        @Override
                         public long getQueryTimeout() {
                             return queryTimeout > 0 || queryTimeout == SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK
                                     ? queryTimeout
@@ -186,6 +195,11 @@ public class HttpQueryTestBuilder {
                 @Override
                 public CharSequence getSqlCopyInputRoot() {
                     return copyInputRoot != null ? copyInputRoot : super.getSqlCopyInputRoot();
+                }
+
+                @Override
+                public long getQueryMemoryLimitBytes() {
+                    return queryMemoryLimitBytes >= 0 ? queryMemoryLimitBytes : super.getQueryMemoryLimitBytes();
                 }
 
                 @Override
@@ -360,6 +374,11 @@ public class HttpQueryTestBuilder {
         return this;
     }
 
+    public HttpQueryTestBuilder withCircuitBreakerClock(MillisecondClock circuitBreakerClock) {
+        this.circuitBreakerClock = circuitBreakerClock;
+        return this;
+    }
+
     public HttpQueryTestBuilder withCopyExportRoot(String copyExportRoot) {
         this.copyExportRoot = copyExportRoot;
         return this;
@@ -417,6 +436,11 @@ public class HttpQueryTestBuilder {
 
     public HttpQueryTestBuilder withQueryFutureUpdateListener(QueryFutureUpdateListener queryFutureUpdateListener) {
         this.queryFutureUpdateListener = queryFutureUpdateListener;
+        return this;
+    }
+
+    public HttpQueryTestBuilder withQueryMemoryLimitBytes(long queryMemoryLimitBytes) {
+        this.queryMemoryLimitBytes = queryMemoryLimitBytes;
         return this;
     }
 

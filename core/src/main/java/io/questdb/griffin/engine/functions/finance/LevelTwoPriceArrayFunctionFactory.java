@@ -38,7 +38,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -57,24 +56,19 @@ public class LevelTwoPriceArrayFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        try {
-            for (int i = 1; i < 3; i++) {
-                final int dims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(i).getType());
-                if (dims > 0 && dims != 1) {
-                    throw SqlException.$(argPositions.getQuick(i), "not a one-dimensional array");
-                }
+        for (int i = 1; i < 3; i++) {
+            final int dims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(i).getType());
+            if (dims > 0 && dims != 1) {
+                throw SqlException.$(argPositions.getQuick(i), "not a one-dimensional array");
             }
-            return new LevelTwoPriceArrayFunction(
-                    args.getQuick(0),
-                    args.getQuick(1),
-                    argPositions.getQuick(1),
-                    args.getQuick(2),
-                    argPositions.getQuick(2)
-            );
-        } catch (Throwable e) {
-            Misc.freeObjList(args);
-            throw e;
         }
+        return new LevelTwoPriceArrayFunction(
+                args.getQuick(0),
+                args.getQuick(1),
+                argPositions.getQuick(1),
+                args.getQuick(2),
+                argPositions.getQuick(2)
+        );
     }
 
     private static class LevelTwoPriceArrayFunction extends DoubleFunction implements TernaryFunction {
@@ -105,6 +99,12 @@ public class LevelTwoPriceArrayFunctionFactory implements FunctionFactory {
             if (pricesArr.isNull() || sizesArr.isNull()) {
                 return Double.NaN;
             }
+            if (sizesArr.getDimCount() != 1) {
+                throw CairoException.nonCritical().position(sizesArgPos).put("not a one-dimensional array");
+            }
+            if (pricesArr.getDimCount() != 1) {
+                throw CairoException.nonCritical().position(pricesArgPos).put("not a one-dimensional array");
+            }
             final int len = pricesArr.getDimLen(0);
             if (sizesArr.getDimLen(0) != len) {
                 throw CairoException.nonCritical().position(sizesArgPos)
@@ -115,9 +115,11 @@ public class LevelTwoPriceArrayFunctionFactory implements FunctionFactory {
             double rt = t; // reduced target
             double pp; // partial price
 
+            final int sizesStride = sizesArr.getStride(0);
+            final int pricesStride = pricesArr.getStride(0);
             for (int i = 0; i < len; i++) {
-                final double size = sizesArr.getDouble(i);
-                final double price = pricesArr.getDouble(i);
+                final double size = sizesArr.getDouble(i * sizesStride);
+                final double price = pricesArr.getDouble(i * pricesStride);
 
                 // add size to acc
                 ta += size;
@@ -154,10 +156,10 @@ public class LevelTwoPriceArrayFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             TernaryFunction.super.init(symbolTableSource, executionContext);
-            if (ColumnType.decodeArrayDimensionality(sizesArg.getType()) != 1) {
+            if (ColumnType.decodeKnownArrayDimensionality(sizesArg.getType()) > 1) {
                 throw SqlException.$(sizesArgPos, "not a one-dimensional array");
             }
-            if (ColumnType.decodeArrayDimensionality(pricesArg.getType()) != 1) {
+            if (ColumnType.decodeKnownArrayDimensionality(pricesArg.getType()) > 1) {
                 throw SqlException.$(pricesArgPos, "not a one-dimensional array");
             }
         }

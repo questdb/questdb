@@ -29,6 +29,7 @@ import io.questdb.cairo.frm.FrameAlgebra;
 import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -808,7 +809,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 final int covType = metadata.getColumnType(covCol);
                 coverNames.add(metadata.getColumnName(covCol));
                 coverNameTxns.add(versions.getColumnNameTxn(partitionTimestamp, covCol));
-                coverTops.add(Math.max(0, versions.getColumnTop(partitionTimestamp, covCol)));
+                coverTops.add(PostingIndexUtils.coveredColumnTop(versions.getColumnTop(partitionTimestamp, covCol)));
                 coverShifts.add(ColumnType.pow2SizeOf(covType));
                 coverIndices.add(covCol);
                 coverTypes.add(covType);
@@ -825,7 +826,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 indexWriter.of(partitionDir.trimTo(dirLen), colName, colNameTxn, isFresh);
                 // The covered sidecar a deferred purge has to find later lives under the partition
                 // directory, which the path-based of() above does not carry.
-                indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn);
+                indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn, tableWriter);
                 // A LEGACY (format-0) covering head must not be extended with covered values - that writes
                 // the aliased footer and re-exposes the out-of-bounds concurrent covered read. Index the
                 // rows without them and report the partition incomplete so the sweep's rebuild migrates it.
@@ -843,7 +844,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 }
                 // getTxn()+1 is the txn this commit will land on: invisible to readers pinned on the
                 // current one, and droppable by the recovery walk if the commit never gets there.
-                indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L);
+                indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L, tableWriter.getPostingSealSavePointCover());
                 // A no-op on the normal path; it only acts on a stale tail an earlier failure left at or
                 // above lo, which has to go before the same rows are recorded again.
                 indexWriter.rollbackConditionally(lo);
@@ -864,12 +865,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     ff.close(fd);
                 }
                 indexWriter.setMaxValue(toRow - 1);
-                try {
-                    indexWriter.commit();
-                } finally {
-                    // commit() seals inline at the generation cap and records a purge for the value file it supersedes.
-                    tableWriter.deferParquetPostingSealPurges(indexWriter, tableWriter.getTxn());
-                }
+                indexWriter.commit();
                 if (isCoveredPublishUnsafe) {
                     // One legacy column sends the whole partition through the sweep's rebuild; rebuilding
                     // a column this pass published is wasted work, never wrong.
@@ -995,6 +991,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     frameCache.fill(cacheEntry, target, source);
                 }
             }
+            target.setPostingSealPurgeSink(tableWriter, srcNameTxn);
             if (eMax > partitionE) {
                 target.reserve(
                         eMax,
@@ -1713,6 +1710,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 // its piece in place of opening a frame at the piece's end.
                 target.setKeepColumnsOpen(true);
                 source.setKeepColumnsOpen(true);
+                target.setPostingSealPurgeSink(tableWriter, dstNameTxn);
                 final ObjList<O3CompositeMergeStrategy.Action> actions = plan.actions;
                 long eMax = 0;
                 ctx.o3Ranges.clear();
@@ -3349,6 +3347,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     parquetFileSize,
                     seqTxn
             );
+            partitionUpdater.setSourceParquetMeta(parquetMetaReader.getAddr(), parquetMetaReader.getResolvedFileSize());
             // compaction moves no row: the output keeps every column top, as the source has it
             partitionUpdater.setColumnTopRowLimit(Long.MAX_VALUE);
             if (isFullyMaterialized) {
@@ -6091,8 +6090,15 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
 
                 // Data buffer: overestimate varies per merge, grow if needed.
                 // a replace merge without O3 rows, a filter, has an empty O3 slice
-                final long o3DataSize = mergeRangeHi >= mergeRangeLo ? ctd.getDataVectorSize(srcOooFixAddr, mergeRangeLo, mergeRangeHi) : 0;
-                long neededDataSize = o3DataSize + ctd.getDataVectorSizeAt(columnAuxPtr, rowGroupSize - 1);
+                final long o3RowCount = mergeRangeHi >= mergeRangeLo ? mergeRangeHi - mergeRangeLo + 1 : 0;
+                final long neededDataSize;
+                if (mergeRowCount < rowGroupSize + o3RowCount) {
+                    // DEDUP repeats an incoming row once per stored duplicate: only the index bounds the size
+                    neededDataSize = ctd.dedupMergeVarColumnSize(timestampMergeIndexAddr, mergeRowCount, columnAuxPtr, srcOooFixAddr);
+                } else {
+                    final long o3DataSize = o3RowCount > 0 ? ctd.getDataVectorSize(srcOooFixAddr, mergeRangeLo, mergeRangeHi) : 0;
+                    neededDataSize = o3DataSize + ctd.getDataVectorSizeAt(columnAuxPtr, rowGroupSize - 1);
+                }
                 if (neededDataSize > mergeDstBufs.getQuick(bi4 + 1)) {
                     if (mergeDstBufs.getQuick(bi4) != 0) {
                         Unsafe.free(mergeDstBufs.getQuick(bi4), mergeDstBufs.getQuick(bi4 + 1), MemoryTag.NATIVE_O3);
@@ -6402,6 +6408,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 parquetFileSize, // existing parquet data-file size (gates first-time vs incremental)
                 seqTxn
         );
+        if (isRewrite) {
+            // the row groups the rewrite copies keep the ASCII flags of their chunks
+            partitionUpdater.setSourceParquetMeta(parquetMetaReader.getAddr(), parquetMetaReader.getResolvedFileSize());
+        }
         if (!hasIndexedSymbolColumn(tableWriter.getMetadata())) {
             // The index row map only serves symbol indexes, and an older binary rejects a footer that
             // carries one: a table without an index keeps the identity map.
@@ -7582,8 +7592,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         // identity, but a deferred seal-purge needs it to find the
                         // .pv directory later. srcNameTxn is this rebuild's dir
                         // name-txn (the new txn dir in rewrite mode, srcNameTxn in
-                        // update-in-place mode).
-                        indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn);
+                        // update-in-place mode). The pooled writer is freed below,
+                        // before the commit lands, so its seal purges go to the
+                        // table writer, which publishes them once no reader is
+                        // pinned in their txn window.
+                        indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn, tableWriter);
 
                         // The column is present in the parquet file (looked up above). The decoder
                         // reads the rows of a column top the file keeps as NULL, so the index covers
@@ -7638,26 +7651,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         // O3CopyJob, which sets it.
                         indexWriter.setCommitMode(tableWriter.getEffectiveCommitMode());
                         if (IndexType.isPosting(indexType)) {
-                            // commitDense may seal (spill-driven reseal), rotating the
-                            // .pv and recording a purge for the superseded file. The
-                            // pooled writer is freed below without ever draining that
-                            // outbox through a TableWriter (the native reseal does, this
-                            // path didn't), so the superseded .pv would leak. Drain it in
-                            // a finally: an I/O fault inside commitDense's seal/sync can
-                            // throw AFTER the purge was recorded, and the defer must still
-                            // hand the entry off rather than drop it (idempotent no-op on
-                            // an empty outbox). The deferred entry is published after the
-                            // commit and the scoreboard-gated job deletes the .pv only
-                            // once no reader is pinned in its txn window -- safe for both
-                            // the rewrite (fresh dir) and update-in-place (new column name
-                            // txn in the live dir) cases. Tagged with getTxn() as the current (pre-commit)
-                            // txn so the seal's getTxn()+1 entry is treated as
-                            // finite-future.
-                            try {
-                                indexWriter.commitDense();
-                            } finally {
-                                tableWriter.deferParquetPostingSealPurges(indexWriter, tableWriter.getTxn());
-                            }
+                            indexWriter.commitDense();
                         } else {
                             indexWriter.commit();
                         }

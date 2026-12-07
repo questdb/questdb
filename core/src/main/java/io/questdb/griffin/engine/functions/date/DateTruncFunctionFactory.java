@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class DateTruncFunctionFactory implements FunctionFactory {
@@ -42,6 +43,13 @@ public class DateTruncFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        final Function result = newTruncFunction(args, argPositions);
+        // the returned function names its unit itself and does not keep the unit argument
+        Misc.free(args.getQuick(0));
+        return result;
+    }
+
+    private static Function newTruncFunction(ObjList<Function> args, IntList argPositions) throws SqlException {
         final Function kindFunction = args.getQuick(0);
         CharSequence kind = kindFunction.getStrA(null);
         Function innerFunction = args.getQuick(1);

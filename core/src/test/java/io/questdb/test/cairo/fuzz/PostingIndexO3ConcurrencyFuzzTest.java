@@ -33,6 +33,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.idx.PostingSlotCounters;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -66,7 +67,11 @@ import org.junit.Test;
  *       fuzz harness propagates as a test failure;</li>
  *   <li>asserts the WAL and parallel-WAL tables match the single-threaded non-WAL
  *       reference row-for-row AND index-for-index (assertRandomIndexes), so a
- *       posting/covering index returning wrong rows fails immediately.</li>
+ *       posting/covering index returning wrong rows fails immediately;</li>
+ *   <li>plants one-shot faults on the posting seal purge log, which the
+ *       PostingSealPurgeJob of the pool meets in its own writes: it drains and
+ *       purges without the log, reopens it on its retry schedule and writes its
+ *       queue back, while the index reads keep matching.</li>
  * </ul>
  * Reproduce a failure by replacing {@code generateRandom(LOG)} with
  * {@code generateRandom(LOG, s0, s1)} using the {@code random seeds: ...} log line.
@@ -77,6 +82,8 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingO3NativeSpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
+        setPurgeLogFaultProbability(0.2);
         // Native-only (no parquet): exercises O3CopyJob.updateIndex on per-partition
         // O3Basket indexers + the writer-thread covering reseal sweep
         // (sealPostingIndexForPartition: discardForRebuild -> index -> commitDense ->
@@ -106,6 +113,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 0.0    // setTableFormatProb
         );
         setFuzzCounts(true, 600_000, 400, 20, 10, 1000, 80_000, 20);
+        lowerPostingDirectKeyFloor(rnd, 1000);
         // Tiny apply quota + split-min-size=1 + low max-splits force partition
         // splits then squashSplitPartitions, the original reseal trigger.
         setFuzzProperties(1, 1, getRndO3PartitionSplitMaxCount(rnd));
@@ -116,8 +124,10 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingParquetO3SpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
+        setPurgeLogFaultProbability(0.2);
         // Parquet rewrite: O3PartitionJob.updateParquetIndexes runs on the workers
-        // and each calls back into TableWriter.deferParquetPostingSealPurges under
+        // and each calls back into TableWriter.deferPostingSealPurges under
         // parquetSealPurgeLock; several partitions in flight contend on the shared
         // deferredPostingSealPurges list + task pool. The PostingSealPurgeJob on the
         // pool then reclaims the superseded .pv/.pc, scoreboard-gated.
@@ -149,6 +159,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 0.0    // setTableFormatProb
         );
         setFuzzCounts(true, 300_000, 300, 20, 10, 1000, 50_000, 12);
+        lowerPostingDirectKeyFloor(rnd, 1000);
         setFuzzProperties(1, getRndO3PartitionSplit(rnd), getRndO3PartitionSplitMaxCount(rnd));
         // The follow-up list targets a partition of about 100_000 rows: at the default row group
         // size it is one row group and every replace rewrites it, so the in-place index rebuild
@@ -159,7 +170,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 prepareReplaceOnParquetList(rnd, tableNameNoWal, tableNameWal, tableNameWalParallel)
         );
         counts.log(LOG, getTestName());
-        // The follow-up list writes into a parquet partition's day on both WAL tables. A replace
+        // The follow-up list writes into a parquet partition on both WAL tables. A replace
         // that drops whole days can remove that partition before any write reaches it, and the
         // later rows then build a native partition in its place.
         Assert.assertTrue("no parquet O3 ran: " + counts, counts.getWritten() + counts.getReplaceRemoval() > 0);
@@ -169,6 +180,8 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingSquashSpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
+        setPurgeLogFaultProbability(0.2);
         // Maximal split/squash churn: split-min-size=1, max-splits=1 means every O3
         // insert into a partition splits it and the next commit squashes, repeatedly
         // reseal-ing the merged partition's covering index under spill pressure.
@@ -197,8 +210,57 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 0.0    // setTableFormatProb
         );
         setFuzzCounts(true, 400_000, 500, 16, 8, 800, 60_000, 24);
+        lowerPostingDirectKeyFloor(rnd, 800);
         setFuzzProperties(1, 1, 1);
         runFuzz(rnd);
+    }
+
+    @Test
+    public void testFuzzReachesEveryPendingSlotLayout() throws Exception {
+        // Pins what the random floor of the tests above reaches: with a floor among the symbol IDs, the POSTING
+        // batches of a fuzz run flush keys from compact slots, move keys to direct slots and stop their direct range
+        // at the floor. The seeds generate more symbols than the floor, and batches that stay sparse.
+        Rnd rnd = generateRandom(LOG, 3026622214971966821L, -5197174077553534151L);
+        setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, "POSTING");
+        setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, 300);
+        setFuzzProbabilities(
+                0.05,  // cancelRowsProb
+                0.05,  // notSetProb
+                0.1,   // nullSetProb
+                0.05,  // rollbackProb
+                0.0,   // colAddProb
+                0.0,   // colRemoveProb
+                0.0,   // colRenameProb
+                0.0,   // colTypeChangeProb
+                1.0,   // dataAddProb
+                0.0,   // equalTsRowsProb
+                0.0,   // partitionDropProb
+                0.0,   // partitionToParquetProb
+                0.0,   // partitionToNativeProb
+                0.0,   // truncateProb
+                0.0,   // tableDropProb
+                0.0,   // setTtlProb
+                0.0,   // replaceProb
+                0.0,   // symbolAccessProb
+                0.0,   // queryProb
+                0.0,   // setParquetEncodingProb
+                0.0,   // addCoveringIndexProb
+                0.0    // setTableFormatProb
+        );
+        setFuzzCounts(true, 20_000, 100, 20, 10, 2_000, 10_000, 5);
+        final long compactSlotFlushBase = PostingSlotCounters.getCompactSlotFlushCount();
+        final long moveToDirectSlotsBase = PostingSlotCounters.getMoveToDirectSlotsCount();
+        final long floorCappedGrowthBase = PostingSlotCounters.getFloorCappedGrowthCount();
+        runFuzz(rnd);
+        final long compactSlotFlushes = PostingSlotCounters.getCompactSlotFlushCount() - compactSlotFlushBase;
+        final long movesToDirectSlots = PostingSlotCounters.getMoveToDirectSlotsCount() - moveToDirectSlotsBase;
+        final long floorCappedGrowths = PostingSlotCounters.getFloorCappedGrowthCount() - floorCappedGrowthBase;
+        final String counts = "compactSlotFlushes=" + compactSlotFlushes
+                + ", movesToDirectSlots=" + movesToDirectSlots
+                + ", floorCappedGrowths=" + floorCappedGrowths;
+        Assert.assertTrue(counts, compactSlotFlushes > 0);
+        Assert.assertTrue(counts, movesToDirectSlots > 0);
+        Assert.assertTrue(counts, floorCappedGrowths > 0);
     }
 
     private static void convertAllButLastPartitionToParquet(String tableName) throws Exception {
@@ -367,7 +429,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
             Assert.assertTrue("no parquet partition in " + tableNames.getQuick(i), countParquetPartitions(tableNames.getQuick(i)) > 0);
         }
 
-        // The list's rows go into one Parquet partition's day. The table's partitions need not
+        // The list's rows go into one Parquet partition. The table's partitions need not
         // be contiguous (TTL, drops, truncate), so a list spread over [min, max] can miss them
         // all. A replace range reaches about 7.4 h past its rows, so neighbours are hit too.
         final long startTimestamp;
@@ -383,7 +445,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
             // FuzzRunner.generateTransactions() takes micros whatever the table's timestamp type
             final TimestampDriver driver = ColumnType.getTimestampDriver(reader.getMetadata().getTimestampType());
             startTimestamp = driver.toMicros(reader.getPartitionTimestampByIndex(partitionIndex));
-            endTimestamp = MicrosTimestampDriver.INSTANCE.addDays(startTimestamp, 1);
+            endTimestamp = MicrosTimestampDriver.INSTANCE.getPartitionAddMethod(reader.getPartitionedBy()).calculate(startTimestamp, 1);
             LOG.info().$("follow-up list targets parquet [table=").$(tableNameWal)
                     .$(", partitions=").$(reader.getPartitionCount())
                     .$(", parquetPartitions=").$(parquetPartitions.size())

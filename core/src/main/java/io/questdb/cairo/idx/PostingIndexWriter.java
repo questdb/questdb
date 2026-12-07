@@ -48,6 +48,7 @@ import io.questdb.log.LogRecord;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.Sequence;
 import io.questdb.std.Decimals;
+import io.questdb.std.DirectIntIntHashMap;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -65,9 +66,11 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.tasks.PostingSealPurgeTask;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
+import java.util.function.BooleanSupplier;
 
 import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
 import static io.questdb.cairo.idx.PostingIndexUtils.*;
@@ -79,6 +82,15 @@ import static io.questdb.cairo.idx.PostingIndexUtils.*;
  * No symbol table needed — encoding is purely arithmetic.
  */
 public class PostingIndexWriter implements IndexWriter {
+    // add() indexes a batch by key while its highest key is below DIRECT_KEY_FLOOR, however few of
+    // those IDs it uses, because compact slots add a hash lookup to every row
+    // (PostingIndexWriterBatchBenchmark). Above it, compact slots spend that lookup so that the memory
+    // grows with the IDs the batch uses, not with its highest ID. The direct range of such a batch
+    // grows to DIRECT_KEY_FLOOR slots, 17 MiB, at most.
+    public static final int DIRECT_KEY_FLOOR = 1 << 18;
+    // In coveredColReadSizes and coveredAuxReadSizes, next to an address of 0: the file did not exist or was empty
+    // when the covered columns were mapped.
+    private static final long COVERED_FILE_MISSING = -1;
     // Safety ceiling for the batch output buffer when fsst_compress reports
     // produced=0 (a single value didn't fit, grow and retry). 64 MiB is
     // ~four orders of magnitude over the typical batch peak.
@@ -98,6 +110,12 @@ public class PostingIndexWriter implements IndexWriter {
     // Cap on the number of values drawn for training; with stride sampling
     // this lands the sample around 1024 values regardless of stride size.
     private static final int FSST_SAMPLE_TARGET_COUNT = 1024;
+    // add() indexes the pending buffers by key once the batch's distinct keys fill at least
+    // 1/DIRECT_KEY_DENSITY of the IDs up to its highest key, whatever order they arrive in.
+    // Until then the keys above the direct range take compact slots, so a partition that
+    // uses a few IDs of a large symbol table holds no buffers for the IDs above
+    // DIRECT_KEY_FLOOR it does not use.
+    private static final int DIRECT_KEY_DENSITY = 4;
     private static final int INITIAL_KEY_CAPACITY = 64;
     private static final Log LOG = LogFactory.getLog(PostingIndexWriter.class);
     // @TestOnly observability for the covering WAL-apply seal. A2 (fast-lag on
@@ -164,7 +182,14 @@ public class PostingIndexWriter implements IndexWriter {
     @TestOnly
     public static final java.util.concurrent.atomic.AtomicLong COVERING_COW_MIGRATE_COUNT = new java.util.concurrent.atomic.AtomicLong();
     private static final int MAX_GEN_COUNT = PostingIndexUtils.MAX_GEN_COUNT;
+    // sparseKeySlots doubles when half of it fills, so the batch that grew it has a key per four
+    // entries or more. Clearing a map with more entries per key than this returns it to its initial size.
+    private static final int MAX_SPARSE_KEY_SLOT_ENTRIES_PER_KEY = 16;
+    // Index keys are never negative, so -1 marks a free entry of sparseKeySlots, and the slot of a key that
+    // moveSparseKeysToDirectSlots() has moved.
+    private static final int NO_SPARSE_KEY = -1;
     private static final int PENDING_SLOT_CAPACITY = 8;
+    private static final BooleanSupplier SEAL_NOT_COVERED = () -> false;
     private final double alignedBitWidthThreshold;
     // v2 chain helper: owns the in-memory mirror of the chain header,
     // exposes append/extend/recovery primitives. Single instance per writer
@@ -220,9 +245,17 @@ public class PostingIndexWriter implements IndexWriter {
     // unlinks the .pv.{N} / .pc{i}.{N} files of the orphan sealTxns. Cleared
     // on every of() call to avoid leaking entries across reopens.
     private final LongList recoveryOrphanScratch = new LongList();
+    // The sealTxns of the files of the index that of() replaced. The first publish of the new chain queues their purge.
+    private final PostingIndexUtils.SealedFileTxns replacedSealTxns = new PostingIndexUtils.SealedFileTxns();
     private final byte rowIdEncoding;
     private final MemoryMARW sealValueMem = Vm.getCMARWInstance();
     private final ObjList<MemoryMARW> sidecarMems = new ObjList<>();
+    // Compact pending slot of each key of the batch at or above directKeyLimit. It hashes the
+    // keys, so IDs with a common stride, such as the symbols of one of several partitions, do not
+    // collide. Opened on the first sparse key and closed with the pending buffers.
+    private final DirectIntIntHashMap sparseKeySlots = new DirectIntIntHashMap(
+            16, 0.5, NO_SPARSE_KEY, NO_SPARSE_KEY, MemoryTag.NATIVE_INDEX_READER, false
+    );
     // Staging for switchToSealedValueFile: new .pv is mapped here first, then
     // swapped into valueMem. On mmap failure valueMem keeps its old mapping so
     // rollback can still decode existing gens.
@@ -233,12 +266,15 @@ public class PostingIndexWriter implements IndexWriter {
     private final MemoryMARW valueMem = Vm.getCMARWInstance();
     private int activeKeyCount;
     private int[] activeKeyIds = new int[INITIAL_KEY_CAPACITY];
+    // Pending slot of each sparse key, at its index in activeKeyIds. sortActiveKeys() fills it
+    // once per flush, so the flush loops look no key up in sparseKeySlots.
+    private int[] activeKeySlots;
     private int blockCapacity;
     private int coverCount;
     private long[] coveredAuxReadAddrs;
     private long[] coveredAuxReadSizes;
     // RO mmaps owned by the writer (opened from coveredColumnNames + partitionPath).
-    // size > 0 means writer-owned; size == 0 means addr-based (O3, not owned).
+    // size > 0 means writer-owned; size == 0 means addr-based (O3, not owned); see COVERED_FILE_MISSING.
     private long[] coveredColReadAddrs;
     private long[] coveredColReadSizes;
     // Last-committed table _txn, supplied by TableWriter via
@@ -250,6 +286,12 @@ public class PostingIndexWriter implements IndexWriter {
     // historical behaviour for callers that haven't been wired yet
     // (tests, fd-based opens, snapshot restore).
     private long currentTableTxn = -1L;
+    // Keys below directKeyLimit use their own ID as their pending slot. Every other key of the
+    // batch has a compact slot from directKeyLimit up, in sparseKeySlots; the on-disk index
+    // keeps its original ID.
+    // DIRECT_KEY_FLOOR, unless a test lowers it
+    private int directKeyFloor;
+    private int directKeyLimit;
     private long flushHeaderBuf;
     private int flushHeaderBufCapacity;
     private long fsstBatchScratchAddr;
@@ -270,8 +312,8 @@ public class PostingIndexWriter implements IndexWriter {
     private long[] genMetaBases;
     private int[] genMetaKeyCounts;
     private int[] genMetaStrideCounts;
+    private boolean hasO3CtxNoFiles;
     private boolean hasPendingData;
-    private boolean hasSpillData;
     private boolean isCoverStreaming;
     private boolean isLastRollbackStreaming;
     private boolean isLastSealIncremental;
@@ -279,11 +321,15 @@ public class PostingIndexWriter implements IndexWriter {
     private boolean isLastSealStreaming;
     private boolean isLastSidecarInfoHeaderWritten;
     private boolean isPoisoned;
+    // Asked before a seal waits for a value or cover file; see setNextTxnAtSeal(long, BooleanSupplier).
+    private BooleanSupplier isSealCoveredBySavePoint = SEAL_NOT_COVERED;
     private int keyCapacity;
     private int keyCount;
     // The commit mode this indexer flushes under. Seeded from the instance-global cairo.commit.mode and
     // overridden via setCommitMode() while the owning table is not yet enrolled in adaptive.
     private int indexCommitMode;
+    // Highest key in sparseKeySlots, or -1 while it holds none.
+    private int maxSparseKey = -1;
     // In-memory mirror of the head entry's MAX_VALUE field. setMaxValue
     // updates it directly; flush/seal callsites read it back without going
     // to mmap. Persisted to the head entry on every chain publish (or via
@@ -311,6 +357,7 @@ public class PostingIndexWriter implements IndexWriter {
     private long pendingTxnAtSeal = -1;
     private long pendingValuesAddr;
     private long postingColumnNameTxn; // host column-instance txn
+    private PostingSealPurgeSink purgeSink;
     private long[] savedSidecarBufs;
     private long[] savedSidecarSizes;
     private PostingSidecarSource sealCoverSource;
@@ -345,6 +392,7 @@ public class PostingIndexWriter implements IndexWriter {
     public PostingIndexWriter(CairoConfiguration configuration, byte rowIdEncoding) {
         this.alignedBitWidthThreshold = configuration.getPostingIndexAlignedBitWidthThreshold();
         this.configuration = configuration;
+        this.directKeyFloor = configuration.getPostingIndexDirectKeyFloor();
         this.indexCommitMode = configuration.getCommitMode();
         this.ff = configuration.getFilesFacade();
         this.indexerSpillBytesMax = configuration.getPostingIndexerSpillBytesMax();
@@ -450,6 +498,9 @@ public class PostingIndexWriter implements IndexWriter {
     @Override
     public void add(int key, long value) {
         checkNotPoisoned();
+        if (key == Integer.MAX_VALUE) {
+            throw CairoException.critical(0).put("posting index key count exceeds 2^31 - 1");
+        }
         if (key < 0) {
             throw CairoException.critical(0).put("index key cannot be negative [key=").put(key).put(']');
         }
@@ -460,23 +511,25 @@ public class PostingIndexWriter implements IndexWriter {
             allocateNativeBuffers();
         }
 
-        if (key >= keyCapacity) {
-            growKeyBuffers(key + 1);
-        }
+        int slot = getOrCreatePendingSlot(key);
 
-        int count = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
+        int count = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
 
         if (count >= PENDING_SLOT_CAPACITY) {
             // Buffer full for this key — spill its values to the overflow buffer
             // instead of flushing ALL keys. This prevents gen-count explosion
             // when a single hot key drives all overflows.
-            spillKey(key, count);
+            spillKey(key, slot, count);
+            if (compactIfOverBudget()) {
+                // A spill over budget flushed the batch, so this row starts a new one.
+                slot = getOrCreatePendingSlot(key);
+            }
             count = 0;
         }
 
         if (count > 0) {
             long lastVal = Unsafe.getLong(
-                    pendingValuesAddr + ((long) key * PENDING_SLOT_CAPACITY + count - 1) * Long.BYTES);
+                    pendingValuesAddr + ((long) slot * PENDING_SLOT_CAPACITY + count - 1) * Long.BYTES);
             if (value < lastVal) {
                 throw CairoException.critical(0)
                         .put("index values must be added in ascending order [key=").put(key)
@@ -484,9 +537,9 @@ public class PostingIndexWriter implements IndexWriter {
                         .put(", newValue=").put(value).put(']');
             }
         } else {
-            int spillCount = getSpillCount(key);
+            int spillCount = getSpillCount(slot);
             if (spillCount > 0) {
-                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                 long lastSpilledVal = Unsafe.getLong(spillAddr + (long) (spillCount - 1) * Long.BYTES);
                 if (value < lastSpilledVal) {
                     throw CairoException.critical(0)
@@ -500,8 +553,8 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         Unsafe.putLong(
-                pendingValuesAddr + ((long) key * PENDING_SLOT_CAPACITY + count) * Long.BYTES, value);
-        Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, count + 1);
+                pendingValuesAddr + ((long) slot * PENDING_SLOT_CAPACITY + count) * Long.BYTES, value);
+        Unsafe.putInt(pendingCountsAddr + (long) slot * Integer.BYTES, count + 1);
 
         if (key >= keyCount) {
             keyCount = key + 1;
@@ -687,8 +740,10 @@ public class PostingIndexWriter implements IndexWriter {
                 coverEndOffsetsCache.clear();
                 sealTarget = null;
                 releasePendingPurges();
+                replacedSealTxns.clear();
                 pendingDiscardOldSealTxn = -1L;
                 pendingTxnAtSeal = -1;
+                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
                 o3CtxUpcomingTxn = -1L;
                 // o3CtxName / o3CtxPartitionPath / o3CtxColumnNameTxn are
                 // intentionally NOT cleared here. of(path, name, txn, isInit)
@@ -727,7 +782,7 @@ public class PostingIndexWriter implements IndexWriter {
             // Skip the seal when the writer is poisoned: seal() would throw
             // via checkNotPoisoned() out of this best-effort cleanup. The
             // finally below still frees every resource either way.
-            this.pendingTxnAtSeal = 0L;
+            setNextTxnAtSeal(0L);
             if (!isPoisoned) {
                 seal();
             }
@@ -768,15 +823,19 @@ public class PostingIndexWriter implements IndexWriter {
 
     @Override
     public void commit() {
-        checkNotPoisoned();
-        // flushAllPending() runs in every mode: it publishes buffered native-memory postings into the mapped
-        // .pk/.pv files, and without it readers see keyCount=0 until the writer closes. Only the flush below
-        // depends on the mode.
-        flushAllPending();
-        // SYNC and ASYNC only; see IndexWriter.setCommitMode.
-        final int commitMode = indexCommitMode;
-        if (CommitMode.appliesColumnSync(commitMode)) {
-            sync(commitMode == CommitMode.ASYNC);
+        try {
+            checkNotPoisoned();
+            // flushAllPending() runs in every mode: it publishes buffered native-memory postings into the mapped
+            // .pk/.pv files, and without it readers see keyCount=0 until the writer closes. Only the flush below
+            // depends on the mode.
+            flushAllPending();
+            // SYNC and ASYNC only; see IndexWriter.setCommitMode.
+            final int commitMode = indexCommitMode;
+            if (CommitMode.appliesColumnSync(commitMode)) {
+                sync(commitMode == CommitMode.ASYNC);
+            }
+        } finally {
+            handOffPurges();
         }
     }
 
@@ -796,42 +855,46 @@ public class PostingIndexWriter implements IndexWriter {
     // get overwritten by rebuildSidecars at a different sealTxn, leaving stale
     // bytes on disk in non-assert builds.
     public void commitDense() {
-        checkNotPoisoned();
-        assert coverCount == 0 : "commitDense does not write covered sidecars; use seal()/commit() for covering indexes";
-        if (genCount > 0) {
-            // flushAllPendingDense assumes it writes the first and only gen at
-            // offset 0. That precondition breaks when the caller's preceding
-            // add()-loop (a full index() rebuild over a large/squashed
-            // partition) tripped the spill budget: compactIfOverBudget then ran
-            // flushAllPending, persisting one or more sparse gens to this .pv.
-            // A standalone flushAllPendingDense would extendHead(newGenCount=1),
-            // overwriting gen-dir slot 0 to point at the freshly appended dense
-            // gen -- orphaning those sparse gens (silently dropping the rows
-            // they hold) and leaving the surviving gen-0 at a non-zero file
-            // offset. The covering rebuildSidecars by-copy path reads gen-0 from
-            // valueMem.addressOf(0) and SIGSEGVs on the layout mismatch; the
-            // non-covering path returns short counts. Consolidate every gen into
-            // a single dense gen-0 at offset 0 via the seal path instead: seal()
-            // first runs flushAllPending to drain the final pending batch, then
-            // re-encodes all gens into one dense gen-0 at offset 0 -- exactly the
-            // shape the by-copy rebuild and the fast path both expect. (Whether
-            // seal takes the full or incremental re-encode, gen-0 lands at offset
-            // 0.) coverCount == 0 keeps seal() sidecar-free, matching
-            // commitDense's contract; rebuildSidecars writes the sidecars after.
-            seal();
-        } else {
-            flushAllPendingDense();
-        }
-        // Same gate as commit(); see IndexWriter.setCommitMode.
-        final int commitMode = indexCommitMode;
-        if (CommitMode.appliesColumnSync(commitMode)) {
-            boolean async = commitMode == CommitMode.ASYNC;
-            if (valueMem.isOpen()) {
-                valueMem.sync(async);
+        try {
+            checkNotPoisoned();
+            assert coverCount == 0 : "commitDense does not write covered sidecars; use seal()/commit() for covering indexes";
+            if (genCount > 0) {
+                // flushAllPendingDense assumes it writes the first and only gen at
+                // offset 0. That precondition breaks when the caller's preceding
+                // add()-loop (a full index() rebuild over a large/squashed
+                // partition) tripped the spill budget: compactIfOverBudget then ran
+                // flushAllPending, persisting one or more sparse gens to this .pv.
+                // A standalone flushAllPendingDense would extendHead(newGenCount=1),
+                // overwriting gen-dir slot 0 to point at the freshly appended dense
+                // gen -- orphaning those sparse gens (silently dropping the rows
+                // they hold) and leaving the surviving gen-0 at a non-zero file
+                // offset. The covering rebuildSidecars by-copy path reads gen-0 from
+                // valueMem.addressOf(0) and SIGSEGVs on the layout mismatch; the
+                // non-covering path returns short counts. Consolidate every gen into
+                // a single dense gen-0 at offset 0 via the seal path instead: seal()
+                // first runs flushAllPending to drain the final pending batch, then
+                // re-encodes all gens into one dense gen-0 at offset 0 -- exactly the
+                // shape the by-copy rebuild and the fast path both expect. (Whether
+                // seal takes the full or incremental re-encode, gen-0 lands at offset
+                // 0.) coverCount == 0 keeps seal() sidecar-free, matching
+                // commitDense's contract; rebuildSidecars writes the sidecars after.
+                seal();
+            } else {
+                flushAllPendingDense();
             }
-            if (keyMem.isOpen()) {
-                keyMem.sync(async);
+            // Same gate as commit(); see IndexWriter.setCommitMode.
+            final int commitMode = indexCommitMode;
+            if (CommitMode.appliesColumnSync(commitMode)) {
+                boolean async = commitMode == CommitMode.ASYNC;
+                if (valueMem.isOpen()) {
+                    valueMem.sync(async);
+                }
+                if (keyMem.isOpen()) {
+                    keyMem.sync(async);
+                }
             }
+        } finally {
+            handOffPurges();
         }
     }
 
@@ -1020,10 +1083,7 @@ public class PostingIndexWriter implements IndexWriter {
         activeKeyCount = 0;
         if (chain.hasHead() && partitionPath.size() > 0) {
             long oldSealTxn = sealTxn;
-            // peekNextSealTxn(), not sealTxn+1: after a recovery drop the
-            // writer's sealTxn lags genCounter, and reusing a dropped
-            // sealTxn would race the still-pending .pv purge.
-            long newSealTxn = Math.max(1, chain.peekNextSealTxn());
+            long newSealTxn = nextSealTxn();
             // Drop sidecar mappings tied to oldSealTxn -- the next
             // configureCovering / rebuildSidecars reopens them at the new
             // sealTxn.
@@ -1126,6 +1186,33 @@ public class PostingIndexWriter implements IndexWriter {
                 : PostingIndexUtils.COVERING_FORMAT_LEGACY;
     }
 
+    // Past genCounter rather than sealTxn: after a recovery drop the writer's sealTxn lags genCounter, and reusing a
+    // dropped sealTxn would race its still-pending purge. Never 0, which PostingIndexUtils.newChainSealTxn() reserves
+    // for the first file of a new chain.
+    private long nextSealTxn() {
+        final long nextSealTxn = Math.max(1, chain.peekNextSealTxn());
+        // The chain counts a sealTxn past its head only for a generation that a recovery dropped or that a failed
+        // seal staged and reserved (scheduleStagedOrphanPurge), and never takes it again. The purge queued for its
+        // files may have died with its process, so the files still on disk go to the purge job once more, which
+        // finds nothing to delete when the first purge ran.
+        long sealTxn = chain.getHeadSealTxn() + 1;
+        if (sealTxn < nextSealTxn && chain.hasHead() && partitionPath.size() > 0) {
+            final Path path = Path.getThreadLocal(partitionPath);
+            final int plen = path.size();
+            for (; sealTxn < nextSealTxn; sealTxn++) {
+                if (ff.exists(PostingIndexUtils.valueFileName(path.trimTo(plen), indexName, postingColumnNameTxn, sealTxn))) {
+                    scheduleOrphanPurge(sealTxn);
+                }
+            }
+        }
+        return nextSealTxn;
+    }
+
+    private void handOffPurges() {
+        if (purgeSink != null && pendingPurges.size() > 0) {
+            purgeSink.deferPostingSealPurges(this);
+        }
+    }
 
     // The head entry's OWN stored covering format. The head may pre-date the
     // writer's current coverCount (e.g. a coverCount=0 seal that predates
@@ -1266,6 +1353,14 @@ public class PostingIndexWriter implements IndexWriter {
         return IndexType.POSTING;
     }
 
+    /**
+     * Number of keys the pending buffers have slots for. Tests use it to check how far add() grows them.
+     */
+    @TestOnly
+    public int getKeyCapacityForTesting() {
+        return keyCapacity;
+    }
+
     @Override
     public int getKeyCount() {
         return keyCount;
@@ -1292,6 +1387,14 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     @TestOnly
+    public long getPendingPurgeSealTxnForTesting(int idx) {
+        if (idx < 0 || idx >= pendingPurges.size()) {
+            return -1L;
+        }
+        return pendingPurges.getQuick(idx).sealTxn;
+    }
+
+    @TestOnly
     public long getPendingPurgeToTxnForTesting(int idx) {
         if (idx < 0 || idx >= pendingPurges.size()) {
             return -1L;
@@ -1307,6 +1410,23 @@ public class PostingIndexWriter implements IndexWriter {
     @TestOnly
     public int getPendingPurgesSizeForTesting() {
         return pendingPurges.size();
+    }
+
+    /**
+     * Number of keys of the pending batch that have a compact slot rather than the slot of their
+     * own ID. Tests use it to tell whether add() indexes a batch directly.
+     */
+    @TestOnly
+    public int getSparseKeyCountForTesting() {
+        return sparseKeySlots.size();
+    }
+
+    /**
+     * Number of entries the map of compact slots holds, used or not. A flush walks all of them.
+     */
+    @TestOnly
+    public int getSparseKeySlotCapacityForTesting() {
+        return sparseKeySlots.capacity();
     }
 
     @TestOnly
@@ -1420,14 +1540,14 @@ public class PostingIndexWriter implements IndexWriter {
     public void of(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn, boolean allowFreshIfMissing) {
         this.partitionTimestamp = partitionTimestamp;
         this.partitionNameTxn = partitionNameTxn;
-        of(path, name, columnNameTxn, false, allowFreshIfMissing);
+        of(path, name, columnNameTxn, false, allowFreshIfMissing, false);
     }
 
     public void of(Path path, CharSequence name, long columnNameTxn, boolean isInit) {
-        of(path, name, columnNameTxn, isInit, false);
+        of(path, name, columnNameTxn, isInit, false, false);
     }
 
-    private void of(Path path, CharSequence name, long columnNameTxn, boolean isInit, boolean allowFreshIfMissing) {
+    private void of(Path path, CharSequence name, long columnNameTxn, boolean isInit, boolean allowFreshIfMissing, boolean hasNoFiles) {
         // close() releases resources but does NOT flush pending add() calls,
         // so the caller must have already committed or sealed. On the
         // TableWriter path this is guaranteed by commit() in switchPartition
@@ -1443,14 +1563,18 @@ public class PostingIndexWriter implements IndexWriter {
         boolean kFdUnassigned = true;
 
         try {
-            LPSZ keyFile = PostingIndexUtils.keyFileName(path, name, columnNameTxn);
+            // With the files of the instance just removed, nothing is left to start past: sealTxn 0
+            if (isInit && !hasNoFiles) {
+                this.sealTxn = PostingIndexUtils.newChainSealTxn(ff, path, plen, name, columnNameTxn, replacedSealTxns);
+            }
+            LPSZ keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), name, columnNameTxn);
 
             if (isInit) {
                 // A new index: never truncate a file an older partition version may share through a hard link
                 TableUtils.removeExistingOrFail(ff, keyFile);
                 keyMem.of(ff, keyFile, configuration.getDataIndexKeyAppendPageSize(), 0L, MemoryTag.MMAP_INDEX_WRITER);
                 this.blockCapacity = BLOCK_CAPACITY;
-                initKeyMemory(keyMem);
+                initKeyMemory(keyMem, sealTxn);
             } else {
                 // allowFreshIfMissing skips this exists() pre-check rather than falling back to a fresh, empty index:
                 // the caller has independently established this column had no data before the writer session now.
@@ -1485,6 +1609,7 @@ public class PostingIndexWriter implements IndexWriter {
 
             if (isInit) {
                 chain.resetState();
+                chain.openExisting(keyMem);
                 this.maxValue = -1L;
                 this.keyCount = 0;
                 this.genCount = 0;
@@ -1584,7 +1709,7 @@ public class PostingIndexWriter implements IndexWriter {
         // o3CtxName mid-call; this method clears them after of() returns.
         long upcomingTxn = o3CtxUpcomingTxn;
         try {
-            of(p, o3CtxName, o3CtxColumnNameTxn, isInit);
+            of(p, o3CtxName, o3CtxColumnNameTxn, isInit, false, hasO3CtxNoFiles);
             if (upcomingTxn >= 0) {
                 setNextTxnAtSeal(upcomingTxn);
             }
@@ -1592,6 +1717,7 @@ public class PostingIndexWriter implements IndexWriter {
             o3CtxName.clear();
             o3CtxPartitionPath.clear();
             o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+            hasO3CtxNoFiles = false;
         }
     }
 
@@ -1722,11 +1848,8 @@ public class PostingIndexWriter implements IndexWriter {
         int gen0KeyCount = keyMem.getInt(gen0DirOffset + PostingIndexUtils.GEN_DIR_OFFSET_KEY_COUNT);
 
         if (gen0KeyCount >= 0 && genCount == 1 && partitionPath.size() > 0) {
-            // peekNextSealTxn(), not sealTxn+1: after a recovery drop the writer's
-            // sealTxn lags genCounter, and reusing a dropped sealTxn would race
-            // the still-pending .pv purge.
             final long oldSealTxn = sealTxn;
-            final long newSealTxn = Math.max(1, chain.peekNextSealTxn());
+            final long newSealTxn = nextSealTxn();
             rebuildSidecarsByCopy(newSealTxn);
             // Record purge only after the new chain head is durably published;
             // an exception mid-rebuild must not queue oldSealTxn for unlink.
@@ -1878,11 +2001,8 @@ public class PostingIndexWriter implements IndexWriter {
             return;
         }
 
-        // peekNextSealTxn(), not sealTxn+1: after a recovery drop the
-        // writer's sealTxn lags genCounter, and reusing a dropped
-        // sealTxn would race the still-pending .pv purge.
         final long oldSealTxn = sealTxn;
-        final long newSealTxn = Math.max(1, chain.peekNextSealTxn());
+        final long newSealTxn = nextSealTxn();
         // Captured for the pre-switch catch below: every encode path sets
         // valueMemSize to the staged compacted size before its failable sync/
         // switch, so a continuable pre-switch failure must restore it (else the
@@ -2076,7 +2196,7 @@ public class PostingIndexWriter implements IndexWriter {
                         .$("indexName=").$safe(indexName)
                         .$(", newSealTxn=").$(newSealTxn)
                         .$(']').$();
-                scheduleOrphanPurge(newSealTxn);
+                scheduleStagedOrphanPurge(newSealTxn);
             } else if (sealTxn != newSealTxn) {
                 // Pre-switch failure: the switch never happened, so the chain and
                 // valueMem still reference oldSealTxn. Free the staging map, unlink
@@ -2119,7 +2239,7 @@ public class PostingIndexWriter implements IndexWriter {
         // syncing .pk while .pv is still in mmap dirty pages would let a
         // power-loss reader see chain entries that reference unflushed data.
         if (partitionPath.size() > 0 && keyMem.isOpen()) {
-            keyMem.sync(false);
+            syncSealFile(keyMem);
         }
     }
 
@@ -2157,6 +2277,15 @@ public class PostingIndexWriter implements IndexWriter {
         this.currentTableTxn = currentTableTxn;
     }
 
+    /**
+     * Replaces {@link #DIRECT_KEY_FLOOR} for this writer. Tests of the compact slots set 0, so that
+     * small key IDs take them.
+     */
+    @TestOnly
+    public void setDirectKeyFloorForTesting(int directKeyFloor) {
+        this.directKeyFloor = directKeyFloor;
+    }
+
     @Override
     public void setMaxValue(long maxValue) {
         checkNotPoisoned();
@@ -2190,11 +2319,17 @@ public class PostingIndexWriter implements IndexWriter {
 
     @Override
     public void setNextTxnAtSeal(long txnAtSeal) {
-        this.pendingTxnAtSeal = txnAtSeal;
+        setNextTxnAtSeal(txnAtSeal, SEAL_NOT_COVERED);
     }
 
     @Override
-    public void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn) {
+    public void setNextTxnAtSeal(long txnAtSeal, BooleanSupplier isCoveredBySavePoint) {
+        this.pendingTxnAtSeal = txnAtSeal;
+        this.isSealCoveredBySavePoint = isCoveredBySavePoint;
+    }
+
+    @Override
+    public void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn, boolean hasNoFiles) {
         assert !keyMem.isOpen();
         o3CtxPartitionPath.clear();
         o3CtxPartitionPath.put(path);
@@ -2202,17 +2337,14 @@ public class PostingIndexWriter implements IndexWriter {
         o3CtxName.put(name);
         o3CtxColumnNameTxn = columnNameTxn;
         o3CtxUpcomingTxn = upcomingTxn;
+        hasO3CtxNoFiles = hasNoFiles;
     }
 
     @Override
-    public void setPartitionContext(long partitionTimestamp, long partitionNameTxn) {
-        // The path-based of(...) overloads used by the parquet rebuild do not
-        // carry the partition timestamp / name-txn, but a deferred seal-purge
-        // task needs them to reconstruct the .pv directory after this writer is
-        // freed. recordPostingSealPurge stamps each outbox entry with these, so
-        // the caller sets them before commitDense seals.
+    public void setPartitionContext(long partitionTimestamp, long partitionNameTxn, @Nullable PostingSealPurgeSink purgeSink) {
         this.partitionTimestamp = partitionTimestamp;
         this.partitionNameTxn = partitionNameTxn;
+        this.purgeSink = purgeSink;
     }
 
     @Override
@@ -2272,11 +2404,8 @@ public class PostingIndexWriter implements IndexWriter {
             // concurrent readers with active mmaps don't SIGBUS.
             // If the new file open fails, valueMem is left closed — the writer
             // is degraded but safe to close() without further I/O errors.
-            // peekNextSealTxn(), not sealTxn+1: after a recovery drop the
-            // writer's sealTxn lags genCounter, and reusing a dropped
-            // sealTxn would race the still-pending .pv purge.
             final long oldSealTxn = sealTxn;
-            final long newTxn = Math.max(1, chain.peekNextSealTxn());
+            final long newTxn = nextSealTxn();
             // Drop sidecar mappings tied to oldSealTxn — the next seal will
             // re-open them at the new sealTxn.
             closeSidecarMems();
@@ -2295,8 +2424,8 @@ public class PostingIndexWriter implements IndexWriter {
             // power loss after the unlink journals but before the .pk page
             // writes back recovers the old chain head pointing at a deleted
             // .pv -- readers fail hard until REINDEX. Pairs with seal()'s
-            // unconditional .pk sync.
-            keyMem.sync(false);
+            // .pk sync, and like it follows the commit mode.
+            syncSealFile(keyMem);
             recordPostingSealPurge(oldSealTxn);
         }
         // initKeyMemory just rewrote the .pk header pages; resync the chain
@@ -2409,6 +2538,22 @@ public class PostingIndexWriter implements IndexWriter {
         return longOffsets
                 ? Unsafe.getLong(mem.addressOf(offsetsStart + idx * Long.BYTES))
                 : Unsafe.getInt(mem.addressOf(offsetsStart + idx * Integer.BYTES)) & 0xFFFFFFFFL;
+    }
+
+    private static void swapInt(long addr, int a, int b) {
+        final long aAddr = addr + (long) a * Integer.BYTES;
+        final long bAddr = addr + (long) b * Integer.BYTES;
+        final int value = Unsafe.getInt(aAddr);
+        Unsafe.putInt(aAddr, Unsafe.getInt(bAddr));
+        Unsafe.putInt(bAddr, value);
+    }
+
+    private static void swapLong(long addr, long a, long b) {
+        final long aAddr = addr + a * Long.BYTES;
+        final long bAddr = addr + b * Long.BYTES;
+        final long value = Unsafe.getLong(aAddr);
+        Unsafe.putLong(aAddr, Unsafe.getLong(bAddr));
+        Unsafe.putLong(bAddr, value);
     }
 
     /**
@@ -2594,17 +2739,20 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     private void allocateNativeBuffers() {
-        keyCapacity = Math.max(INITIAL_KEY_CAPACITY, keyCount);
+        keyCapacity = INITIAL_KEY_CAPACITY;
+        directKeyLimit = INITIAL_KEY_CAPACITY;
         long valBufSize = (long) keyCapacity * PENDING_SLOT_CAPACITY * Long.BYTES;
         long countBufSize = (long) keyCapacity * Integer.BYTES;
 
-        pendingValuesAddr = Unsafe.malloc(valBufSize, MemoryTag.NATIVE_INDEX_READER);
-        Unsafe.setMemory(pendingValuesAddr, valBufSize, (byte) 0);
-
-        pendingCountsAddr = Unsafe.malloc(countBufSize, MemoryTag.NATIVE_INDEX_READER);
-        Unsafe.setMemory(pendingCountsAddr, countBufSize, (byte) 0);
-
         activeKeyIds = new int[keyCapacity];
+        pendingValuesAddr = Unsafe.malloc(valBufSize, MemoryTag.NATIVE_INDEX_READER);
+        try {
+            pendingCountsAddr = Unsafe.malloc(countBufSize, MemoryTag.NATIVE_INDEX_READER);
+        } catch (Throwable e) {
+            freePendingBuffers();
+            throw e;
+        }
+        Unsafe.setMemory(pendingCountsAddr, countBufSize, (byte) 0);
     }
 
     /**
@@ -2732,81 +2880,51 @@ public class PostingIndexWriter implements IndexWriter {
         }
     }
 
+    private void clearPendingCounts() {
+        for (int i = 0; i < activeKeyCount; i++) {
+            int slot = getActiveKeySlot(i);
+            Unsafe.putInt(pendingCountsAddr + (long) slot * Integer.BYTES, 0);
+            if (slot < spillArraysCapacity) {
+                Unsafe.putInt(spillKeyCountsAddr + (long) slot * Integer.BYTES, 0);
+            }
+        }
+        if (sparseKeySlots.size() > 0) {
+            clearSparseKeySlots();
+        }
+        activeKeyCount = 0;
+        hasPendingData = false;
+    }
+
+    // clear() walks every entry of the map. A map that an earlier, larger batch grew goes back to its
+    // initial size instead, so a small batch after a large one does not pay for the large one's entries.
+    private void clearSparseKeySlots() {
+        if (sparseKeySlots.capacity() > MAX_SPARSE_KEY_SLOT_ENTRIES_PER_KEY * (long) sparseKeySlots.size()) {
+            sparseKeySlots.restoreInitialCapacity();
+        } else {
+            sparseKeySlots.clear();
+        }
+        maxSparseKey = -1;
+    }
+
     private void closeSidecarMems() {
         Misc.freeObjListAndClear(sidecarMems);
         sidecarInfoMem = Misc.free(sidecarInfoMem);
     }
 
-    /**
-     * Mid-stream drain when the per-key spill arena exceeds
-     * {@link #indexerSpillBytesMax}. Encodes the in-memory pending+spill
-     * state into a fresh sparse generation in {@code valueMem}, publishes
-     * it to the chain, and frees the per-key spill buffers so the
-     * arena is reclaimed. The {@link #add} call that drove us here can
-     * complete its post-{@link #spillKey} write without dereferencing a
-     * freed pointer because the pending arrays stay live -- with one
-     * exception: {@link #flushAllPending} triggers an inline {@link #seal}
-     * if its {@code genCount} hits {@link #MAX_GEN_COUNT}, and that seal
-     * frees pending. The trailing {@code allocateNativeBuffers} below
-     * re-establishes pending in that case; {@code keyCount} is preserved
-     * by both flush and seal so the post-spillKey write to a key already
-     * past {@link #PENDING_SLOT_CAPACITY} adds (its first add must have
-     * bumped keyCount past it) stays within the new keyCapacity.
-     * <p>
-     * Why free spill on every trigger but pending only when the inline
-     * seal does it: spill grows linearly with rows indexed for hot keys
-     * (the unbounded blow-up the reported OOM exercised); pending is
-     * bounded by symbol cardinality times {@code PENDING_SLOT_CAPACITY *
-     * Long.BYTES}, a fixed cost we pay once per writer lifetime rather
-     * than per indexing batch. Freeing pending on every trigger would
-     * force a 64-bytes-per-key realloc on the very next {@link #add},
-     * costing tens of milliseconds per flush cycle for the
-     * high-cardinality cases this fix targets. {@link #seal} still
-     * frees both before the seal-time reencode -- that path is
-     * end-of-batch so the realloc cost is amortised across the entire
-     * next batch.
-     * <p>
-     * Called from {@link #spillKey} after the per-key buffer grow.
-     * Deliberately not called from the merge-spill grow site inside
-     * {@link #flushAllPending}: that site only runs while we are already
-     * draining, the encoded data lands in {@code valueMem} immediately
-     * after, and {@link #resetSpill} clears the per-key counts on the
-     * way out. Re-entering {@code flushAllPending} from inside itself
-     * would recurse.
-     * <p>
-     * No-op when:
-     * <ul>
-     *   <li>{@code indexerSpillBytesMax <= 0} (operator disabled the
-     *       back-pressure)</li>
-     *   <li>{@code totalSpillBytes <= indexerSpillBytesMax} (still within
-     *       budget)</li>
-     *   <li>nothing is pending or spilled (defensive)</li>
-     * </ul>
-     */
-    private void compactIfOverBudget() {
+    private boolean compactIfOverBudget() {
         if (indexerSpillBytesMax <= 0 || totalSpillBytes <= indexerSpillBytesMax) {
-            return;
-        }
-        if (!hasPendingData && !hasSpillData) {
-            return;
+            return false;
         }
         LOG.debug().$("posting index periodic flush [totalSpillBytes=").$(totalSpillBytes)
                 .$(", threshold=").$(indexerSpillBytesMax)
                 .$(", genCount=").$(genCount).I$();
         flushAllPending();
         freeSpillData();
-        // flushAllPending may have triggered the inline seal at MAX_GEN_COUNT,
-        // which calls freePendingBuffers and leaves pendingCountsAddr == 0.
-        // The in-flight spillKey caller (add) is about to write into
-        // pendingValuesAddr after we return; reallocate so it does not
-        // dereference a freed pointer. allocateNativeBuffers preserves
-        // keyCount, so the post-spillKey write to a key that already
-        // existed when spillKey ran (count >= PENDING_SLOT_CAPACITY
-        // means that key was seen at least 8 times, so its first add
-        // bumped keyCount past it) stays within the new keyCapacity.
+        // An inline seal releases the pending buffers too. add() still has a row to write.
         if (pendingCountsAddr == 0) {
             allocateNativeBuffers();
         }
+        return true;
     }
 
     private long computeStrideTrialBufSize(int ks, int[] keyCounts) {
@@ -3228,10 +3346,10 @@ public class PostingIndexWriter implements IndexWriter {
                     continue;
                 }
                 mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                        coveredColReadAddrs, coveredColReadSizes, c, false);
+                        coveredColReadAddrs, coveredColReadSizes, c, false, false);
                 if (ColumnType.isVarSize(coveredColumnTypes.getQuick(c))) {
                     mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                            coveredAuxReadAddrs, coveredAuxReadSizes, c, true);
+                            coveredAuxReadAddrs, coveredAuxReadSizes, c, true, false);
                 }
             }
         } else if (coveredColumnAddrs.size() > 0) {
@@ -3275,8 +3393,8 @@ public class PostingIndexWriter implements IndexWriter {
         }
     }
 
-    private void ensureSpillArrays(int key) {
-        int needed = key + 1;
+    private void ensureSpillArrays(int slot) {
+        int needed = slot + 1;
         if (spillKeyAddrsAddr == 0) {
             int cap = Math.max(keyCapacity, needed);
             long addrsSize = (long) cap * Long.BYTES;
@@ -3437,6 +3555,39 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     /**
+     * Makes every key below {@code limit} use its own ID as its pending slot. The batch's sparse
+     * keys move from their compact slots to those, with their pending rows and spill buffers.
+     */
+    private void extendDirectRange(int limit) {
+        if (limit > keyCapacity) {
+            long maxCapacity = Long.MAX_VALUE;
+            if (limit <= keyCount) {
+                // The index has no key at or above keyCount yet, so a batch that does not add one needs no slot
+                // past it. The slot of the first new key doubles the buffers again.
+                maxCapacity = keyCount;
+            }
+            boolean isFloorCapped = false;
+            if (limit <= directKeyFloor && directKeyFloor < maxCapacity) {
+                // Doubling must not take a sparse batch below the floor past it
+                maxCapacity = directKeyFloor;
+                isFloorCapped = directKeyFloor < 2L * keyCapacity;
+            }
+            growKeyBuffers(limit, maxCapacity);
+            if (isFloorCapped) {
+                PostingSlotCounters.onFloorCappedGrowth();
+            }
+        }
+        if (sparseKeySlots.size() > 0) {
+            moveSparseKeysToDirectSlots(limit);
+            PostingSlotCounters.onMoveToDirectSlots();
+            // The batch has no compact slots left, so the map it grew goes back to its initial size
+            sparseKeySlots.restoreInitialCapacity();
+            maxSparseKey = -1;
+        }
+        directKeyLimit = keyCapacity;
+    }
+
+    /**
      * Pass 1 of the streaming rollback (runs for all cover shapes).
      * Decodes each key from every generation into {@code keyBuffer},
      * binary-searches the rollback
@@ -3540,31 +3691,18 @@ public class PostingIndexWriter implements IndexWriter {
                     .put(", activeKeyCount=").put(activeKeyCount).put(']');
         }
 
-        // Sort active keys for the sparse format (requires ascending keyIds).
-        // Skip sort if keys were added in order (common for sequential writes).
-        boolean isSorted = true;
-        for (int i = 1; i < activeKeyCount; i++) {
-            if (activeKeyIds[i] < activeKeyIds[i - 1]) {
-                isSorted = false;
-                break;
-            }
-        }
-        if (!isSorted) {
-            Arrays.sort(activeKeyIds, 0, activeKeyCount);
-        }
+        sortActiveKeys();
 
         // Count total values from active keys (pending + spilled)
         long totalValues = 0;
         for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            totalValues += Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-            totalValues += getSpillCount(key);
+            int slot = getActiveKeySlot(i);
+            totalValues += Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+            totalValues += getSpillCount(slot);
         }
 
         if (totalValues == 0) {
-            hasPendingData = false;
-            activeKeyCount = 0;
-            resetSpill();
+            clearPendingCounts();
             return;
         }
 
@@ -3605,9 +3743,9 @@ public class PostingIndexWriter implements IndexWriter {
         long genOffset = valueMemSize;
         long maxDataSize = 0;
         for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            int count = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES)
-                    + getSpillCount(key);
+            int slot = getActiveKeySlot(i);
+            int count = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES)
+                    + getSpillCount(slot);
             maxDataSize += PostingIndexUtils.computeMaxEncodedSize(count);
         }
         long maxGenSize = headerSize + maxDataSize;
@@ -3620,8 +3758,9 @@ public class PostingIndexWriter implements IndexWriter {
         long encodedOffset = 0;
         for (int idx = 0; idx < activeKeyCount; idx++) {
             int key = activeKeyIds[idx];
-            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-            int spillCount = getSpillCount(key);
+            int slot = getActiveKeySlot(idx);
+            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+            int spillCount = getSpillCount(slot);
             int count = pendingCount + spillCount;
 
             Unsafe.putInt(keyIdsBase + (long) idx * Integer.BYTES, key);
@@ -3633,7 +3772,7 @@ public class PostingIndexWriter implements IndexWriter {
 
             if (spillCount == 0) {
                 // No spill — encode directly from pending buffer
-                long keyValuesAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+                long keyValuesAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
                 encodeCtx.ensureCapacity(count);
                 bytesWritten = PostingIndexUtils.encodeKeyNative(keyValuesAddr, count, destAddr, encodeCtx, rowIdEncoding);
 
@@ -3647,9 +3786,9 @@ public class PostingIndexWriter implements IndexWriter {
                 // Has spill — merge spill + pending into the spill buffer, then encode from it.
                 // The spill buffer already has the earlier values; append pending values to it.
                 if (pendingCount > 0) {
-                    ensureSpillArrays(key);
+                    ensureSpillArrays(slot);
                     int needed = spillCount + pendingCount;
-                    int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES);
+                    int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES);
                     if (needed > curCap) {
                         // Long-arithmetic doubling, see spillKey for rationale.
                         long doubled = (long) curCap * 2L;
@@ -3664,21 +3803,21 @@ public class PostingIndexWriter implements IndexWriter {
                         int newCap = (int) want;
                         long oldSize = (long) curCap * Long.BYTES;
                         long newSize = (long) newCap * Long.BYTES;
-                        long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                        long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                         long newAddr = Unsafe.realloc(oldAddr, oldSize, newSize, MemoryTag.NATIVE_INDEX_READER);
-                        Unsafe.putLong(spillKeyAddrsAddr + (long) key * Long.BYTES, newAddr);
-                        Unsafe.putInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES, newCap);
+                        Unsafe.putLong(spillKeyAddrsAddr + (long) slot * Long.BYTES, newAddr);
+                        Unsafe.putInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES, newCap);
                         totalSpillBytes += newSize - oldSize;
                     }
                     // Append pending values after spill values
-                    long pendingSrc = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
-                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                    long pendingSrc = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
+                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                     Unsafe.copyMemory(pendingSrc,
                             spillAddr + (long) spillCount * Long.BYTES,
                             (long) pendingCount * Long.BYTES);
                 }
                 // Encode from the spill buffer (which now holds all values in order)
-                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                 encodeCtx.ensureCapacity(count);
                 bytesWritten = PostingIndexUtils.encodeKeyNative(spillAddr, count, destAddr, encodeCtx, rowIdEncoding);
 
@@ -3698,8 +3837,8 @@ public class PostingIndexWriter implements IndexWriter {
         // Append per-gen prefix-sum index: keyOffsets[keyRange + 2] where
         // keyOffsets[k - minKey] = position of key k in the keyIds array.
         // Enables O(1) key lookup without binary search or CSR build.
-        int keyRange = maxKey - minKey + 1;
-        int prefixSumSize = (keyRange + 2) * Integer.BYTES;
+        long keyRange = (long) maxKey - minKey + 1;
+        long prefixSumSize = (keyRange + 2) * Integer.BYTES;
         // Per-gen SBBF lets readers skip this gen on key misses without touching
         // any other part of the gen. Sized for the gen's active key set at the
         // configured FPP, then suffixed with a 4B numBlocks footer so the reader
@@ -3717,10 +3856,10 @@ public class PostingIndexWriter implements IndexWriter {
                     Unsafe.getInt(prefixSumAddr + (long) (k + 1) * Integer.BYTES) + 1);
         }
         // Convert counts to prefix sums
-        for (int i = 1; i <= keyRange + 1; i++) {
-            Unsafe.putInt(prefixSumAddr + (long) i * Integer.BYTES,
-                    Unsafe.getInt(prefixSumAddr + (long) i * Integer.BYTES)
-                            + Unsafe.getInt(prefixSumAddr + (long) (i - 1) * Integer.BYTES));
+        for (long i = 1; i <= keyRange + 1; i++) {
+            Unsafe.putInt(prefixSumAddr + i * Integer.BYTES,
+                    Unsafe.getInt(prefixSumAddr + i * Integer.BYTES)
+                            + Unsafe.getInt(prefixSumAddr + (i - 1) * Integer.BYTES));
         }
 
         long sbbfAddr = prefixSumAddr + prefixSumSize;
@@ -3766,14 +3905,7 @@ public class PostingIndexWriter implements IndexWriter {
             pendingDiscardOldSealTxn = -1L;
         }
 
-        // Clear only the active keys' pending counts (not the entire array)
-        for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, 0);
-        }
-        resetSpill();
-        hasPendingData = false;
-        activeKeyCount = 0;
+        clearPendingCounts();
 
         // Soft cap on per-entry gen count; trades seal frequency against
         // entry size.
@@ -3804,47 +3936,43 @@ public class PostingIndexWriter implements IndexWriter {
                     .put(", activeKeyCount=").put(activeKeyCount).put(']');
         }
 
-        boolean isSorted = true;
-        for (int i = 1; i < activeKeyCount; i++) {
-            if (activeKeyIds[i] < activeKeyIds[i - 1]) {
-                isSorted = false;
-                break;
-            }
-        }
-        if (!isSorted) {
-            Arrays.sort(activeKeyIds, 0, activeKeyCount);
-        }
+        sortActiveKeys();
 
-        long totalCountsSize = (long) keyCount * Integer.BYTES;
-        long totalCountsAddr = Unsafe.malloc(totalCountsSize, MemoryTag.NATIVE_INDEX_READER);
         long strideValsAddr = 0;
         long strideValsBytes = 0;
         try {
-            Unsafe.setMemory(totalCountsAddr, totalCountsSize, (byte) 0);
+            int stride = -1;
+            int strideTotal = 0;
+            int maxStrideTotal = 0;
             long totalValues = 0;
             long maxValueAfter = this.maxValue;
             for (int i = 0; i < activeKeyCount; i++) {
                 int key = activeKeyIds[i];
-                int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-                int spillCount = getSpillCount(key);
+                int slot = getActiveKeySlot(i);
+                int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+                int spillCount = getSpillCount(slot);
                 int count = pendingCount + spillCount;
-                Unsafe.putInt(totalCountsAddr + (long) key * Integer.BYTES, count);
+                int keyStride = key / PostingIndexUtils.DENSE_STRIDE;
+                if (keyStride != stride) {
+                    stride = keyStride;
+                    strideTotal = 0;
+                }
+                strideTotal += count;
+                maxStrideTotal = Math.max(maxStrideTotal, strideTotal);
                 totalValues += count;
                 if (pendingCount > 0) {
-                    long pendingSrc = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+                    long pendingSrc = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
                     long lastVal = Unsafe.getLong(pendingSrc + (long) (pendingCount - 1) * Long.BYTES);
                     if (lastVal > maxValueAfter) maxValueAfter = lastVal;
                 } else if (spillCount > 0) {
-                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                    long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                     long lastVal = Unsafe.getLong(spillAddr + (long) (spillCount - 1) * Long.BYTES);
                     if (lastVal > maxValueAfter) maxValueAfter = lastVal;
                 }
             }
 
             if (totalValues == 0) {
-                hasPendingData = false;
-                activeKeyCount = 0;
-                resetSpill();
+                clearPendingCounts();
                 return;
             }
             if (totalValues > Integer.MAX_VALUE) {
@@ -3855,16 +3983,6 @@ public class PostingIndexWriter implements IndexWriter {
 
             int sc = PostingIndexUtils.strideCount(keyCount);
             int siSize = PostingIndexUtils.strideIndexSize(keyCount);
-            int maxStrideTotal = 0;
-            for (int s = 0; s < sc; s++) {
-                int strideTotal = 0;
-                int ks = PostingIndexUtils.keysInStride(keyCount, s);
-                for (int j = 0; j < ks; j++) {
-                    int key = s * PostingIndexUtils.DENSE_STRIDE + j;
-                    strideTotal += Unsafe.getInt(totalCountsAddr + (long) key * Integer.BYTES);
-                }
-                if (strideTotal > maxStrideTotal) maxStrideTotal = strideTotal;
-            }
             strideValsBytes = Math.max(1L, (long) maxStrideTotal * Long.BYTES);
             strideValsAddr = Unsafe.malloc(strideValsBytes, MemoryTag.NATIVE_INDEX_READER);
 
@@ -3889,42 +4007,35 @@ public class PostingIndexWriter implements IndexWriter {
                     valueMem.putLong(0L);
                 }
 
+                int active = 0;
                 for (int s = 0; s < sc; s++) {
                     int ks = PostingIndexUtils.keysInStride(keyCount, s);
                     int strideStart = s * PostingIndexUtils.DENSE_STRIDE;
 
-                    int strideValCount = 0;
-                    for (int j = 0; j < ks; j++) {
-                        int key = strideStart + j;
-                        int count = Unsafe.getInt(totalCountsAddr + (long) key * Integer.BYTES);
-                        keyCounts[j] = count;
-                        keyOffsets[j] = strideValCount;
-                        strideValCount += count;
-                    }
-
-                    if (strideValCount == 0) {
-                        long strideOff = valueMem.getAppendOffset() - genOffset - siSize;
-                        Unsafe.putLong(strideIndexBuf + (long) s * Long.BYTES, strideOff);
+                    long strideOff = valueMem.getAppendOffset() - genOffset - siSize;
+                    Unsafe.putLong(strideIndexBuf + (long) s * Long.BYTES, strideOff);
+                    if (active == activeKeyCount || activeKeyIds[active] - strideStart >= ks) {
                         continue;
                     }
-
-                    // Spill must precede pending: add() flushes pending into spill when the
-                    // pending slot fills, so spill holds the earlier rowids.
-                    for (int j = 0; j < ks; j++) {
-                        int count = keyCounts[j];
-                        if (count == 0) continue;
-                        int key = strideStart + j;
-                        long writeAddr = strideValsAddr + keyOffsets[j] * Long.BYTES;
-                        int spillCount = getSpillCount(key);
+                    Arrays.fill(keyCounts, 0, ks, 0);
+                    int strideValCount = 0;
+                    while (active < activeKeyCount && activeKeyIds[active] - strideStart < ks) {
+                        int slot = getActiveKeySlot(active);
+                        int key = activeKeyIds[active++];
+                        int j = key - strideStart;
+                        int spillCount = getSpillCount(slot);
+                        int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+                        keyOffsets[j] = strideValCount;
+                        keyCounts[j] = spillCount + pendingCount;
+                        long writeAddr = strideValsAddr + (long) strideValCount * Long.BYTES;
+                        // Spilled rows precede the rows still in the pending buffer.
                         if (spillCount > 0) {
-                            long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                            long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                             Unsafe.copyMemory(spillAddr, writeAddr, (long) spillCount * Long.BYTES);
                         }
-                        int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-                        if (pendingCount > 0) {
-                            long pendingSrc = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
-                            Unsafe.copyMemory(pendingSrc, writeAddr + (long) spillCount * Long.BYTES, (long) pendingCount * Long.BYTES);
-                        }
+                        long pendingSrc = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
+                        Unsafe.copyMemory(pendingSrc, writeAddr + (long) spillCount * Long.BYTES, (long) pendingCount * Long.BYTES);
+                        strideValCount += keyCounts[j];
                     }
 
                     long trialBufNeeded = computeStrideTrialBufSize(ks, keyCounts);
@@ -3933,8 +4044,6 @@ public class PostingIndexWriter implements IndexWriter {
                         bpTrialBufSize = trialBufNeeded;
                     }
 
-                    long strideOff = valueMem.getAppendOffset() - genOffset - siSize;
-                    Unsafe.putLong(strideIndexBuf + (long) s * Long.BYTES, strideOff);
                     encodeStrideBlock(ks, keyCounts, keyOffsets, strideValsAddr, strideBpKeySizes, bpTrialBuf, localHeaderBuf);
                 }
 
@@ -3975,18 +4084,11 @@ public class PostingIndexWriter implements IndexWriter {
                 pendingDiscardOldSealTxn = -1L;
             }
 
-            for (int i = 0; i < activeKeyCount; i++) {
-                int key = activeKeyIds[i];
-                Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, 0);
-            }
-            resetSpill();
-            hasPendingData = false;
-            activeKeyCount = 0;
+            clearPendingCounts();
         } finally {
             if (strideValsAddr != 0) {
                 Unsafe.free(strideValsAddr, strideValsBytes, MemoryTag.NATIVE_INDEX_READER);
             }
-            Unsafe.free(totalCountsAddr, totalCountsSize, MemoryTag.NATIVE_INDEX_READER);
         }
     }
 
@@ -4046,6 +4148,9 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     private void freePendingBuffers() {
+        sparseKeySlots.close();
+        activeKeySlots = null;
+        maxSparseKey = -1;
         if (pendingValuesAddr != 0) {
             Unsafe.free(pendingValuesAddr, (long) keyCapacity * PENDING_SLOT_CAPACITY * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
             pendingValuesAddr = 0;
@@ -4072,7 +4177,6 @@ public class PostingIndexWriter implements IndexWriter {
             Unsafe.free(spillKeyCapacitiesAddr, (long) spillArraysCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
             spillKeyCapacitiesAddr = 0;
             spillArraysCapacity = 0;
-            hasSpillData = false;
         }
         // The arena is gone, so the byte counter must follow. discardForRebuild
         // (PR 7077) calls freeSpillData directly, so resetting here keeps the
@@ -4081,10 +4185,24 @@ public class PostingIndexWriter implements IndexWriter {
         totalSpillBytes = 0;
     }
 
+    // Valid during a flush, after sortActiveKeys().
+    private int getActiveKeySlot(int index) {
+        final int key = activeKeyIds[index];
+        return key < directKeyLimit ? key : activeKeySlots[index];
+    }
+
     private long getCoveredAuxReadAddr(int covIdx, long offset, long needed) {
         ensureCoveredColumnReadMaps();
         long addr = coveredAuxReadAddrs[covIdx];
         long size = coveredAuxReadSizes[covIdx];
+        if (addr == 0 && size == COVERED_FILE_MISSING) {
+            // see getCoveredDataReadAddr
+            mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
+                    coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
+                    coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true, true);
+            addr = coveredAuxReadAddrs[covIdx];
+            size = coveredAuxReadSizes[covIdx];
+        }
         if (addr == 0) {
             return 0;
         }
@@ -4104,7 +4222,7 @@ public class PostingIndexWriter implements IndexWriter {
             if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
                 mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
                         coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
-                        coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true);
+                        coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true, true);
             }
             addr = coveredAuxReadAddrs[covIdx];
             size = coveredAuxReadSizes[covIdx];
@@ -4125,6 +4243,16 @@ public class PostingIndexWriter implements IndexWriter {
         ensureCoveredColumnReadMaps();
         long addr = coveredColReadAddrs[covIdx];
         long size = coveredColReadSizes[covIdx];
+        if (addr == 0 && size == COVERED_FILE_MISSING) {
+            // Only rows at or above the column top are read, and the partition has to have the file of a column
+            // it holds rows of. The file was missing or empty when the columns were mapped, so map it now: a file
+            // still missing throws rather than publish NULL for a value the column holds.
+            mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
+                    coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
+                    coveredColReadAddrs, coveredColReadSizes, covIdx, false, true);
+            addr = coveredColReadAddrs[covIdx];
+            size = coveredColReadSizes[covIdx];
+        }
         if (addr == 0) {
             return 0;
         }
@@ -4149,7 +4277,7 @@ public class PostingIndexWriter implements IndexWriter {
             if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
                 mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
                         coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
-                        coveredColReadAddrs, coveredColReadSizes, covIdx, false);
+                        coveredColReadAddrs, coveredColReadSizes, covIdx, false, true);
             }
             addr = coveredColReadAddrs[covIdx];
             size = coveredColReadSizes[covIdx];
@@ -4160,17 +4288,46 @@ public class PostingIndexWriter implements IndexWriter {
         return addr + offset;
     }
 
-    private int getSpillCount(int key) {
-        if (spillKeyCountsAddr == 0 || key >= spillArraysCapacity) {
-            return 0;
-        }
-        return Unsafe.getInt(spillKeyCountsAddr + (long) key * Integer.BYTES);
+    private int getOrCreatePendingSlot(int key) {
+        return key < directKeyLimit ? key : getOrCreateSparseSlot(key);
     }
 
-    private void growKeyBuffers(int minCapacity) {
+    private int getOrCreateSparseSlot(int key) {
+        if (!sparseKeySlots.isOpen()) {
+            sparseKeySlots.reopen();
+        }
+        final long index = sparseKeySlots.keyIndex(key);
+        if (index < 0) {
+            return sparseKeySlots.valueAt(index);
+        }
+        // The key is new to the batch. Index the batch directly while its keys stay below the floor,
+        // or once they, this one included, fill enough of the IDs up to the highest of them.
+        final int maxKey = Math.max(key, maxSparseKey);
+        if (maxKey < directKeyFloor || maxKey < (long) DIRECT_KEY_DENSITY * (activeKeyCount + 1)) {
+            extendDirectRange(maxKey + 1);
+            return key;
+        }
+        final int slot = directKeyLimit + sparseKeySlots.size();
+        if (slot == keyCapacity) {
+            growKeyBuffers(slot + 1, Long.MAX_VALUE);
+        }
+        sparseKeySlots.putAt(index, key, slot);
+        maxSparseKey = maxKey;
+        return slot;
+    }
+
+    private int getSpillCount(int slot) {
+        if (spillKeyCountsAddr == 0 || slot >= spillArraysCapacity) {
+            return 0;
+        }
+        return Unsafe.getInt(spillKeyCountsAddr + (long) slot * Integer.BYTES);
+    }
+
+    // Doubles the pending buffers to at least minCapacity slots and at most maxCapacity, which is not below it
+    private void growKeyBuffers(int minCapacity, long maxCapacity) {
         // Long-arithmetic doubling, see spillKey for rationale.
         long doubled = (long) keyCapacity * 2L;
-        long want = Math.max(minCapacity, doubled);
+        long want = Math.min(Math.max(minCapacity, doubled), maxCapacity);
         if (want > Integer.MAX_VALUE) {
             throw CairoException.critical(0)
                     .put("posting index key capacity exceeds 2^31 [minCapacity=").put(minCapacity)
@@ -4202,8 +4359,8 @@ public class PostingIndexWriter implements IndexWriter {
             pendingValuesAddr = Unsafe.realloc(pendingValuesAddr, newValSize, oldValSize, MemoryTag.NATIVE_INDEX_READER);
             throw e;
         }
+        // A slot's values past its count are never read, so only the counts need zeroing.
         Unsafe.setMemory(pendingCountsAddr + oldCountSize, newCountSize - oldCountSize, (byte) 0);
-        Unsafe.setMemory(pendingValuesAddr + oldValSize, newValSize - oldValSize, (byte) 0);
         activeKeyIds = newKeyIds;
         keyCapacity = newCapacity;
     }
@@ -4288,8 +4445,13 @@ public class PostingIndexWriter implements IndexWriter {
         return prev <= bufSize - siSize;
     }
 
+    /**
+     * @param isRequired false when no row of the column is known to be read yet: a column without rows in the
+     *                   partition may have no file there, so a missing file is recorded for the first read to
+     *                   come back for it
+     */
     private void mapColumnFile(Path p, CharSequence colName, long colNameTxn,
-                               long[] addrs, long[] sizes, int idx, boolean isAux) {
+                               long[] addrs, long[] sizes, int idx, boolean isAux, boolean isRequired) {
         p.of(coveredPartitionPath);
         LPSZ fileName = isAux
                 ? TableUtils.iFile(p, colName, colNameTxn)
@@ -4300,7 +4462,8 @@ public class PostingIndexWriter implements IndexWriter {
             // A covered column whose top spans the whole partition has no file here, and every row reads
             // as NULL from the top. Any other open failure must fail the write: leaving the mapping at 0
             // would publish NULL covered values for rows the column holds.
-            if (!ff.exists(fileName)) {
+            if (!isRequired && !ff.exists(fileName)) {
+                sizes[idx] = COVERED_FILE_MISSING;
                 return;
             }
             // Reset the lazy read maps, or ensureCoveredColumnReadMaps() would early-return on arrays
@@ -4319,6 +4482,10 @@ public class PostingIndexWriter implements IndexWriter {
                 }
                 addrs[idx] = mapped;
                 sizes[idx] = fileSize;
+            } else {
+                // VARCHAR and arrays write no data bytes for short or NULL values, so an empty file can still grow:
+                // the first read that needs its bytes maps it again
+                sizes[idx] = COVERED_FILE_MISSING;
             }
         } catch (Throwable th) {
             // same reset as for the failed open above
@@ -4337,10 +4504,10 @@ public class PostingIndexWriter implements IndexWriter {
             coveredAuxReadSizes = new long[coverCount];
         }
         mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                coveredColReadAddrs, coveredColReadSizes, c, false);
+                coveredColReadAddrs, coveredColReadSizes, c, false, false);
         if (ColumnType.isVarSize(coveredColumnTypes.getQuick(c))) {
             mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                    coveredAuxReadAddrs, coveredAuxReadSizes, c, true);
+                    coveredAuxReadAddrs, coveredAuxReadSizes, c, true, false);
         }
     }
 
@@ -4431,6 +4598,85 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         return totalCount;
+    }
+
+    // Moves the pending rows and the spill buffer of slot from to slot to, which holds no rows
+    private void moveSlot(int from, int to, boolean hasSpillSlots) {
+        final long slotBytes = (long) PENDING_SLOT_CAPACITY * Long.BYTES;
+        final int count = Unsafe.getInt(pendingCountsAddr + (long) from * Integer.BYTES);
+        Unsafe.copyMemory(pendingValuesAddr + from * slotBytes, pendingValuesAddr + to * slotBytes, (long) count * Long.BYTES);
+        Unsafe.putInt(pendingCountsAddr + (long) to * Integer.BYTES, count);
+        Unsafe.putInt(pendingCountsAddr + (long) from * Integer.BYTES, 0);
+        if (hasSpillSlots) {
+            final long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) from * Long.BYTES);
+            if (spillAddr != 0) {
+                // An earlier batch may have left its emptied spill buffer in slot to
+                final long staleAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) to * Long.BYTES);
+                if (staleAddr != 0) {
+                    final long staleSize = (long) Unsafe.getInt(spillKeyCapacitiesAddr + (long) to * Integer.BYTES) * Long.BYTES;
+                    Unsafe.free(staleAddr, staleSize, MemoryTag.NATIVE_INDEX_READER);
+                    totalSpillBytes -= staleSize;
+                }
+                Unsafe.putLong(spillKeyAddrsAddr + (long) to * Long.BYTES, spillAddr);
+                Unsafe.putInt(spillKeyCapacitiesAddr + (long) to * Integer.BYTES, Unsafe.getInt(spillKeyCapacitiesAddr + (long) from * Integer.BYTES));
+                Unsafe.putInt(spillKeyCountsAddr + (long) to * Integer.BYTES, Unsafe.getInt(spillKeyCountsAddr + (long) from * Integer.BYTES));
+                Unsafe.putLong(spillKeyAddrsAddr + (long) from * Long.BYTES, 0);
+                Unsafe.putInt(spillKeyCapacitiesAddr + (long) from * Integer.BYTES, 0);
+                Unsafe.putInt(spillKeyCountsAddr + (long) from * Integer.BYTES, 0);
+            }
+        }
+    }
+
+    // Moves each sparse key from its compact slot to the slot of its own ID, which is below limit. The compact
+    // slots are own slots of the keys too, so the keys move in place along the chains their slots form: a key
+    // moves once its own slot is free, and the keys of a cycle swap slots. It allocates nothing but the spill
+    // slots up to limit, before it moves any key, so a failed allocation leaves every slot as it was.
+    private void moveSparseKeysToDirectSlots(int limit) {
+        final int base = directKeyLimit;
+        final int sparseCount = sparseKeySlots.size();
+        final int compactLimit = base + sparseCount;
+        // Only spill arrays that reach the compact slots can hold spilled rows of sparse keys.
+        final boolean hasSpillSlots = spillArraysCapacity > base;
+        if (hasSpillSlots) {
+            ensureSpillArrays(limit - 1);
+        }
+        // A key whose own slot is past the compact slots ends a chain. The slot it leaves is the own slot of
+        // the next key back along the chain, if the batch has that key.
+        int movedCount = 0;
+        for (int i = 0; i < activeKeyCount; i++) {
+            int key = activeKeyIds[i];
+            if (key >= compactLimit) {
+                long index = sparseKeySlots.keyIndex(key);
+                do {
+                    final int slot = takeSparseKeySlot(index, key);
+                    moveSlot(slot, key, hasSpillSlots);
+                    movedCount++;
+                    key = slot;
+                    index = sparseKeySlots.keyIndex(key);
+                } while (index < 0);
+            }
+        }
+        // The keys left form cycles within the compact slots. Every sparse key is an active key, so the loop
+        // moves the last of them before it runs out of active keys.
+        for (int i = 0; movedCount < sparseCount; i++) {
+            assert i < activeKeyCount;
+            final int first = activeKeyIds[i];
+            // Only a key whose own slot is a compact slot can be left; the others skip the map probe
+            if (first >= base && first < compactLimit) {
+                long index = sparseKeySlots.keyIndex(first);
+                if (sparseKeySlots.valueAt(index) != NO_SPARSE_KEY) {
+                    int key = first;
+                    int slot;
+                    while ((slot = takeSparseKeySlot(index, key)) != first) {
+                        swapSlots(key, slot, hasSpillSlots);
+                        movedCount++;
+                        key = slot;
+                        index = sparseKeySlots.keyIndex(key);
+                    }
+                    movedCount++;
+                }
+            }
+        }
     }
 
     private void openSealValueFile(long newTxn) {
@@ -5035,6 +5281,10 @@ public class PostingIndexWriter implements IndexWriter {
             chain.extendHead(keyMem, newGenCount, keyCount, valueMemSize, maxValue, coverEndOffsetsScratch, headStoredCoveringFormat());
         }
         assert assertGenDirPublished(entryBase, writeFormat, writeCoverCount, overrideGenIndex, newEntry);
+        for (int i = 0, n = replacedSealTxns.size(); i < n; i++) {
+            recordPostingSealPurge(replacedSealTxns.get(i));
+        }
+        replacedSealTxns.clear();
     }
 
     private void rebuildSidecarsByCopy(long newSealTxn) {
@@ -5086,18 +5336,8 @@ public class PostingIndexWriter implements IndexWriter {
 
             // .pv before .pk: copyData's bytes must be durable before publishing
             // a chain head that references them. Mirrors sealIncremental.
-            if (valueMem.isOpen()) {
-                valueMem.sync(false);
-            }
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealFile(valueMem);
+            syncSealCoverFiles();
 
             Unsafe.storeFence();
             this.genCount = 1;
@@ -5115,9 +5355,7 @@ public class PostingIndexWriter implements IndexWriter {
             // failure past this point (the .pk sync below) must leave the live
             // files alone -- mirrors the rollback path's isReencodePublished.
             isPublished = true;
-            if (keyMem.isOpen()) {
-                keyMem.sync(false);
-            }
+            syncSealFile(keyMem);
         } catch (Throwable th) {
             // A failure AFTER publishToChain leaves newSealTxn live and the writer
             // fully consistent; the only loss is the unsynced .pk, which the next
@@ -5131,12 +5369,9 @@ public class PostingIndexWriter implements IndexWriter {
                     // drain). The chain head is on the old .pv but valueMem on the
                     // staged one, so poison the writer rather than risk a later op
                     // publishing a chain entry at newSealTxn and letting the deferred
-                    // purge delete the live file. The orphan .pv.{newSealTxn} only
-                    // becomes reachable later if a freed+reopened writer REUSES
-                    // newSealTxn and publishes it live; PostingSealPurgeOperator
-                    // re-reads the .pk chain at delete time and abandons the purge
-                    // when a reader above the purge's reader window can see an entry
-                    // that names newSealTxn, so the deferral is safe past reuse.
+                    // purge delete the live file. scheduleStagedOrphanPurge reserves
+                    // newSealTxn in the .pk first, so a freed+reopened writer never
+                    // stages it again.
                     // Poison FIRST, before the LOG record and scheduleOrphanPurge (both
                     // allocate and can throw under heap pressure): a secondary failure
                     // must still leave the half-switched writer poisoned.
@@ -5145,7 +5380,7 @@ public class PostingIndexWriter implements IndexWriter {
                             .$("indexName=").$safe(indexName)
                             .$(", newSealTxn=").$(newSealTxn)
                             .$(']').$();
-                    scheduleOrphanPurge(newSealTxn);
+                    scheduleStagedOrphanPurge(newSealTxn);
                 } else {
                     // Pre-switch: no chain mutation, no mapping survives into the
                     // writer's valueMem swap -- safe to unlink the staging files
@@ -5501,10 +5736,8 @@ public class PostingIndexWriter implements IndexWriter {
                         // rollbackToMaxValue queues the old files for purge, a
                         // power loss cannot recover a committed chain head pointing
                         // at a deleted file. The seal path defers this to seal()'s
-                        // unconditional .pk sync; the rollback path has none.
-                        if (keyMem.isOpen()) {
-                            keyMem.sync(false);
-                        }
+                        // .pk sync; the rollback path has none.
+                        syncSealFile(keyMem);
                     }
                 } catch (Throwable th) {
                     // A throw BEFORE publishToChain (the last step of
@@ -5532,11 +5765,9 @@ public class PostingIndexWriter implements IndexWriter {
                             // the poisoned state, which could append a chain entry at
                             // newSealTxn and let the deferred [0, MAX) purge delete
                             // the now-live .pv.{newSealTxn}. The remaining route --
-                            // a freed+reopened writer REUSING newSealTxn and
-                            // publishing it live -- is closed at delete time:
-                            // PostingSealPurgeOperator re-reads the .pk chain and
-                            // abandons the purge when a reader above the purge's reader
-                            // window can see an entry that names newSealTxn.
+                            // a freed+reopened writer REUSING newSealTxn -- is closed
+                            // by the reservation scheduleStagedOrphanPurge makes in
+                            // the .pk before it queues the purge.
                             // Poison FIRST, before the LOG record and scheduleOrphanPurge
                             // (both allocate and can throw under heap pressure): a secondary
                             // failure must still leave the half-switched writer poisoned.
@@ -5545,7 +5776,7 @@ public class PostingIndexWriter implements IndexWriter {
                                     .$("indexName=").$safe(indexName)
                                     .$(", newSealTxn=").$(newSealTxn)
                                     .$(']').$();
-                            scheduleOrphanPurge(newSealTxn);
+                            scheduleStagedOrphanPurge(newSealTxn);
                         } else {
                             // Not switched: nothing maps the staged files yet, so
                             // free the staging maps, unlink the staged files, and
@@ -5840,21 +6071,13 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         valueMemSize = sealTarget.getAppendOffset();
-        sealValueMem.sync(false);
+        syncSealFile(sealValueMem);
         switchToSealedValueFile(newSealTxn);
         sealTarget = null;
 
         if (coverCount > 0 && sidecarMems.size() > 0) {
             writeSidecarsPerColumnStreaming(totalCountsAddr, keyBuffer, maxKeyCount);
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealCoverFiles();
         }
 
         Unsafe.storeFence();
@@ -5982,7 +6205,7 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         valueMemSize = sealTarget.getAppendOffset();
-        sealValueMem.sync(false);
+        syncSealFile(sealValueMem);
         switchToSealedValueFile(newSealTxn);
         sealTarget = null;
 
@@ -5991,15 +6214,7 @@ public class PostingIndexWriter implements IndexWriter {
             // Sync covering sidecars before publishing the new sealTxn in
             // .pk so readers do not see a torn sidecar tail after a power
             // loss.
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealCoverFiles();
         }
 
         Unsafe.storeFence();
@@ -6037,20 +6252,6 @@ public class PostingIndexWriter implements IndexWriter {
         pendingPurges.clear();
     }
 
-    private void resetSpill() {
-        if (!hasSpillData || spillKeyCountsAddr == 0) {
-            return;
-        }
-        for (int i = 0; i < activeKeyCount; i++) {
-            int key = activeKeyIds[i];
-            if (key < spillArraysCapacity) {
-                Unsafe.putInt(spillKeyCountsAddr + (long) key * Integer.BYTES, 0);
-                // Keep the allocated buffer for reuse, just reset count
-            }
-        }
-        hasSpillData = false;
-    }
-
     // Fills genMetaBases/genMetaKeyCounts/genMetaStrideCounts for every source
     // generation, growing the scratch arrays on demand. Read-only over valueMem
     // (the per-key encode writes only to sealTarget, a distinct mapping), so the
@@ -6081,11 +6282,8 @@ public class PostingIndexWriter implements IndexWriter {
         // with active mmaps on the old .pv don't SIGSEGV. Allocate the rollback
         // sealTxn the same way seal() does so the new .pv stays distinct from
         // any prior sealed generation on disk.
-        // peekNextSealTxn(), not sealTxn+1: after a recovery drop the
-        // writer's sealTxn lags genCounter, and reusing a dropped
-        // sealTxn would race the still-pending .pv purge.
         final long oldSealTxn = sealTxn;
-        final long newSealTxn = Math.max(1, chain.peekNextSealTxn());
+        final long newSealTxn = nextSealTxn();
         reencodeAllGenerations(newSealTxn, maxValue, maxValue);
         // Record the superseded oldSealTxn for purge -- but ONLY for the normal
         // reencode path. When every value was rolled back, reencodeAllGenerations
@@ -6187,6 +6385,31 @@ public class PostingIndexWriter implements IndexWriter {
                 : new PendingSealPurge();
         entry.of(postingColumnNameTxn, orphanSealTxn, 0L, Long.MAX_VALUE, partitionTimestamp, partitionNameTxn);
         pendingPurges.add(entry);
+    }
+
+    // A failed seal staged files at stagedSealTxn, which the chain never counted. peekNextSealTxn() moves only on a
+    // publish, so without a reservation the next seal of the chain, also after a reopen, stages the same sealTxn again
+    // while the purge of these files may still be queued, and the purge job deletes the files of that seal before it
+    // publishes them. The key file counts stagedSealTxn first, durably when a seal would sync its publish. When it
+    // cannot, no purge is queued: the next seal either stages the same sealTxn over the files or, finding it reserved,
+    // queues their purge itself (nextSealTxn()).
+    private void scheduleStagedOrphanPurge(long stagedSealTxn) {
+        try {
+            if (!keyMem.isOpen()) {
+                // a failed remap of the key file closes it
+                throw CairoException.critical(0).put("posting index key file is closed");
+            }
+            chain.reserveSealTxn(keyMem, stagedSealTxn);
+            syncSealFile(keyMem);
+        } catch (Throwable th) {
+            LOG.error().$("could not reserve staged posting index sealTxn, leaving its files to the next seal [indexName=").$safe(indexName)
+                    .$(", postingColumnNameTxn=").$(postingColumnNameTxn)
+                    .$(", sealTxn=").$(stagedSealTxn)
+                    .$(", error=").$(th)
+                    .I$();
+            return;
+        }
+        scheduleOrphanPurge(stagedSealTxn);
     }
 
     /**
@@ -6680,21 +6903,13 @@ public class PostingIndexWriter implements IndexWriter {
             // Sync sealed file, switch writer to it, then publish metadata.
             // sealTxn must be set BEFORE the chain publish so the new
             // entry's SEAL_TXN field references the .pv just allocated.
-            sealValueMem.sync(false);
+            syncSealFile(sealValueMem);
             // Sync covering sidecars before publishing the new sealTxn in
             // .pk. Without this, power loss can leave .pk pointing at
             // sealTxn=N+1 while .pc<N>/.pci tail pages are still dirty in
             // page cache; readers built around the new sealTxn would map a
             // torn sidecar and decode garbage.
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealCoverFiles();
             switchToSealedValueFile(newSealTxn);
             Unsafe.storeFence();
             // genCount must publish after the chain entry is appended so a
@@ -6764,12 +6979,35 @@ public class PostingIndexWriter implements IndexWriter {
         sealFull(newSealTxn);
     }
 
-    private void spillKey(int key, int count) {
-        ensureSpillArrays(key);
-        int prevCount = Unsafe.getInt(spillKeyCountsAddr + (long) key * Integer.BYTES);
+    // The generation formats need the batch's keys in ascending order; keys added in order skip
+    // the sort. Resolves the pending slots of the sparse keys too, once per flush.
+    private void sortActiveKeys() {
+        for (int i = 1; i < activeKeyCount; i++) {
+            if (activeKeyIds[i] < activeKeyIds[i - 1]) {
+                Arrays.sort(activeKeyIds, 0, activeKeyCount);
+                break;
+            }
+        }
+        if (sparseKeySlots.size() > 0) {
+            PostingSlotCounters.onCompactSlotFlush();
+            if (activeKeySlots == null || activeKeySlots.length < activeKeyCount) {
+                activeKeySlots = new int[activeKeyIds.length];
+            }
+            for (int i = 0; i < activeKeyCount; i++) {
+                final int key = activeKeyIds[i];
+                if (key >= directKeyLimit) {
+                    activeKeySlots[i] = sparseKeySlots.get(key);
+                }
+            }
+        }
+    }
+
+    private void spillKey(int key, int slot, int count) {
+        ensureSpillArrays(slot);
+        int prevCount = Unsafe.getInt(spillKeyCountsAddr + (long) slot * Integer.BYTES);
         int needed = prevCount + count;
         // Grow per-key spill buffer if needed
-        int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES);
+        int curCap = Unsafe.getInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES);
         if (needed > curCap) {
             // Long-arithmetic doubling: curCap * 2 wraps to negative once
             // curCap >= 2^30, which would let Math.max pick `needed` and
@@ -6790,28 +7028,33 @@ public class PostingIndexWriter implements IndexWriter {
             int newCap = (int) Math.max(want, 32L); // minimum 32 values
             long oldSize = (long) curCap * Long.BYTES;
             long newSize = (long) newCap * Long.BYTES;
-            long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+            long oldAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
             long newAddr = Unsafe.realloc(oldAddr, oldSize, newSize, MemoryTag.NATIVE_INDEX_READER);
-            Unsafe.putLong(spillKeyAddrsAddr + (long) key * Long.BYTES, newAddr);
-            Unsafe.putInt(spillKeyCapacitiesAddr + (long) key * Integer.BYTES, newCap);
+            Unsafe.putLong(spillKeyAddrsAddr + (long) slot * Long.BYTES, newAddr);
+            Unsafe.putInt(spillKeyCapacitiesAddr + (long) slot * Integer.BYTES, newCap);
             totalSpillBytes += newSize - oldSize;
         }
         // Copy values from pending buffer to this key's spill
-        long srcAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
-        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+        long srcAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
+        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
         Unsafe.copyMemory(srcAddr, spillAddr + (long) prevCount * Long.BYTES,
                 (long) count * Long.BYTES);
-        Unsafe.putInt(spillKeyCountsAddr + (long) key * Integer.BYTES, needed);
-        hasSpillData = true;
+        Unsafe.putInt(spillKeyCountsAddr + (long) slot * Integer.BYTES, needed);
         // Reset pending count
-        Unsafe.putInt(pendingCountsAddr + (long) key * Integer.BYTES, 0);
-        // Bound peak RSS: if the spill arena has grown past the configured
-        // budget, drain pending+spill into a fresh sparse generation now and
-        // free the anonymous-heap buffers. Cheap when within budget (one
-        // long compare + branch). Critical for ALTER ADD INDEX, IndexBuilder,
-        // and per-O3-seal rebuilds (PR 7077) where the loop above could
-        // otherwise accumulate the whole partition in heap memory.
-        compactIfOverBudget();
+        Unsafe.putInt(pendingCountsAddr + (long) slot * Integer.BYTES, 0);
+    }
+
+    // Swaps the pending rows and the spill buffers of two slots
+    private void swapSlots(int a, int b, boolean hasSpillSlots) {
+        for (int i = 0; i < PENDING_SLOT_CAPACITY; i++) {
+            swapLong(pendingValuesAddr, (long) a * PENDING_SLOT_CAPACITY + i, (long) b * PENDING_SLOT_CAPACITY + i);
+        }
+        swapInt(pendingCountsAddr, a, b);
+        if (hasSpillSlots) {
+            swapLong(spillKeyAddrsAddr, a, b);
+            swapInt(spillKeyCapacitiesAddr, a, b);
+            swapInt(spillKeyCountsAddr, a, b);
+        }
     }
 
     private void switchToSealedValueFile(long newTxn) {
@@ -6841,6 +7084,34 @@ public class PostingIndexWriter implements IndexWriter {
         ((MemoryCMARWImpl) valueMem).swapState((MemoryCMARWImpl) stagingValueMem);
         Misc.free(stagingValueMem);
         sealTxn = newTxn;
+    }
+
+    private void syncSealCoverFiles() {
+        for (int c = 0, n = sidecarMems.size(); c < n; c++) {
+            syncSealFile(sidecarMems.getQuick(c));
+        }
+        syncSealFile(sidecarInfoMem);
+    }
+
+    // Flushes a file that a seal, a rollback re-encode or truncate() wrote, but only under a commit mode that
+    // promises to survive a power loss. NOSYNC and ASYNC flush no commit and make no such promise, so a seal leaves
+    // its files to the OS as their commits do. ADAPTIVE flushes although its commits do not: its recovery reads each
+    // chain from the .pk to cut it back to the save point, and keeps the entries a seal stamps with the committed
+    // txn, so the files must reach the disk before the .pk that names them. A seal that the owner's save point
+    // covers flushes the .pk alone: recovery drops its chain entry, so it never reads the other files.
+    private void syncSealFile(MemoryMARW mem) {
+        if (mem != null && mem.isOpen() && CommitMode.isPowerLossDurable(indexCommitMode)
+                && (mem == keyMem || !isSealCoveredBySavePoint.getAsBoolean())) {
+            mem.sync(false);
+        }
+    }
+
+    // Returns the compact slot of the sparse key at index of sparseKeySlots and marks the key moved
+    private int takeSparseKeySlot(long index, int key) {
+        assert index < 0 && sparseKeySlots.keyAt(-index - 1) == key;
+        final int slot = sparseKeySlots.valueAt(index);
+        sparseKeySlots.putAt(index, key, NO_SPARSE_KEY);
+        return slot;
     }
 
     /**
@@ -7708,19 +7979,19 @@ public class PostingIndexWriter implements IndexWriter {
                 mem.putInt(totalValues);
 
                 for (int idx = 0; idx < activeKeyCount; idx++) {
-                    int key = activeKeyIds[idx];
-                    int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-                    int spillCount = getSpillCount(key);
+                    int slot = getActiveKeySlot(idx);
+                    int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+                    int spillCount = getSpillCount(slot);
 
                     if (spillCount > 0) {
-                        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                        long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                         for (int i = 0; i < spillCount; i++) {
                             long rowId = Unsafe.getLong(spillAddr + (long) i * Long.BYTES);
                             writeSidecarValueSafe(mem, c, colTop, rowId, shift, valueSize, colType);
                         }
                     }
 
-                    long keyValuesAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+                    long keyValuesAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
                     for (int i = 0; i < pendingCount; i++) {
                         long rowId = Unsafe.getLong(keyValuesAddr + (long) i * Long.BYTES);
                         writeSidecarValueSafe(mem, c, colTop, rowId, shift, valueSize, colType);
@@ -7855,12 +8126,12 @@ public class PostingIndexWriter implements IndexWriter {
         int valueOrdinal = 0;
 
         for (int idx = 0; idx < activeKeyCount; idx++) {
-            int key = activeKeyIds[idx];
-            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) key * Integer.BYTES);
-            int spillCount = getSpillCount(key);
+            int slot = getActiveKeySlot(idx);
+            int pendingCount = Unsafe.getInt(pendingCountsAddr + (long) slot * Integer.BYTES);
+            int spillCount = getSpillCount(slot);
 
             if (spillCount > 0) {
-                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) key * Long.BYTES);
+                long spillAddr = Unsafe.getLong(spillKeyAddrsAddr + (long) slot * Long.BYTES);
                 for (int i = 0; i < spillCount; i++) {
                     long rowId = Unsafe.getLong(spillAddr + (long) i * Long.BYTES);
                     long off = mem.getAppendOffset() - dataStart;
@@ -7871,7 +8142,7 @@ public class PostingIndexWriter implements IndexWriter {
                 }
             }
 
-            long keyValuesAddr = pendingValuesAddr + (long) key * PENDING_SLOT_CAPACITY * Long.BYTES;
+            long keyValuesAddr = pendingValuesAddr + (long) slot * PENDING_SLOT_CAPACITY * Long.BYTES;
             for (int i = 0; i < pendingCount; i++) {
                 long rowId = Unsafe.getLong(keyValuesAddr + (long) i * Long.BYTES);
                 long off = mem.getAppendOffset() - dataStart;
