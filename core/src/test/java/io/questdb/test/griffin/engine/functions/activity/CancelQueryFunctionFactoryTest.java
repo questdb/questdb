@@ -323,6 +323,10 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
                         Os.sleep(1);
                     }
                 }
+                // the wait ends without a query ID only when the query failed before it registered
+                if (error.get() != null) {
+                    throw new AssertionError("the sleeping query failed", error.get());
+                }
 
                 binder.bind(bindVariableService, 123_456_789);
                 try (RecordCursorFactory factory = select(cancelSql)) {
