@@ -33,6 +33,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.idx.PostingSlotCounters;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -112,6 +113,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 0.0    // setTableFormatProb
         );
         setFuzzCounts(true, 600_000, 400, 20, 10, 1000, 80_000, 20);
+        lowerPostingDirectKeyFloor(rnd, 1000);
         // Tiny apply quota + split-min-size=1 + low max-splits force partition
         // splits then squashSplitPartitions, the original reseal trigger.
         setFuzzProperties(1, 1, getRndO3PartitionSplitMaxCount(rnd));
@@ -157,6 +159,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 0.0    // setTableFormatProb
         );
         setFuzzCounts(true, 300_000, 300, 20, 10, 1000, 50_000, 12);
+        lowerPostingDirectKeyFloor(rnd, 1000);
         setFuzzProperties(1, getRndO3PartitionSplit(rnd), getRndO3PartitionSplitMaxCount(rnd));
         // The follow-up list targets a partition of about 100_000 rows: at the default row group
         // size it is one row group and every replace rewrites it, so the in-place index rebuild
@@ -207,8 +210,57 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
                 0.0    // setTableFormatProb
         );
         setFuzzCounts(true, 400_000, 500, 16, 8, 800, 60_000, 24);
+        lowerPostingDirectKeyFloor(rnd, 800);
         setFuzzProperties(1, 1, 1);
         runFuzz(rnd);
+    }
+
+    @Test
+    public void testFuzzReachesEveryPendingSlotLayout() throws Exception {
+        // Pins what the random floor of the tests above reaches: with a floor among the symbol IDs, the POSTING
+        // batches of a fuzz run flush keys from compact slots, move keys to direct slots and stop their direct range
+        // at the floor. The seeds generate more symbols than the floor, and batches that stay sparse.
+        Rnd rnd = generateRandom(LOG, 3026622214971966821L, -5197174077553534151L);
+        setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, "POSTING");
+        setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, 300);
+        setFuzzProbabilities(
+                0.05,  // cancelRowsProb
+                0.05,  // notSetProb
+                0.1,   // nullSetProb
+                0.05,  // rollbackProb
+                0.0,   // colAddProb
+                0.0,   // colRemoveProb
+                0.0,   // colRenameProb
+                0.0,   // colTypeChangeProb
+                1.0,   // dataAddProb
+                0.0,   // equalTsRowsProb
+                0.0,   // partitionDropProb
+                0.0,   // partitionToParquetProb
+                0.0,   // partitionToNativeProb
+                0.0,   // truncateProb
+                0.0,   // tableDropProb
+                0.0,   // setTtlProb
+                0.0,   // replaceProb
+                0.0,   // symbolAccessProb
+                0.0,   // queryProb
+                0.0,   // setParquetEncodingProb
+                0.0,   // addCoveringIndexProb
+                0.0    // setTableFormatProb
+        );
+        setFuzzCounts(true, 20_000, 100, 20, 10, 2_000, 10_000, 5);
+        final long compactSlotFlushBase = PostingSlotCounters.getCompactSlotFlushCount();
+        final long moveToDirectSlotsBase = PostingSlotCounters.getMoveToDirectSlotsCount();
+        final long floorCappedGrowthBase = PostingSlotCounters.getFloorCappedGrowthCount();
+        runFuzz(rnd);
+        final long compactSlotFlushes = PostingSlotCounters.getCompactSlotFlushCount() - compactSlotFlushBase;
+        final long movesToDirectSlots = PostingSlotCounters.getMoveToDirectSlotsCount() - moveToDirectSlotsBase;
+        final long floorCappedGrowths = PostingSlotCounters.getFloorCappedGrowthCount() - floorCappedGrowthBase;
+        final String counts = "compactSlotFlushes=" + compactSlotFlushes
+                + ", movesToDirectSlots=" + movesToDirectSlots
+                + ", floorCappedGrowths=" + floorCappedGrowths;
+        Assert.assertTrue(counts, compactSlotFlushes > 0);
+        Assert.assertTrue(counts, movesToDirectSlots > 0);
+        Assert.assertTrue(counts, floorCappedGrowths > 0);
     }
 
     private static void convertAllButLastPartitionToParquet(String tableName) throws Exception {

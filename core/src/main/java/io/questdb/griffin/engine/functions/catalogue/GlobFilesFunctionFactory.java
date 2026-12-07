@@ -309,12 +309,14 @@ public class GlobFilesFunctionFactory implements FunctionFactory {
         if (crawlCount > 1) {
             throw SqlException.$(argPositions.getQuick(0), "cannot use multiple '**' in one path");
         }
-        return new CursorFunction(new GlobFilesCursorFactory(
+        final Function result = new CursorFunction(new GlobFilesCursorFactory(
                 configuration,
                 glob,
                 globOffsets,
                 isOutsideCopyInputRoot(glob, configuration.getSqlCopyInputRoot())
         ));
+        Misc.free(arg);
+        return result;
     }
 
     private static void appendSeparatorIfNeeded(Utf8StringSink sink) {

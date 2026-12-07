@@ -32,6 +32,7 @@ import io.questdb.Metrics;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
@@ -939,6 +940,14 @@ public interface CairoConfiguration {
 
     default double getPostingIndexAlignedBitWidthThreshold() {
         return 0.0;
+    }
+
+    /**
+     * The symbol ID below which the POSTING index writer indexes a batch by ID. Tests lower it, through
+     * debug.cairo.posting.index.direct.key.floor, so that small symbol tables take compact slots.
+     */
+    default int getPostingIndexDirectKeyFloor() {
+        return PostingIndexWriter.DIRECT_KEY_FLOOR;
     }
 
     default byte getPostingIndexRowIdEncoding() {
