@@ -9105,9 +9105,9 @@ public final class IntervalUtils {
         final long maxCount = intervalLimit < 0
                 ? -1L
                 : repeatingIntervalMaxCount(
-                        intervalLimit,
-                        isDayFiltered || hasPendingTz || hasPendingClip(pendingSteps)
-                );
+                intervalLimit,
+                isDayFiltered || hasPendingTz || hasPendingClip(pendingSteps)
+        );
         final boolean hasOwnRepeatScope = pendingSteps != null
                 && mergeRange.ownMergeRangeDepth == 0
                 && (pendingSteps.isLocalDeferred() || pendingSteps.exchangeSchedule != null);

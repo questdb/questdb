@@ -6903,12 +6903,12 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             execute("CREATE TABLE t (sym SYMBOL, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute(
                     """
-                    INSERT INTO t VALUES
-                        ('a', '2024-06-15T00:30:10.000000Z', '2024-06-15T00:30:10.000000Z'),
-                        ('a', '2024-06-15T01:30:10.000000Z', '2024-06-15T01:30:10.000000Z'),
-                        ('a', '2024-10-27T00:30:10.000000Z', '2024-10-27T00:30:10.000000Z'),
-                        ('b', '2024-10-27T01:30:10.000000Z', '2024-10-27T01:30:10.000000Z')
-                    """
+                            INSERT INTO t VALUES
+                                ('a', '2024-06-15T00:30:10.000000Z', '2024-06-15T00:30:10.000000Z'),
+                                ('a', '2024-06-15T01:30:10.000000Z', '2024-06-15T01:30:10.000000Z'),
+                                ('a', '2024-10-27T00:30:10.000000Z', '2024-10-27T00:30:10.000000Z'),
+                                ('b', '2024-10-27T01:30:10.000000Z', '2024-10-27T01:30:10.000000Z')
+                            """
             );
 
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {

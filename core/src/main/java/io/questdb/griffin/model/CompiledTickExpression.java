@@ -1687,10 +1687,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final boolean isMonotone = !hasPerSlotZones && (
                 timeOverrideCount <= 1
                         || (!isClipped
-                                && hasNonDecreasingTimeOffsets
-                                && (durationWordCount == 0
-                                        || hasDurationWithExchange
-                                        || (hasFixedDurationDelta && fixedDurationDelta >= 0L)))
+                        && hasNonDecreasingTimeOffsets
+                        && (durationWordCount == 0
+                        || hasDurationWithExchange
+                        || (hasFixedDurationDelta && fixedDurationDelta >= 0L)))
         );
         return isMonotone ? IntervalUtils.acquireMonotoneMergeRange() : IntervalUtils.acquireMergeRange();
     }
@@ -2763,33 +2763,33 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         while (currentDay <= endDay) {
             currentDay = isDayFilterStride
                     ? emitDayFilteredRangeUntilMerge(
-                            currentDay,
-                            endDay,
-                            isBusinessDay,
-                            out,
-                            outStart,
-                            mergeThresholdSize,
-                            mergeSize,
-                            maxIntervals,
-                            maxExpandedLeaves,
-                            dropTarget
-                    )
+                    currentDay,
+                    endDay,
+                    isBusinessDay,
+                    out,
+                    outStart,
+                    mergeThresholdSize,
+                    mergeSize,
+                    maxIntervals,
+                    maxExpandedLeaves,
+                    dropTarget
+            )
                     : emitRangeUntilMerge(
-                            currentDay,
-                            endDay,
-                            isBusinessDay,
-                            isClipped,
-                            clipLo,
-                            clipHi,
-                            out,
-                            outStart,
-                            hasCalendarMergedPrefix ? mergedEnd : outStart,
-                            mergeThresholdSize,
-                            mergeSize,
-                            maxIntervals,
-                            maxExpandedLeaves,
-                            dropTarget
-                    );
+                    currentDay,
+                    endDay,
+                    isBusinessDay,
+                    isClipped,
+                    clipLo,
+                    clipHi,
+                    out,
+                    outStart,
+                    hasCalendarMergedPrefix ? mergedEnd : outStart,
+                    mergeThresholdSize,
+                    mergeSize,
+                    maxIntervals,
+                    maxExpandedLeaves,
+                    dropTarget
+            );
             if (currentDay == Numbers.LONG_NULL) {
                 return -1;
             }

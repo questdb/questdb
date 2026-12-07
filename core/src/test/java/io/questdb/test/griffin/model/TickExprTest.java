@@ -9946,9 +9946,9 @@ public class TickExprTest {
                 : "[2025-12-06, $now + 40d..$now + 41d]T09:00:00;1h";
         final String activeDayBeforePitExpected = isNano
                 ? "[{lo=2025-12-06T09:00:00.000000000Z, hi=2025-12-06T09:59:59.999999999Z},"
-                + "{lo=2027-04-20T12:00:00.000000000Z, hi=2027-04-21T12:00:00.000000000Z}]"
+                  + "{lo=2027-04-20T12:00:00.000000000Z, hi=2027-04-21T12:00:00.000000000Z}]"
                 : "[{lo=2025-12-06T09:00:00.000000Z, hi=2025-12-06T09:59:59.999999Z},"
-                + "{lo=2027-01-15T12:00:00.000000Z, hi=2027-01-16T12:00:00.000000Z}]";
+                  + "{lo=2027-01-15T12:00:00.000000Z, hi=2027-01-16T12:00:00.000000Z}]";
         assertParsedAtEveryCheckLevel(activeDayBeforePitExpected, activeDayBeforePitExpr, sun2026);
         assertCompiledEvaluatesTo(activeDayBeforePitExpected, activeDayBeforePitExpr, sun2026, true);
 
