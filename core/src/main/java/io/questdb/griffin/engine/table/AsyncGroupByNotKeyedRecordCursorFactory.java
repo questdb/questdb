@@ -336,6 +336,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
             // A frame whose row count is inexact reports its decoded count once decoded.
             frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                return;
+            }
             record.init(frameMemory);
 
             record.setRowIndex(0);
@@ -404,6 +407,11 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
             // A frame whose row count is inexact reports its decoded count once decoded.
             frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                // An inexact frame can decode to no rows; leave value.isNew() untouched so
+                // non-batch functions do not see !isNew() before computeFirst() has run.
+                return;
+            }
             if (frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
                 // Fall back to row-by-row for the entire frame.
                 record.init(frameMemory);
@@ -532,12 +540,13 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
-                // A frame whose row count is inexact reports its decoded count once decoded.
-                frameRowCount = frameMemory.getRowCount();
             } else {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex);
-                // A frame whose row count is inexact reports its decoded count once decoded.
-                frameRowCount = frameMemory.getRowCount();
+            }
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                return;
             }
             record.init(frameMemory);
 
