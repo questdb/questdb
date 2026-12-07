@@ -341,10 +341,10 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
 
     @Test
     public void testConvertPartitionToNativeStampsStructuralSeqTxn() throws Exception {
-        // CONVERT PARTITION TO NATIVE is a structural WAL apply: walApplySeqTxn is unset, so the
-        // isWal() branch in convertPartitionParquetToNative stamps the op's getSeqTxn() rather than
-        // dropping offset 3 to the -1 sentinel. The round-tripped native partition keeps a real
-        // version instead of looking version-less.
+        // CONVERT PARTITION TO NATIVE changes no row: the native partition keeps the stamp its
+        // parquet form's _pm records, or takes the op's seqTxn when no stamp reads from the _pm,
+        // rather than dropping offset 3 to the -1 sentinel. The round-tripped native partition keeps
+        // a real version instead of looking version-less.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // separate commits so day1 is a stamped, non-active native partition
