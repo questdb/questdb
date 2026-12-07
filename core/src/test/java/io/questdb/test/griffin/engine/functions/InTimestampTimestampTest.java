@@ -2367,6 +2367,9 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     // 250 XNYS trading days in 2025 have a 16:00Z row inside [14:30, 21:30) / [14:30, 20:30).
                     final String expected250 = "count\tmin\tmax\n250\t2025-01-02T16:00:00" + suffix + "\t2025-12-31T16:00:00" + suffix + "\n";
                     final String expectedEmpty = "count\tmin\tmax\n0\t\t\n";
+                    // 165 XNYS trading days during EDT (2025-03-10..2025-10-31) have a 16:00Z row inside
+                    // 12:00-12:30 EDT = 16:00-16:30Z; EST trading days match 0 rows.
+                    final String expectedNyThreeSlots = "count\tmin\tmax\n165\t2025-03-10T16:00:00" + suffix + "\t2025-10-31T16:00:00" + suffix + "\n";
 
                     for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                         sqlExecutionContext.setJitMode(jitMode);
@@ -2378,6 +2381,8 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                     .noLeakCheck().noRandomAccess().expectSize().returns(expected250);
                             assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN '" + preMarketEmpty + "'")
                                     .noLeakCheck().noRandomAccess().expectSize().returns(expectedEmpty);
+                            assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN '" + nyThreeSlots + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expectedNyThreeSlots);
 
                             // Bind variable parity
                             bindVariableService.clear();
@@ -2387,21 +2392,13 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                             bindVariableService.setStr(0, preMarketEmpty);
                             assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN $1")
                                     .noLeakCheck().noRandomAccess().expectSize().returns(expectedEmpty);
+                            bindVariableService.setStr(0, nyThreeSlots);
+                            assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM cal_range WHERE " + col + " IN $1")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expectedNyThreeSlots);
                         }
-
-                        // 1-year 3-slot named-zone range: literal and bind variable match each other
-                        // (16:00Z falls inside 12:00-12:30 EDT = 16:00-16:30Z during summer, 0 during EST).
-                        final StringSink litSink = new StringSink();
-                        printSql("SELECT count(), min(ts), max(ts) FROM cal_range WHERE ts IN '" + nyThreeSlots + "'", litSink);
-                        bindVariableService.clear();
-                        bindVariableService.setStr(0, nyThreeSlots);
-                        assertQuery("SELECT count(), min(ts), max(ts) FROM cal_range WHERE ts IN $1")
-                                .noLeakCheck().noRandomAccess().expectSize().returns(litSink.toString());
-                        assertQuery("SELECT count(), min(ts_nd), max(ts_nd) FROM cal_range WHERE ts_nd IN '" + nyThreeSlots + "'")
-                                .noLeakCheck().noRandomAccess().expectSize().returns(litSink.toString());
                     }
                     // Genuinely over-cap post-calendar range still fails SQL validation.
-                    assertException(
+                    assertExceptionNoLeakCheck(
                             "SELECT count() FROM cal_range WHERE ts IN '[$today-365d..$today]T[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;1m'",
                             42,
                             "Date range expansion produces too many intervals (max 1024)"
@@ -2481,19 +2478,19 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                             // Over-cap non-early ';1M' fails consistently for literal and bind $1.
                             for (String expr : new String[]{capBracketFwd, capDynamicFwd}) {
                                 final String litSql = "SELECT count() FROM cal_cap WHERE " + col + " IN '" + expr + "'";
-                                assertException(litSql, litSql.indexOf('\''), "Bracket expansion produces too many intervals (max 1024)");
+                                assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), "Bracket expansion produces too many intervals (max 1024)");
                                 bindVariableService.clear();
                                 bindVariableService.setStr(0, expr);
                                 final String bindSql = "SELECT count() FROM cal_cap WHERE " + col + " IN $1";
-                                assertException(bindSql, bindSql.indexOf("$1"), "Bracket expansion produces too many intervals (max 1024)");
+                                assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), "Bracket expansion produces too many intervals (max 1024)");
                             }
                             for (String expr : new String[]{capBracketRev, capDynamicRev}) {
                                 final String litSql = "SELECT count() FROM cal_cap WHERE " + col + " IN '" + expr + "'";
-                                assertException(litSql, litSql.indexOf('\''), "Date range expansion produces too many intervals (max 1024)");
+                                assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), "Date range expansion produces too many intervals (max 1024)");
                                 bindVariableService.clear();
                                 bindVariableService.setStr(0, expr);
                                 final String bindSql = "SELECT count() FROM cal_cap WHERE " + col + " IN $1";
-                                assertException(bindSql, bindSql.indexOf("$1"), "Date range expansion produces too many intervals (max 1024)");
+                                assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), "Date range expansion produces too many intervals (max 1024)");
                             }
 
                             // Non-regression: early-eligible ';30d' and whole-day ';1M' keep succeeding.
@@ -2568,11 +2565,11 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                         .noLeakCheck().noRandomAccess().expectSize().returns(pair[1]);
                             }
                             final String litOverCap = "SELECT count() FROM range_tail WHERE " + col + " IN '" + overCapTrailingRange + "'";
-                            assertException(litOverCap, litOverCap.indexOf('\''), "Date range expansion produces too many intervals (max 1024)");
+                            assertExceptionNoLeakCheck(litOverCap, litOverCap.indexOf('\''), "Date range expansion produces too many intervals (max 1024)");
                             bindVariableService.clear();
                             bindVariableService.setStr(0, overCapTrailingRange);
                             final String bindOverCap = "SELECT count() FROM range_tail WHERE " + col + " IN $1";
-                            assertException(bindOverCap, bindOverCap.indexOf("$1"), "Date range expansion produces too many intervals (max 1024)");
+                            assertExceptionNoLeakCheck(bindOverCap, bindOverCap.indexOf("$1"), "Date range expansion produces too many intervals (max 1024)");
                         }
                     }
                 } finally {
@@ -6621,7 +6618,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                         .returns("count\n3\n");
 
                 // Brackets after ';' inside a time-list slot fail on leaf 1
-                assertException(
+                assertExceptionNoLeakCheck(
                         "SELECT count() FROM t_slot WHERE ts IN '[2020..2029]-[01..12]-[01..28]T[09:00;1d][1..1]d'",
                         39,
                         "Expected number before unit '['"
@@ -6882,12 +6879,12 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     """);
             try {
                 // 1. Short rpad() and literal calendar durations exceeding maxExpandedLeaves fail fast with leaf-budget error.
-                assertException(
+                assertExceptionNoLeakCheck(
                         "SELECT count() FROM t_cal_dur WHERE ts IN rpad('2020-01-[01..28]T[00..23]:[00..59];2d', 100037, '1M-1M')",
                         42,
                         "Interval expansion exceeds maximum leaf count"
                 );
-                assertException(
+                assertExceptionNoLeakCheck(
                         "SELECT count() FROM t_cal_dur WHERE ts IN '[$today..$today+4000000d];5d" + "1M-1M".repeat(2_000) + "'",
                         42,
                         "Interval expansion exceeds maximum leaf count"
