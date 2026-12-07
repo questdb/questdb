@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.async.PageFrameReduceJob;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -195,7 +196,14 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         if (intervalSearch) {
-            return new EqTimestampStrFunction(args.get(0), args.get(1), timestampType, argPositions.getQuick(1), configuration);
+            return new EqTimestampStrFunction(
+                    args.get(0),
+                    args.get(1),
+                    timestampType,
+                    argPositions.getQuick(1),
+                    configuration,
+                    sqlExecutionContext.isCompilingWorkerClone()
+            );
         }
 
         // have to copy, args is mutable
@@ -440,11 +448,12 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     private static class EqTimestampStrFunction extends NegatableBooleanFunction implements BinaryFunction, ExpiryPolicyFunction {
         private final CairoConfiguration configuration;
         private final LongList intervals = new LongList();
+        private final boolean isWorkerClone;
         private final Function left;
         private final Function right;
         private final int rightPosition;
-        private final TimestampDriver timestampDriver;
         private final StringSink sink = new StringSink();
+        private final TimestampDriver timestampDriver;
         private int checks = IntervalUtils.TICK_CHECK_ALL;
         private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         // see setExpiryPolicy()
@@ -454,12 +463,20 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         private boolean isLenient;
         private long now;
 
-        public EqTimestampStrFunction(Function left, Function right, int timestampType, int rightPosition, CairoConfiguration configuration) {
+        public EqTimestampStrFunction(
+                Function left,
+                Function right,
+                int timestampType,
+                int rightPosition,
+                CairoConfiguration configuration,
+                boolean isWorkerClone
+        ) {
             this.left = left;
             this.right = right;
             this.rightPosition = rightPosition;
             this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
             this.configuration = configuration;
+            this.isWorkerClone = isWorkerClone;
         }
 
         @Override
@@ -515,7 +532,14 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
-            circuitBreaker = executionContext.getCircuitBreaker();
+            final SqlExecutionCircuitBreaker cb = executionContext.getCircuitBreaker();
+            if (executionContext.isUninterruptible()) {
+                circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            } else if (isWorkerClone && !cb.isThreadSafe()) {
+                circuitBreaker = PageFrameReduceJob.WORKER_REDUCER_CIRCUIT_BREAKER;
+            } else {
+                circuitBreaker = cb;
+            }
             // a value resolves its date variables against the "now" of the query, as a literal does
             now = executionContext.getNow(timestampDriver.getTimestampType());
             // the values of an EXPIRE ROWS policy evaluate leniently, see ExpiryPolicyFunction

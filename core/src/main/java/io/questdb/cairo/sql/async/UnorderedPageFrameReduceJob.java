@@ -264,23 +264,51 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
             UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final int cbState = frameSequence.isUninterruptible()
+        final boolean isUninterruptible = frameSequence.isUninterruptible();
+        final SqlExecutionCircuitBreaker seqBreaker = isUninterruptible ? null : frameSequence.getCircuitBreaker();
+        final long startTime = isUninterruptible ? 0L : frameSequence.getStartTime();
+        final long fd = isUninterruptible ? -1L : seqBreaker.getFd();
+        final int cbState = isUninterruptible
                 ? SqlExecutionCircuitBreaker.STATE_OK
-                : circuitBreaker.getStateOrYield(
-                frameSequence.getStartTime(),
-                frameSequence.getCircuitBreaker().getFd()
-        );
+                : circuitBreaker.getStateOrYield(startTime, fd);
         if (cbState == SqlExecutionCircuitBreaker.STATE_OK) {
             record.of(frameSequence.getSymbolTableSource());
             frameSequence.getReduceStartedCounter().incrementAndGet();
-            frameSequence.getReducer().reduce(
-                    workerId,
-                    record,
-                    frameIndex,
-                    circuitBreaker,
-                    frameSequence,
-                    stealingFrameSequence
-            );
+            if (isUninterruptible || !seqBreaker.isThreadSafe()) {
+                final PageFrameReduceJob.ReducerCircuitBreakerSlot slot =
+                        PageFrameReduceJob.ACTIVE_REDUCER_CIRCUIT_BREAKER.get();
+                final SqlExecutionCircuitBreaker prevBreaker = slot.circuitBreaker;
+                final long prevStartTime = slot.startTime;
+                final long prevFd = slot.fd;
+                slot.circuitBreaker = isUninterruptible
+                        ? SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                        : circuitBreaker;
+                slot.startTime = startTime;
+                slot.fd = fd;
+                try {
+                    frameSequence.getReducer().reduce(
+                            workerId,
+                            record,
+                            frameIndex,
+                            circuitBreaker,
+                            frameSequence,
+                            stealingFrameSequence
+                    );
+                } finally {
+                    slot.circuitBreaker = prevBreaker;
+                    slot.startTime = prevStartTime;
+                    slot.fd = prevFd;
+                }
+            } else {
+                frameSequence.getReducer().reduce(
+                        workerId,
+                        record,
+                        frameIndex,
+                        circuitBreaker,
+                        frameSequence,
+                        stealingFrameSequence
+                );
+            }
         } else {
             frameSequence.cancel(cbState);
         }
