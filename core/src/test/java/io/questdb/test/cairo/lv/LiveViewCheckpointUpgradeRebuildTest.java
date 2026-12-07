@@ -25,15 +25,18 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
+import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRebuildRestatementGuard;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.Micros;
@@ -52,14 +55,16 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 
 /**
  * The upgrade rebuild of a live view carried over from an older checkpoint format, on the paths the
  * released fixtures cannot reach: crashes between its steps, faults in its retire, a base whose
- * apply lags the view, a view still seeding, a view that never materialized a row, and a shutdown
- * in the middle of its scan.
+ * apply lags the view, a view still seeding, a view that never materialized a row, a shutdown
+ * in the middle of its scan, and a fault a retry may get past during its scan, which the
+ * flush-retry budget retries rather than invalidating the view.
  * <p>
  * Every case builds a view with this build, stops the process, and stamps the view's
  * {@code _timeline} with an older format version in both fields that carry one, checksum and all -
@@ -82,7 +87,18 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             2026-01-03T09:00:00.000000Z\tacct-1\t16.0\t1
             2026-01-03T09:10:00.000000Z\tacct-2\t32.0\t1
             """;
+    private static final int ERRNO_EMFILE = 24;
+    // The gate's restore declines for a view whose timeline predates the supported format, and it
+    // falls back to the rebuild, which is still the upgrade's.
+    private static final String GATE_UPGRADE_REBUILD_LINE = "live view cannot restore its runtime from the checkpoint timeline, "
+            + "rebuilding from the applied base [view=lv, cause=mid-drain refresh failure, "
+            + "reason=timeline predates the supported checkpoint format]";
     private static final int OLDER_FORMAT_VERSION = LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION - 1;
+    // The line the restart's applied-base rebuild logs when it hands a fault a retry may get past
+    // to the flush-retry budget instead of invalidating the view.
+    private static final String RESTART_REBUILD_RETRY_LINE = "live view restart rebuild hit a retryable fault, retrying [view=lv";
+    private static final String ROW_AFTER_THE_UPGRADE = "('2026-01-03T10:00:00.000000Z', 'acct-1', 64.0)";
+    private static final String ROW_AFTER_THE_UPGRADE_OUTPUT = "2026-01-03T10:00:00.000000Z\tacct-1\t80.0\t2\n";
     private static final String UPGRADE_CAUSE = "timeline format upgrade";
     private static final String VIEW_ROWS_QUERY = "SELECT created_at, account_id, cumulative_sum, cumulative_count FROM lv";
     private static final LogCapture capture = new LogCapture();
@@ -168,6 +184,37 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             assertViewRows(ALL_ROWS);
             assertNoRefreshFaults("lv");
             Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+        });
+    }
+
+    @Test
+    public void testACheckFaultAfterTheOlderTimelineRetireKeepsTheUpgradePending() throws Exception {
+        assertMemoryLeak(fault, () -> {
+            seedSixRows();
+            carryOverToOlderFormat();
+            final LiveViewInstance instance = instance("lv");
+            // The upgrade rebuild's retire removes the older _timeline, and the check of it after the
+            // unlink fails: the retire cannot tell whether the file went, so the upgrade stays
+            // pending, as it does for a file the retire kept, and the view refuses no timeline.
+            fault.armTimelineCheckAfterItsUnlink();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                Assert.assertTrue("the check after the unlink must have failed", fault.hasTimelineCheckFired());
+                Assert.assertTrue("the upgrade stays pending", instance.isCheckpointUpgradeRebuildPending());
+                Assert.assertFalse("the upgrade owns the timeline", instance.isCheckpointTimelineRetirePending());
+                Assert.assertFalse(
+                        "no marker stands beside it",
+                        new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME).exists()
+                );
+                capture.drain();
+                capture.assertLogged("live view could not retire its older-format checkpoint timeline, the upgrade stays pending [view=lv]");
+                assertViewRows(ALL_ROWS);
+                assertNoRefreshFaults("lv");
+
+                insertAndRefresh(job, ROW_AFTER_THE_UPGRADE);
+            }
+            assertViewRows(ALL_ROWS + ROW_AFTER_THE_UPGRADE_OUTPUT);
+            assertNoRefreshFaults("lv");
         });
     }
 
@@ -264,10 +311,14 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             failFirstSealAfterTheRetire();
 
             // The upgrade is over, so the view keeps the rows of a day its base loses from here on,
-            // as any view does, and a commit with no rows of its own seals nothing over them.
+            // as any view does. The commit that drops the day has no rows of its own, and with no
+            // head to build on, the view seals over it at once. That seal fails as the first one
+            // did, so the view still holds no timeline when it restarts.
             execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-01'");
             drainWalQueue();
+            fault.armTimelineCreate();
             drive();
+            Assert.assertTrue("the commit with no rows must have tried to seal", fault.hasTimelineCreateFired());
             assertViewRows(ALL_ROWS);
             Assert.assertFalse(new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.TIMELINE_FILE_NAME).exists());
 
@@ -347,11 +398,12 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             carryOverToOlderFormat();
             fault.of(engine.verifyTableName("tx").getDirName());
 
-            // A failure other than apply lag and cancellation keeps the disposition the
-            // missing-timeline route has: an IO fault or a dropped base needs an operator either
-            // way, and the view says so durably rather than retrying a scan forever.
+            // A base column file the scan needs reads as gone, which no retry gets past. The view
+            // keeps the disposition the missing-timeline route has: it needs an operator, and says
+            // so durably. A fault a retry may get past retries under the flush-retry budget
+            // instead; see testAFaultTheRetryGetsPastDuringTheUpgradeRebuildCompletesTheUpgrade.
             engine.releaseInactive();
-            fault.armAppliedScan();
+            fault.armAppliedScan(CairoException.ERRNO_FILE_DOES_NOT_EXIST);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 drainJob(job);
             }
@@ -379,6 +431,264 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             drive();
             assertRecoveryReport(invalidRow);
             assertViewRows(ALL_ROWS);
+        });
+    }
+
+    @Test
+    public void testAFaultThatOutlastsTheRetryBudgetInvalidatesTheViewAfterTheBudget() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX, 3);
+        assertMemoryLeak(fault, () -> {
+            seedSixRows();
+            carryOverToOlderFormat();
+            fault.of(engine.verifyTableName("tx").getDirName());
+
+            // EMFILE on every scan of the base: a fault a retry may get past, which never clears.
+            // The view retries the upgrade rebuild under the flush-retry budget, takes the rebuild
+            // once more when the budget runs out, and only then invalidates.
+            engine.releaseInactive();
+            final LiveViewRebuildRestatementGuard guard;
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                fault.armAppliedScanPersistently(ERRNO_EMFILE);
+                try {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    fault.disarmAppliedScan();
+                }
+                Assert.assertTrue("the restart rebuild's scan must have been failed", fault.hasAppliedScanFired());
+                final LiveViewInstance instance = instance("lv");
+                Assert.assertFalse(
+                        "the restart's fault must leave the view to retry under the budget [reason=" + instance.getInvalidationReason() + ']',
+                        instance.isInvalid()
+                );
+                // Nothing drives a view with no commits in front of it, so the window-state debt
+                // waits for the gate of the turn a base commit gives it.
+                Assert.assertTrue(instance.isWindowStateDirty());
+                Assert.assertEquals(1, instance.getRefreshFaultCount());
+
+                // The base applies the commit with the fault disarmed, so only the view's scans of
+                // the base meet it.
+                execute("INSERT INTO tx VALUES " + ROW_AFTER_THE_UPGRADE);
+                drainWalQueue();
+                fault.armAppliedScanPersistently(ERRNO_EMFILE);
+                try {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    fault.disarmAppliedScan();
+                }
+                guard = job.rebuildRestatementGuardForTest();
+            }
+            final LiveViewInstance instance = instance("lv");
+            Assert.assertTrue(instance.isInvalid());
+            Assert.assertEquals("flush retry budget exhausted", instance.getInvalidationReason());
+            // The restart's rebuild faults once. The commit's notification drives the gate, which
+            // faults twice: on that turn, and on the turn after its back-off, which the fallback scan
+            // drives because the view has not consumed the commit. The third fault runs the budget
+            // out, and one more rebuild follows it.
+            Assert.assertEquals(
+                    "the view must have retried the rebuild under the budget rather than invalidate on the first fault",
+                    3,
+                    instance.getRefreshFaultCount()
+            );
+            // The rebuild the spent budget takes is still the upgrade's: guard stood down.
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
+            capture.drain();
+            capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
+            Assert.assertEquals(2, capture.countOccurrences(GATE_UPGRADE_REBUILD_LINE));
+            Assert.assertEquals(2, capture.countOccurrences("live view window-state recompute failed [view=lv, cause=mid-drain refresh failure"));
+            capture.assertLogged("live view refresh budget exhausted retrying a failed restore, rebuilding from the applied base [view=lv");
+            capture.assertLogged("live view window-state recompute failed [view=lv, cause=timeline restore failed");
+            capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
+            // Nothing committed, so the rows are the ones the view had, beside the older superblock.
+            assertViewRows(ALL_ROWS);
+            Assert.assertTrue("no rebuild committed, so the upgrade is still owed", instance.isCheckpointUpgradeRebuildPending());
+            // An invalid view never refreshes again, so live_views() must not promise the rebuild
+            // the pending flag still records.
+            assertRecoveryReport("invalid\t\t\tflush retry budget exhausted\n");
+            Assert.assertEquals(OLDER_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+        });
+    }
+
+    @Test
+    public void testAFaultTheRetryGetsPastDuringTheUpgradeRebuildCompletesTheUpgrade() throws Exception {
+        assertMemoryLeak(fault, () -> {
+            seedSixRows();
+            carryOverToOlderFormat();
+            fault.of(engine.verifyTableName("tx").getDirName());
+            final String upgradeReason = instance("lv").getCheckpointUpgradeRebuildReason();
+
+            // EMFILE once, on the upgrade rebuild's scan of the base: the fault that most threatens
+            // every view carried over from an older format, since each of them rebuilds on its first
+            // refresh. A retry gets past it, so the view must not invalidate on it.
+            engine.releaseInactive();
+            fault.armAppliedScan(ERRNO_EMFILE);
+            drive();
+            Assert.assertTrue("the rebuild's scan must have been failed", fault.hasAppliedScanFired());
+            Assert.assertFalse("the fault must strike the probe, before the rebuild owes the window state", fault.isWindowStateDirtyAtFault());
+            final LiveViewInstance instance = instance("lv");
+            Assert.assertFalse(
+                    "a fault a retry gets past must not invalidate the view [reason=" + instance.getInvalidationReason() + ']',
+                    instance.isInvalid()
+            );
+            Assert.assertFalse(instance.hasPendingInvalidationReason());
+            Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+            // The faulted turn charged the fault and left the window-state debt. Nothing drives a
+            // view with no commits in front of it, so the debt waits for the gate of the turn the
+            // next base commit gives the view, and the upgrade with it.
+            Assert.assertTrue(instance.isWindowStateDirty());
+            Assert.assertTrue("no rebuild committed, so the upgrade is still owed", instance.isCheckpointUpgradeRebuildPending());
+            Assert.assertEquals(OLDER_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+            Assert.assertEquals("the one scan fault is the one refresh fault", 1, instance.getRefreshFaultCount());
+            assertViewRows(ALL_ROWS);
+            assertRecoveryReport("active\tupgrade_rebuild_pending\t" + upgradeReason + "\t\n");
+            capture.drain();
+            capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=" + UPGRADE_CAUSE);
+            capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
+            capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
+            // The fault came before the rebuild owed the window state, so the faulted turn charged it
+            // rather than recover in place.
+            capture.assertLogged("live view refresh failed [view=lv, retryCount=1");
+            capture.assertNotLogged("live view refresh failed, window state recovered");
+            capture.assertNotLogged(GATE_UPGRADE_REBUILD_LINE);
+
+            // The commit's turn runs the gate, whose rebuild is still the upgrade's: guard stood down,
+            // older directory retired. The rebuild pins the base's applied head, so it consumes the
+            // commit, and the turn records the success that ends the retry streak.
+            final LiveViewRebuildRestatementGuard guard;
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                insertAndRefresh(job, ROW_AFTER_THE_UPGRADE);
+                guard = job.rebuildRestatementGuardForTest();
+            }
+            Assert.assertFalse(instance.isInvalid());
+            Assert.assertFalse(instance.isWindowStateDirty());
+            Assert.assertFalse("the gate's rebuild must retire the older timeline", instance.isCheckpointUpgradeRebuildPending());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
+            Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+            Assert.assertEquals(1, instance.getRefreshFaultCount());
+            Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
+            Assert.assertEquals(0, instance.getFlushRetryCount());
+            assertViewRows(ALL_ROWS + ROW_AFTER_THE_UPGRADE_OUTPUT);
+            assertRecoveryReport("active\t\t\t\n");
+            capture.drain();
+            capture.assertOnlyOnce(Pattern.quote(GATE_UPGRADE_REBUILD_LINE));
+            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+
+            // The upgrade is over: a restart restores from the seal the gate's rebuild wrote.
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isInvalid());
+            assertRecoveryReport("active\t\t\t\n");
+            assertViewRows(ALL_ROWS + ROW_AFTER_THE_UPGRADE_OUTPUT);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAFaultTheRetryGetsPastDuringTheUpgradeRebuildRerunsItOnTheNextStart() throws Exception {
+        assertMemoryLeak(fault, () -> {
+            seedSixRows();
+            carryOverToOlderFormat();
+            fault.of(engine.verifyTableName("tx").getDirName());
+
+            // testAFaultTheRetryGetsPastDuringTheUpgradeRebuildCompletesTheUpgrade, with a restart
+            // ahead of any commit. The faulted rebuild committed nothing, so the older superblock
+            // that owes the upgrade is still on disk.
+            engine.releaseInactive();
+            fault.armAppliedScan(ERRNO_EMFILE);
+            drive();
+            Assert.assertTrue("the rebuild's scan must have been failed", fault.hasAppliedScanFired());
+            final LiveViewInstance faulted = instance("lv");
+            Assert.assertFalse(
+                    "a fault a retry gets past must not invalidate the view [reason=" + faulted.getInvalidationReason() + ']',
+                    faulted.isInvalid()
+            );
+            Assert.assertTrue("no rebuild committed, so the upgrade is still owed", faulted.isCheckpointUpgradeRebuildPending());
+            Assert.assertEquals(OLDER_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+            assertViewRows(ALL_ROWS);
+
+            // The next start meets that superblock and runs the upgrade rebuild to the end.
+            shutdown();
+            final LiveViewRebuildRestatementGuard guard = restart();
+            assertUpgradeRebuilt("lv");
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
+            Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+            assertRecoveryReport("active\t\t\t\n");
+            assertViewRows(ALL_ROWS);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            assertViewRows(ALL_ROWS);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAFaultTheRetryGetsPastMidwayThroughTheUpgradeRebuildCompletesTheUpgrade() throws Exception {
+        assertMemoryLeak(fault, () -> {
+            seedSixRows();
+            carryOverToOlderFormat();
+            fault.of(engine.verifyTableName("tx").getDirName());
+
+            // EMFILE once, on the second day's column file. By then the probe has found a row, the
+            // rebuild has wiped the accumulators and owes the window state, and its replacement
+            // writer holds the first day's rows uncommitted. The fault ends the rebuild there, and
+            // the faulted turn's failure handling recovers the window state in place, with the
+            // upgrade's rebuild: guard stood down, older directory retired. The replacement the
+            // fault abandoned must not reach the view.
+            engine.releaseInactive();
+            fault.armAppliedScanPastFirstDay(ERRNO_EMFILE);
+            final LiveViewRebuildRestatementGuard guard = drive();
+            Assert.assertTrue("the rebuild's scan must have been failed", fault.hasAppliedScanFired());
+            Assert.assertTrue("the scan must have opened the first day before the fault", fault.getAppliedScanOpensBeforeFault() > 0);
+            Assert.assertTrue("the fault must strike after the rebuild owes the window state", fault.isWindowStateDirtyAtFault());
+            // Read before the invalidation check, so a run that invalidates the view still shows that
+            // the abandoned replacement rolled back: the first day alone would replace every row.
+            assertViewRows(ALL_ROWS);
+            final LiveViewInstance instance = instance("lv");
+            Assert.assertFalse(
+                    "a fault a retry gets past must not invalidate the view [reason=" + instance.getInvalidationReason() + ']',
+                    instance.isInvalid()
+            );
+            Assert.assertFalse(instance.hasPendingInvalidationReason());
+            Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+            Assert.assertFalse(instance.isWindowStateDirty());
+            Assert.assertFalse("the recovery's rebuild must retire the older timeline", instance.isCheckpointUpgradeRebuildPending());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
+            Assert.assertEquals("the one scan fault is the one refresh fault", 1, instance.getRefreshFaultCount());
+            Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+            assertRecoveryReport("active\t\t\t\n");
+            capture.drain();
+            capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=" + UPGRADE_CAUSE);
+            capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
+            capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
+            // The faulted turn recovered the window state itself, rather than charge the fault and
+            // leave the recovery to a later turn's gate.
+            capture.assertLogged("live view refresh failed, window state recovered, retrying [view=lv");
+            capture.assertNotLogged("live view refresh failed [view=lv");
+            capture.assertOnlyOnce(Pattern.quote(GATE_UPGRADE_REBUILD_LINE));
+            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+
+            // A commit drains over the recovered runtime, and the turn that gets past it ends the
+            // retry streak.
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                insertAndRefresh(job, ROW_AFTER_THE_UPGRADE);
+            }
+            Assert.assertFalse(instance.isInvalid());
+            Assert.assertEquals(1, instance.getRefreshFaultCount());
+            Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
+            Assert.assertEquals(0, instance.getFlushRetryCount());
+            assertViewRows(ALL_ROWS + ROW_AFTER_THE_UPGRADE_OUTPUT);
+
+            // The upgrade is over: a restart restores from the seal the recovery's rebuild wrote.
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isInvalid());
+            assertRecoveryReport("active\t\t\t\n");
+            assertViewRows(ALL_ROWS + ROW_AFTER_THE_UPGRADE_OUTPUT);
+            assertNoRefreshFaults("lv");
         });
     }
 
@@ -604,6 +914,10 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                 driveRefreshToQuiescence(job);
                 Assert.assertTrue(fault.hasTimelineRemoveFired());
                 Assert.assertTrue(instance.isCheckpointUpgradeRebuildPending());
+                // The older _timeline the retire could not remove is the upgrade's to end: the
+                // retire neither refuses it as a kept timeline nor writes a marker beside it, and
+                // the seals keep meeting the older format.
+                assertOlderTimelineNotRefusedAsKept(instance);
 
                 // No retry loop: the view keeps refreshing, and every seal refuses to publish over
                 // the older superblock that survived. The third refusal in a row retires the
@@ -611,6 +925,7 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                 // pending upgrade.
                 insertAndRefresh(job, "('2026-01-03T10:00:00.000000Z', 'acct-1', 64.0)");
                 Assert.assertTrue(instance.isCheckpointUpgradeRebuildPending());
+                assertOlderTimelineNotRefusedAsKept(instance);
                 insertAndRefresh(job, "('2026-01-03T10:10:00.000000Z', 'acct-2', 128.0)");
                 capture.drain();
                 capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off [view=lv, consecutiveFailures=3");
@@ -634,6 +949,44 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             shutdown();
             restart();
             assertRestoredFromTimeline("lv");
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUpgradeWhoseRetireLeavesTheOlderMarkerOpensItsHistoryWithoutIt() throws Exception {
+        assertMemoryLeak(fault, () -> {
+            seedSixRows();
+            shutdown();
+            stampOlderFormat(checkpointsRootByDirName());
+            // The repair marker of a repair the older build left in flight, in its version 1 layout,
+            // naming the generation the older timeline carries: live against it.
+            writeVersionOneRepairMarker(engine.verifyTableName("lv").getTableId());
+            loadCatalogue();
+
+            // The upgrade rebuild's retire removes the older _timeline and cannot remove the marker.
+            // The rebuild's closing seal opens the history in this build's format, and removes the
+            // marker ahead of it, so no restart reads the marker against the new history.
+            fault.armMarkerRemove();
+            drive();
+            Assert.assertTrue("the retire's unlink of the marker must have been refused", fault.hasMarkerRemoveFired());
+            assertUpgradeRebuilt("lv");
+            Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+            Assert.assertFalse(
+                    "the closing seal removed the older marker",
+                    new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME).exists()
+            );
+            Assert.assertFalse(
+                    new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME + LiveViewCheckpointLayout.TMP_SUFFIX).exists()
+            );
+            Assert.assertEquals("and the seal lands", 0, instance("lv").getCheckpointSealFailures());
+            assertViewRows(ALL_ROWS);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            assertViewRows(ALL_ROWS);
             assertNoRefreshFaults("lv");
         });
     }
@@ -706,6 +1059,67 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             restart();
             assertRestoredFromTimeline("lv");
             Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+        });
+    }
+
+    @Test
+    public void testAnUpgradeRebuildOverAMatViewThatLostRowsReportsTheUpgrade() throws Exception {
+        assertMemoryLeak(() -> {
+            // A mat view with a one-day TTL over hourly buckets: TTL reads min(newest row, wall
+            // clock), so with the clock at 2026-01-04 the third commit's refresh evicts the mat
+            // view's 2026-01-01, whose row the live view keeps.
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mvbase AS (SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h) PARTITION BY DAY TTL 1 DAY");
+            drainWalAndMatViewQueues(engine);
+            execute("CREATE LIVE VIEW lv_on_mv FLUSH EVERY 100ms START FROM NOW AS SELECT ts, k, sv, "
+                    + "sum(sv) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS s FROM mvbase");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, k, v) VALUES ('2026-01-01T00:10:00.000000Z', 'a', 1.0)");
+                drainWalAndMatViewQueues(engine);
+                driveRefreshToQuiescence(job);
+                execute("INSERT INTO base (ts, k, v) VALUES ('2026-01-02T00:10:00.000000Z', 'a', 2.0)");
+                drainWalAndMatViewQueues(engine);
+                driveRefreshToQuiescence(job);
+                setCurrentMicros(ts("2026-01-04T00:00:00.000000Z"));
+                execute("INSERT INTO base (ts, k, v) VALUES ('2026-01-03T05:10:00.000000Z', 'a', 4.0)");
+                drainWalAndMatViewQueues(engine);
+                driveRefreshToQuiescence(job);
+            }
+            final String matViewViewRowsQuery = "SELECT ts, k, sv, s FROM lv_on_mv";
+            assertQuery(matViewViewRowsQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tk\tsv\ts
+                            2026-01-01T00:00:00.000000Z\ta\t1.0\t1.0
+                            2026-01-02T00:00:00.000000Z\ta\t2.0\t3.0
+                            2026-01-03T05:00:00.000000Z\ta\t4.0\t7.0
+                            """);
+            shutdown();
+            stampOlderFormat(checkpointsRootByDirName("lv_on_mv"));
+            loadCatalogue();
+
+            final LiveViewRebuildRestatementGuard guard = drive();
+
+            // The upgrade decides ahead of the base kind: the guard records the upgrade, not the
+            // materialized view, and the advisory line names the day the rebuild dropped.
+            capture.drain();
+            capture.assertLogged("live view upgrade rebuild restates rows the view retained [view=lv_on_mv"
+                    + ", viewMinTs=2026-01-01T00:00:00.000000Z, baseRows=2, baseMinTs=2026-01-02T00:00:00.000000Z]");
+            capture.assertNotLogged("runs without the restatement guard");
+            assertUpgradeRebuilt("lv_on_mv");
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
+            assertQuery(matViewViewRowsQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tk\tsv\ts
+                            2026-01-02T00:00:00.000000Z\ta\t2.0\t2.0
+                            2026-01-03T05:00:00.000000Z\ta\t4.0\t6.0
+                            """);
+            assertNoRefreshFaults("lv_on_mv");
         });
     }
 
@@ -783,6 +1197,59 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
         });
     }
 
+    @Test
+    public void testShutdownDuringTheUpgradeRebuildsDriftRecoveryKeepsTheUpgradePending() throws Exception {
+        assertMemoryLeak(fault, () -> {
+            seedSixRows();
+            carryOverToOlderFormat();
+
+            // As in testABaseSchemaChangeDuringTheUpgradeRebuildStillCompletesTheUpgrade, the upgrade rebuild
+            // meets a base ADD COLUMN that landed after the restart compiled its plan, and the drift recovery
+            // takes it over. A shutdown trips the breaker as the drift reaches the handler, so the recovery's
+            // rebuild meets it before it scans. Nothing is charged, and the older superblock that owes the
+            // upgrade stays on disk for the next start.
+            fault.armSchemaChange(engine.verifyTableName("lv").getDirName());
+            final LiveViewInstance instance = instance("lv");
+            final AtomicBoolean isTripped = new AtomicBoolean();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                hooks(job).setRefreshFaultObserver(t -> {
+                    if (t instanceof TableReferenceOutOfDateException && isTripped.compareAndSet(false, true)) {
+                        // What ServerMain's signalClose() sets, which the refresh breaker reads.
+                        engine.setClosing(true);
+                    }
+                });
+                try {
+                    job.run();
+                } finally {
+                    engine.setClosing(false);
+                }
+            }
+            Assert.assertTrue("the schema change never landed inside the restart", fault.hasSchemaChangeFired());
+            Assert.assertTrue("the drift must have reached the handler", isTripped.get());
+            capture.drain();
+            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
+                    + "[view=lv, cause=base table metadata change, reason=timeline predates the supported checkpoint format]");
+            capture.assertLoggedRE("live view window-state recompute failed \\[view=lv, cause=base table metadata change, error=[^\\n]*cancelled by user");
+            Assert.assertEquals(1, capture.countOccurrences("live view refresh cancelled during recovery [view=lv, dropped=false, invalid=false]"));
+            capture.assertNotLogged("live view refresh failed");
+            capture.assertNotLogged("budget exhausted");
+            Assert.assertFalse(instance.isInvalid());
+            Assert.assertEquals(0, instance.getFlushRetryCount());
+            Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
+            Assert.assertEquals(Numbers.LONG_NULL, instance.getRefreshRetryNotBeforeUs());
+            Assert.assertTrue("the cancelled rebuild retired nothing, so the upgrade is still owed", instance.isCheckpointUpgradeRebuildPending());
+            Assert.assertEquals(OLDER_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+            assertViewRows(ALL_ROWS);
+
+            // The next start meets the older superblock and runs the upgrade rebuild to the end.
+            shutdown();
+            restart();
+            assertUpgradeRebuilt("lv");
+            assertViewRows(ALL_ROWS);
+            Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
+        });
+    }
+
     private static void putLeInt(byte[] bytes, int offset, int value) {
         bytes[offset] = (byte) value;
         bytes[offset + 1] = (byte) (value >>> 8);
@@ -813,6 +1280,43 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             putLeInt(bytes, base + LiveViewCheckpointSuperblock.SLOT_CRC_OFFSET, (int) crc.getValue());
         }
         Files.write(timeline.toPath(), bytes);
+    }
+
+    // The older _timeline a retire could not remove stays the upgrade's: the view does not refuse it
+    // as a timeline a retire kept, and no repair marker stands beside it.
+    private void assertOlderTimelineNotRefusedAsKept(LiveViewInstance instance) {
+        Assert.assertTrue("the older timeline survives the retire", new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.TIMELINE_FILE_NAME).exists());
+        Assert.assertFalse("the upgrade owns it", instance.isCheckpointTimelineRetirePending());
+        Assert.assertFalse(
+                "no marker stands beside it",
+                new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME).exists()
+        );
+        Assert.assertFalse(
+                "staged or published",
+                new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME + LiveViewCheckpointLayout.TMP_SUFFIX).exists()
+        );
+    }
+
+    /**
+     * Writes the version 1 repair marker an older build leaves for a repair in flight, beside the
+     * view's timeline: the fields of {@link LiveViewCheckpointRepairMarker} up to the floor
+     * timestamp, then the CRC of everything before it, naming base generation 1.
+     */
+    private void writeVersionOneRepairMarker(long definitionTxn) throws IOException {
+        final byte[] bytes = new byte[LiveViewCheckpointRepairMarker.V1_SIZE];
+        putLeLong(bytes, LiveViewCheckpointRepairMarker.MAGIC_OFFSET, LiveViewCheckpointRepairMarker.MARKER_MAGIC);
+        putLeInt(bytes, LiveViewCheckpointRepairMarker.FORMAT_VERSION_OFFSET, LiveViewCheckpointRepairMarker.V1_FORMAT_VERSION);
+        putLeLong(bytes, LiveViewCheckpointRepairMarker.DEFINITION_TXN_OFFSET, definitionTxn);
+        putLeLong(bytes, LiveViewCheckpointRepairMarker.HISTORY_EPOCH_OFFSET, 0);
+        putLeLong(bytes, LiveViewCheckpointRepairMarker.BASE_GENERATION_OFFSET, 1);
+        putLeLong(bytes, LiveViewCheckpointRepairMarker.FLOOR_TIMESTAMP_OFFSET, 0);
+        final CRC32 crc = new CRC32();
+        crc.update(bytes, 0, LiveViewCheckpointRepairMarker.V1_CRC_OFFSET);
+        putLeInt(bytes, LiveViewCheckpointRepairMarker.V1_CRC_OFFSET, (int) crc.getValue());
+        Files.write(new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME).toPath(), bytes);
+        try (Path dir = new Path().of(checkpointsRootByDirName().getAbsolutePath())) {
+            Assert.assertEquals("a valid version 1 record", 1, LiveViewCheckpointRepairMarker.readBaseGeneration(configuration, dir));
+        }
     }
 
     private void assertRecoveryReport(String expectedRow) throws Exception {
@@ -946,10 +1450,13 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
     }
 
     /**
-     * Fails, once each and only when armed: the unlink of a view's {@code _timeline}, the open that
+     * Fails, once each and only when armed: the unlink of a view's {@code _timeline}, the check of
+     * whether its {@code _timeline} exists that follows the file's next unlink, the open that
      * creates a view's {@code _timeline} where none exists, the removal of its checkpoint
      * {@code meta} directory, and the open of the base's {@code amount} column that the whole-view
-     * rebuild's scan of the applied base makes and the raw-WAL drain never does.
+     * rebuild's scan of the applied base makes and the raw-WAL drain never does. The scan fault
+     * reports the errno the test arms it with, and can instead fail every such open, or only the first
+     * one past the first day's partition.
      * <p>
      * Also lands, once and only when armed, an {@code ADD COLUMN} on the base between the restart's
      * plan compile and the upgrade rebuild's base reader open. The restart opens a reader of the
@@ -957,22 +1464,66 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
      * the compiled plan so the catalogue load's own open cannot fire it.
      */
     private static final class UpgradeFault extends TestFilesFacadeImpl {
+        // The partition directory of the first of the three days seedSixRows writes.
+        private static final String FIRST_DAY_PARTITION = "2026-01-01";
+        // The errno each failed scan open reports.
+        private final AtomicInteger appliedScanErrno = new AtomicInteger();
+        // The base column opens the past-the-first-day fault let through before it fired.
+        private final AtomicInteger appliedScanOpensBeforeFault = new AtomicInteger();
         private final AtomicBoolean isAppliedScanArmed = new AtomicBoolean();
         private final AtomicBoolean isAppliedScanFired = new AtomicBoolean();
+        private final AtomicBoolean isAppliedScanPastFirstDayArmed = new AtomicBoolean();
+        private final AtomicBoolean isAppliedScanPersistent = new AtomicBoolean();
+        private final AtomicBoolean isMarkerRemoveArmed = new AtomicBoolean();
+        private final AtomicBoolean isMarkerRemoveFired = new AtomicBoolean();
         private final AtomicBoolean isMetaDirRemoveArmed = new AtomicBoolean();
         private final AtomicBoolean isMetaDirRemoveFired = new AtomicBoolean();
         private final AtomicBoolean isSchemaChangeArmed = new AtomicBoolean();
         private final AtomicBoolean isSchemaChangeFired = new AtomicBoolean();
+        // Armed: the next unlink of _timeline arms isTimelineCheckFailing, which fails the check after it.
+        private final AtomicBoolean isTimelineCheckArmed = new AtomicBoolean();
+        private final AtomicBoolean isTimelineCheckFailing = new AtomicBoolean();
+        private final AtomicBoolean isTimelineCheckFired = new AtomicBoolean();
         private final AtomicBoolean isTimelineCreateArmed = new AtomicBoolean();
         private final AtomicBoolean isTimelineCreateFired = new AtomicBoolean();
         private final AtomicBoolean isTimelineRemoveArmed = new AtomicBoolean();
         private final AtomicBoolean isTimelineRemoveFired = new AtomicBoolean();
+        // Whether the view owed a window-state rebuild when the scan fault last fired. Only the
+        // rebuild's own mark, once its probe found a row, gives a restarting view that debt.
+        private final AtomicBoolean isWindowStateDirtyAtFault = new AtomicBoolean();
+        // The errno the next errno() read reports, set by the open that failed; 0 when none.
+        private final AtomicInteger pendingErrno = new AtomicInteger();
         private volatile String baseDir;
         private volatile String viewDir;
+
+        private static boolean isBaseAmountColumn(LPSZ name, String baseDir) {
+            return Utf8s.containsAscii(name, baseDir)
+                    && !Utf8s.containsAscii(name, "wal")
+                    && Utf8s.endsWithAscii(name, "amount.d");
+        }
 
         private static boolean isRestartPlanCompiled() {
             final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
             return instance != null && instance.isCheckpointRestoreAttempted() && instance.getCompiledPlan() != null;
+        }
+
+        private static boolean isTimelineFile(LPSZ name) {
+            return Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME + File.separator + LiveViewCheckpointLayout.TIMELINE_FILE_NAME);
+        }
+
+        @Override
+        public int errno() {
+            final int errno = pendingErrno.getAndSet(0);
+            return errno != 0 ? errno : super.errno();
+        }
+
+        @Override
+        public boolean exists(LPSZ path) {
+            if (isTimelineCheckFailing.get() && isTimelineFile(path) && isTimelineCheckFailing.compareAndSet(true, false)) {
+                isTimelineCheckFired.set(true);
+                throw CairoException.critical(0).put("injected fault on the check of _timeline");
+            }
+            return super.exists(path);
         }
 
         @Override
@@ -993,13 +1544,19 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             }
             final String dir = baseDir;
             if (dir != null
+                    && isAppliedScanPastFirstDayArmed.get()
+                    && isBaseAmountColumn(name, dir)) {
+                if (Utf8s.containsAscii(name, FIRST_DAY_PARTITION)) {
+                    appliedScanOpensBeforeFault.incrementAndGet();
+                } else if (isAppliedScanPastFirstDayArmed.compareAndSet(true, false)) {
+                    return failAppliedScanOpen();
+                }
+            }
+            if (dir != null
                     && isAppliedScanArmed.get()
-                    && Utf8s.containsAscii(name, dir)
-                    && !Utf8s.containsAscii(name, "wal")
-                    && Utf8s.endsWithAscii(name, "amount.d")
-                    && isAppliedScanArmed.compareAndSet(true, false)) {
-                isAppliedScanFired.set(true);
-                return -1;
+                    && isBaseAmountColumn(name, dir)
+                    && (isAppliedScanPersistent.get() || isAppliedScanArmed.compareAndSet(true, false))) {
+                return failAppliedScanOpen();
             }
             return super.openRO(name);
         }
@@ -1018,6 +1575,15 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
 
         @Override
         public boolean removeQuiet(LPSZ name) {
+            if (isTimelineCheckArmed.get() && isTimelineFile(name) && isTimelineCheckArmed.compareAndSet(true, false)) {
+                isTimelineCheckFailing.set(true);
+            }
+            if (isMarkerRemoveArmed.get()
+                    && Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME + File.separator + LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)
+                    && isMarkerRemoveArmed.compareAndSet(true, false)) {
+                isMarkerRemoveFired.set(true);
+                return false;
+            }
             if (isTimelineRemoveArmed.get()
                     && Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME + File.separator + LiveViewCheckpointLayout.TIMELINE_FILE_NAME)
                     && isTimelineRemoveArmed.compareAndSet(true, false)) {
@@ -1038,9 +1604,33 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             return super.rmdir(name, haltOnError);
         }
 
-        void armAppliedScan() {
+        void armAppliedScan(int errno) {
+            appliedScanErrno.set(errno);
+            isWindowStateDirtyAtFault.set(false);
             isAppliedScanFired.set(false);
             isAppliedScanArmed.set(true);
+        }
+
+        /**
+         * Fails, once, the first open of a base {@code amount} column file outside the first day's
+         * partition: the scan's move to the second day, after the probe read the first.
+         */
+        void armAppliedScanPastFirstDay(int errno) {
+            appliedScanErrno.set(errno);
+            appliedScanOpensBeforeFault.set(0);
+            isWindowStateDirtyAtFault.set(false);
+            isAppliedScanFired.set(false);
+            isAppliedScanPastFirstDayArmed.set(true);
+        }
+
+        void armAppliedScanPersistently(int errno) {
+            armAppliedScan(errno);
+            isAppliedScanPersistent.set(true);
+        }
+
+        void disarmAppliedScan() {
+            isAppliedScanPersistent.set(false);
+            isAppliedScanArmed.set(false);
         }
 
         void armSchemaChange(String viewDir) {
@@ -1049,9 +1639,22 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             isSchemaChangeArmed.set(true);
         }
 
+        void armMarkerRemove() {
+            isMarkerRemoveFired.set(false);
+            isMarkerRemoveArmed.set(true);
+        }
+
         void armMetaDirRemove() {
             isMetaDirRemoveFired.set(false);
             isMetaDirRemoveArmed.set(true);
+        }
+
+        // Fails, once, the check of whether _timeline exists that follows its next unlink, which
+        // goes through.
+        void armTimelineCheckAfterItsUnlink() {
+            isTimelineCheckFired.set(false);
+            isTimelineCheckFailing.set(false);
+            isTimelineCheckArmed.set(true);
         }
 
         void armTimelineCreate() {
@@ -1064,8 +1667,16 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             isTimelineRemoveArmed.set(true);
         }
 
+        int getAppliedScanOpensBeforeFault() {
+            return appliedScanOpensBeforeFault.get();
+        }
+
         boolean hasAppliedScanFired() {
             return isAppliedScanFired.get();
+        }
+
+        boolean hasMarkerRemoveFired() {
+            return isMarkerRemoveFired.get();
         }
 
         boolean hasMetaDirRemoveFired() {
@@ -1076,6 +1687,10 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             return isSchemaChangeFired.get();
         }
 
+        boolean hasTimelineCheckFired() {
+            return isTimelineCheckFired.get();
+        }
+
         boolean hasTimelineCreateFired() {
             return isTimelineCreateFired.get();
         }
@@ -1084,8 +1699,20 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             return isTimelineRemoveFired.get();
         }
 
+        boolean isWindowStateDirtyAtFault() {
+            return isWindowStateDirtyAtFault.get();
+        }
+
         void of(String baseDir) {
             this.baseDir = baseDir;
+        }
+
+        private long failAppliedScanOpen() {
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            isWindowStateDirtyAtFault.set(instance != null && instance.isWindowStateDirty());
+            isAppliedScanFired.set(true);
+            pendingErrno.set(appliedScanErrno.get());
+            return -1;
         }
     }
 }

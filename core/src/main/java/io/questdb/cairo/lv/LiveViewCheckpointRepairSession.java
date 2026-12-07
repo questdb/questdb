@@ -40,6 +40,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * One localized out-of-order repair in flight, and everything it has to keep
@@ -83,6 +84,10 @@ import org.jetbrains.annotations.Nullable;
 public final class LiveViewCheckpointRepairSession implements QuietCloseable {
     private static final Log LOG = LogFactory.getLog(LiveViewCheckpointRepairSession.class);
     private final ObjList<LiveViewCheckpointTimelineEntry> boundaries = new ObjList<>();
+    // What an end-of-table head miss pays to keep its chain, for every turn of the repair: it
+    // may park while its worker prices another view's repair, and S, what the admitted
+    // boundaries imaged, has to survive that.
+    private final LiveViewCheckpointChainPrice chainPrice = new LiveViewCheckpointChainPrice();
     private final LiveViewCheckpointRepairState descriptor;
     // Whether the qualifying output this repair has emitted so far holds two rows with
     // the same (timestamp, projected key) pair. It travels with the loop position for the
@@ -226,6 +231,7 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
         // Closeable, and a copy that ever holds native memory again must not leak.
         failure = Misc.freeBestEffort(failure, plan);
         boundaries.clear();
+        chainPrice.clear();
         keyedBoundaryPositions.clear();
         segmentLoop.clear();
         outputUniqueness.clear();
@@ -302,11 +308,28 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
     }
 
     /**
+     * @return the price an end-of-table head miss keeps its chain on, bound on the repair's
+     * first turn and re-bound to the freeze cursor on every turn after it
+     */
+    public LiveViewCheckpointChainPrice getChainPrice() {
+        return chainPrice;
+    }
+
+    /**
      * @return how many of the {@link #getBoundaries() boundaries} the replay has
      * already frozen a root version for
      */
     public int getCapturedBoundaries() {
         return capturedBoundaries;
+    }
+
+    /**
+     * @return the staged capture, or null when the session holds none, for a test. Unlike
+     * {@link #takeCapture()}, it leaves the capture staged.
+     */
+    @TestOnly
+    public @Nullable LiveViewCheckpointTimelineStoreWriter.RepairCapture getCaptureForTest() {
+        return capture;
     }
 
     /**

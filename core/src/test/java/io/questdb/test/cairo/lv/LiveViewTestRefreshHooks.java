@@ -29,9 +29,11 @@ import io.questdb.cairo.lv.LiveViewRefreshHooks;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -43,6 +45,12 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     private Runnable baseApplyDuringRederive;
     private Runnable baseCommitBetweenAheadGuardReads;
     private QuietCloseable baseMetadataCloseFault;
+    private Runnable corruptRootHealScanStart;
+    // Every derivation of the state at a view's new frontier, in the order the jobs reported
+    // them. Guarded by itself: the refresh workers of a server append while a test reads.
+    private final ObjList<FrontierStateDerivation> frontierStateDerivations = new ObjList<>();
+    private Runnable headMissFrontierStateFoldStart;
+    private Runnable headMissHeadSealStart;
     private boolean isColdKeyedTimelineFaultArmed;
     private boolean isForwardCommitDedupCollapsed;
     private boolean isKeyedTransplantFaultArmed;
@@ -58,11 +66,18 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     // The hand-back position whose restore throws; -1 is disarmed.
     private int keyedTransplantEntryFaultIndex = -1;
     private Runnable keyedTransplantStartObserver;
+    private Runnable noRowHeadCheckpointStart;
     private Runnable peerTurnBeforeRefreshLatch;
     private Consumer<Throwable> refreshFaultObserver;
+    // The calls of refreshInstance that passed every hold ahead of the refresh latch: see getRefreshLatchAttempts.
+    private final AtomicInteger refreshLatchAttempts = new AtomicInteger();
     // Repair cleanup chains to let through before the next one throws; -1 is disarmed.
     private int repairCleanupFaultCountdown = -1;
+    private Runnable resumeFrontierStateFoldStart;
+    private Runnable resumeHeadSealStart;
     private Runnable resumeReplayStart;
+    // The stored-row counts the keyed routes took or tried to take: see getStoredRowCounts.
+    private int storedRowCounts;
     private Runnable symbolRewindStart;
 
     /**
@@ -100,6 +115,33 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     }
 
     @Override
+    public void beforeCorruptRootHealScan() {
+        final Runnable action = corruptRootHealScanStart;
+        if (action != null) {
+            corruptRootHealScanStart = null;
+            action.run();
+        }
+    }
+
+    @Override
+    public void beforeHeadMissFrontierStateFold() {
+        final Runnable action = headMissFrontierStateFoldStart;
+        if (action != null) {
+            headMissFrontierStateFoldStart = null;
+            action.run();
+        }
+    }
+
+    @Override
+    public void beforeHeadMissHeadSeal() {
+        final Runnable action = headMissHeadSealStart;
+        if (action != null) {
+            headMissHeadSealStart = null;
+            action.run();
+        }
+    }
+
+    @Override
     public void beforeKeyedTransplantEntry(int entryIndex) {
         if (keyedTransplantEntryFaultIndex >= 0 && entryIndex == keyedTransplantEntryFaultIndex) {
             keyedTransplantEntryFaultIndex = -1;
@@ -129,6 +171,15 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     }
 
     @Override
+    public void beforeNoRowHeadCheckpoint() {
+        final Runnable action = noRowHeadCheckpointStart;
+        if (action != null) {
+            noRowHeadCheckpointStart = null;
+            action.run();
+        }
+    }
+
+    @Override
     public void beforeRederiveReplay() {
         final Runnable action = baseApplyDuringRederive;
         if (action != null) {
@@ -139,9 +190,28 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
 
     @Override
     public void beforeRefreshLatch() {
+        refreshLatchAttempts.incrementAndGet();
         final Runnable action = peerTurnBeforeRefreshLatch;
         if (action != null) {
             peerTurnBeforeRefreshLatch = null;
+            action.run();
+        }
+    }
+
+    @Override
+    public void beforeResumeFrontierStateFold() {
+        final Runnable action = resumeFrontierStateFoldStart;
+        if (action != null) {
+            resumeFrontierStateFoldStart = null;
+            action.run();
+        }
+    }
+
+    @Override
+    public void beforeResumeHeadSeal() {
+        final Runnable action = resumeHeadSealStart;
+        if (action != null) {
+            resumeHeadSealStart = null;
             action.run();
         }
     }
@@ -157,6 +227,7 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
 
     @Override
     public void beforeStoredRowCount() {
+        storedRowCounts++;
         if (isStoredSuffixCountFaultArmed) {
             isStoredSuffixCountFaultArmed = false;
             // No FilesFacade fault reaches this count deterministically: whether it opens a file
@@ -199,6 +270,34 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         isStagingBufferCloseFaultArmed = false;
         isStoredSuffixCountFaultArmed = false;
         repairCleanupFaultCountdown = -1;
+    }
+
+    /**
+     * A copy of every derivation of the window state at a view's new frontier the jobs these
+     * hooks run on have reported, in order. Any thread may read it while the jobs run.
+     */
+    public ObjList<FrontierStateDerivation> getFrontierStateDerivations() {
+        synchronized (frontierStateDerivations) {
+            return new ObjList<>(frontierStateDerivations);
+        }
+    }
+
+    /**
+     * The calls of the job's refreshInstance that passed every hold it runs ahead of the refresh latch,
+     * counted before the one-shot action {@link #setSimulatePeerTurnBeforeRefreshLatch} arms runs. A call
+     * that then loses the latch, or that a hold under the latch refuses, still counts. Any thread may read
+     * it while the job runs.
+     */
+    public int getRefreshLatchAttempts() {
+        return refreshLatchAttempts.get();
+    }
+
+    /**
+     * The counts of the view's stored rows a keyed route took to compare with the base's,
+     * one per range it counted, the faulted one included. Refresh worker only.
+     */
+    public int getStoredRowCounts() {
+        return storedRowCounts;
     }
 
     public boolean isColdKeyedTimelineFaultArmed() {
@@ -261,6 +360,25 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         }
         baseMetadataCloseFault = null;
         return Misc.freeBestEffort(null, closeFault);
+    }
+
+    @Override
+    public void onFrontierStateDerived(
+            String viewName,
+            boolean isResume,
+            boolean isRestored,
+            long frontierTs,
+            long floorTs,
+            boolean isOpenBelow,
+            long rootMaxTs,
+            long foldRows
+    ) {
+        final FrontierStateDerivation derivation = new FrontierStateDerivation(
+                viewName, isResume, isRestored, frontierTs, floorTs, isOpenBelow, rootMaxTs, foldRows
+        );
+        synchronized (frontierStateDerivations) {
+            frontierStateDerivations.add(derivation);
+        }
     }
 
     @Override
@@ -348,8 +466,38 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         isColdKeyedTimelineFaultArmed = simulate;
     }
 
+    /**
+     * One-shot. The action runs on the refresh worker inside the corrupt-root heal, ahead of its
+     * wait for the base apply and its scan of the base, so a throw reaches the heal's own error
+     * handling, and a cancellation or a base schema change the action makes meets that scan.
+     */
+    public void setSimulateCorruptRootHealScanStart(Runnable action) {
+        corruptRootHealScanStart = action;
+    }
+
     public void setSimulateForwardCommitDedupCollapse(boolean simulate) {
         isForwardCommitDedupCollapsed = simulate;
+    }
+
+    /**
+     * One-shot. The action runs on the refresh worker with the refresh latch held, inside the
+     * replay of a zero-row end-of-table head-miss rebuild, ahead of its commit and of its lookup
+     * of the root below the view's new frontier, so a throw ends the turn as a fault the refresh
+     * failure handler counts, with nothing durable moved. It must not reach DROP LIVE VIEW or a
+     * checkpoint freeze, which wait for that latch.
+     */
+    public void setSimulateHeadMissFrontierStateFoldStart(Runnable action) {
+        headMissFrontierStateFoldStart = action;
+    }
+
+    /**
+     * One-shot. The action runs on the refresh worker with the refresh latch held, inside the
+     * head-miss rebuild's publication tail, so a throw ends the turn there as a fault the
+     * refresh failure handler counts. It must not reach DROP LIVE VIEW or a checkpoint freeze,
+     * which wait for that latch.
+     */
+    public void setSimulateHeadMissHeadSealStart(Runnable action) {
+        headMissHeadSealStart = action;
     }
 
     /**
@@ -365,6 +513,15 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
 
     public void setSimulateKeyedTransplantFault(boolean simulate) {
         isKeyedTransplantFaultArmed = simulate;
+    }
+
+    /**
+     * One-shot. The action runs on the refresh worker with the refresh latch held, before a
+     * cycle that emitted no row decides whether the head checkpoint moves, with no enclosing
+     * catch. It must not reach DROP LIVE VIEW or a checkpoint freeze, which wait for that latch.
+     */
+    public void setSimulateNoRowHeadCheckpointStart(Runnable action) {
+        noRowHeadCheckpointStart = action;
     }
 
     /**
@@ -391,6 +548,27 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         isRepairUnwindCleanupFaultArmed = true;
     }
 
+    /**
+     * One-shot. The action runs on the refresh worker with the refresh latch held, inside the
+     * replay of a zero-row whole-range resume whose anchor sits above the view's new frontier,
+     * ahead of its commit and of its lookup of the root at or below that frontier, so a throw ends
+     * the turn as a fault the refresh failure handler counts, with nothing durable moved. It must
+     * not reach DROP LIVE VIEW or a checkpoint freeze, which wait for that latch.
+     */
+    public void setSimulateResumeFrontierStateFoldStart(Runnable action) {
+        resumeFrontierStateFoldStart = action;
+    }
+
+    /**
+     * One-shot. The action runs on the refresh worker with the refresh latch held, inside the
+     * resume's publication tail, so a throw ends the turn there as a fault the refresh failure
+     * handler counts. It must not reach DROP LIVE VIEW or a checkpoint freeze, which wait for
+     * that latch.
+     */
+    public void setSimulateResumeHeadSealStart(Runnable action) {
+        resumeHeadSealStart = action;
+    }
+
     public void setSimulateResumeReplayStart(Runnable action) {
         resumeReplayStart = action;
     }
@@ -415,5 +593,21 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
      */
     public void setSimulateSymbolRewindStart(Runnable action) {
         symbolRewindStart = action;
+    }
+
+    /**
+     * One derivation of the window state at a view's new frontier, with the arguments
+     * {@link LiveViewRefreshHooks#onFrontierStateDerived} reported it with.
+     */
+    public record FrontierStateDerivation(
+            String viewName,
+            boolean isResume,
+            boolean isRestored,
+            long frontierTs,
+            long floorTs,
+            boolean isOpenBelow,
+            long rootMaxTs,
+            long foldRows
+    ) {
     }
 }

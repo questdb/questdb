@@ -721,6 +721,28 @@ public interface WindowFunction extends Function {
     }
 
     /**
+     * Whether this function keeps the bookkeeping an incremental checkpoint seal reads:
+     * {@link #onCheckpointPersisted} adopts the root as its baseline, clearing
+     * {@link #isCheckpointFullScanRequired()} and recording the generation, and
+     * {@link #markPartitionAlive(Record, boolean)} records every key a first-cadence touch
+     * moves in {@link #getCheckpointDirtyPartitionMap()} whenever the ANCHOR window dispatches
+     * a row to it. While a window-state group owns its state, the group's dirty set stands in
+     * for its own and only the baseline half is read.
+     * <p>
+     * Asked only of a function the ANCHOR window dispatches to, or of a runtime-only member of
+     * a fused group: nothing else ever marks a dirty set. A ring-shaped function's seal walks
+     * its whole map and reads no set, so a ring keeps none and answers false; a caller still
+     * reads {@link #supportsCheckpointRingState()} first, as the seal does. A property of the
+     * implementation rather than of the runtime: the dirty set appears on the first dispatched
+     * row, so the answer is the same before and after a restart. False, the default, is the
+     * conservative answer: a caller prices every seal of the function as a walk of its whole
+     * map.
+     */
+    default boolean isCheckpointDirtyTracked() {
+        return false;
+    }
+
+    /**
      * @return true when the next seal must walk this function's whole partition map
      * rather than the keys {@link #getCheckpointDirtyPartitionMap()} names. A restore,
      * a repair and a frontier compaction all remove keys, and only a full scan detects
@@ -879,6 +901,16 @@ public interface WindowFunction extends Function {
      * row, since its guard is a field load rather than a probe.
      */
     default void markPartitionAlive(Record record, boolean isFirstCadenceTouch) {
+    }
+
+    /**
+     * Moves this function's incremental baseline from {@code fromGeneration} onto
+     * {@code toGeneration}, a publication that kept every root and only advanced the base
+     * coordinate the generation is valid at. The newest root is the same one, so the dirty
+     * set stays, and so do the logical bytes. A function whose baseline names another
+     * generation keeps it: the publication cannot vouch for a root it never stood on.
+     */
+    default void onCheckpointBaselineCarried(long fromGeneration, long toGeneration) {
     }
 
     /**

@@ -151,6 +151,13 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
      */
     public static final int DENIAL_NO_RUNTIME_FRONTIER = 10;
     /**
+     * The pinned base no longer holds the rows at the output floor {@code R} a localized
+     * rebuild or a resume derived below the trigger, while the view still holds rows above
+     * {@code R} that it emitted from them, so the repair rebuilds from the
+     * {@code START FROM} boundary instead. See {@link #denyRemovedOutputFloor}.
+     */
+    public static final int DENIAL_REMOVED_OUTPUT_FLOOR = 18;
+    /**
      * The rebuild localized and was priced anyway: a resume from the sealed anchor below
      * the change reads no more base rows than {@code [L, H)}, so it ran instead. The one
      * denial that reports a cheaper repair rather than a lost bound.
@@ -277,6 +284,7 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
             case DENIAL_NO_DEPENDENCY -> "no dependency";
             case DENIAL_NO_DURABLE_OUTPUT -> "no durable output";
             case DENIAL_NO_RUNTIME_FRONTIER -> "no runtime frontier";
+            case DENIAL_REMOVED_OUTPUT_FLOOR -> "removed output floor";
             case DENIAL_RESUME_CHEAPER -> "resume cheaper";
             case DENIAL_RESUME_UNPRICED -> "resume unpriced";
             case DENIAL_SCAN_BUDGET -> "scan budget";
@@ -285,6 +293,49 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
             case DENIAL_VIEW_START_FLOOR -> "view start floor";
             default -> null;
         };
+    }
+
+    /**
+     * The dependency floor L of the RANGE and ANCHOR arms at {@code outputFloor}: the lowest
+     * timestamp whose rows the window state serving every row AT OR ABOVE {@code outputFloor}
+     * depends on, clamped up to the view's START FROM boundary S. A RANGE frame
+     * {@code [t - W, t]} and an anchor segment {@code [segmentStart(t), t]} both reach their
+     * lower edge inclusively, so a row tying {@code outputFloor} is served too - the rule
+     * {@code WindowFunction.hasFrameLocalCheckpointState} states for the replay's own L, and
+     * the one a checkpoint root at {@code outputFloor} has to meet, because a restore puts the
+     * runtime back on the root and a later row at exactly its timestamp folds over it.
+     * <p>
+     * The answer is a lower bound valid at its own output floor only, not a monotone function
+     * of it: a zoned anchor of a day or longer answers S for a segment a DST transition leaves
+     * open below, while the segments either side of it keep finite starts
+     * ({@link LiveViewCheckpointAnchorPlan#getSegmentStart}). A caller compares a floor with
+     * the read that actually happened, never with a floor taken at another output floor.
+     * ROWS has no closed form and is not an arm here.
+     *
+     * @param rangeFrameWidth the RANGE arm's widest look-behind W, or {@link Numbers#LONG_NULL}
+     *                        when the view has no RANGE arm
+     * @param anchorPlan      the ANCHOR arm's segment plan, or null when the view has none
+     * @return the floor, or {@link Long#MAX_VALUE} when neither arm is present
+     */
+    public static long dependencyFloor(
+            long outputFloor,
+            long viewLowerBoundTimestamp,
+            long rangeFrameWidth,
+            @Nullable LiveViewCheckpointAnchorPlan anchorPlan
+    ) {
+        long floorTs = Long.MAX_VALUE;
+        if (rangeFrameWidth != Numbers.LONG_NULL) {
+            floorTs = Math.max(viewLowerBoundTimestamp, saturatingSubtract(outputFloor, rangeFrameWidth));
+        }
+        if (anchorPlan != null) {
+            // getSegmentStart reports Long.MIN_VALUE for a segment that is open below -
+            // every row under a non-zero alignment origin or in the first aligned bucket
+            // above it shares one, and so does a zoned segment a DST transition leaves
+            // without a start of its own - and the clamp resolves it to S, which is as far
+            // down as a rebuild would read anyway.
+            floorTs = Math.min(floorTs, Math.max(viewLowerBoundTimestamp, anchorPlan.getSegmentStart(outputFloor)));
+        }
+        return floorTs;
     }
 
     /**
@@ -318,6 +369,24 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
      */
     public static boolean isApplyAheadClassificationRequired(long lateRowTs, long triggerSeqTxn, long pinnedSeqTxn) {
         return pinnedSeqTxn != triggerSeqTxn && lateRowTs != Numbers.LONG_NULL;
+    }
+
+    /**
+     * Gives {@code C} back to the trigger after {@link #of} planned a preclassified residual of an
+     * open anchor segment from the residual's own floor. That floor takes in the rows of commits
+     * apply raced past the trigger, among them rows a TTL eviction on the same apply took, which
+     * have no view row to replace. It bounds what the repair re-reads, re-emits and re-versions,
+     * and keeps doing so: {@code retireLowTs}, {@code R}, {@code L}, {@code H}, the anchor and the
+     * disposition stay as {@link #of} derived them. {@code C}, what a boundary rebuild may delete
+     * below the lowest row it re-emits, is the trigger's own timestamp, as it is for the change
+     * set's union range.
+     *
+     * @param triggerTs               the lowest row of the commits the refresh drained, or
+     *                                {@link Numbers#LONG_NULL} for a non-DATA trigger
+     * @param viewLowerBoundTimestamp START FROM boundary S
+     */
+    public void bindCorrectionToTrigger(long triggerTs, long viewLowerBoundTimestamp) {
+        correctionTs = correctionFloorOf(triggerTs, viewLowerBoundTimestamp);
     }
 
     /**
@@ -371,6 +440,47 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
         this.resumeScanRows = other.resumeScanRows;
         this.retireLowTs = other.retireLowTs;
         this.triggerSeqTxn = other.triggerSeqTxn;
+    }
+
+    /**
+     * Turns a localized rebuild or a resume into the boundary rebuild, because the pinned base
+     * no longer holds the rows its output floor {@code R} sits on.
+     * <p>
+     * A removal leaves the rows the view emitted for the removed base rows as they were, and
+     * a repair keeps them below the lower of the trigger's own timestamp and the lowest row
+     * it re-derives. {@code R} can sit below both: it follows the apply-ahead range and the
+     * view's durable output maximum as well as the trigger, and a resume takes it from the
+     * row above its anchor. Each of those rows was in the base when the view consumed it, so
+     * a base minimum above {@code R} says a removal retired it since. Over an insert-only
+     * change set that removal is a TTL eviction, which the apply of a DATA commit performs
+     * and neither change-set walk sees. Both dispositions replace their emit range from
+     * {@code R} up, and so would delete the rows the view holds below the lower of the
+     * trigger and the base minimum. The boundary rebuild replaces from the lower of the
+     * trigger and the lowest row its replay emits, which keeps them. The caller decides
+     * whether the view holds such rows; see {@link #isOutputFloorBelow}.
+     * <p>
+     * A boundary rebuild is left as it is.
+     *
+     * @param viewLowerBoundTimestamp START FROM boundary S
+     */
+    public void denyRemovedOutputFloor(long viewLowerBoundTimestamp) {
+        if (!localized && disposition != DISPOSITION_RESUME_FROM_ANCHOR) {
+            return;
+        }
+        denialReason = DENIAL_REMOVED_OUTPUT_FLOOR;
+        disposition = DISPOSITION_BOUNDARY_REBUILD;
+        anchorCheckpointId = Numbers.LONG_NULL;
+        anchorLogicalStateBytes = 0;
+        anchorMaxTs = Numbers.LONG_NULL;
+        outputLowTs = viewLowerBoundTimestamp;
+        replayLowTs = viewLowerBoundTimestamp;
+        localized = false;
+        isReplayStateKeyComplete = false;
+        hasOutputKeyDomain = false;
+        isOutputKeyDomainHeld = false;
+        highBoundTag = HighBoundTag.EOF;
+        highTsExclusive = Numbers.LONG_NULL;
+        rebuildScanRows = Numbers.LONG_NULL;
     }
 
     /**
@@ -440,7 +550,9 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
     /**
      * @return {@code C}: the earliest timestamp whose existing output may have
      * changed, clamped up to the view's {@code START FROM} boundary, or
-     * {@link Numbers#LONG_NULL} for a non-DATA / recovery trigger.
+     * {@link Numbers#LONG_NULL} for a non-DATA / recovery trigger. The trigger's own
+     * timestamp: apply-ahead rows and the rows of a preclassified residual lower
+     * {@link #getRetireLowTs()}, not {@code C}. See {@link #bindCorrectionToTrigger}.
      */
     public long getCorrectionTs() {
         return correctionTs;
@@ -547,7 +659,8 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
      * @return the estimated base rows a resume from the selected anchor would pull -
      * every row at or above its floor, because its high bound is end-of-frame - or
      * {@link Numbers#LONG_NULL} when no anchor qualified or no {@link ScanCostSource}
-     * was supplied. Diagnostic; see {@link #getRebuildScanRows()}.
+     * was supplied. See {@link #getRebuildScanRows()}. The resume also prices its
+     * checkpoint chain against it: see {@link LiveViewCheckpointChainPrice}.
      */
     public long getResumeScanRows() {
         return resumeScanRows;
@@ -618,6 +731,18 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
      */
     public boolean isLocalized() {
         return localized;
+    }
+
+    /**
+     * Whether this repair replaces view rows from an output floor {@code R} below
+     * {@code ts}: a localized rebuild or a resume, whose emit range starts at {@code R}. A
+     * boundary rebuild replaces from the lowest row its replay emits and never answers yes.
+     *
+     * @param ts the lower of the pinned base's minimum timestamp and the trigger's own
+     *           timestamp, below which the rows the view holds stay as emitted
+     */
+    public boolean isOutputFloorBelow(long ts) {
+        return (localized || disposition == DISPOSITION_RESUME_FROM_ANCHOR) && outputLowTs < ts;
     }
 
     /**
@@ -729,9 +854,7 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
         // boundary - those rows are simply not the view's - so the raw trigger is
         // clamped up; for a BEGINNING view the clamp is an identity. A non-DATA /
         // recovery trigger carries no timestamp and authorises no deletion.
-        correctionTs = lateRowTs == Numbers.LONG_NULL
-                ? Numbers.LONG_NULL
-                : Math.max(lateRowTs, viewLowerBoundTimestamp);
+        correctionTs = correctionFloorOf(lateRowTs, viewLowerBoundTimestamp);
         final boolean applyAhead = pinnedSeqTxn != triggerSeqTxn;
         final boolean classified = isApplyAheadClassificationRequired(lateRowTs, triggerSeqTxn, pinnedSeqTxn);
         this.applyAheadMinTs = classified ? applyAheadMinTs : Numbers.LONG_NULL;
@@ -915,6 +1038,17 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
     }
 
     /**
+     * {@code C} for a trigger at {@code triggerTs}: the trigger clamped up to the view's
+     * {@code START FROM} boundary, and {@link Numbers#LONG_NULL} for a trigger that carries no
+     * timestamp.
+     */
+    private static long correctionFloorOf(long triggerTs, long viewLowerBoundTimestamp) {
+        return triggerTs == Numbers.LONG_NULL
+                ? Numbers.LONG_NULL
+                : Math.max(triggerTs, viewLowerBoundTimestamp);
+    }
+
+    /**
      * Saturating {@code value - width} for a non-negative {@code width}: a
      * subtraction that would wrap below {@link Long#MIN_VALUE} clamps there instead.
      * A view whose {@code W} exceeds the distance from {@code R} to the bottom of
@@ -1017,11 +1151,14 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
             denialReason = DENIAL_UNFLUSHED_OUTPUT;
             return;
         }
-        long lowTs = Long.MAX_VALUE;
+        // The RANGE and ANCHOR arms' L, spelled once for this plan and for the state a
+        // zero-row end-of-table repair derives at the view's new frontier. The floor stands
+        // whether or not an arm proves a ceiling: L is derived from R alone, and an arm that
+        // names no H still names where R's frame or segment starts.
+        long lowTs = dependencyFloor(outputFloor, viewLowerBoundTimestamp, rangeFrameWidth, anchorPlan);
         long highTs = Long.MIN_VALUE;
         boolean isHighEof = false;
         if (hasRange) {
-            lowTs = Math.min(lowTs, Math.max(viewLowerBoundTimestamp, saturatingSubtract(outputFloor, rangeFrameWidth)));
             final long armHighTs = isHighBoundDerivable
                     ? rangeHighTs(rangeFrameWidth, outputFloor)
                     : Numbers.LONG_NULL;
@@ -1062,13 +1199,6 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
             } else {
                 highTs = Math.max(highTs, armHighTs);
             }
-            // getSegmentStart reports Long.MIN_VALUE for a segment that is open below -
-            // every row under a non-zero alignment origin or in the first aligned bucket
-            // above it shares one - and the clamp resolves it to S, which is as far down
-            // as the rebuild would read anyway.
-            // The floor stands whether or not the arm proved a ceiling: L is derived from
-            // R alone, and an arm that names no H still names where R's segment starts.
-            lowTs = Math.min(lowTs, Math.max(viewLowerBoundTimestamp, anchorPlan.getSegmentStart(outputFloor)));
         }
         if (hasRows) {
             rowsBoundSource.discoverRowsBounds(

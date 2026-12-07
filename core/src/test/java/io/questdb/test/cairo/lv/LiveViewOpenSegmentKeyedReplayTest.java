@@ -26,16 +26,25 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
+import io.questdb.cairo.lv.LiveViewCheckpointGenerationPin;
+import io.questdb.cairo.lv.LiveViewCheckpointLayout;
+import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointOpenSegmentCost;
+import io.questdb.cairo.lv.LiveViewCheckpointPurgeState;
+import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
+import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentChangeSet;
+import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -45,24 +54,36 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.reflect.Field;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 import static io.questdb.cairo.lv.LiveViewRefreshStats.*;
 
@@ -93,6 +114,14 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
     // clears on its own: EACCES, a timeline file the process can no longer open for writing.
     // It is an OS error other than a missing file, so it reads as one a retry may get past.
     private static final int PERSISTENT_ERRNO = CairoException.ERRNO_EACCES_LINUX;
+    // The rows of tx_shadow outside the range a REPLACE_RANGE deleted from the base alone, the
+    // frontier rows acct-15 at 2026-01-04T10:45 and acct-16 at 10:48.
+    private static final String DEPARTED_RANGE_FILTER = " where created_at < '2026-01-04T10:45:00.000000Z'::timestamp"
+            + " or created_at >= '2026-01-04T10:49:00.000000Z'::timestamp";
+    // The evidence the restatement guard refuses a rebuild of the sixteen-account view on, once the
+    // base lost its first three hours: the view keeps their rows.
+    private static final String SIXTEEN_ACCOUNT_HISTORY_FLOOR = "the view holds rows from 2026-01-02T00:03:00.000000Z "
+            + "but the base table's earliest row is at 2026-01-02T03:03:00.000000Z";
     // Late rows one wide correction carries into the open segment: past the 64Ki row
     // timestamps the change set keeps room for between repairs, so the walk that records
     // them grows its list past what it may keep.
@@ -1277,6 +1306,208 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAKeyedResumeIsNotPricedAsAChain() throws Exception {
+        // A keyed resume's capture does not chain: each boundary images the isolated runtime,
+        // which holds the correction's keys alone. So the chain price, whose floor here is one
+        // key, never applies to it - neither to a correction on one existing account nor to one
+        // that brings accounts the primary never held.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
+        assertMemoryLeak(() -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                openTheDayAboveARoot(job);
+                final long keyedResumesBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR);
+                commit(row(4, 2, 35, "acct-1"), job);
+                Assert.assertEquals(keyedResumesBefore + 1, job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR));
+                Assert.assertEquals(0, job.getStatsForTest().get(RESUME_CHAIN_KEY_BUDGET_DECLINE_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(RESUME_CHAIN_DISCARDED_ROOT_COUNT));
+                assertViewMatchesRecompute();
+            }
+            restartAndCommitForwardRows(4, 12);
+            assertRestoredFromTimeline("lv");
+            assertViewMatchesRecompute();
+        });
+    }
+
+    @Test
+    public void testAKeyedResumeHoldingNoChainSealsItsPrimaryWhole() throws Exception {
+        // With the chain off, a keyed resume truncates instead of splicing. Its replay folded into
+        // the isolated runtime, so the primary still names the generation the truncate moved
+        // past: the truncated-head baseline is not adopted for it, and the closing seal images the
+        // primary's window whole.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+        assertMemoryLeak(() -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                openTheDayAboveARoot(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final long keyedResumesBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR);
+                final long windowCapturesBefore = instance.getCheckpointCaptureLedgerForTest().getWindowCaptures();
+                final long windowIncrementalBefore = instance.getCheckpointCaptureLedgerForTest().getWindowIncrementalCaptures();
+                commit(row(4, 2, 35, "acct-1"), job);
+                Assert.assertEquals(keyedResumesBefore + 1, job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR));
+                Assert.assertEquals(0, job.getStatsForTest().get(RESUME_CHAIN_KEY_BUDGET_DECLINE_COUNT));
+                Assert.assertEquals("the closing seal", windowCapturesBefore + 1, instance.getCheckpointCaptureLedgerForTest().getWindowCaptures());
+                Assert.assertEquals("images the window whole", windowIncrementalBefore, instance.getCheckpointCaptureLedgerForTest().getWindowIncrementalCaptures());
+                assertViewMatchesRecompute();
+            }
+            restartAndCommitForwardRows(4, 12);
+            assertRestoredFromTimeline("lv");
+            assertViewMatchesRecompute();
+        });
+    }
+
+    @Test
+    public void testAKeyedResumeOfAnInsertOnlyRowTruncatesNothingAboveTheFrontier() throws Exception {
+        // An insert-only correction removes no row, and the stored rows the keyed replay leaves
+        // alone keep the view's frontier on the newest root its splice kept. Nothing above the
+        // frontier is truncated, so the ladder keeps every checkpoint id it had.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                openTheDayAboveARoot(job);
+                final LongList idsBefore = checkpointIds();
+                hooks(job).setForceOpenSegmentKeyedReplay(true);
+                commit(row(4, 2, 35, "acct-1"), job);
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(SPLICE_FRONTIER_TRUNCATE_COUNT));
+                // A keyed resume folds into the isolated runtime, whatever it emits, so it derives no
+                // state at the frontier in the primary.
+                Assert.assertEquals(0, job.getStatsForTest().get(RESUME_FRONTIER_STATE_RESTORE_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(RESUME_FRONTIER_STATE_WARM_UP_COUNT));
+                TestUtils.assertEquals(idsBefore.toString(), checkpointIds().toString());
+                assertViewMatchesRecompute();
+            }
+            restartAndCommitForwardRows(4, 12);
+            assertRestoredFromTimeline("lv");
+            assertViewMatchesRecompute();
+        });
+    }
+
+    @Test
+    public void testAKeyedResumeCarriesTheSweptEntriesOutOfTheCatalogue() throws Exception {
+        // The seals of the forward drive each sweep, so a proposal is pending when the keyed
+        // resume publishes. Its splice takes the batched route, whose reference deltas the
+        // directory writer checks against the entries the same publication retires, and it must
+        // carry the proposal out of the catalogue before the closing seal runs.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                openTheDayAboveARoot(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                Assert.assertNotNull(instance);
+                final LiveViewCheckpointPurgeState state = engine.getLiveViewCheckpointPurgeState();
+                final Set<Long> proposed = pendingRetirements(state, instance.getLifecycleIdentity());
+                Assert.assertFalse("the last seal's sweep must have proposed entries", proposed.isEmpty());
+                Assert.assertTrue(deadCatalogueEntries(instance).containsAll(proposed));
+                final long resetsBefore = instance.getCheckpointTimelineResets();
+                final Set<Long> catalogueAfterSplice = new HashSet<>();
+                final AtomicBoolean isPendingClearedAfterSplice = new AtomicBoolean();
+                hooks(job).setForceOpenSegmentKeyedReplay(true);
+                hooks(job).setSimulateResumeHeadSealStart(() -> {
+                    catalogueAfterSplice.addAll(catalogue(instance));
+                    isPendingClearedAfterSplice.set(state.getPendingRetirements(instance.getLifecycleIdentity()) == null);
+                });
+                commit(row(4, 2, 35, "acct-1"), job);
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                Assert.assertFalse("the resume must have reached its closing seal", catalogueAfterSplice.isEmpty());
+                for (long segmentId : proposed) {
+                    Assert.assertFalse("the splice must carry the proposal, segmentId=" + segmentId, catalogueAfterSplice.contains(segmentId));
+                }
+                Assert.assertTrue(isPendingClearedAfterSplice.get());
+                Assert.assertEquals(resetsBefore, instance.getCheckpointTimelineResets());
+                assertCatalogueMatchesDisk(instance);
+                assertViewMatchesRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedResumeAfterADepartureAndARowlessCycleSealsItsOwnFrontier() throws Exception {
+        // A pure delete of the open day's newest hour leaves the view's frontier below the
+        // departed rows' timestamps, which the view has already seen. A cycle that puts no row
+        // through the window then moves the head's base coordinate on the root at the frontier
+        // and seals no root above it, so the next correction - an insert-only row between the
+        // frontier and the departed rows, which the keyed route resumes - finds no root above
+        // the frontier to truncate and seals its own. The base lost an hour the view keeps,
+        // which a shadow of the base carries for the recompute.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                openTheDayAboveARoot(job);
+                final LiveViewInstance instance = viewInstance();
+                try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("tx"))) {
+                    walWriter.commitWithParams(
+                            ts("2026-01-04T09:00:00.000000Z"),
+                            ts("2026-01-04T10:00:00.000000Z"),
+                            WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE
+                    );
+                }
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                Assert.assertEquals(1, job.getStatsForTest().get(SPLICE_FRONTIER_TRUNCATE_COUNT));
+                Assert.assertEquals(ts("2026-01-04T08:40:00.000000Z"), instance.getHeadCheckpointMaxTs());
+
+                execute("CREATE TABLE tx_shadow AS (SELECT * FROM tx) TIMESTAMP(created_at) PARTITION BY HOUR");
+                final long ladderBefore = ladderSize();
+                final long headBaseBefore = instance.getHeadCheckpointBaseSeqTxn();
+                setCurrentMicros(currentMicros + 6 * Micros.MINUTE_MICROS);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-02T00'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                Assert.assertEquals(
+                        "the cycle without rows keeps the head on the root at the frontier",
+                        ts("2026-01-04T08:40:00.000000Z"),
+                        instance.getHeadCheckpointMaxTs()
+                );
+                Assert.assertEquals("and moves its base coordinate to its own commit", headBaseBefore + 1, instance.getHeadCheckpointBaseSeqTxn());
+                Assert.assertEquals("no root above the frontier", ladderBefore, ladderSize());
+
+                hooks(job).setForceOpenSegmentKeyedReplay(true);
+                execute("INSERT INTO tx_shadow VALUES " + row(4, 8, 50, "acct-1"));
+                commit(row(4, 8, 50, "acct-1"), job);
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                Assert.assertEquals("no root above the frontier to truncate", 1, job.getStatsForTest().get(SPLICE_FRONTIER_TRUNCATE_COUNT));
+                Assert.assertEquals("the resume seals its own frontier", ladderBefore + 1, ladderSize());
+                final LongList ladder = snapshotCheckpointLadder(instance);
+                Assert.assertEquals(ts("2026-01-04T08:50:00.000000Z"), ladder.getQuick(ladder.size() - 2));
+                Assert.assertEquals(ts("2026-01-04T08:50:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                assertViewMatchesShadowRecompute();
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
+                assertNoRefreshFaults("lv");
+                assertViewMatchesShadowRecompute();
+            }
+        });
+    }
+
+    @Test
     public void testAKeyedResumeWhoseTransplantFaultsRebuildsBeforeSealingAndSurvivesARestart() throws Exception {
         // The anchor resume's hand-back fails the way the cold route's does in
         // testAColdKeyedHeadMissWhoseTransplantFaultsRebuildsBeforeSealingAndSurvivesARestart,
@@ -1473,12 +1704,22 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                             job.getTransplantPayloadArenaCapacityForTest()
                     );
                     Assert.assertEquals("the handles must go with the arena they name", 0, job.getTransplantPayloadCountForTest());
-                    Assert.assertEquals(0, transplantHandles(job, "transplantPayloads").size());
+                    Assert.assertEquals(0, job.getTransplantPayloadsForTest().size());
                     Assert.assertEquals(
                             "narrow keys within the key limits keep the key arena",
                             keyCount,
                             job.getTransplantKeyArenaKeyCountForTest()
                     );
+                    // A complete freeze takes one key handle and one anchor value per key, and
+                    // removes no key; the kept key arena keeps their handles.
+                    Assert.assertEquals(keyCount, job.getTransplantKeysForTest().size());
+                    Assert.assertEquals(keyCount, job.getTransplantValuesForTest().size());
+                    Assert.assertEquals(0, job.getTransplantRemovedKeysForTest().size());
+                    // The key arena clears before the freeze, so its first record sits at offset
+                    // 0, which is the record's handle.
+                    Assert.assertEquals(0, job.getTransplantKeysForTest().getQuick(0));
+                    // An anchor value is the 2026-01-02 anchor timestamp, never 0.
+                    Assert.assertNotEquals(0, job.getTransplantValuesForTest().getQuick(0));
                 }
                 assertNoRefreshFaults("lv");
             }
@@ -1585,6 +1826,56 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
             assertRestoredFromTimeline("lv");
             assertViewMatchesRecompute();
         });
+    }
+
+    @Test
+    public void testAKeyedResumeWhoseAnchorRootIsGoneLogsItInTheViewsUnitOverANanosecondBase() throws Exception {
+        // The case above over a base whose created_at has nanosecond precision, with the anchor
+        // root's timeline gone rather than out of descriptors, which no retry gets past. The
+        // key-scoped restore of the root at 01:40 fails, logs that root in nanoseconds, and the
+        // resume retires the timeline in the turn that met it. A later turn repairs the correction
+        // without a timeline, and the seals after it start the history a restart restores.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(fault.facade(), () -> {
+                createView(seedFourAccountsOverTwoDays(), true, 0, "TIMESTAMP_NS");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                    openTheDayAboveARoot(job);
+                    final LiveViewInstance instance = viewInstance();
+                    final long resetsBefore = instance.getCheckpointTimelineResets();
+
+                    fault.armAnchorRestoreOpen(CairoException.ERRNO_FILE_DOES_NOT_EXIST);
+                    capture.start();
+                    commitAndRunOneTurn(row(4, 2, 35, "acct-1"), job);
+                    capture.drain();
+                    capture.stop();
+
+                    Assert.assertEquals("the anchor restore must have been failed once", 1, fault.getAnchorRestoreOpenFailures());
+                    Assert.assertEquals(
+                            "the resume must have followed the correction's keys",
+                            1,
+                            job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT)
+                    );
+                    capture.assertLogged("could not restore live view O3 resume anchor by key [view=lv, "
+                            + "anchorMaxTs=2026-01-04T01:40:00.000000000Z, anchorCheckpointId=");
+                    Assert.assertEquals("a root that is gone retires the timeline", resetsBefore + 1, instance.getCheckpointTimelineResets());
+
+                    driveRefreshToQuiescence(job);
+                    assertViewMatchesRecompute();
+                }
+
+                restartAndCommitForwardRows(4, 12);
+                assertRestoredFromTimeline("lv");
+                assertViewMatchesRecompute();
+            });
+        } finally {
+            capture.stop();
+        }
     }
 
     @Test
@@ -1794,6 +2085,43 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                 assertViewMatchesRecompute();
             }
         });
+    }
+
+    @Test
+    public void testARepeatedPairAbandonsTheKeyedResumesSparsePublicationOverANanosecondBase() throws Exception {
+        // The case above over a base whose created_at has nanosecond precision. The resume replays
+        // acct-1's 9 rows above the root at 01:40 - both rows at 02:10 and one an hour from 03:10
+        // to 09:10 - and the repeated pair's instant, 02:10, is the first duplicate, which both
+        // lines print in nanoseconds.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(() -> {
+                createView(seedFourAccountsOverTwoDays(), true, 0, "TIMESTAMP_NS");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                    openTheDayAboveARoot(job);
+
+                    capture.start();
+                    commit(row(4, 2, 10, "acct-1"), job);
+                    capture.drain();
+                    capture.stop();
+
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                    Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
+                    capture.assertLogged("live view repair output uniqueness [view=lv, keyed=true, rows=9, duplicateRows=1, "
+                            + "maxGroupRows=2, firstDuplicateTs=2026-01-04T02:10:00.000000000Z, unique=false]");
+                    capture.assertLoggedRE(Pattern.quote("live view open segment resume abandoned its sparse publication [view=lv, "
+                            + "replayedRows=9, mergedRows=") + "\\d+" + Pattern.quote(", duplicateRows=1, "
+                            + "firstDuplicateTs=2026-01-04T02:10:00.000000000Z]"));
+                    assertViewMatchesRecompute();
+                }
+            });
+        } finally {
+            capture.stop();
+        }
     }
 
     @Test
@@ -2244,7 +2572,750 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         });
     }
 
-    private static void assertNoRoomKeptForAWideWalksRows(LiveViewCheckpointSegmentChangeSet changeSet) throws ReflectiveOperationException {
+    @Test
+    public void testAColdKeyedHeadMissOwedRootLandsWithTheNextRowsFirstCheckpoint() throws Exception {
+        // The cold keyed head miss of the case below, whose closing seal failed, cleared the head, so
+        // the next row seals a first checkpoint at once: it lands at the frontier two generations
+        // past the marker's, which reads the marker as stale, and the restart restores.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = failTheColdKeyedOwedSeal(job, fault);
+                final long markerBaseGeneration = publishedCheckpointGeneration(instance) - 1;
+                commitToBothBases(row(3, 20, 10, "acct-2"), job);
+                Assert.assertEquals(ts("2026-01-03T20:10:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals("the splice and the first checkpoint", markerBaseGeneration + 2, publishedCheckpointGeneration(instance));
+                assertRepairMarkerStale(instance, markerBaseGeneration);
+                assertViewMatchesShadowRecompute();
+                assertNoRefreshFaults("lv");
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                assertViewMatchesShadowRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissSealThatFailsOverAnOwedRootBlocksTheRestart() throws Exception {
+        // The cold keyed head miss keeps the primary runtime, and its splice keeps its newest root
+        // below the frontier the rows above it reach: its closing seal fails, the marker stays live,
+        // and each restart stops the view with every row over the hour the base lost.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                failTheColdKeyedOwedSeal(job, fault);
+                assertNoRefreshFaults("lv");
+            }
+            assertRestartsBlockedByTheRepairMarker(
+                    "the view holds rows from 2026-01-02T00:10:00.000000Z but the base table's earliest row is at 2026-01-02T01:10:00.000000Z"
+            );
+        });
+    }
+
+    @Test
+    public void testAColdKeyedSpliceWhoseNewestRootSitsAtTheFrontierClearsItsMarkerWhenItsSealIsDeclined() throws Exception {
+        // The cold keyed head miss keeps the primary runtime, and its splice's newest root sits at
+        // the frontier, so the generation is restorable as it stands. Its closing seal stamps the
+        // newest timestamp the view has seen, which the hook raises a microsecond past the newest row
+        // the table holds: the seal declines it. The marker clears all the same, and each restart
+        // restores.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createView(seedFourAccountsOverTwoDays(), true);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                final LiveViewInstance instance = viewInstance();
+                final long frontierTs = ts("2026-01-03T09:40:00.000000Z");
+                Assert.assertEquals(frontierTs, instance.getHeadCheckpointMaxTs());
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                final long sealFailuresBefore = instance.getCheckpointSealFailures();
+                hooks(job).setSimulateHeadMissHeadSealStart(() -> instance.forceSetLatestSeenTs(instance.getLatestSeenTs() + 1));
+                commit(row(3, 2, 35, "acct-1"), job);
+                hooks(job).setSimulateHeadMissHeadSealStart(null);
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                Assert.assertEquals("the seal declines a root above the newest row", 1, job.getStatsForTest().get(SEAL_ABOVE_DURABLE_FRONTIER_DECLINE_COUNT));
+                Assert.assertEquals("the declined seal is not a failed one", sealFailuresBefore, instance.getCheckpointSealFailures());
+                Assert.assertEquals("the splice alone", generationBefore + 1, publishedCheckpointGeneration(instance));
+                final LongList ladder = snapshotCheckpointLadder(instance);
+                Assert.assertEquals("the splice's newest root sits at the frontier", frontierTs, ladder.getQuick(ladder.size() - 2));
+                Assert.assertEquals("and counts every row of the view", count("select count() from lv"), ladder.getQuick(ladder.size() - 1));
+                assertNoRepairMarker(instance);
+                assertViewMatchesRecompute();
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                assertViewMatchesRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedOwedRootLandsOnARowlessCycleAtTheCadence() throws Exception {
+        // The keyed resume replayed beside the primary and left its batch minimum empty, so after
+        // its failed closing seal the head, at 09:48, no longer sits at the newest row the table
+        // holds, 10:48. A cycle without rows past the cadence reads the table, finds rows above the
+        // head, and seals the frontier rather than republish the stale root: the owed root lands and
+        // reads the marker as stale. The cycles after it republish that root at their own commits,
+        // and each restart restores over the hours the base lost.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                fault.disarm();
+                Assert.assertNotNull("the closing seal must reach its data segment", fault.getFailedFile());
+                assertRepairMarkerLive(instance, generationBefore);
+                landTheKeyedOwedRoot(job, instance, "2026-01-03T00");
+                Assert.assertEquals("the splice and the owed root", generationBefore + 2, publishedCheckpointGeneration(instance));
+                assertRepairMarkerStale(instance, generationBefore);
+
+                final LongList ladder = snapshotCheckpointLadder(instance);
+                for (String partition : new String[]{"2026-01-03T01", "2026-01-03T02"}) {
+                    final long generation = publishedCheckpointGeneration(instance);
+                    final long headBaseSeqTxn = instance.getHeadCheckpointBaseSeqTxn();
+                    setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                    dropBasePartition(partition, job);
+                    Assert.assertEquals("one publication per cycle", generation + 1, publishedCheckpointGeneration(instance));
+                    Assert.assertEquals(ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                    Assert.assertEquals("the head moves to the cycle's commit", lastTxSeqTxn(), instance.getHeadCheckpointBaseSeqTxn());
+                    Assert.assertEquals("the WAL floor follows it", headBaseSeqTxn, instance.getCheckpointTimelineWalPurgeFloor());
+                    TestUtils.assertEquals("no root", ladder.toString(), snapshotCheckpointLadder(instance).toString());
+                }
+                assertViewMatchesShadowRecompute();
+                assertNoRefreshFaults("lv");
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
+                assertViewMatchesShadowRecompute();
+            }
+            // In order on the corrected account and an untouched one: each folds onto the state
+            // the restore took from the owed root.
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commitToBothBases(row(4, 11, 30, "acct-1") + ", " + row(4, 11, 31, "acct-2"), job);
+            }
+            assertViewMatchesShadowRecompute();
+        });
+    }
+
+    @Test
+    public void testAKeyedLateRowAfterADepartureWhoseSealsFailLandsTheOwedRootOnARowlessCycle() throws Exception {
+        // A REPLACE_RANGE deletes the frontier's rows, acct-15 at 10:45 and acct-16 at 10:48: the
+        // resume from the root at 09:48 owes the new frontier 10:42 a root, and its closing seal
+        // fails, which leaves the marker live and the newest timestamp the view has seen at 10:48.
+        // The late acct-1 row 02:35 then takes the keyed resume, which replays beside the primary
+        // and leaves the batch minimum empty, and its closing seal fails too: the head stays on the
+        // root at 09:48, below rows the table holds. A cycle without rows past the cadence finds them
+        // above the head and seals the table's newest row, 10:42, rather than declining a root at
+        // 10:48: the owed root lands, reads the marker as stale and leaves the late row's commit in
+        // the older superblock slot, and each restart restores over the hours the base lost.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long departureGeneration = publishedCheckpointGeneration(instance);
+                final long resumesBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR);
+                final long sealFailuresBefore = instance.getCheckpointSealFailures();
+                hooks(job).setSimulateResumeHeadSealStart(
+                        () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_ALLOCATE, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+                );
+                try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("tx"))) {
+                    walWriter.commitWithParams(
+                            ts("2026-01-04T10:45:00.000000Z"),
+                            ts("2026-01-04T10:49:00.000000Z"),
+                            WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE
+                    );
+                }
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                hooks(job).setSimulateResumeHeadSealStart(null);
+                fault.disarm();
+                Assert.assertEquals(
+                        "the resume from the root at 09:48 repairs the departure",
+                        resumesBefore + 1,
+                        job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR)
+                );
+                Assert.assertNotNull("the closing seal must reach its data segment", fault.getFailedFile());
+                Assert.assertEquals(sealFailuresBefore + 1, instance.getCheckpointSealFailures());
+                Assert.assertEquals("the head stays on the root at 09:48", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals(ts("2026-01-04T10:48:00.000000Z"), instance.getLatestSeenTs());
+                assertRepairMarkerLive(instance, departureGeneration);
+
+                final long markerBaseGeneration = publishedCheckpointGeneration(instance);
+                failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                fault.disarm();
+                Assert.assertNotNull("the keyed resume's closing seal must reach its data segment", fault.getFailedFile());
+                Assert.assertEquals("the second failure in a row", sealFailuresBefore + 2, instance.getCheckpointSealFailures());
+                assertRepairMarkerLive(instance, markerBaseGeneration);
+
+                setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                dropBasePartition("2026-01-03T00", job);
+                final long frontierTs = ts("2026-01-04T10:42:00.000000Z");
+                Assert.assertEquals("the cycle seals the table's newest row", frontierTs, instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals("at its commit", lastTxSeqTxn(), instance.getHeadCheckpointBaseSeqTxn());
+                Assert.assertEquals(
+                        "the older superblock slot holds the keyed splice, at the late row's commit",
+                        lastTxSeqTxn() - 1,
+                        instance.getCheckpointTimelineWalPurgeFloor()
+                );
+                final LongList ladder = snapshotCheckpointLadder(instance);
+                Assert.assertEquals(frontierTs, ladder.getQuick(ladder.size() - 2));
+                // 320 seeded rows, 160 of 2026-01-04 from 00:00 to 09:00, the 13 of 10:00 below the
+                // deleted range and the late row.
+                Assert.assertEquals("the owed root counts every row of the view", 494, ladder.getQuick(ladder.size() - 1));
+                Assert.assertEquals("the keyed splice and the owed root", markerBaseGeneration + 2, publishedCheckpointGeneration(instance));
+                assertRepairMarkerStale(instance, markerBaseGeneration);
+                Assert.assertEquals("the seal that lands is no failure", sealFailuresBefore + 2, instance.getCheckpointSealFailures());
+                Assert.assertEquals(0, job.getStatsForTest().get(SEAL_ABOVE_DURABLE_FRONTIER_DECLINE_COUNT));
+                Assert.assertEquals("a head the keyed resume parked is no cleared head", 0, job.getStatsForTest().get(CLEARED_HEAD_PUBLICATION_COUNT));
+                assertViewMatchesShadowRecompute(DEPARTED_RANGE_FILTER);
+                assertNoRefreshFaults("lv");
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
+                assertViewMatchesShadowRecompute(DEPARTED_RANGE_FILTER);
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedOwedRootThatHasNotLandedBlocksTheRebuildOfABaseSchemaChange() throws Exception {
+        // A cycle without rows inside the cadence publishes nothing, so the marker stays live. A base
+        // schema change then has the view recover in place, which restores from the timeline only
+        // behind no live marker, and its rebuild from the applied base is refused over the hours
+        // the base lost: the view stops with every row it holds, and each restart keeps it there.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                fault.disarm();
+                dropBasePartition("2026-01-03T00", job);
+                Assert.assertEquals("a cycle inside the cadence publishes nothing", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                assertRepairMarkerLive(instance, generationBefore);
+                final long runtimeRestoresBefore = instance.getCheckpointRuntimeRestores();
+                execute("ALTER TABLE tx DEDUP ENABLE UPSERT KEYS(created_at, account_id)");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                final LiveViewInstance recovered = viewInstance();
+                Assert.assertEquals("nothing restores behind the live marker", runtimeRestoresBefore, recovered.getCheckpointRuntimeRestores());
+                Assert.assertTrue("the refused rebuild stops the view", recovered.isCheckpointRecoveryBlocked());
+                Assert.assertFalse(recovered.isInvalid());
+                TestUtils.assertContains(
+                        recovered.getCheckpointRecoveryReason(),
+                        "would drop rows it retains [cause=base table metadata change]: " + SIXTEEN_ACCOUNT_HISTORY_FLOOR
+                );
+                assertViewMatchesShadowRecompute();
+            }
+            assertRestartsBlockedByTheRepairMarker(SIXTEEN_ACCOUNT_HISTORY_FLOOR);
+        });
+    }
+
+    @Test
+    public void testAKeyedOwedRootThatLandsOnARowlessCycleLetsABaseSchemaChangeRestoreInPlace() throws Exception {
+        // The cycle without rows past the cadence lands the owed root, so the base schema change
+        // that follows has the view restore its runtime from the timeline in place, over the hours
+        // the base lost, and the view keeps every row and keeps refreshing.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                fault.disarm();
+                landTheKeyedOwedRoot(job, instance, "2026-01-03T00");
+                assertRepairMarkerStale(instance, generationBefore);
+                final long runtimeRestoresBefore = instance.getCheckpointRuntimeRestores();
+                execute("ALTER TABLE tx DEDUP ENABLE UPSERT KEYS(created_at, account_id)");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                final LiveViewInstance recovered = viewInstance();
+                Assert.assertEquals("the recovery restores the runtime in place", runtimeRestoresBefore + 1, recovered.getCheckpointRuntimeRestores());
+                Assert.assertFalse(recovered.isCheckpointRecoveryBlocked());
+                Assert.assertFalse(recovered.isInvalid());
+                assertViewMatchesShadowRecompute();
+                commitToBothBases(row(4, 11, 6, "acct-2"), job);
+                assertViewMatchesShadowRecompute();
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                assertViewMatchesShadowRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedOwedRootWhoseRowlessSealFailsLandsOnTheNextRowlessCycle() throws Exception {
+        // The cycle without rows past the cadence finds rows above the head and seals the frontier,
+        // and that seal fails on its data segment: the failure counts, the head stays on the root at
+        // 09:48, and nothing republishes that root, so the marker stays live. The failed seal leaves
+        // the cadence due, so the next cycle without rows seals the frontier again with the clock
+        // where it was, lands the owed root, and each restart restores over the hours the base lost.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                final long sealFailuresBefore = instance.getCheckpointSealFailures();
+                final long resetsBefore = instance.getCheckpointTimelineResets();
+                failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                fault.disarm();
+                Assert.assertEquals(sealFailuresBefore + 1, instance.getCheckpointSealFailures());
+                final long headBaseSeqTxn = instance.getHeadCheckpointBaseSeqTxn();
+                final LongList ladder = snapshotCheckpointLadder(instance);
+
+                hooks(job).setSimulateNoRowHeadCheckpointStart(
+                        () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+                );
+                setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                dropBasePartition("2026-01-03T00", job);
+                hooks(job).setSimulateNoRowHeadCheckpointStart(null);
+                fault.disarm();
+                Assert.assertNotNull("the cycle's seal must reach its data segment", fault.getFailedFile());
+                Assert.assertEquals(LiveViewCheckpointLayout.DATA_DIR_NAME, LiveViewCheckpointDiskFullFault.kindOf(fault.getFailedFile()));
+                Assert.assertEquals("the cycle's seal fails", sealFailuresBefore + 2, instance.getCheckpointSealFailures());
+                Assert.assertEquals("two failures in a row retire nothing", resetsBefore, instance.getCheckpointTimelineResets());
+                Assert.assertEquals("the head stays on the root at 09:48", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals("and keeps its base coordinate", headBaseSeqTxn, instance.getHeadCheckpointBaseSeqTxn());
+                TestUtils.assertEquals("no root", ladder.toString(), snapshotCheckpointLadder(instance).toString());
+                assertRepairMarkerLive(instance, generationBefore);
+
+                dropBasePartition("2026-01-03T01", job);
+                final long frontierTs = ts("2026-01-04T10:48:00.000000Z");
+                Assert.assertEquals("the next cycle seals the frontier", frontierTs, instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals("at the cycle's commit", lastTxSeqTxn(), instance.getHeadCheckpointBaseSeqTxn());
+                final LongList landed = snapshotCheckpointLadder(instance);
+                Assert.assertEquals("the owed root", ladder.size() + 2, landed.size());
+                Assert.assertEquals(frontierTs, landed.getQuick(landed.size() - 2));
+                // 320 seeded rows, 160 of 2026-01-04 from 00:00 to 09:00, 15 at 10:00 and the late row.
+                Assert.assertEquals("counts every row of the view", 496, landed.getQuick(landed.size() - 1));
+                Assert.assertEquals("the splice and the owed root", generationBefore + 2, publishedCheckpointGeneration(instance));
+                assertRepairMarkerStale(instance, generationBefore);
+                Assert.assertEquals("the seal that lands is no failure", sealFailuresBefore + 2, instance.getCheckpointSealFailures());
+                assertViewMatchesShadowRecompute();
+                assertNoRefreshFaults("lv");
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
+                assertViewMatchesShadowRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedOwedRootWhoseFaultClearsInsideThePauseLandsAfterIt() throws Exception {
+        // The fault outlasts the closing seal and fails the seals of the next two cycles without
+        // rows at the frontier: the third failure in a row pauses the seal over the intact timeline,
+        // with the head on the root at 09:48 and the marker live. The fault clears inside the pause,
+        // and a cycle there attempts nothing. The first cycle after it lands the owed root, which
+        // reads the marker as stale, and each restart restores over the hours the base lost.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                final long resetsBefore = instance.getCheckpointTimelineResets();
+                final long sealFailuresBefore = failTheKeyedOwedRootThroughThePause(job, fault);
+                Assert.assertEquals("the third failure pauses", resetsBefore, instance.getCheckpointTimelineResets());
+                assertRepairMarkerLive(instance, generationBefore);
+
+                dropBasePartition("2026-01-03T02", job);
+                Assert.assertEquals("the pause holds the seal", sealFailuresBefore + 3, instance.getCheckpointSealFailures());
+                Assert.assertEquals(ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                assertRepairMarkerLive(instance, generationBefore);
+
+                setCurrentMicros(currentMicros + Micros.MINUTE_MICROS + Micros.SECOND_MICROS);
+                dropBasePartition("2026-01-03T03", job);
+                Assert.assertEquals("the first cycle after the pause seals the frontier", ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals("the splice and the owed root", generationBefore + 2, publishedCheckpointGeneration(instance));
+                assertRepairMarkerStale(instance, generationBefore);
+                Assert.assertEquals(sealFailuresBefore + 3, instance.getCheckpointSealFailures());
+                Assert.assertFalse(instance.isSealOnCooldown(currentMicros));
+                assertViewMatchesShadowRecompute();
+                assertNoRefreshFaults("lv");
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
+                assertViewMatchesShadowRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedOwedRootWhoseRowlessSealsFailThroughThePauseRetiresTheMarkerWithTheTimeline() throws Exception {
+        // The fault outlasts the closing seal and fails the seals of the next two cycles without
+        // rows at the frontier too: the third failure in a row pauses the seal over the intact
+        // timeline, marker included, and a cycle inside the pause attempts nothing. The fault
+        // outlasts the pause: the first cycle after it fails, which retires the timeline, and the
+        // marker goes with it. Each restart then finds no timeline, and the rebuild from the applied
+        // base is refused over the hours the base lost: the view stops with every row it holds.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                final long resetsBefore = instance.getCheckpointTimelineResets();
+                final long sealFailuresBefore = failTheKeyedOwedRootThroughThePause(job, fault);
+                Assert.assertEquals("the third failure pauses", resetsBefore, instance.getCheckpointTimelineResets());
+                assertRepairMarkerLive(instance, generationBefore);
+
+                hooks(job).setSimulateNoRowHeadCheckpointStart(
+                        () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+                );
+                dropBasePartition("2026-01-03T02", job);
+                fault.disarm();
+                Assert.assertNull("a cycle inside the pause attempts nothing", fault.getFailedFile());
+                Assert.assertEquals(sealFailuresBefore + 3, instance.getCheckpointSealFailures());
+                assertRepairMarkerLive(instance, generationBefore);
+
+                hooks(job).setSimulateNoRowHeadCheckpointStart(
+                        () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+                );
+                setCurrentMicros(currentMicros + Micros.MINUTE_MICROS + Micros.SECOND_MICROS);
+                dropBasePartition("2026-01-03T03", job);
+                fault.disarm();
+                Assert.assertNotNull("the first cycle after the pause must reach its data segment", fault.getFailedFile());
+                Assert.assertEquals("the fourth failure in a row", sealFailuresBefore + 4, instance.getCheckpointSealFailures());
+                Assert.assertEquals("retires the timeline", resetsBefore + 1, instance.getCheckpointTimelineResets());
+                Assert.assertEquals(Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
+                try (Path dir = checkpointsDir(instance); Path timelinePath = new Path()) {
+                    LiveViewCheckpointLayout.timelinePath(timelinePath, dir);
+                    Assert.assertFalse("the timeline is gone", configuration.getFilesFacade().exists(timelinePath.$()));
+                    Assert.assertFalse("and the marker with it", LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir));
+                }
+                assertViewMatchesShadowRecompute();
+                assertNoRefreshFaults("lv");
+            }
+            assertRestartsBlocked("timeline is absent", SIXTEEN_ACCOUNT_HISTORY_FLOOR);
+        });
+    }
+
+    @Test
+    public void testThreeKeyedLateRowsWhoseClosingSealsFailLandTheOwedRootOnTheFirstRowlessCycleAfterThePause() throws Exception {
+        // Three late acct-1 rows, each repaired by the keyed resume, whose closing seals fail: the
+        // third failure in a row pauses the seal, with the head parked on the root at 09:48, the
+        // batch minimum empty and the marker live. The fault clears. The first cycle without rows
+        // after the pause comes inside the duration cadence and still reads the table: it finds the
+        // rows above the head and lands the owed root at the frontier, which reads the marker as
+        // stale. Each restart restores over the hours the base lost.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long sealFailuresBefore = instance.getCheckpointSealFailures();
+                final long resetsBefore = instance.getCheckpointTimelineResets();
+                long markerBaseGeneration = Numbers.LONG_NULL;
+                for (int hour = 2; hour <= 4; hour++) {
+                    markerBaseGeneration = publishedCheckpointGeneration(instance);
+                    failTheKeyedOwedSeal(
+                            job,
+                            row(4, hour, 35, "acct-1"),
+                            () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+                    );
+                    fault.disarm();
+                    Assert.assertNotNull("the closing seal must reach its data segment", fault.getFailedFile());
+                }
+                Assert.assertEquals("three failures in a row", sealFailuresBefore + 3, instance.getCheckpointSealFailures());
+                Assert.assertEquals("pause the seal", resetsBefore, instance.getCheckpointTimelineResets());
+                Assert.assertTrue(instance.isSealOnCooldown(currentMicros));
+                assertRepairMarkerLive(instance, markerBaseGeneration);
+
+                setCurrentMicros(currentMicros + Micros.MINUTE_MICROS + Micros.SECOND_MICROS);
+                dropBasePartition("2026-01-03T00", job);
+                Assert.assertEquals("the first cycle after the pause seals the frontier", ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals("the splice and the owed root", markerBaseGeneration + 2, publishedCheckpointGeneration(instance));
+                assertRepairMarkerStale(instance, markerBaseGeneration);
+                Assert.assertEquals(sealFailuresBefore + 3, instance.getCheckpointSealFailures());
+                Assert.assertEquals(resetsBefore, instance.getCheckpointTimelineResets());
+                assertViewMatchesShadowRecompute();
+                assertNoRefreshFaults("lv");
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
+                assertViewMatchesShadowRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedOwedRootWhoseTableReadFailsOnARowlessCycleLandsOnTheNextOne() throws Exception {
+        // A cooldown declines the keyed resume's closing seal, which leaves the owed state with no
+        // failure on the streak. The cycle without rows past the cadence cannot read the view's
+        // table, so it logs the failed read, publishes nothing and leaves the marker live; the next
+        // due cycle reads it and lands the owed root.
+        final LogCapture capture = new LogCapture();
+        final AtomicReference<String> failedOpenDir = new AtomicReference<>();
+        final AtomicInteger failedOpens = new AtomicInteger();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final String dirName = failedOpenDir.get();
+                if (dirName != null
+                        && Utf8s.containsAscii(name, Files.SEPARATOR + dirName + Files.SEPARATOR)
+                        && Utf8s.endsWithAscii(name, Files.SEPARATOR + TableUtils.TXN_FILE_NAME)
+                        && failedOpenDir.compareAndSet(dirName, null)) {
+                    failedOpens.incrementAndGet();
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        try {
+            assertMemoryLeak(ff, () -> {
+                createSixteenAccountView();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                    final long generationBefore = publishedCheckpointGeneration(instance);
+                    final long sealFailuresBefore = instance.getCheckpointSealFailures();
+                    // A cooldown that ends one microsecond on, so it holds for this seal alone.
+                    failTheKeyedOwedSeal(job, () -> instance.setSealCooldownUntilUs(currentMicros + 1));
+                    Assert.assertEquals("the declined seal is not a failed one", sealFailuresBefore, instance.getCheckpointSealFailures());
+                    assertRepairMarkerLive(instance, generationBefore);
+                    hooks(job).setSimulateNoRowHeadCheckpointStart(() -> {
+                        // No pooled reader may serve the read, so it opens the table's files.
+                        engine.releaseAllReaders();
+                        failedOpenDir.set(instance.getLiveViewToken().getDirName());
+                    });
+                    setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                    capture.start();
+                    dropBasePartition("2026-01-03T00", job);
+                    hooks(job).setSimulateNoRowHeadCheckpointStart(null);
+                    Assert.assertEquals("the cycle's read of the view's table fails", 1, failedOpens.get());
+                    Assert.assertEquals("and publishes nothing", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                    Assert.assertEquals("a failed read is not a failed seal", sealFailuresBefore, instance.getCheckpointSealFailures());
+                    assertRepairMarkerLive(instance, generationBefore);
+                    dropBasePartition("2026-01-03T01", job);
+                    capture.drain();
+                    capture.stop();
+                    Assert.assertEquals("the next due cycle seals the frontier", ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                    Assert.assertEquals("the splice and the owed root", generationBefore + 2, publishedCheckpointGeneration(instance));
+                    assertRepairMarkerStale(instance, generationBefore);
+                    // The failed read logs once, naming the open of the view table's _txn that
+                    // failed, and the read that lands logs nothing.
+                    Assert.assertEquals(
+                            1,
+                            capture.countOccurrences("could not read live view rows before advancing its head checkpoint base [view=lv, error=")
+                    );
+                    capture.assertLoggedRE("could not read live view rows before advancing its head checkpoint base \\[view=lv, "
+                            + "error=io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+\\] could not open[^\\n]*"
+                            + Pattern.quote(Files.SEPARATOR + instance.getLiveViewToken().getDirName() + Files.SEPARATOR + TableUtils.TXN_FILE_NAME));
+                    assertViewMatchesShadowRecompute();
+                    assertNoRefreshFaults("lv");
+                }
+                for (int restart = 0; restart < 2; restart++) {
+                    restartCycle();
+                    try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                        driveRefreshToQuiescence(job);
+                    }
+                    assertRestoredFromTimeline("lv");
+                    assertViewMatchesShadowRecompute();
+                }
+                // In order on the corrected account and an untouched one: each folds onto the state
+                // the restore took from the owed root.
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    commitToBothBases(row(4, 11, 30, "acct-1") + ", " + row(4, 11, 31, "acct-2"), job);
+                }
+                assertViewMatchesShadowRecompute();
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    public void testAKeyedResumeSealThatFailsOverAnOwedRootBlocksTheRestart() throws Exception {
+        // The keyed resume's splice keeps its newest root at 09:48, below the frontier 10:48, and its
+        // closing seal fails: the marker stays live, a row inside the cadence seals nothing, and each
+        // restart rebuilds from the applied base, which the restatement guard refuses over the hours
+        // the base lost. The view stops with every row it holds.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                final long sealFailuresBefore = instance.getCheckpointSealFailures();
+                failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                fault.disarm();
+                Assert.assertNotNull("the closing seal must reach its data segment", fault.getFailedFile());
+                Assert.assertEquals(sealFailuresBefore + 1, instance.getCheckpointSealFailures());
+                assertRepairMarkerLive(instance, generationBefore);
+                commitToBothBases(row(4, 11, 6, "acct-2"), job);
+                Assert.assertEquals("a row inside the cadence seals nothing", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                assertRepairMarkerLive(instance, generationBefore);
+                assertViewMatchesShadowRecompute();
+                assertNoRefreshFaults("lv");
+            }
+            assertRestartsBlockedByTheRepairMarker(SIXTEEN_ACCOUNT_HISTORY_FLOOR);
+        });
+    }
+
+    @Test
+    public void testAKeyedSecondRepairThatStopsBeforeItsCommitInsideTheOwedWindowBlocksTheRestart() throws Exception {
+        // The keyed resume's closing seal fails, so its splice's marker stays live over a generation
+        // that owes the frontier 10:48 a root. A second keyed late row's resume writes its own
+        // marker over that one, naming the same generation, and the process stops ahead of its
+        // replacement commit, as a crash there stops it. That marker records no seqTxn, so each
+        // restart rebuilds from the applied base instead of restoring a generation that holds no
+        // root at the frontier, and the restatement guard refuses the rebuild over the hours the
+        // base lost: the view stops with every row it held. The second late row goes to the base
+        // alone, so the shadow holds exactly the rows the view keeps.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            assertMemoryLeak(fault, () -> {
+                createSixteenAccountView();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                    final long generationBefore = publishedCheckpointGeneration(instance);
+                    failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                    fault.disarm();
+                    assertRepairMarkerLive(instance, generationBefore);
+                    final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(instance.getLiveViewToken());
+                    final LiveViewReplacementCommitWitness witness = new LiveViewReplacementCommitWitness(
+                            engine,
+                            instance,
+                            generationBefore + 1,
+                            LiveViewReplacementCommitWitness.FAIL_CANCELLATION
+                    );
+                    execute("insert into tx values " + row(4, 3, 35, "acct-1"));
+                    drainWalQueue();
+                    CairoEngine.setRoleSwitchMintObserver(witness::onMint);
+                    try {
+                        for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && !witness.hasFailed(); pass++) {
+                            setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                            drainWalQueue();
+                            job.processNotificationsForTest();
+                        }
+                    } finally {
+                        CairoEngine.setRoleSwitchMintObserver(null);
+                    }
+                    Assert.assertTrue("the second keyed resume reaches its replacement commit", witness.hasFailed());
+                    Assert.assertEquals(1, witness.size());
+                    Assert.assertEquals("over the live marker, its own records no seqTxn", Numbers.LONG_NULL, witness.getRecordedLvSeqTxn(0));
+                    Assert.assertEquals("the replacement never commits", lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(instance.getLiveViewToken()));
+                    Assert.assertEquals("the splice never publishes", generationBefore + 1, publishedCheckpointGeneration(instance));
+                    assertRepairMarkerNames(instance, generationBefore + 1);
+                }
+                assertRestartsBlockedByTheRepairMarker(SIXTEEN_ACCOUNT_HISTORY_FLOOR);
+                capture.drain();
+                capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    public void testAKeyedSecondRepairWhoseCommitFailsRetriesUnderItsOwnLiveMarker() throws Exception {
+        // The keyed resume replays beside the primary runtime, so when the second keyed late row's
+        // replacement commit fails, no recovery runs and the retry repairs the row on the next turn.
+        // Each attempt writes its marker over a live one, the kept marker and then its own, so
+        // neither records a seqTxn. The retry's splice publishes and the view keeps refreshing with
+        // every row, the second late row among them.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        assertMemoryLeak(fault, () -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = commitTheKeyedOwedRootFixture(job);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+                fault.disarm();
+                assertRepairMarkerLive(instance, generationBefore);
+                final long keyedResumesBefore = instance.getO3OpenSegmentKeyedResumeCount();
+                final long runtimeRestoresBefore = instance.getCheckpointRuntimeRestores();
+                final LiveViewReplacementCommitWitness witness = new LiveViewReplacementCommitWitness(
+                        engine,
+                        instance,
+                        generationBefore + 1,
+                        LiveViewReplacementCommitWitness.FAIL_CRITICAL
+                );
+                CairoEngine.setRoleSwitchMintObserver(witness::onMint);
+                try {
+                    commitToBothBases(row(4, 3, 35, "acct-1"), job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertEquals("the faulted commit and its retry", 2, witness.size());
+                Assert.assertEquals("over the kept marker, no seqTxn", Numbers.LONG_NULL, witness.getRecordedLvSeqTxn(0));
+                Assert.assertEquals("over its own live marker, none either", Numbers.LONG_NULL, witness.getRecordedLvSeqTxn(1));
+                Assert.assertEquals("both attempts replay by key", keyedResumesBefore + 2, instance.getO3OpenSegmentKeyedResumeCount());
+                Assert.assertEquals(1, instance.getRefreshFaultCount());
+                Assert.assertEquals("the keyed resume keeps the primary runtime", runtimeRestoresBefore, instance.getCheckpointRuntimeRestores());
+                Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+                Assert.assertEquals("the retry's splice and its closing seal", generationBefore + 3, publishedCheckpointGeneration(instance));
+                Assert.assertEquals("the closing seal lands the owed root", ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                assertNoRepairMarker(instance);
+                assertViewMatchesShadowRecompute();
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertRestoredFromTimeline("lv");
+                assertViewMatchesShadowRecompute();
+            }
+        });
+    }
+
+    private static void assertNoRoomKeptForAWideWalksRows(LiveViewCheckpointSegmentChangeSet changeSet) {
         final long capacity = LiveViewCheckpointSegmentChangeSetTest.residualRowCapacity(changeSet);
         final long retained = LiveViewCheckpointSegmentChangeSetTest.maxRetainedResidualRows();
         Assert.assertTrue(
@@ -2258,17 +3329,15 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
      * The settings {@link #parkTheColdKeyedRepair} parks under: the cold keyed route priced
      * at this fixture's scale, and a replay budget of one row.
      */
+    private static long lastTxSeqTxn() {
+        return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("tx"));
+    }
+
     private static void armTheColdKeyedPark() {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
-    }
-
-    private static LongList transplantHandles(LiveViewRefreshJob job, String name) throws Exception {
-        final Field field = LiveViewRefreshJob.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return (LongList) field.get(job);
     }
 
     /**
@@ -2281,6 +3350,77 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
      * @param isSpliced whether the resume re-versions the roots above its anchor, or declines
      *                  the chain and truncates the timeline there
      */
+    // No repair marker is on disk.
+    private void assertNoRepairMarker(LiveViewInstance instance) {
+        try (Path dir = checkpointsDir(instance)) {
+            Assert.assertFalse("the repair marker must be gone", LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir));
+        }
+    }
+
+    /**
+     * Asserts the repair marker reads as live: on disk, naming {@code markerBaseGeneration}, under
+     * the splice's generation one past it, so a restore refuses the timeline.
+     */
+    private void assertRepairMarkerLive(LiveViewInstance instance, long markerBaseGeneration) {
+        assertRepairMarkerNames(instance, markerBaseGeneration);
+        Assert.assertEquals("no root has landed past the splice", markerBaseGeneration + 1, publishedCheckpointGeneration(instance));
+    }
+
+    private void assertRepairMarkerNames(LiveViewInstance instance, long markerBaseGeneration) {
+        try (Path dir = checkpointsDir(instance)) {
+            Assert.assertTrue("the marker must be on disk", LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir));
+            Assert.assertEquals(
+                    "the marker must name the generation its repair started from",
+                    markerBaseGeneration,
+                    LiveViewCheckpointRepairMarker.readBaseGeneration(configuration, dir)
+            );
+        }
+    }
+
+    /**
+     * Asserts the repair marker is still on disk, naming {@code markerBaseGeneration}, under a
+     * generation two or more past it: a restore reads it as stale and clears it.
+     */
+    private void assertRepairMarkerStale(LiveViewInstance instance, long markerBaseGeneration) {
+        assertRepairMarkerNames(instance, markerBaseGeneration);
+        Assert.assertTrue("a root has landed past the splice", publishedCheckpointGeneration(instance) > markerBaseGeneration + 1);
+    }
+
+    /**
+     * Restarts twice over a live repair marker. Each restart rebuilds from the applied base, which
+     * the restatement guard refuses on {@code historyFloor}: the view stops with every row it held,
+     * which the recompute over {@code tx_shadow} reproduces.
+     */
+    private void assertRestartsBlockedByTheRepairMarker(String historyFloor) throws Exception {
+        assertRestartsBlocked("prefix preservation repair marker present", historyFloor);
+    }
+
+    /**
+     * Restarts twice. Each restart rebuilds from the applied base because of {@code cause}, and the
+     * restatement guard refuses the rebuild on {@code historyFloor}: the view stops with every row
+     * it held, which the recompute over {@code tx_shadow} reproduces.
+     */
+    private void assertRestartsBlocked(String cause, String historyFloor) throws Exception {
+        for (int restart = 0; restart < 2; restart++) {
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            final LiveViewInstance instance = viewInstance();
+            Assert.assertEquals(
+                    "rebuild_blocked",
+                    LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute())
+            );
+            Assert.assertTrue(instance.isCheckpointRecoveryBlocked());
+            Assert.assertFalse("a refused rebuild writes no invalidation", instance.isInvalid());
+            TestUtils.assertContains(
+                    instance.getCheckpointRecoveryReason(),
+                    "would drop rows it retains [cause=" + cause + "]: " + historyFloor
+            );
+            assertViewMatchesShadowRecompute();
+        }
+    }
+
     private void assertKeyedResumeTransplantFaultSurvivesARestart(boolean isSpliced) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
@@ -2378,14 +3518,14 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                         0,
                         job.getTransplantKeyArenaKeyCountForTest()
                 );
-                final LongList keys = transplantHandles(job, "transplantKeys");
+                final LongList keys = job.getTransplantKeysForTest();
                 Assert.assertEquals("the handles must go with the arena they name", 0, keys.size());
                 Assert.assertTrue(
                         "the handle list must shrink back, capacity=" + keys.capacity(),
                         keys.capacity() < keyCount
                 );
-                Assert.assertEquals(0, transplantHandles(job, "transplantRemovedKeys").size());
-                final LongList values = transplantHandles(job, "transplantValues");
+                Assert.assertEquals(0, job.getTransplantRemovedKeysForTest().size());
+                final LongList values = job.getTransplantValuesForTest();
                 Assert.assertTrue(
                         "the anchor value list must shrink back, capacity=" + values.capacity(),
                         values.capacity() < keyCount
@@ -2402,7 +3542,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                             0,
                             job.getTransplantPayloadArenaCapacityForTest()
                     );
-                    final LongList payloads = transplantHandles(job, "transplantPayloads");
+                    final LongList payloads = job.getTransplantPayloadsForTest();
                     Assert.assertEquals("the payload handles must go with the arena they name", 0, payloads.size());
                     Assert.assertTrue(
                             "the payload handle list must shrink back, capacity=" + payloads.capacity(),
@@ -2414,6 +3554,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                             keyCount,
                             job.getTransplantPayloadCountForTest()
                     );
+                    Assert.assertEquals("the kept payload arena keeps their handles", keyCount, job.getTransplantPayloadsForTest().size());
                 }
                 assertViewMatchesRecompute();
             }
@@ -2511,6 +3652,29 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         );
     }
 
+    // The checkpoint ids of every logical root the view's published generation holds, ascending.
+    private LongList checkpointIds() {
+        final LongList ids = new LongList();
+        try (
+                Path dir = new Path().of(configuration.getDbRoot())
+                        .concat(viewInstance().getLiveViewToken())
+                        .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+                LiveViewCheckpointMetaStore store = new LiveViewCheckpointMetaStore(configuration);
+                LiveViewCheckpointTimelineReader reader = new LiveViewCheckpointTimelineReader(configuration)
+        ) {
+            store.of(dir);
+            reader.of(dir);
+            try (LiveViewCheckpointGenerationPin pin = store.pin()) {
+                reader.iterateAll(pin.getTimelineRootRef(), entry -> ids.add(entry.checkpointId));
+            }
+        }
+        return ids;
+    }
+
+    private long ladderSize() {
+        return snapshotCheckpointLadder(viewInstance()).size() / 2;
+    }
+
     /**
      * Drops the in-memory view registry and rebuilds it, which is what makes the next
      * refresh restore its runtime from the checkpoint timeline rather than continue from
@@ -2557,6 +3721,42 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         return instance;
     }
 
+    private Path checkpointsDir(LiveViewInstance instance) {
+        return new Path().of(configuration.getDbRoot())
+                .concat(instance.getLiveViewToken())
+                .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+    }
+
+    /**
+     * The keyed owed-root fixture over {@link #createSixteenAccountView}: the base loses the first
+     * three hours of 2026-01-02, which the view keeps and {@code tx_shadow} holds on to. Ten hours
+     * of 2026-01-04 follow, each past the duration cadence, so a root seals each, then the hour
+     * 10:00 of every account but acct-1 inside the cadence: the frontier, 10:48, stands above the
+     * newest root, 09:48.
+     */
+    private LiveViewInstance commitTheKeyedOwedRootFixture(LiveViewRefreshJob job) throws Exception {
+        driveSeedToCompletion(job, "lv");
+        driveRefreshToQuiescence(job);
+        execute("CREATE TABLE tx_shadow AS (SELECT * FROM tx) TIMESTAMP(created_at) PARTITION BY HOUR");
+        for (String partition : new String[]{"2026-01-02T00", "2026-01-02T01", "2026-01-02T02"}) {
+            dropBasePartition(partition, job);
+        }
+        for (int hour = 0; hour < 10; hour++) {
+            setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+            commitToBothBases(sixteenAccountRows(4, hour, 1), job);
+        }
+        commitToBothBases(sixteenAccountRows(4, 10, 2), job);
+        final LiveViewInstance instance = viewInstance();
+        Assert.assertEquals("the newest root", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+        return instance;
+    }
+
+    // Commits values to the base and to the shadow that keeps every row the base loses.
+    private void commitToBothBases(String values, LiveViewRefreshJob job) throws Exception {
+        execute("INSERT INTO tx_shadow VALUES " + values);
+        commit(values, job);
+    }
+
     private long count(String sql) throws Exception {
         try (
                 RecordCursorFactory factory = select(sql);
@@ -2594,6 +3794,29 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
     private void assertViewMatchesRecompute() throws Exception {
         assertViewMatchesRecomputeIgnoringFaults();
         assertNoRefreshFaults("lv");
+    }
+
+    // The recompute over a copy of the base that kept the rows a DROP PARTITION took from it,
+    // which the view keeps too.
+    private void assertViewMatchesShadowRecompute() throws Exception {
+        assertViewMatchesShadowRecompute("");
+    }
+
+    // As above, over the copy's rows the filter shadowFilter keeps, a WHERE clause or nothing.
+    private void assertViewMatchesShadowRecompute(String shadowFilter) throws Exception {
+        final String bucket = "timestamp_floor('1d', created_at, '1970-01-01T00:00:00.000000Z'::timestamp)";
+        final String recompute = "select created_at, account_id, "
+                + "sum(amount) over (partition by account_id, bucket order by created_at "
+                + "rows between unbounded preceding and current row) as cumulative_sum "
+                + "from (select created_at, account_id, amount, " + bucket + " as bucket from tx_shadow" + shadowFilter + ")";
+        TestUtils.assertSqlCursors(
+                engine,
+                sqlExecutionContext,
+                "(" + recompute + ") order by 2, 1, 3",
+                "(lv) order by 2, 1, 3",
+                LOG,
+                true
+        );
     }
 
     private void assertViewMatchesRecomputeIgnoringFaults() throws Exception {
@@ -2668,6 +3891,17 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                 + String.format("%02d", second) + ".000000Z', 'acct-1', 1.0)";
     }
 
+    private static Set<Long> pendingRetirements(LiveViewCheckpointPurgeState state, long lifecycleIdentity) {
+        final Set<Long> ids = new HashSet<>();
+        final LongList pending = state.getPendingRetirements(lifecycleIdentity);
+        if (pending != null) {
+            for (int i = 0, n = pending.size(); i < n; i++) {
+                ids.add(pending.getQuick(i));
+            }
+        }
+        return ids;
+    }
+
     private void commit(String values, LiveViewRefreshJob job) throws Exception {
         execute("insert into tx values " + values);
         drainWalQueue();
@@ -2707,6 +3941,144 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         commit(row(day, hour, 30, "acct-1") + ", " + row(day, hour, 31, "acct-2"), job);
     }
 
+    /**
+     * Sixteen accounts, each with a row an hour from 00:00 to 09:00 of 2026-01-02 and 2026-01-03,
+     * at minute three times the account's number, under the daily anchored cumulative sum over an
+     * indexed key.
+     */
+    private void createSixteenAccountView() throws Exception {
+        // The simulated clock from the seed's head on, which the duration cadence measures.
+        setCurrentMicros(0);
+        execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL INDEX, amount DOUBLE) TIMESTAMP(created_at) PARTITION BY HOUR WAL");
+        final StringSink seed = new StringSink();
+        for (int day = 2; day <= 3; day++) {
+            for (int hour = 0; hour < 10; hour++) {
+                seed.put(seed.length() > 0 ? ", " : "").put(sixteenAccountRows(day, hour, 1));
+            }
+        }
+        execute("INSERT INTO tx VALUES " + seed);
+        drainWalQueue();
+        createLiveView();
+    }
+
+    // Drops partition of the base, a commit that puts no row through the view.
+    private void dropBasePartition(String partition, LiveViewRefreshJob job) throws Exception {
+        execute("ALTER TABLE tx DROP PARTITION LIST '" + partition + "'");
+        drainWalQueue();
+        driveRefreshToQuiescence(job);
+    }
+
+    /**
+     * The cold keyed owed-root fixture over the four-account seed, whose completion sealed the head
+     * root at 2026-01-03T09:40: the rows of 10:00 to 19:00 of that day follow inside the cadence,
+     * which no root holds, and the base loses the hour 2026-01-02T00, which the view keeps and
+     * {@code tx_shadow} holds on to. A late acct-1 row at 2026-01-03T02:35 then has no root below
+     * it, so the head miss replays the open day cold by key, keeping the primary runtime: its
+     * splice's newest root, 09:40, sits below the frontier, 19:40, and its closing seal fails on
+     * {@code fault}, which leaves the marker live.
+     */
+    private LiveViewInstance failTheColdKeyedOwedSeal(LiveViewRefreshJob job, LiveViewCheckpointDiskFullFault fault) throws Exception {
+        driveRefreshToQuiescence(job);
+        final LiveViewInstance instance = viewInstance();
+        final long seedRootTs = ts("2026-01-03T09:40:00.000000Z");
+        Assert.assertEquals("the seed's head root", seedRootTs, instance.getHeadCheckpointMaxTs());
+        execute("CREATE TABLE tx_shadow AS (SELECT * FROM tx) TIMESTAMP(created_at) PARTITION BY HOUR");
+        commitToBothBases(laterHoursOfTheSeedsOpenDay(), job);
+        Assert.assertEquals("rows inside the cadence seal nothing", seedRootTs, instance.getHeadCheckpointMaxTs());
+        dropBasePartition("2026-01-02T00", job);
+        final long generationBefore = publishedCheckpointGeneration(instance);
+        final long sealFailuresBefore = instance.getCheckpointSealFailures();
+        hooks(job).setSimulateHeadMissHeadSealStart(
+                () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+        );
+        commitToBothBases(row(3, 2, 35, "acct-1"), job);
+        hooks(job).setSimulateHeadMissHeadSealStart(null);
+        fault.disarm();
+        Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+        Assert.assertNotNull("the closing seal must reach its data segment", fault.getFailedFile());
+        Assert.assertEquals(sealFailuresBefore + 1, instance.getCheckpointSealFailures());
+        Assert.assertEquals("the head miss cleared the head", Numbers.LONG_NULL, instance.getHeadCheckpointMaxTs());
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        Assert.assertEquals("the splice's newest root sits below the frontier", seedRootTs, ladder.getQuick(ladder.size() - 2));
+        assertRepairMarkerLive(instance, generationBefore);
+        assertViewMatchesShadowRecompute();
+        return instance;
+    }
+
+    /**
+     * Commits the late acct-1 row 2026-01-04T02:35 to both bases with {@code beforeTheClosingSeal}
+     * run ahead of the keyed resume's closing seal, which keeps the seal from landing, and asserts
+     * the keyed resume repaired the row and left the head on the root at 09:48, under the frontier
+     * 10:48, with an empty batch minimum: the replay ran beside the primary, which fed no row.
+     */
+    private void failTheKeyedOwedSeal(LiveViewRefreshJob job, Runnable beforeTheClosingSeal) throws Exception {
+        failTheKeyedOwedSeal(job, row(4, 2, 35, "acct-1"), beforeTheClosingSeal);
+    }
+
+    // As above, for the late acct-1 row lateRow.
+    private void failTheKeyedOwedSeal(LiveViewRefreshJob job, String lateRow, Runnable beforeTheClosingSeal) throws Exception {
+        final LiveViewInstance instance = viewInstance();
+        final long keyedResumesBefore = instance.getO3OpenSegmentKeyedResumeCount();
+        hooks(job).setSimulateResumeHeadSealStart(beforeTheClosingSeal);
+        commitToBothBases(lateRow, job);
+        hooks(job).setSimulateResumeHeadSealStart(null);
+        Assert.assertEquals("the keyed resume repairs the late row", keyedResumesBefore + 1, instance.getO3OpenSegmentKeyedResumeCount());
+        Assert.assertEquals("the closing seal does not land", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+        Assert.assertEquals(ts("2026-01-04T10:48:00.000000Z"), instance.getLatestSeenTs());
+        Assert.assertEquals(Long.MAX_VALUE, instance.getMinSeenTsSinceCheckpoint());
+    }
+
+    /**
+     * Fails the keyed owed-root fixture's closing seal, then the seals of the next two cycles
+     * without rows at the frontier, past the cadence: the third failure in a row pauses the seal,
+     * with the head on the root at 09:48. Returns the seal failures counted before the first.
+     */
+    private long failTheKeyedOwedRootThroughThePause(LiveViewRefreshJob job, LiveViewCheckpointDiskFullFault fault) throws Exception {
+        final LiveViewInstance instance = viewInstance();
+        final long sealFailuresBefore = instance.getCheckpointSealFailures();
+        failTheKeyedOwedSeal(job, () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1));
+        setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+        for (String partition : new String[]{"2026-01-03T00", "2026-01-03T01"}) {
+            // The hook is one-shot, so each cycle arms the fault anew.
+            hooks(job).setSimulateNoRowHeadCheckpointStart(
+                    () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+            );
+            dropBasePartition(partition, job);
+        }
+        fault.disarm();
+        Assert.assertNotNull("the third seal must reach its data segment", fault.getFailedFile());
+        Assert.assertEquals("the third failure in a row", sealFailuresBefore + 3, instance.getCheckpointSealFailures());
+        Assert.assertEquals("the head stays on the root at 09:48", ts("2026-01-04T09:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+        Assert.assertTrue("the seal pauses", instance.isSealOnCooldown(currentMicros));
+        return sealFailuresBefore;
+    }
+
+    /**
+     * Drops {@code partition} of the base past the duration cadence, a cycle that puts no row
+     * through the view, and asserts it sealed the frontier the keyed resume owed a root: a root at
+     * 10:48, counting every row of the view, with the head on it.
+     */
+    private void landTheKeyedOwedRoot(LiveViewRefreshJob job, LiveViewInstance instance, String partition) throws Exception {
+        setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+        dropBasePartition(partition, job);
+        final long frontierTs = ts("2026-01-04T10:48:00.000000Z");
+        Assert.assertEquals("the cycle seals the frontier", frontierTs, instance.getHeadCheckpointMaxTs());
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        Assert.assertEquals(frontierTs, ladder.getQuick(ladder.size() - 2));
+        // 320 seeded rows, 160 of 2026-01-04 from 00:00 to 09:00, 15 at 10:00 and the late row.
+        Assert.assertEquals("the owed root counts every row of the view", 496, ladder.getQuick(ladder.size() - 1));
+    }
+
+    // One row of each account from acct-fromAccount to acct-16 at hour of 2026-01-day, at minute
+    // three times the account's number, as an INSERT's VALUES list.
+    private String sixteenAccountRows(int day, int hour, int fromAccount) {
+        final StringSink rows = new StringSink();
+        for (int account = fromAccount; account <= 16; account++) {
+            rows.put(account > fromAccount ? ", " : "").put(row(day, hour, account * 3, "acct-" + account));
+        }
+        return rows.toString();
+    }
+
     private void createView(String seedRows, boolean isKeyIndexed) throws Exception {
         createView(seedRows, isKeyIndexed, 0);
     }
@@ -2718,7 +4090,12 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
      * recompiles for.
      */
     private void createView(String seedRows, boolean isKeyIndexed, int symbolCapacity) throws Exception {
-        execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL"
+        createView(seedRows, isKeyIndexed, symbolCapacity, "TIMESTAMP");
+    }
+
+    // As above, over a base whose created_at is of timestampType.
+    private void createView(String seedRows, boolean isKeyIndexed, int symbolCapacity, String timestampType) throws Exception {
+        execute("CREATE TABLE tx (created_at " + timestampType + ", account_id SYMBOL"
                 + (symbolCapacity > 0 ? " CAPACITY " + symbolCapacity : "") + " NOCACHE"
                 + (isKeyIndexed ? " index capacity 4" : "") + ", "
                 + "amount double) timestamp(created_at) partition by hour wal");
@@ -2856,6 +4233,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                                 PartitionFrameCursorFactory.ORDER_ASC,
                                 null,
                                 0,
+                                false,
                                 false
                         ),
                         columnIndexes,

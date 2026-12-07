@@ -32,13 +32,17 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.RecordToRowCopier;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.datetime.microtime.Micros;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -93,6 +97,11 @@ public class LiveViewInstance implements QuietCloseable {
     public static final int REPAIR_PLAN_RANGE = 1;
     public static final int REPAIR_PLAN_ROWS = 2;
     public static final int REPAIR_PLAN_UNKNOWN = -1;
+    // The shortest duration cadence an eligible view may learn from a correction,
+    // whatever its FLUSH EVERY. A seal keeps a checkpoint root for the life of the
+    // history epoch, so the floor bounds the retained roots a shallow late row can
+    // cause to one per minute at most. See recordAdaptiveCheckpointCorrection.
+    static final long ADAPTIVE_CHECKPOINT_MIN_DURATION_MICROS = Micros.MINUTE_MICROS;
     private static final int HEAD_CHECKPOINT_BASE_SEQ_TXN = 3;
     private static final int HEAD_CHECKPOINT_LV_SEQ_TXN = 0;
     private static final int HEAD_CHECKPOINT_MAX_TS = 1;
@@ -100,6 +109,7 @@ public class LiveViewInstance implements QuietCloseable {
     // Spins before the refresh-latch wait starts sleeping. Short, because the wait
     // is either over almost immediately or lasts a whole refresh turn.
     private static final int LATCH_SPINS_BEFORE_SLEEP = 64;
+    private static final Log LOG = LogFactory.getLog(LiveViewInstance.class);
     private static final long[] EMPTY_CHECKPOINT_REPAIR = {
             0L, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL
     };
@@ -191,6 +201,18 @@ public class LiveViewInstance implements QuietCloseable {
     private RecordCursorFactory storedRowScanFactory;
     private RecordToRowCopier storedRowCopier;
     private long storedRowCopierMetadataVersion = -1;
+    // The last point at which the view's stored rows matched its base by construction: a seed
+    // or a whole-range repair that read the base at baseMatchTruncateVersion and wrote every
+    // row at and above baseMatchFloorTs from that read. Every stored row up there has come
+    // since from that read or from a base commit the view consumed after it, so any base row
+    // up there the view never consumed - an attached partition's - arrived through an ATTACH
+    // PARTITION after it, which SeqTxnTracker.getPartitionAttachTruncateVersion() reports.
+    // The open-segment keyed repairs prove their row arithmetic with a count that such rows
+    // can balance; see LiveViewRefreshJob.isOpenSegmentStoredSuffixIntact. LONG_NULL until a
+    // match lands: a view loaded at startup consumed its rows in an earlier process, where an
+    // attach left no trace this process can read. Refresh worker only, under the refresh latch.
+    private long baseMatchFloorTs = Numbers.LONG_NULL;
+    private long baseMatchTruncateVersion = Numbers.LONG_NULL;
     // Wall-clock (micros) at which this view's current apply-lag wait began, and the field that
     // says the view is in one at all. The back-off floor below cannot say it: the floor ends
     // every APPLY_LAG_DEFER_BACKOFF_US whether or not the base has applied anything, so a view
@@ -217,6 +239,11 @@ public class LiveViewInstance implements QuietCloseable {
     // LONG_NULL or a near-future floor, so a stale read costs at most one extra re-drain or a
     // one-tick defer, never a permanently wrong skip.
     private volatile long applyLagDeferUntilUs = Numbers.LONG_NULL;
+    // Wall-clock (micros) at which the refresh job last logged a failed read of the apply state of
+    // the view's table at ERROR, LONG_NULL before the first, and the failed reads since then it
+    // logged at debug only. See recordApplyStateReadFault.
+    private long applyStateReadFaultLoggedUs = Numbers.LONG_NULL;
+    private long applyStateReadFaultsUnlogged;
     // Cumulative count of in-order (forward-append) base rows dropped because their
     // timestamp fell below viewLowerBoundTimestamp. Surfaced via
     // live_views().below_lower_bound_count. Complements o3RejectedCount, which
@@ -481,6 +508,15 @@ public class LiveViewInstance implements QuietCloseable {
     // a reader that sees the flag sees its reason. Volatile for live_views().
     private volatile boolean isCheckpointUpgradeRebuildPending;
     private volatile String checkpointUpgradeRebuildReason;
+    // Whether a retire of this view's checkpoint timeline ran and left _timeline on disk, or could
+    // not tell whether it did: the unlink failed, or the check after it, so the generation the file
+    // names is one this process retired. While it stands no read binds that generation and no write
+    // builds on it, and the next seal retries the retire first. Set by the retire that finds
+    // _timeline after the unlink, or cannot check, cleared by the one that finds it gone. Mutated
+    // and read only on the refresh-worker thread under the refresh latch, whose CAS publishes it
+    // from one turn to the next; not volatile. In-memory only: a restart meets the repair marker the
+    // retire keeps beside the file instead.
+    private boolean isCheckpointTimelineRetirePending;
     // Lifetime counts of the two destructive events a restart witness has to rule
     // out: applied-base rebuilds this instance started (one per restart at most
     // today, since the restore attempt is single-shot) and whole-timeline
@@ -513,12 +549,17 @@ public class LiveViewInstance implements QuietCloseable {
     // Per-view duration cadence learned from out-of-order arrivals. The latest
     // correction depth is halved so a similarly late next row has a complete
     // checkpoint interval below it rather than landing on the newest boundary.
-    // Tightening is immediate; upward relaxation is capped at 25% per step so
-    // one deep correction cannot abruptly discard a cadence that recent shallow
-    // corrections proved useful. Two inputs relax it: a shallower correction
-    // sample, and each seal that a real write stamped
-    // (relaxAdaptiveCheckpointCadenceOnSeal) - without the latter, one late row
-    // would pin the tightened cadence for the life of the process. All three
+    // Only an eligible view tightens: it has an ANCHOR window and every stateful
+    // window function is anchorable, so a seal images just the keys a correction
+    // touched. Such a view floors at max(FLUSH EVERY, 1 minute); every other view
+    // keeps the configured cadence, since its seal images its whole key map and
+    // keeps a root for the life of the history epoch (see
+    // recordAdaptiveCheckpointCorrection). Tightening is immediate; upward
+    // relaxation is capped at 25% per step so one deep correction cannot abruptly
+    // discard a cadence that recent shallow corrections proved useful. Two inputs
+    // relax it: a shallower correction sample, and each seal that a real write
+    // stamped (relaxAdaptiveCheckpointCadenceOnSeal) - without the latter, one late
+    // row would pin the tightened cadence for the life of the process. All three
     // fields are in-memory observability and reset on restart. Mutated by the
     // refresh worker under the refresh latch; volatile for live_views().
     private volatile long adaptiveCheckpointCorrectionCount;
@@ -642,6 +683,13 @@ public class LiveViewInstance implements QuietCloseable {
     // refresh-worker thread; volatile for live_views(). In-memory only - resets
     // to 0 on restart.
     private volatile long o3OpenSegmentColdKeyedReplayCount;
+    // Cumulative count of out-of-order repairs that rebuilt the view from its START FROM
+    // boundary over a base that had lost rows the view keeps (TTL, DROP or DETACH PARTITION,
+    // TRUNCATE): each recomputed the values those rows fed from the rows the base still holds,
+    // and may have changed values the view had already published. Bumped only on the
+    // refresh-worker thread; volatile for live_views().
+    // In-memory only - resets to 0 on restart.
+    private volatile long o3LostRowsRebuildCount;
     // Cumulative count of live-view rows re-emitted by bounded resume-from-anchor O3
     // replays (replayFromAnchor - the tail re-evaluation above the newest logical
     // boundary strictly below the change). Surfaced via
@@ -728,18 +776,37 @@ public class LiveViewInstance implements QuietCloseable {
     // only on the refresh-worker thread under the refresh latch; not volatile
     // because no other thread reads it.
     private long rowsSinceLastCheckpointWritten;
-    // Wall-clock (micros) the seal cadence stays suppressed until, armed once a
-    // failure streak exhausts its budget. A deterministically failing seal - a ring
-    // that outgrew the state-page reference ceiling, a wedged superblock, a full
-    // disk - re-streams the whole ring on every cadence tick and throws at the same
-    // point every time, so retrying at the cadence burns the encode for nothing.
-    // LONG_NULL when no cooldown is armed. Mutated only on the refresh-worker thread
-    // under the refresh latch; not volatile because no other thread reads it.
+    // The checkpoint cadence's own clock and row count, which only a cadence root resets. A root
+    // a seal writes is a cadence root when no cadence root was written since the process started
+    // or the timeline retired, when cairo.live.view.checkpoint.rows window rows went through since
+    // the last one, or when the duration cadence elapsed since it; any other root is a repair
+    // root, written only because a repair owed a root at its frontier. The head's counters above
+    // reset at every head transition, a truncate's clear included, so they cannot say what the
+    // cadence called for. Mutated only on the refresh-worker thread under the refresh latch; not
+    // volatile because no other thread reads them.
+    private long lastCadenceRootWrittenUs = Numbers.LONG_NULL;
+    private long rowsSinceLastCadenceRoot;
+    // Ids of the repair roots among the timeline's two newest roots, ascending. The store writer
+    // removes the second-newest root when it is one of them, so a stream of repairs keeps the
+    // cadence roots plus the two newest. In-memory only: a restart forgets them, and the roots
+    // they named stay as ordinary roots. Mutated only on the refresh-worker thread under the
+    // refresh latch.
+    private final LongList checkpointRepairRootIds = new LongList(2);
+    // Wall-clock (micros) the seal's writes stay held until, armed at the failure that
+    // exhausts the streak's budget and at each one after it. The first cooldown is a pause
+    // over the intact timeline, which a transient fault does not outlast; the ones after it
+    // stand over the timeline the failure after the pause retired. A deterministically
+    // failing seal - a ring that outgrew the state-page reference ceiling, a wedged
+    // superblock, a full disk - re-streams the whole ring on every cadence tick and throws
+    // at the same point every time, so retrying at the cadence burns the encode for nothing.
+    // LONG_NULL when no cooldown is armed. Mutated only on the refresh-worker thread under
+    // the refresh latch; not volatile because no other thread reads it.
     private long sealCooldownUntilUs = Numbers.LONG_NULL;
-    // Consecutive failed cadence seals, reset by the next seal that succeeds. Drives
-    // the budget that decides when to release the WAL purge floor arms, and the
-    // exponent of the cooldown backoff above. Mutated only on the refresh-worker
-    // thread under the refresh latch; not volatile because no other thread reads it.
+    // Consecutive failed seals and head checkpoint publications, reset by the next one that
+    // writes. Drives the budget that decides when to pause and when to release the WAL purge
+    // floor arms, and the exponent of the cooldown backoff above. Mutated only on the
+    // refresh-worker thread under the refresh latch; not volatile because no other thread
+    // reads it.
     private int sealFailureStreak;
     // Checkpoint seals completed since the last compaction pass, i.e. the cadence
     // cairo.live.view.checkpoint.compaction.interval is actually expressed in. Counting
@@ -759,14 +826,12 @@ public class LiveViewInstance implements QuietCloseable {
     private long sealsSincePurge;
     // Base-table reader pinned across the whole multi-turn seed sweep so every
     // turn reads one stable MVCC snapshot. Without it, re-opening the base at the
-    // latest applied seqTxn each turn makes the positional skipRows() resume
-    // unsound: an out-of-order base commit landing below the swept prefix between
-    // turns shifts physical row positions, so the next turn's skipRows() lands on a
-    // different set - silently dropping the back-dated row and re-feeding the old
-    // boundary row (double-advancing the accumulators). Borrowed (not detached) so
-    // any thread can release it via close(); held from the first sweep turn until
-    // the sweep completes or the view is dropped/invalidated/closed. Null when no
-    // sweep is in flight. Accessed under the refresh latch (and the latch-guarded
+    // latest applied seqTxn each turn would let an out-of-order base commit land a
+    // row below the last row the sweep fed between turns, which the next turn,
+    // re-opening at that row, never reads (see setSeedPosition). Borrowed (not
+    // detached) so any thread can release it via close(); held from the first sweep
+    // turn until the sweep completes or the view is dropped/invalidated/closed.
+    // Null when no sweep is in flight. Accessed under the refresh latch (and the latch-guarded
     // free hooks / shutdown).
     private TableReader seedBaseReader;
     // Base data-cursor row offset the newest seed boundary was sealed at, or
@@ -784,22 +849,36 @@ public class LiveViewInstance implements QuietCloseable {
     // refresh latch.
     private volatile long seedCheckpointMaxTs = Numbers.LONG_NULL;
     // In-memory count of base data-cursor rows the seed sweep has consumed
-    // so far - the skipRows() resume position for the next turn. Persists in
-    // memory across in-process turns (window state persists with it), and is
-    // re-seeded from the timeline's newest root on the first turn after a
-    // restart. Numbers.LONG_NULL until the first seed turn initialises it; 0
-    // means "swept nothing yet". Mutated under the refresh latch only.
+    // so far, which a seed checkpoint records as the root's base cursor offset.
+    // Persists in memory across in-process turns (window state persists with it).
+    // After a restart, or any re-arm of the resume, the resume places the sweep on
+    // the pinned snapshot by content, from the timeline's newest root, before the
+    // next turn feeds a row (see LiveViewSeedResumePlan). Numbers.LONG_NULL until
+    // then; 0 means "swept nothing yet". Mutated under the refresh latch only.
     private long seedDataOffset = Numbers.LONG_NULL;
+    // Where the seed sweep's next turn re-opens the pinned snapshot: the designated
+    // timestamp of the last row the sweep fed, or Numbers.LONG_NULL when it has fed
+    // none and the turn opens the snapshot at the view's lower bound. Set together
+    // with seedDataOffset (see setSeedPosition). Mutated under the refresh latch only.
+    private long seedLastFedTs = Numbers.LONG_NULL;
+    // The rows at seedLastFedTs the sweep has fed, all of them rows the view's filter
+    // passed, which the next turn skips there. Mutated under the refresh latch only.
+    private long seedLastFedTsRows;
     // Single-shot flag: the first seed turn of the process restores window
     // state + data offset from the timeline's newest root (if it holds one),
     // then later turns continue from the in-memory state. Mirrors
     // checkpointRestoreAttempted for the seed path. Mutated under the refresh
     // latch only.
     private boolean seedResumeAttempted;
+    // Where the seed sweep resumes on the base snapshot it pins next, and the checks it owes
+    // that snapshot before it feeds a row. Written by the resume setup, settled by the checks.
+    // Mutated under the refresh latch only.
+    private final LiveViewSeedResumePlan seedResumePlan = new LiveViewSeedResumePlan();
     // Skip-write floor for the seed sweep: the LV table's on-disk row count
     // captured on the first turn of the process. Output rows whose position is
-    // below it are already durable (deterministic recompute), so the sweep
-    // recomputes them to advance window state but skips the WAL append. Spans
+    // below it are already durable, and the resume checks the pinned snapshot
+    // still holds them, so the sweep recomputes them to advance window state but
+    // skips the WAL append. Spans
     // however many turns the catch-up needs; persists across turns (the per-turn
     // budget can split the catch-up). Mutated under the refresh latch only.
     private long seedSkipWriteFloor;
@@ -856,6 +935,10 @@ public class LiveViewInstance implements QuietCloseable {
     // view_name / view_status. Final, so it is safely published to the catalogue read
     // thread. Null for a normally-loaded instance.
     private final LiveViewLifecycleState stubState;
+    // Wall-clock (micros) of the first refresh pass that held the view because an operator suspended its
+    // WAL; Numbers.LONG_NULL outside such a pause. Set by any worker, cleared by the turn that ends the
+    // pause (endWalSuspensionPause), which keeps the pause out of the flush-retry duration budget.
+    private volatile long walSuspensionPauseStartUs = Numbers.LONG_NULL;
     // Wall-clock (micros) when the in-mem tier's slow-path tryAcquireWrite first
     // observed both slots reader-pinned. Numbers.LONG_NULL when not stalled.
     // Cleared on the next successful acquire. Surfaces via
@@ -915,6 +998,16 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public void addRowsSinceLastCheckpointWritten(long n) {
         rowsSinceLastCheckpointWritten += n;
+        rowsSinceLastCadenceRoot += n;
+    }
+
+    /**
+     * Accumulates {@code n} into the rows the checkpoint cadence counts since its last cadence
+     * root alone: the window rows a repair's replay put through beyond the ones its closing seal
+     * is passed, which the head's counter does not take.
+     */
+    public void addRowsSinceLastCadenceRoot(long n) {
+        rowsSinceLastCadenceRoot += n;
     }
 
     /**
@@ -1005,15 +1098,39 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * Records one out-of-order repair that rebuilt the view from its boundary over a base that had
+     * lost rows the view keeps. Exposed via {@code live_views().o3_lost_rows_rebuild_count}.
+     */
+    public void recordO3LostRowsRebuild() {
+        o3LostRowsRebuildCount++;
+    }
+
+    /**
      * Learns a duration cadence from one observed out-of-order correction depth.
-     * The configured duration stays the ceiling, while {@code minDurationMicros}
-     * (normally the view's FLUSH EVERY interval) prevents a target the refresh
-     * cycle cannot physically realize.
+     * The configured duration stays the ceiling. The floor depends on whether this
+     * view's seals image incrementally: an eligible view - one with an ANCHOR
+     * window and no stateful window function a seal images whole, so a seal images
+     * only the keys the interval touched - learns down to
+     * {@code max(flushEveryMicros, 1 minute)}, while every other view keeps the
+     * configured cadence ({@code isSealIncremental == false} floors at the ceiling,
+     * so {@code desired} is the ceiling and nothing tightens). An ineligible view's
+     * seal images its whole key map and keeps a root for the life of the history
+     * epoch, so a sub-minute cadence would make a shallow late row seal and retain
+     * many times the configured rate; the one-minute floor bounds that even for an
+     * eligible view, whose roots the same epoch keeps.
+     * <p>
+     * The correction depth and count are recorded for every view, eligible or not,
+     * so {@code live_views()} still surfaces the out-of-order depth a user tunes
+     * {@code cairo.live.view.checkpoint.max.duration.micros} against.
+     *
+     * @param isSealIncremental whether every seal of this view images only the keys
+     *                          a correction touched; only such a view is tightened
      */
     public void recordAdaptiveCheckpointCorrection(
             long correctionDepthMicros,
             long configuredDurationMicros,
-            long minDurationMicros
+            long flushEveryMicros,
+            boolean isSealIncremental
     ) {
         if (correctionDepthMicros <= 0) {
             return;
@@ -1030,7 +1147,11 @@ public class LiveViewInstance implements QuietCloseable {
         }
 
         final long halfDepth = correctionDepthMicros / 2 + correctionDepthMicros % 2;
-        final long floor = Math.max(1, minDurationMicros);
+        // An ineligible view floors at the ceiling, so desired == ceiling and its
+        // cadence never tightens; an eligible one floors at max(FLUSH EVERY, 1 min).
+        final long floor = isSealIncremental
+                ? Math.max(ADAPTIVE_CHECKPOINT_MIN_DURATION_MICROS, flushEveryMicros)
+                : configuredDurationMicros;
         final long desired = Math.min(configuredDurationMicros, Math.max(floor, halfDepth));
         final long current = adaptiveCheckpointDurationMicros;
         if (current == Numbers.LONG_NULL || desired <= current) {
@@ -1042,6 +1163,25 @@ public class LiveViewInstance implements QuietCloseable {
         adaptiveCheckpointDurationMicros = current >= desired - step
                 ? desired
                 : current + step;
+    }
+
+    /**
+     * Counts a failed read of the apply state of the view's table at {@code nowUs}, and decides
+     * whether it goes to the log at ERROR: the first one does, and after it the first one at least
+     * {@code intervalUs} later. Any worker may call it, without the refresh latch.
+     *
+     * @return the failures since the last one that went to the log, which did not, or -1 when this
+     * one does not go either
+     */
+    public synchronized long recordApplyStateReadFault(long nowUs, long intervalUs) {
+        if (applyStateReadFaultLoggedUs != Numbers.LONG_NULL && nowUs - applyStateReadFaultLoggedUs < intervalUs) {
+            applyStateReadFaultsUnlogged++;
+            return -1;
+        }
+        final long unlogged = applyStateReadFaultsUnlogged;
+        applyStateReadFaultLoggedUs = nowUs;
+        applyStateReadFaultsUnlogged = 0;
+        return unlogged;
     }
 
     /**
@@ -1129,8 +1269,9 @@ public class LiveViewInstance implements QuietCloseable {
      * {@link #startCheckpoint(SqlExecutionCircuitBreaker)} without the freeze gate: it waits out any
      * in-flight refresh turn and, via the CAS barrier, publishes state the caller
      * set beforehand to the worker's next {@link #tryLockForRefresh()}. DROP pairs
-     * it with a prior {@link #markAsDropped()} so no worker is mid-commit and the
-     * next under-latch recheck sees the drop before the table is torn down.
+     * it with a prior {@link #markDroppedAndAwaitCheckpoint()}, and the rollback of a
+     * failed CREATE with a prior {@link #markAsDropped()}, so no worker is mid-commit
+     * and the next under-latch recheck sees the drop before the table is torn down.
      */
     public void fenceRefresh() {
         awaitRefreshLatch(null);
@@ -1224,6 +1365,25 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public int getKeyedScanGate() {
         return keyedScanGate;
+    }
+
+    /**
+     * @return the floor at and above which the view's stored rows last matched its base by
+     * construction. Meaningful only while {@link #getBaseMatchTruncateVersion()} is not
+     * {@link Numbers#LONG_NULL}: a view starting from the beginning of time matches from
+     * {@link Numbers#LONG_NULL} itself.
+     */
+    public long getBaseMatchFloorTs() {
+        return baseMatchFloorTs;
+    }
+
+    /**
+     * @return the base truncate version of the read the view's stored rows last matched, or
+     * {@link Numbers#LONG_NULL} when no seed or whole-range repair in this process has
+     * matched them to the base
+     */
+    public long getBaseMatchTruncateVersion() {
+        return baseMatchTruncateVersion;
     }
 
     public long getBelowLowerBoundCount() {
@@ -1650,6 +1810,18 @@ public class LiveViewInstance implements QuietCloseable {
         return stateReader.getInvalidationReason();
     }
 
+    /**
+     * @return the ids of the repair roots among the timeline's two newest roots, ascending,
+     * which the next seal hands the store writer
+     */
+    public LongList getCheckpointRepairRootIds() {
+        return checkpointRepairRootIds;
+    }
+
+    public long getLastCadenceRootWrittenUs() {
+        return lastCadenceRootWrittenUs;
+    }
+
     public long getLastCheckpointWrittenUs() {
         return lastCheckpointWrittenUs;
     }
@@ -1762,6 +1934,10 @@ public class LiveViewInstance implements QuietCloseable {
         return o3OpenSegmentColdKeyedReplayCount;
     }
 
+    public long getO3LostRowsRebuildCount() {
+        return o3LostRowsRebuildCount;
+    }
+
     public long getO3ResumeReplayRows() {
         return o3ResumeReplayRows;
     }
@@ -1841,8 +2017,20 @@ public class LiveViewInstance implements QuietCloseable {
         return refreshRetryNotBeforeUs;
     }
 
+    public long getRowsSinceLastCadenceRoot() {
+        return rowsSinceLastCadenceRoot;
+    }
+
     public long getRowsSinceLastCheckpointWritten() {
         return rowsSinceLastCheckpointWritten;
+    }
+
+    /**
+     * @return consecutive failed seals since the last one that wrote; see
+     * {@link #sealFailureStreak}. Read on the refresh-worker thread only.
+     */
+    public int getSealFailureStreak() {
+        return sealFailureStreak;
     }
 
     public TableReader getSeedBaseReader() {
@@ -1893,6 +2081,27 @@ public class LiveViewInstance implements QuietCloseable {
 
     public long getSeedDataOffset() {
         return seedDataOffset;
+    }
+
+    /**
+     * @return the designated timestamp of the last row the seed sweep fed on its pinned
+     * snapshot, where its next turn re-opens the snapshot, or {@link Numbers#LONG_NULL} when
+     * it has fed none. See {@link #setSeedPosition}
+     */
+    public long getSeedLastFedTs() {
+        return seedLastFedTs;
+    }
+
+    /**
+     * @return the rows at {@link #getSeedLastFedTs()} the seed sweep has fed, which its next
+     * turn skips there
+     */
+    public long getSeedLastFedTsRows() {
+        return seedLastFedTsRows;
+    }
+
+    public LiveViewSeedResumePlan getSeedResumePlan() {
+        return seedResumePlan;
     }
 
     public long getSeedSkipWriteFloor() {
@@ -1970,6 +2179,19 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public long incrementAndGetSealsSincePurge() {
         return ++sealsSincePurge;
+    }
+
+    /**
+     * Whether no base row at or above {@code floorTs} can be one the view never consumed: a
+     * match covers the floor, and no partition was attached to the base after it.
+     *
+     * @param attachTruncateVersion the base's
+     *                              {@code SeqTxnTracker.getPartitionAttachTruncateVersion()}
+     */
+    public boolean isBaseMatchedFrom(long floorTs, long attachTruncateVersion) {
+        return baseMatchTruncateVersion != Numbers.LONG_NULL
+                && attachTruncateVersion <= baseMatchTruncateVersion
+                && floorTs >= baseMatchFloorTs;
     }
 
     /**
@@ -2075,6 +2297,15 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public boolean isCheckpointRebuildDeferred() {
         return checkpointRecoveryPhase == LiveViewCheckpointRecoveryPhase.REBUILD_DEFERRED;
+    }
+
+    /**
+     * @return true while a retire of this view's checkpoint timeline has run and its
+     * {@code _timeline} is still on disk, or the retire could not tell whether it is. See
+     * {@link #isCheckpointTimelineRetirePending}. Read on the refresh-worker thread only
+     */
+    public boolean isCheckpointTimelineRetirePending() {
+        return isCheckpointTimelineRetirePending;
     }
 
     /**
@@ -2250,10 +2481,11 @@ public class LiveViewInstance implements QuietCloseable {
      * output legitimately - the price of the released floor - a DEDUP change landed
      * on the base behind the backlog, or a dedup history the guard could not read
      * reads again. On a base {@link LiveViewRebuildRestatementGuard} names as able to
-     * hide such a commit, the guard then stands down the checks the commit could
-     * confound - every check over a materialized view, only the row shortfall over a
-     * filtering view's base, where the history floor and the lost partition check
-     * still refuse - and a rebuild no remaining check refuses follows the base table.
+     * hide such a commit - a filtering view's deduplicating base - the guard then stands
+     * down the row shortfall the commit could confound, the history floor and the lost
+     * partition check still refuse, and a rebuild neither refuses follows the base table.
+     * A view over a materialized view never takes this block: the guard stands down for
+     * every rebuild over one.
      */
     public void markCheckpointRebuildBlocked(@Nullable CharSequence reason) {
         markBlocked(LiveViewCheckpointRecoveryPhase.REBUILD_BLOCKED, reason);
@@ -2280,6 +2512,16 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * Records that a retire of this view's checkpoint timeline left {@code _timeline} on disk, or
+     * could not tell whether it did. The refresh worker calls this under the refresh latch, from the
+     * retire itself, when it finds {@code _timeline} after the unlink or cannot check.
+     * {@link #clearCheckpointTimelineRetirePending()} ends it.
+     */
+    public void markCheckpointTimelineRetirePending() {
+        isCheckpointTimelineRetirePending = true;
+    }
+
+    /**
      * Records that this view's checkpoint timeline declares an older format version, which
      * this build does not read, and that the view owes a rebuild from its base table. The
      * catalogue load calls this before the refresh worker has seen the view, after a
@@ -2300,9 +2542,22 @@ public class LiveViewInstance implements QuietCloseable {
         isCheckpointUpgradeRebuildPending = true;
     }
 
+    /**
+     * Marks the view dropped and cancels its refresh, under the instance monitor. The out-of-band writers of _lv.s,
+     * {@code CairoEngine.invalidateLiveView} and {@code invalidateLiveViewsForBaseTable0}, check {@link #isDropped()}
+     * and write under this monitor, so one that holds it finishes its write, file released, before this returns, and
+     * one that takes it later finds the view dropped and writes nothing. The caller tears the view's files down only
+     * after it has also fenced the refresh worker with {@link #fenceRefresh()}, which it calls after this returns,
+     * never under this monitor: a refresh turn takes the refresh latch first and this monitor second.
+     * <p>
+     * Unlike {@link #markDroppedAndAwaitCheckpoint()} it does not wait for a checkpoint freeze: the rollback of a
+     * failed CREATE LIVE VIEW removes a directory whose name never committed, which no checkpoint copies.
+     */
     public void markAsDropped() {
-        dropped = true;
-        cancelRefresh();
+        synchronized (this) {
+            dropped = true;
+            cancelRefresh();
+        }
     }
 
     /**
@@ -2529,6 +2784,35 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * Ends what {@link #markCheckpointTimelineRetirePending()} recorded. The refresh worker calls
+     * this under the refresh latch, from a retire that finds {@code _timeline} gone.
+     */
+    public void clearCheckpointTimelineRetirePending() {
+        isCheckpointTimelineRetirePending = false;
+    }
+
+    /**
+     * Forgets the checkpoint cadence and every repair root, for a retire: the fresh history
+     * restarts checkpoint ids at zero, and its first root is a cadence root.
+     */
+    public void clearCheckpointCadenceRoots() {
+        lastCadenceRootWrittenUs = Numbers.LONG_NULL;
+        rowsSinceLastCadenceRoot = 0;
+        checkpointRepairRootIds.clear();
+    }
+
+    /**
+     * Forgets the repair roots a truncate dropped: every one above the head the truncate left.
+     */
+    public void forgetCheckpointRepairRootsAbove(long headCheckpointId) {
+        for (int i = checkpointRepairRootIds.size() - 1; i >= 0; i--) {
+            if (checkpointRepairRootIds.getQuick(i) > headCheckpointId) {
+                checkpointRepairRootIds.removeIndex(i);
+            }
+        }
+    }
+
+    /**
      * Ends this view's refresh-retry backoff and resets the streak that sizes it, so the
      * next fault starts again from the shortest wait. Idempotent, and every caller runs
      * under the refresh latch. See {@link #armRefreshRetryBackoff}.
@@ -2548,6 +2832,14 @@ public class LiveViewInstance implements QuietCloseable {
         this.seedCheckpointDataOffset = Numbers.LONG_NULL;
         this.seedCheckpointMaxTs = Numbers.LONG_NULL;
         this.lastCheckpointWrittenUs = Numbers.LONG_NULL;
+    }
+
+    /**
+     * Forgets where the seed sweep stands, which the resume's position check finds on the
+     * snapshot the sweep pins next. Until it does, the sweep feeds no row.
+     */
+    public void clearSeedPosition() {
+        setSeedPosition(Numbers.LONG_NULL, Numbers.LONG_NULL, 0);
     }
 
     /**
@@ -2785,6 +3077,60 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * Records the root a seal appended. A root whose id is at or below the newest tracked id
+     * opened a fresh history, since ids only grow within one, so every tracked id named a root
+     * of the history it replaced. The root the seal replaced and the one it removed go from the
+     * repair roots, and the appended one joins them when it is a repair root.
+     *
+     * @param droppedCheckpointId the head the seal replaced, or {@link Numbers#LONG_NULL}
+     * @param removedCheckpointId the second-newest root the seal removed, or
+     *                            {@link Numbers#LONG_NULL}
+     */
+    public void recordCheckpointRootAppended(
+            long checkpointId,
+            long droppedCheckpointId,
+            long removedCheckpointId,
+            boolean isRepairRoot
+    ) {
+        final int n = checkpointRepairRootIds.size();
+        if (n > 0 && checkpointId <= checkpointRepairRootIds.getQuick(n - 1)) {
+            checkpointRepairRootIds.clear();
+        }
+        checkpointRepairRootIds.remove(droppedCheckpointId);
+        checkpointRepairRootIds.remove(removedCheckpointId);
+        if (isRepairRoot) {
+            checkpointRepairRootIds.add(checkpointId);
+        }
+    }
+
+    /**
+     * Records a seed or a whole-range repair that wrote every stored row at and above
+     * {@code floorTs} from one read of the base at {@code truncateVersion}. The match it
+     * replaces still covers its own floor when no partition was attached after it: any attach
+     * at or below {@code truncateVersion} was on record before that read began. So the floor
+     * falls to the lower of the two then, and moves to {@code floorTs} otherwise.
+     *
+     * @param attachTruncateVersion the base's
+     *                              {@code SeqTxnTracker.getPartitionAttachTruncateVersion()}
+     */
+    public void recordBaseMatch(long truncateVersion, long floorTs, long attachTruncateVersion) {
+        if (isBaseMatchedFrom(Long.MAX_VALUE, attachTruncateVersion)) {
+            baseMatchFloorTs = Math.min(baseMatchFloorTs, floorTs);
+        } else {
+            baseMatchFloorTs = floorTs;
+        }
+        baseMatchTruncateVersion = truncateVersion;
+    }
+
+    /**
+     * Records a cadence root: restarts the checkpoint cadence's clock and row count.
+     */
+    public void recordCadenceRootWritten(long writtenUs) {
+        lastCadenceRootWrittenUs = writtenUs;
+        rowsSinceLastCadenceRoot = 0;
+    }
+
+    /**
      * Records a refresh-cycle failure whose window state a recovery put back where the view's
      * durable output is, without moving the view past the commits the fault stopped. Stamps the
      * start of the failure streak if none is running, and leaves the consecutive-failure counter
@@ -2798,6 +3144,36 @@ public class LiveViewInstance implements QuietCloseable {
     public void recordRecoveredRefreshFailure(long nowUs) {
         if (flushRetryStartUs == Numbers.LONG_NULL) {
             flushRetryStartUs = nowUs;
+        }
+    }
+
+    /**
+     * Ends the pause an operator's suspension of the view's WAL held it in ({@link #markWalSuspensionPause}),
+     * once a refresh turn runs again, and keeps the pause out of the duration term of a flush-retry streak
+     * that began before it: the streak's start moves forward by the time from the first pass that saw the
+     * suspension to this turn. The shift never shortens the budget - it stops at {@code nowUs}, and a clock
+     * behind the stamp shifts nothing - and the count term is untouched. Called by the refresh worker under
+     * the refresh latch.
+     */
+    public void endWalSuspensionPause(long nowUs) {
+        final long pauseStartUs = walSuspensionPauseStartUs;
+        if (pauseStartUs == Numbers.LONG_NULL) {
+            return;
+        }
+        walSuspensionPauseStartUs = Numbers.LONG_NULL;
+        if (flushRetryStartUs != Numbers.LONG_NULL) {
+            flushRetryStartUs = Math.min(nowUs, flushRetryStartUs + Math.max(0, nowUs - pauseStartUs));
+        }
+    }
+
+    /**
+     * Records that a refresh worker held the view because an operator suspended its WAL (SUSPEND WAL, or
+     * its listing in cairo.wal.apply.suspended.tables), keeping the first such pass's time until
+     * {@link #endWalSuspensionPause} ends the pause. Any worker may call it, without the refresh latch.
+     */
+    public void markWalSuspensionPause(long nowUs) {
+        if (walSuspensionPauseStartUs == Numbers.LONG_NULL) {
+            walSuspensionPauseStartUs = nowUs;
         }
     }
 
@@ -2856,10 +3232,11 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
-     * Records a failed cadence seal and reports the streak it belongs to. The
-     * caller uses the streak to decide when the failure has proved itself
-     * deterministic, at which point releasing the WAL purge floor arms costs less
-     * than holding them for a recovery state that will never be written.
+     * Records a failed seal and reports the streak it belongs to. The caller uses
+     * the streak to decide when to pause the seal over the intact timeline, and when
+     * the failure has outlasted that pause, at which point releasing the WAL purge
+     * floor arms costs less than holding them for a recovery state that will never be
+     * written.
      *
      * @return consecutive failed seals including this one
      */
@@ -3052,6 +3429,10 @@ public class LiveViewInstance implements QuietCloseable {
      * immediately rather than waiting for the row-count trigger to re-fire.
      */
     public void setHeadCheckpoint(long lvSeqTxn, long baseSeqTxn, long maxTs, long stateBytes, long writtenUs) {
+        // A retire drops the head whatever it did on disk, and nothing publishes over a _timeline it
+        // could not remove, so no head stands beside one.
+        assert lvSeqTxn == Numbers.LONG_NULL || !isCheckpointTimelineRetirePending
+                : "a live view head checkpoint stands beside a timeline a retire could not remove";
         // Publish the (lvSeqTxn, maxTs, stateBytes, baseSeqTxn) tuple atomically:
         // build a fresh immutable array and store the reference volatile. A reader
         // observing the new reference is guaranteed to see all fields from the same
@@ -3234,8 +3615,24 @@ public class LiveViewInstance implements QuietCloseable {
         this.storedRowCopierMetadataVersion = metadataVersion;
     }
 
-    public void setSeedDataOffset(long seedDataOffset) {
+    /**
+     * Records where the seed sweep stands on its pinned snapshot: the base rows it has
+     * consumed, and the last row it fed, by content. The next turn re-opens the snapshot at
+     * {@code lastFedTs} and skips the {@code lastFedTsRows} rows there that the view's filter
+     * passes, which costs it the rows at that one timestamp instead of every row the sweep has
+     * consumed. A sweep that has fed no row passes {@link Numbers#LONG_NULL} and has consumed
+     * none it would have to skip.
+     *
+     * @param seedDataOffset the base rows the sweep has consumed from the view's lower bound
+     * @param lastFedTs      the designated timestamp of the last row the sweep fed, or
+     *                       {@link Numbers#LONG_NULL} when it fed none
+     * @param lastFedTsRows  the rows at {@code lastFedTs} the sweep fed
+     */
+    public void setSeedPosition(long seedDataOffset, long lastFedTs, long lastFedTsRows) {
+        assert lastFedTsRows >= 0 && (lastFedTs != Numbers.LONG_NULL || lastFedTsRows == 0);
         this.seedDataOffset = seedDataOffset;
+        this.seedLastFedTs = lastFedTs;
+        this.seedLastFedTsRows = lastFedTsRows;
     }
 
     /**
@@ -3338,6 +3735,11 @@ public class LiveViewInstance implements QuietCloseable {
      * Agent side of the checkpoint/drop handshake: returns {@code false} without
      * freezing when a concurrent DROP has already marked the view dropped (see
      * {@link #markDroppedAndAwaitCheckpoint()}). The caller must then skip the view.
+     * <p>
+     * The hold makes the agent a refresh-latch holder like a refresh turn, so once it
+     * releases the latch, in either outcome, it retries {@link #tryCloseIfDropped()} and
+     * {@link #tryFreeRuntimeStateIfInvalid()}, whose CAS a DROP or an invalidation may
+     * have lost to the hold.
      *
      * @param circuitBreaker polled while waiting for the latch, so {@code CANCEL
      *                       QUERY} can abort a checkpoint stuck behind a long
@@ -3384,6 +3786,9 @@ public class LiveViewInstance implements QuietCloseable {
             }
         } finally {
             refreshLatch.set(false);
+            // This hold is a refresh-latch hold like a refresh turn's: a DROP or an invalidation whose free found the
+            // latch taken left that free to the holder, and no refresh turn comes for a dropped or invalid view.
+            retryFreesAfterLatchRelease();
         }
         return true;
     }
@@ -3399,7 +3804,7 @@ public class LiveViewInstance implements QuietCloseable {
             return;
         }
         if (!refreshLatch.compareAndSet(false, true)) {
-            // Refresh in flight; its finally hook retries.
+            // A refresh turn or a checkpoint freeze holds the latch; the holder retries once it lets go.
             return;
         }
         try {
@@ -3437,8 +3842,9 @@ public class LiveViewInstance implements QuietCloseable {
      * <p>
      * Mirrors {@link #tryCloseIfDropped()}: CAS-acquires the refresh latch and
      * frees only when no refresh cycle is in flight. On CAS failure the caller
-     * relies on the refresh worker's finally hook to retry once the in-flight
-     * cycle completes. Idempotent - the freed fields become null, so repeat
+     * relies on the latch holder - a refresh turn, or the checkpoint agent's
+     * {@link #startCheckpoint(SqlExecutionCircuitBreaker)} - which retries once it
+     * lets go. Idempotent - the freed fields become null, so repeat
      * calls (and a later {@code tryCloseIfDropped} / {@code close}) are no-ops.
      */
     public void tryFreeRuntimeStateIfInvalid() {
@@ -3446,7 +3852,7 @@ public class LiveViewInstance implements QuietCloseable {
             return;
         }
         if (!refreshLatch.compareAndSet(false, true)) {
-            // Refresh in flight; the worker's finally hook retries.
+            // A refresh turn or a checkpoint freeze holds the latch; the holder retries once it lets go.
             return;
         }
         try {
@@ -3661,8 +4067,9 @@ public class LiveViewInstance implements QuietCloseable {
      * Absence of corrections is otherwise not an input:
      * {@link #recordAdaptiveCheckpointCorrection} relaxes only on a further, and
      * shallower, sample, so a single late row would hold the tightened cadence -
-     * up to 300x the seal rate at the shipped defaults - for the life of the
-     * process. Charging one step per seal makes the tightening pay for itself:
+     * up to 5x the seal rate at the shipped defaults (a 5-minute ceiling over the
+     * 1-minute floor) - for the life of the process. Charging one step per seal
+     * makes the tightening pay for itself:
      * the tighter the cadence, the faster the seals it causes retire it, while a
      * view that keeps taking late rows keeps re-tightening on every correction.
      */
@@ -3689,6 +4096,19 @@ public class LiveViewInstance implements QuietCloseable {
         // wrap as having reached it.
         final long relaxed = current + Math.max(1, current / 4);
         adaptiveCheckpointDurationMicros = relaxed < current || relaxed >= ceiling ? ceiling : relaxed;
+    }
+
+    // Runs the frees a DROP or an invalidation left to this view's latch holder. Never throws: a startCheckpoint
+    // that published its freeze must return normally, or the agent never calls the endCheckpoint() it owes and the
+    // view stays frozen.
+    private void retryFreesAfterLatchRelease() {
+        try {
+            tryCloseIfDropped();
+            tryFreeRuntimeStateIfInvalid();
+        } catch (Throwable th) {
+            LOG.error().$("could not free live view runtime state after a checkpoint freeze [view=").$(liveViewToken)
+                    .$(", error=").$(th).I$();
+        }
     }
 
 }

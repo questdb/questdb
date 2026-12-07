@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -288,10 +289,20 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
     // WAL resolves its clean symbol band through those files, so this is the artifact a symbol
     // capacity rebuild strands.
     private static String walDirHoldingSymbolDictionary(TableToken token, String columnName) {
-        for (int i = 1; i < 16; i++) {
-            final String walName = WalUtils.WAL_NAME_BASE + i;
-            if (walSymbolOffsetFileExists(token, walName, columnName)) {
-                return walName;
+        // Enumerate the table's actual wal* directories rather than checking walN for a small N. WAL ids are
+        // opaque: the sequencer's id generator hands them out in batches of 512 and takes a fresh batch
+        // whenever it reloads, so the second writer here is wal2 on one configuration and wal513 on another.
+        try (Path p = new Path()) {
+            p.of(engine.getConfiguration().getDbRoot()).concat(token);
+            final String[] entries = new java.io.File(p.toString()).list();
+            if (entries == null) {
+                return null;
+            }
+            java.util.Arrays.sort(entries);
+            for (String entry : entries) {
+                if (entry.startsWith(WalUtils.WAL_NAME_BASE) && walSymbolOffsetFileExists(token, entry, columnName)) {
+                    return entry;
+                }
             }
         }
         return null;
@@ -5624,8 +5635,8 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                 );
                 engine.releaseAllReaders();
                 final IntList openedBasePartitions = new IntList();
-                engine.setReaderListener((tableToken, partitionIndex) -> {
-                    if (baseToken.equals(tableToken)) {
+                engine.setReaderListener((reader, partitionIndex) -> {
+                    if (baseToken.equals(reader.getTableToken())) {
                         openedBasePartitions.add(partitionIndex);
                     }
                 });
@@ -6353,6 +6364,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                 Assert.assertNotNull(restored);
                 Assert.assertEquals("the seal must publish over a failed sweep", 0, restored.getCheckpointSealFailures());
                 Assert.assertEquals(2L, restored.getHeadCheckpointBaseSeqTxn());
+                capture.drain();
                 capture.assertLogged("could not purge live view checkpoint segments, deferring to the next sweep");
                 Assert.assertFalse(
                         "a failed sweep must leave the reconciliation owed",
@@ -16605,9 +16617,9 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
         // output. The two keyed open-segment execution counters are appended so
         // operators can distinguish a healthy checkpoint resume from a cold
         // bootstrap without binding to refresh-job test hooks. The two recovery
-        // columns follow, and the two base_apply_wait_* columns close the set:
-        // the last group an operator reads, and the only one about a view that is
-        // waiting rather than stopped.
+        // columns follow, then the two base_apply_wait_* columns: the only group
+        // about a view that is waiting rather than stopped. o3_lost_rows_rebuild_count
+        // is appended last, so clients binding by ordinal keep their shape.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT, pg SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
@@ -16642,7 +16654,8 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                         + "checkpoint_last_correction_depth_micros\t"
                         + "checkpoint_correction_depth_sample_count\t"
                         + "checkpoint_recovery_phase\tcheckpoint_recovery_reason\t"
-                        + "base_apply_wait_seqtxn\tbase_apply_wait_micros\n");
+                        + "base_apply_wait_seqtxn\tbase_apply_wait_micros\t"
+                        + "o3_lost_rows_rebuild_count\n");
             } finally {
                 execute("DROP LIVE VIEW lv");
             }
@@ -20847,6 +20860,13 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
             execute("INSERT INTO base (ts, x) VALUES ('2026-06-01T00:00:40.000000Z', 40)");
             drainWalQueue();
             engine.releaseInactive();
+            if (engine.getConfiguration().getCommitMode() == CommitMode.ADAPTIVE) {
+                // The base table's own WAL purge floor is the older of its two save points (seqTxn 1 here), which
+                // would hide the view's floor; one more save point at the applied cut lifts it above the view's.
+                try (TableWriter writer = getWriter("base")) {
+                    writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+                }
+            }
             drainPurgeJob();
 
             // The ring's oldest entry does not retain segments 0 or 1. Segment 2
@@ -23040,7 +23060,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
     @Test
     public void testWorkerYieldsAtTurnBudget() throws Exception {
-        // A single refresh turn is bounded by max commits (and max duration) so a
+        // A single refreshInstance call is bounded by max commits (and max duration) so a
         // long backlog cannot monopolise the worker. With budget = 3 commits per turn
         // and a six-commit backlog, one turn cannot drain it all - the budget forces a
         // yield with the lead only partially refreshed - and repeated turns complete
@@ -23073,10 +23093,10 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
             Assert.assertNotNull(lv);
 
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                // One turn makes progress but cannot drain the whole six-commit
-                // backlog: the per-turn budget forces a yield with the lead only
-                // partially refreshed.
-                job.run();
+                // Drive one refresh turn directly: job.run() can refresh the same view
+                // through both notification processing and the lag scan. One refresh
+                // must yield before draining the whole six-commit backlog.
+                job.refreshInstanceForTest(lv, 6L);
                 drainWalQueue();
                 long afterOneTurn = lv.getRefreshedUpToSeqTxn();
                 Assert.assertTrue(
@@ -23384,8 +23404,8 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
     @Test
     public void testRejectPartitionByInvalidUnit() throws Exception {
-        // PARTITION BY accepts only HOUR/DAY/WEEK/MONTH/YEAR; any other unit (here
-        // MINUTE) is rejected at parse time before the LV table is created.
+        // PARTITION BY accepts only HOUR/DAY/WEEK/MONTH/YEAR or <n> MINUTES; any other
+        // unit (here a bare MINUTE) is rejected at parse time before the LV table is created.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT, pg SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             try {
@@ -23395,7 +23415,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
             } catch (SqlException e) {
                 Assert.assertTrue(
                         "wrong message [msg=" + e.getFlyweightMessage() + ']',
-                        Chars.contains(e.getFlyweightMessage(), "or 'YEAR' expected")
+                        Chars.contains(e.getFlyweightMessage(), "'YEAR' or '<n> MINUTES' expected")
                 );
             }
         });
@@ -24214,8 +24234,8 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
                 engine.releaseAllReaders();
                 final IntList openedBasePartitions = new IntList();
-                engine.setReaderListener((tableToken, partitionIndex) -> {
-                    if (baseToken.equals(tableToken)) {
+                engine.setReaderListener((reader, partitionIndex) -> {
+                    if (baseToken.equals(reader.getTableToken())) {
                         openedBasePartitions.add(partitionIndex);
                     }
                 });

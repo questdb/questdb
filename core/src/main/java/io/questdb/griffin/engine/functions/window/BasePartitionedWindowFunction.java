@@ -260,6 +260,23 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
         Function.init(partitionByRecord.getFunctions(), symbolTableSource, executionContext, null);
     }
 
+    /**
+     * True unless this function is ring-shaped: {@link #onCheckpointPersisted} adopts the root
+     * as the baseline, and {@link #markPartitionAlive(Record, boolean)} builds the dirty set out
+     * of {@link #newCompactionScratch()}. A ring keeps no set, because its seal images every key
+     * whole - {@code LiveViewCheckpointTimelineStoreWriter.freezeFunction} never reads a ring's
+     * dirty set - so its scratch serves the frontier sweep alone. A subclass that keeps no set
+     * for another reason answers false itself: lag supplies no scratch, and AvgDouble's bounded
+     * classes override {@code markPartitionAlive} to mark nothing. A bounded-frame subclass
+     * without a scratch inherits true unread, because CREATE refuses an ANCHOR on a bounded
+     * frame, so the ANCHOR window never dispatches to it; see the assertion in
+     * {@link #markCheckpointPartitionDirty(Record)}.
+     */
+    @Override
+    public boolean isCheckpointDirtyTracked() {
+        return !supportsCheckpointRingState();
+    }
+
     @Override
     public boolean isCheckpointFullScanRequired() {
         return isCheckpointFullScanRequired;
@@ -314,6 +331,8 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
      * The dirty mark fires only on {@code isFirstCadenceTouch}, which spares a repeat row
      * inside one cadence the key serialization and the dirty-map probe; see
      * {@link #markCheckpointPartitionDirty(Record)} for why that still names every moved key.
+     * It also needs {@link #isCheckpointDirtyTracked()}: a ring keeps no set, since its seal
+     * reads none, while its tombstone still clears below.
      * <p>
      * Subclasses that need to clear additional per-partition scratch state
      * may override; most do not. An override that keeps the checkpoint dirty
@@ -326,7 +345,7 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
             // The window keeps the fused value alive and marks it dirty once, for the group.
             return;
         }
-        if (isFirstCadenceTouch) {
+        if (isFirstCadenceTouch && isCheckpointDirtyTracked()) {
             markCheckpointPartitionDirty(record);
         }
         if (tombstoneValueIndex < 0 || tombstoneCount == 0) {
@@ -339,6 +358,13 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
         if (value != null && value.getByte(tombstoneValueIndex) == 1) {
             value.putByte(tombstoneValueIndex, (byte) 0);
             tombstoneCount--;
+        }
+    }
+
+    @Override
+    public void onCheckpointBaselineCarried(long fromGeneration, long toGeneration) {
+        if (checkpointBaselineGeneration == fromGeneration) {
+            checkpointBaselineGeneration = toGeneration;
         }
     }
 
@@ -625,6 +651,11 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
             // same shape for the same reason.
             final Map dirtyPartitions = newCompactionScratch();
             if (dirtyPartitions == null) {
+                // A dispatched function that keeps no set must not claim one: the checkpoint
+                // chain price and the adaptive cadence read the claim as an incremental seal.
+                // A stateless call holds no state to image at all.
+                assert isCheckpointStateless() || !isCheckpointDirtyTracked()
+                        : "a window function the ANCHOR window dispatches to keeps no checkpoint dirty set but claims one";
                 return;
             }
             if (memoryTracker != null) {

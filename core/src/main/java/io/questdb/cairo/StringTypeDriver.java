@@ -164,7 +164,7 @@ public class StringTypeDriver implements ColumnTypeDriver {
         long auxFileOffset = getAuxVectorOffset(row + 1);
         long dataOffset = row > -1 ? ff.readNonNegativeLong(auxFd, auxFileOffset) : 0;
 
-        if (dataOffset < 0 || dataOffset > 1L << 40 || (row > -1 && dataOffset == 0)) {
+        if (dataOffset < 0 || dataOffset > TableUtils.MAX_VAR_COLUMN_DATA_SIZE || (row > -1 && dataOffset == 0)) {
             throw CairoException.critical(ff.errno())
                     .put("Invalid variable file length offset read from offset file [auxFd=").put(auxFd)
                     .put(", offset=").put(auxFileOffset)
@@ -336,6 +336,34 @@ public class StringTypeDriver implements ColumnTypeDriver {
     }
 
     @Override
+    public void rewindAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
+        final long auxOffset = getAuxVectorSize(pos);
+        final long dataOffset;
+        if (auxMem.getAppendOffset() > auxOffset) {
+            // aux[pos], which the row before put, is where the row starts in the data vector (the read is
+            // setAppendAuxMemAppendPosition()'s). Putting it back, rather than jumping to (pos + 1) << SHL, leaves
+            // the aux memory at the row start without mapping the next page when the entry ends a page.
+            auxMem.jumpTo(pos << LEGACY_VAR_SIZE_AUX_SHL);
+            dataOffset = pos > 0 ? Unsafe.getLong(auxMem.getAppendAddress()) : 0;
+            auxMem.putLong(dataOffset);
+        } else if (pos > 0) {
+            // The row wrote no aux entry, but a put that failed can still have written data. Read aux[pos] without
+            // jumping into auxMem: it can sit unmapped after a partition-switch cancel or at a page end.
+            assert auxMem.getAppendOffset() == auxOffset;
+            final long entryAddr = auxMem.map(pos << LEGACY_VAR_SIZE_AUX_SHL, Long.BYTES);
+            dataOffset = entryAddr != 0
+                    ? Unsafe.getLong(entryAddr)
+                    : getDataVectorSizeAtFromFd(auxMem.getFilesFacade(), auxMem.getFd(), pos - 1);
+        } else {
+            assert auxMem.getAppendOffset() == auxOffset;
+            dataOffset = 0;
+        }
+        if (dataMem.getAppendOffset() != dataOffset) {
+            dataMem.jumpTo(dataOffset);
+        }
+    }
+
+    @Override
     public long setAppendAuxMemAppendPosition(MemoryMA auxMem, MemoryMA dataMem, int columnType, long rowCount) {
         // For STRING storage aux vector (mem) contains N+1 offsets. Where N is the
         // row count. Offset indexes are 0 based, so reading Nth element of the vector gives
@@ -354,9 +382,29 @@ public class StringTypeDriver implements ColumnTypeDriver {
     @Override
     public long setAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
         if (pos > 0) {
+            // Crash-consistency guard, as in VarcharTypeDriver: offsets are monotonic, so an end below the
+            // start means the aux tail is torn, and the open fails rather than move the data cursor back over
+            // committed rows. The O(1) check does not catch a whole unflushed aux page.
+            // Read aux[pos-1] first, while its page is mapped, since the paged aux memory would otherwise
+            // touch an unmapped page whenever pos<<SHL lands on a page boundary.
+            long prevPos = -1;
+            if (pos > 1) {
+                auxMem.jumpTo((pos - 1) << LEGACY_VAR_SIZE_AUX_SHL);
+                prevPos = Unsafe.getLong(auxMem.getAppendAddress());
+            }
+
             // Jump to the number of records written to read length of var column correctly
             auxMem.jumpTo(pos << LEGACY_VAR_SIZE_AUX_SHL);
             long m1pos = Unsafe.getLong(auxMem.getAppendAddress());
+
+            if (prevPos != -1 && m1pos < prevPos) {
+                throw CairoException.critical(0)
+                        .put("string aux vector is damaged, possible torn write on the last entry [pos=").put(pos)
+                        .put(", dataEnd=").put(m1pos)
+                        .put(", prevDataEnd=").put(prevPos)
+                        .put(']');
+            }
+
             // Jump to the end of file to correctly trim the file
             auxMem.jumpTo((pos + 1) << LEGACY_VAR_SIZE_AUX_SHL);
             long dataSizeBytes = m1pos + ((pos + 1) << LEGACY_VAR_SIZE_AUX_SHL);

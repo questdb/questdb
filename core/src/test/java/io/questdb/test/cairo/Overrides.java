@@ -33,27 +33,184 @@ import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfigurationException;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cutlass.json.JsonException;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
+import io.questdb.std.Rnd;
 import io.questdb.std.RostiAllocFacade;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
+import io.questdb.tasks.ColumnPurgeTask;
 import io.questdb.test.AbstractCairoTest;
+import org.jetbrains.annotations.Nullable;
+import org.junit.Assume;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.ObjIntConsumer;
 
 import static io.questdb.cairo.DebugUtils.LOG;
 
 public class Overrides {
+
+    /**
+     * Pins the commit mode of every fuzz test class, to reproduce a failure under the mode its log names. Unset,
+     * each fuzz test class draws its own - see {@link #pickFuzzCommitMode}.
+     */
+    public static final String FUZZ_COMMIT_MODE = System.getProperty("questdb.test.fuzz.commit.mode");
+
+    /**
+     * Commit mode every test runs under, unless it sets one itself. The suite runs ADAPTIVE while the shipped
+     * default ({@link CommitMode#DEFAULT}) is NOSYNC, so the durable path is exercised everywhere; sweep the other
+     * way with {@code -Dquestdb.test.commit.mode=nosync}. CI names the mode itself: a PR build runs NOSYNC
+     * ({@code ci/templates/steps.yml}), and on master {@code ci/templates/select-test-commit-mode.yml}
+     * splits the jobs of a test shard between NOSYNC and ADAPTIVE and swaps them on the next run, so a test that
+     * needs one mode pins it. A fuzz test class ignores it and draws its own mode, see {@link #getTestCommitMode()}.
+     * Every path that builds a test configuration reads this: here,
+     * {@code DefaultTestCairoConfiguration} and {@code AbstractBootstrapTest}'s server.conf;
+     * {@code TestCommitModeSwitchTest} fails if another path skips it.
+     */
+    public static final String TEST_COMMIT_MODE = System.getProperty("questdb.test.commit.mode", "adaptive");
+
+    /**
+     * Whether {@code questdb.test.commit.mode} is set on the command line, as opposed to defaulted.
+     * <p>
+     * {@code TestCommitModeSwitchTest} and ENT's {@code EntSuiteCommitModeTest} pin the suite default, so an
+     * unset property must still fail if the default moves without the guard. An explicitly named mode is a
+     * deliberate sweep and must not be reported as a regression in the default.
+     */
+    public static final boolean TEST_COMMIT_MODE_EXPLICIT = System.getProperty("questdb.test.commit.mode") != null;
     private static final BuildInformationHolder buildInformationHolder = new BuildInformationHolder();
+    private static final String[] FUZZ_COMMIT_MODES = {"nosync", "async", "sync", "adaptive"};
+    // The running fuzz test class's own commit mode; null outside a fuzz test class.
+    private static volatile String fuzzCommitMode;
+
+    /**
+     * Skips the calling test unless the suite runs ADAPTIVE.
+     * <p>
+     * For the adaptive-only machinery: the durable epoch manifest ({@code _epoch.manifest.0/1}),
+     * {@code RecoveryCoordinator} roll-forward, the extra WAL purge floor, and the {@code wal_tables()}
+     * columns {@code durableEpochSeqTxn} and {@code lastEpochTs}, which move only under ADAPTIVE.
+     */
+    public static void assumeAdaptiveCommitMode() {
+        assumeCommitMode(CommitMode.ADAPTIVE);
+    }
+
+    /**
+     * Skips the calling test unless the suite is running one of {@code allowed}. Use it only for a test that
+     * asserts the ambient configuration (a booted server's {@code getCommitMode()}, a fired durable epoch, a
+     * golden {@code wal_tables()} row); a test that can pin its own mode should, because a pinned test runs under
+     * every sweep. It uses {@link Assume}, so the skip shows in the surefire report where an early return would
+     * report a pass. Call it first in the {@code @Test} method, before {@code assertMemoryLeak}, whose harness
+     * would re-report the {@code AssumptionViolatedException} as a failure.
+     *
+     * @param allowed one or more {@link CommitMode} constants
+     */
+    public static void assumeCommitMode(int... allowed) {
+        final String testCommitMode = getTestCommitMode();
+        final int actual = CommitMode.fromString(testCommitMode);
+        for (int i = 0; i < allowed.length; i++) {
+            if (allowed[i] == actual) {
+                return;
+            }
+        }
+        final StringBuilder names = new StringBuilder();
+        for (int i = 0; i < allowed.length; i++) {
+            names.append(i == 0 ? "" : "/").append(CommitMode.toString(allowed[i]));
+        }
+        Assume.assumeTrue(
+                "requires commit mode " + names + ", test runs " + testCommitMode
+                        + " (-Dquestdb.test.commit.mode, -Dquestdb.test.fuzz.commit.mode)",
+                false
+        );
+    }
+
+    /**
+     * Skips the calling test under NOSYNC only.
+     * <p>
+     * For tests that need a real fsync grade rather than the epoch machinery: {@code TableTransactionLogV1}
+     * gates {@code crcSidecar.sync(...)} on {@code commitMode != CommitMode.NOSYNC}, so SYNC, ASYNC and
+     * ADAPTIVE all qualify. This is a weaker condition than {@link #assumeAdaptiveCommitMode()}, which
+     * would drop two thirds of the sweep matrix here.
+     * <p>
+     * The condition is about the durability grade, not about the sidecar existing: CRC entries are appended
+     * in every mode ({@code crcSidecar.append(...)} sits outside the gate), only their flush is graded.
+     */
+    public static void assumeDurableCommitMode() {
+        assumeCommitMode(CommitMode.SYNC, CommitMode.ASYNC, CommitMode.ADAPTIVE);
+    }
+
+    /**
+     * The commit mode the running fuzz test class drew, or {@code null} outside a fuzz test class. A test base that
+     * pins its own mode rather than reading {@link #getTestCommitMode()} takes this one instead when it is set.
+     */
+    public static @Nullable String getFuzzCommitMode() {
+        return fuzzCommitMode;
+    }
+
+    /**
+     * The commit mode the running test configures: a fuzz test class's own draw, else the suite's
+     * {@link #TEST_COMMIT_MODE}.
+     */
+    public static String getTestCommitMode() {
+        final String mode = fuzzCommitMode;
+        return mode != null ? mode : TEST_COMMIT_MODE;
+    }
+
+    /**
+     * Whether {@code testClass} is a fuzz test, which runs under a commit mode of its own rather than the suite's.
+     */
+    public static boolean isFuzzTest(@Nullable Class<?> testClass) {
+        return testClass != null && testClass.getSimpleName().contains("Fuzz");
+    }
+
+    /**
+     * Draws a fuzz test class's commit mode from every mode, independently of {@link #TEST_COMMIT_MODE}: the suite
+     * sweeps only NOSYNC and ADAPTIVE, and a fuzz class should also meet SYNC and ASYNC. {@link #FUZZ_COMMIT_MODE}
+     * pins the draw.
+     */
+    public static String pickFuzzCommitMode(Rnd rnd) {
+        if (FUZZ_COMMIT_MODE == null) {
+            return FUZZ_COMMIT_MODES[rnd.nextInt(FUZZ_COMMIT_MODES.length)];
+        }
+        if (CommitMode.fromString(FUZZ_COMMIT_MODE) == CommitMode.UNKNOWN) {
+            throw new IllegalArgumentException("questdb.test.fuzz.commit.mode must name a commit mode, was: " + FUZZ_COMMIT_MODE);
+        }
+        return FUZZ_COMMIT_MODE;
+    }
+
+    public static void setFuzzCommitMode(@Nullable String mode) {
+        fuzzCommitMode = mode;
+    }
+
     private final Properties defaultProperties = new Properties();
-    private final Properties properties = new Properties();
-    private boolean changed = true;
+    // Bumped by every change setProperty or reset makes to the overrides. getConfiguration rebuilds whenever the
+    // configuration it published was built at an older version, and a rebuild reads the version before it copies
+    // the overrides: a setProperty on another thread that lands while a rebuild runs leaves the version newer than
+    // the one that rebuild publishes, so the next read rebuilds again instead of keeping the copy that missed it.
+    private final AtomicLong overridesVersion = new AtomicLong();
+    // setProperty writes the overrides only through remove and setProperty below, which run beforeOverrideWritten()
+    // just before the write lands, after anything setProperty does ahead of the write.
+    private final Properties properties = new Properties() {
+        @Override
+        public Object remove(Object key) {
+            beforeOverrideWritten();
+            return super.remove(key);
+        }
+
+        @Override
+        public Object setProperty(String key, String value) {
+            beforeOverrideWritten();
+            return super.setProperty(key, value);
+        }
+    };
+    private boolean adaptiveRecoveryRollForwardEnabled = true;
+    private ObjIntConsumer<ColumnPurgeTask> columnPurgeTruncateRefusalListener = null;
     private long currentMicros = -1;
     private final MicrosecondClock defaultMicrosecondClock = () -> currentMicros >= 0 ? currentMicros : MicrosecondClockImpl.INSTANCE.getTicks();
     private MicrosecondClock testMicrosClock = defaultMicrosecondClock;
@@ -64,7 +221,8 @@ public class Overrides {
     private boolean freeLeakedReaders = false;
     private boolean isHiddenTelemetryTable = false;
     private boolean mangleTableDirNames = true;
-    private CairoConfiguration propsConfig;
+    // The configuration getConfiguration built from the overrides, with the version it copied them at.
+    private volatile VersionedConfiguration propsConfig;
     private QwpServerInfoProvider qwpServerInfoProvider = null;
     private RostiAllocFacade rostiAllocFacade = null;
     private long spinLockTimeout = AbstractCairoTest.DEFAULT_SPIN_LOCK_TIMEOUT;
@@ -83,14 +241,23 @@ public class Overrides {
 
     public CairoConfiguration getConfiguration(String root) {
         if (!properties.isEmpty()) {
-            if (changed) {
-                this.propsConfig = getTestConfiguration(root, defaultProperties, properties);
-                changed = false;
+            final long version = overridesVersion.get();
+            VersionedConfiguration published = propsConfig;
+            if (published == null || published.version() < version) {
+                final CairoConfiguration configuration = getTestConfiguration(root, defaultProperties, properties);
+                beforeConfigurationPublished();
+                published = new VersionedConfiguration(configuration, version);
+                propsConfig = published;
+                afterConfigurationPublished();
             }
-            return this.propsConfig;
+            return published.configuration();
         } else {
             return getDefaultConfiguration(root);
         }
+    }
+
+    public ObjIntConsumer<ColumnPurgeTask> getColumnPurgeTruncateRefusalListener() {
+        return columnPurgeTruncateRefusalListener;
     }
 
     public Map<String, String> getEnv() {
@@ -129,8 +296,20 @@ public class Overrides {
         return testMicrosClock;
     }
 
+    public boolean isAdaptiveRecoveryRollForwardEnabled() {
+        return adaptiveRecoveryRollForwardEnabled;
+    }
+
     public boolean isHidingTelemetryTable() {
         return isHiddenTelemetryTable;
+    }
+
+    /**
+     * Whether a test has explicitly pinned {@code key}, as opposed to leaving it at its default. Lets a
+     * configuration override step aside for a deliberate choice instead of silently outvoting it.
+     */
+    public boolean isPropertySet(ConfigPropertyKey key) {
+        return properties.getProperty(key.getPropertyPath()) != null;
     }
 
     public boolean mangleTableDirNames() {
@@ -141,6 +320,7 @@ public class Overrides {
         currentMicros = -1;
         testMicrosClock = defaultMicrosecondClock;
         rostiAllocFacade = null;
+        columnPurgeTruncateRefusalListener = null;
         ff = null;
         mangleTableDirNames = true;
         factoryProvider = null;
@@ -148,9 +328,22 @@ public class Overrides {
         isHiddenTelemetryTable = false;
         qwpServerInfoProvider = null;
         properties.clear();
-        changed = true;
+        overridesVersion.incrementAndGet();
         spinLockTimeout = AbstractCairoTest.DEFAULT_SPIN_LOCK_TIMEOUT;
         freeLeakedReaders = false;
+        adaptiveRecoveryRollForwardEnabled = true;
+    }
+
+    /**
+     * Turns startup roll-forward off so a test can drive {@link io.questdb.cairo.RecoveryCoordinator}'s refusal
+     * path. There is no server property for this.
+     */
+    public void setAdaptiveRecoveryRollForwardEnabled(boolean enabled) {
+        this.adaptiveRecoveryRollForwardEnabled = enabled;
+    }
+
+    public void setColumnPurgeTruncateRefusalListener(ObjIntConsumer<ColumnPurgeTask> listener) {
+        this.columnPurgeTruncateRefusalListener = listener;
     }
 
     public void setCurrentMicros(long currentMicros) {
@@ -169,6 +362,11 @@ public class Overrides {
         setProperty(propertyKey, String.valueOf(value));
     }
 
+    /**
+     * Sets the override of {@code propertyKey}, or removes it when {@code value} is null; the next configuration
+     * read reflects the change. Any number of threads may read the configuration while one thread calls this
+     * method, but calls to it must not race each other.
+     */
     public void setProperty(ConfigPropertyKey propertyKey, String value) {
         String propertyPath = propertyKey.getPropertyPath();
         if (value != null) {
@@ -179,13 +377,11 @@ public class Overrides {
                 }
             }
             properties.setProperty(propertyPath, value);
-            changed = changed || !Chars.equalsNc(value, existing);
-        } else {
-            // Remove first, fold into the flag second: writing this as changed || remove(...) lets
-            // the short-circuit skip the removal outright whenever changed is already true, which
-            // leaves the cancelled override standing.
-            final boolean hasRemoved = properties.remove(propertyPath) != null;
-            changed = changed || hasRemoved;
+            if (!Chars.equalsNc(value, existing)) {
+                overridesVersion.incrementAndGet();
+            }
+        } else if (properties.remove(propertyPath) != null) {
+            overridesVersion.incrementAndGet();
         }
     }
 
@@ -199,6 +395,30 @@ public class Overrides {
 
     public void setRostiAllocFacade(RostiAllocFacade rostiAllocFacade) {
         this.rostiAllocFacade = rostiAllocFacade;
+    }
+
+    /**
+     * Test hook: runs on the thread that rebuilt the configuration, right after it published the pair and before
+     * the read returns the configuration it built. OverridesTest parks a rebuild here so that an older rebuild
+     * publishes over it before it returns.
+     */
+    protected void afterConfigurationPublished() {
+    }
+
+    /**
+     * Test hook: runs on the thread that rebuilds the configuration, after the rebuild copied the overrides and
+     * before it pairs the result with the version it read ahead of the copy and publishes the pair.
+     * OverridesTest parks a rebuild here to change the overrides from another thread under it.
+     */
+    protected void beforeConfigurationPublished() {
+    }
+
+    /**
+     * Test hook: runs on the thread that calls setProperty, inside its write to the overrides (the put of a value
+     * or the removal of a key), before the write lands. OverridesTest parks a setProperty here to read the
+     * configuration from another thread under it.
+     */
+    protected void beforeOverrideWritten() {
     }
 
     private static CairoConfiguration getTestConfiguration(String installRoot, Properties defaultProperties, Properties properties) {
@@ -231,6 +451,14 @@ public class Overrides {
 
     private static void resetToDefaultTestProperties(Properties properties) {
         properties.clear();
+        // Without this the two config paths disagree: a test that sets no property at all gets
+        // DefaultTestCairoConfiguration, but a test that sets any property switches to
+        // PropServerConfiguration and would inherit the shipped default instead of the suite's mode.
+        properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), TEST_COMMIT_MODE);
+        // The same trap for the epoch interval: the interface default is 1 s, the shipped default 60 s, so a test
+        // that set an unrelated property would silently run on the shipped cadence. The suite's value is the
+        // interface default; TestCommitModeSwitchTest pins both paths to it.
+        properties.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL.getPropertyPath(), "1000");
         properties.setProperty(PropertyKey.DEBUG_ALLOW_TABLE_REGISTRY_SHARED_WRITE.getPropertyPath(), "true");
         properties.setProperty(PropertyKey.CIRCUIT_BREAKER_THROTTLE.getPropertyPath(), "5");
         properties.setProperty(PropertyKey.QUERY_TIMEOUT.getPropertyPath(), "0");
@@ -313,7 +541,7 @@ public class Overrides {
         properties.setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_MAX_PAGES.getPropertyPath(), "1024");
         properties.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_MAX_BYTES.getPropertyPath(), "16g");
         properties.setProperty(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES.getPropertyPath(), "128m");
-        properties.setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES.getPropertyPath(), "64m");
+        properties.setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES.getPropertyPath(), "512m");
         properties.setProperty(PropertyKey.CAIRO_SQL_WINDOW_ROWID_PAGE_SIZE.getPropertyPath(), "1024");
         properties.setProperty(PropertyKey.CAIRO_SQL_UNORDERED_MAP_MAX_ENTRY_SIZE.getPropertyPath(), "32");
         properties.setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY.getPropertyPath(), "64");
@@ -340,5 +568,8 @@ public class Overrides {
         }
         defaultConfiguration = getTestConfiguration(root, defaultProperties, null);
         return defaultConfiguration;
+    }
+
+    private record VersionedConfiguration(CairoConfiguration configuration, long version) {
     }
 }

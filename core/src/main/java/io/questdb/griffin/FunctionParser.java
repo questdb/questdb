@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
+import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
@@ -56,6 +57,7 @@ import io.questdb.griffin.engine.functions.cast.CastStrToDoubleArrayFunctionFact
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToUuidFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastSymbolToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastUuidToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastUuidToVarcharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToDecimalFunctionFactory;
@@ -166,6 +168,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private final PostOrderTreeTraversalAlgo traverseAlgo = new PostOrderTreeTraversalAlgo();
     private final IntList undefinedVariables = new IntList();
     private boolean cursorFunctionInstantiated;
+    // Where the view metadata subquery check records requirements instead of rejecting them, or null, see
+    // deferViewMetadataChecks()
+    private SqlExecutionRequirements deferredViewMetadataRequirements;
     private int executionRequirementPosition = -1;
     private String lastFunctionFactorySignature;
     private RecordMetadata metadata;
@@ -230,28 +235,35 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     }
 
     /**
-     * Does for a SHOW statement that lists objects or reads their metadata what
-     * {@code checkAndCreateFunction} does for a function that declares
-     * {@link SqlExecutionRequirements#DISCLOSES_OBJECTS}: checks the statement when the compile
-     * stores its result in a materialized or live view, and records it for the checks that run after
-     * the optimiser. The compiler creates the cursor of a SHOW statement directly, not through a
-     * function factory, so it reports the statement here, before it creates the cursor.
+     * Does for a SHOW statement what {@code checkAndCreateFunction} does for a function that
+     * declares the same {@link SqlExecutionRequirements}, e.g. a statement that lists objects or
+     * reads their metadata declares {@link SqlExecutionRequirements#DISCLOSES_OBJECTS}: checks the
+     * statement when the compile stores its result in a materialized or live view, and records it for
+     * the checks that run after the optimiser. The compiler creates the cursor of a SHOW statement
+     * directly, not through a function factory, so it reports the statement here, before it creates
+     * the cursor. Ordinary-view PIVOT IN subqueries also check their requirements here: they run
+     * while deriving metadata, including during detached recompilation.
      *
      * @param position         the position of the statement in the compiled SQL
      * @param statement        the statement, e.g. SHOW TABLES
+     * @param requirements     the requirements of the statement, see {@link SqlExecutionRequirements}
      * @param executionContext the context of the compile
-     * @throws SqlException when a materialized or live view may not store the result of the statement
+     * @throws SqlException when a stored view cannot use the statement in this position
      */
-    public void addObjectDisclosingStatement(
+    public void addStatementRequirements(
             int position,
             CharSequence statement,
+            int requirements,
             SqlExecutionContext executionContext
     ) throws SqlException {
         final int requirementPosition = executionRequirementPosition > -1 ? executionRequirementPosition : position;
         final SqlExecutionContext.TableFunctionView view = executionContext.getTableFunctionView();
+        if (executionContext.isViewMetadataSubquery()) {
+            checkViewMetadataSubquery(requirements, requirementPosition, statement, true);
+        }
         if (!executionContext.allowNonDeterministicFunctions()) {
             SqlExecutionRequirements.checkStoredView(
-                    SqlExecutionRequirements.DISCLOSES_OBJECTS,
+                    requirements,
                     requirementPosition,
                     statement,
                     true,
@@ -259,13 +271,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     executionContext
             );
         }
-        executionRequirements.add(SqlExecutionRequirements.DISCLOSES_OBJECTS, requirementPosition, statement, true, view);
+        executionRequirements.add(requirements, requirementPosition, statement, true, view);
     }
 
     @Override
     public void clear() {
         this.executionRequirements.clear();
         this.executionRequirementPosition = -1;
+        this.deferredViewMetadataRequirements = null;
         this.positionStack.clear();
         this.functionStack.clear();
         this.lastFunctionFactorySignature = null;
@@ -539,6 +552,20 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     }
 
     /**
+     * Makes the functions and SHOW statements created from now on record their requirements in the given
+     * requirements when a PIVOT IN subquery that derives an ordinary view's metadata may not use them, see
+     * {@link SqlExecutionRequirements#checkViewMetadataSubquery(int, int, CharSequence, boolean)}, instead of
+     * rejecting them. Pass null to reject them again. The optimiser defers the check this way for the cursor
+     * factories of a sub-query nested in such a subquery, which runs only if the subquery's plan keeps it.
+     * Returns the requirements to pass back once the deferral ends.
+     */
+    @Nullable SqlExecutionRequirements deferViewMetadataChecks(@Nullable SqlExecutionRequirements requirements) {
+        final SqlExecutionRequirements previousRequirements = deferredViewMetadataRequirements;
+        deferredViewMetadataRequirements = requirements;
+        return previousRequirements;
+    }
+
+    /**
      * Makes the functions created from now on report their execution requirements at the given
      * position, the name of a view in the compiled SQL, while they are created from the definition
      * of that view. The outermost view keeps its position for the views nested in it. Returns the
@@ -550,6 +577,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             executionRequirementPosition = position;
         }
         return previousPosition;
+    }
+
+    /**
+     * Returns the position the functions created now report their execution requirements at, or -1 when
+     * each reports its own, see {@link #enterExecutionRequirementPosition(int)}.
+     */
+    int getExecutionRequirementPosition() {
+        return executionRequirementPosition;
     }
 
     void restoreExecutionRequirementPosition(int position) {
@@ -729,6 +764,29 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         return ex;
     }
 
+    // STRING ordering reads NULL <= NULL as true, CHAR ordering never holds for NULL. A NULL CHAR
+    // constant ordered against NULL or CHAR keeps the CHAR semantics that a CHAR column gets.
+    private static boolean isNullCharOrderedAgainstNullOrChar(ExpressionNode node, ObjList<Function> args, int argIdx) {
+        final CharSequence token = node.token;
+        if (!Chars.equals(token, "<") && !Chars.equals(token, "<=") && !Chars.equals(token, ">") && !Chars.equals(token, ">=")) {
+            return false;
+        }
+        if (args.getQuick(argIdx).getChar(null) != Numbers.CHAR_NULL) {
+            return false;
+        }
+        final int otherType = args.getQuick(1 - argIdx).getType();
+        return otherType == ColumnType.NULL || otherType == ColumnType.CHAR;
+    }
+
+    // The aggregates always compare keys, and a non-static symbol table may give one value several keys.
+    private static boolean isSymbolCastElidable(CharSequence name, CastSymbolToStrFunctionFactory.Func cast) {
+        if (SqlKeywords.isInKeyword(name) || Chars.equals(name, "<>all")) {
+            return true;
+        }
+        return (Chars.equalsIgnoreCase(name, "count_distinct") || Chars.equalsIgnoreCase(name, "string_distinct_agg"))
+                && ((SymbolFunction) cast.getArg()).isSymbolTableStatic();
+    }
+
     private static boolean isUntypedEmptyArrayLiteral(Function arg) {
         // ArrayConstant.emptyUntyped() is the only producer of an ArrayConstant without an element type
         return arg instanceof ArrayConstant && ColumnType.decodeArrayElementType(arg.getType()) == ColumnType.UNDEFINED;
@@ -747,6 +805,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         ex.put(ColumnType.nameOf(arg.getType()));
     }
 
+    /**
+     * Puts the converted argument in place of the original one. A conversion that produces a
+     * constant keeps nothing of the original, so this method closes the original.
+     */
+    private static void setConvertedArg(ObjList<Function> args, int index, Function original, Function converted) {
+        args.setQuick(index, converted);
+        if (converted != original && converted instanceof ConstantFunction) {
+            Misc.free(original);
+        }
+    }
+
     private Function checkAndCreateFunction(
             FunctionFactory factory,
             @Transient ObjList<Function> args,
@@ -761,19 +830,25 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         // definition of the view.
         final int requirementPosition = executionRequirementPosition > -1 ? executionRequirementPosition : position;
         final SqlExecutionContext.TableFunctionView view = sqlExecutionContext.getTableFunctionView();
-        if (factoryExecutionRequirements != SqlExecutionRequirements.NONE
-                && !sqlExecutionContext.allowNonDeterministicFunctions()) {
-            // The compile stores what the function returns in a materialized or live view, at CREATE or
-            // at refresh. Check before the function is created, a rejected one must not run at all.
+        if (factoryExecutionRequirements != SqlExecutionRequirements.NONE) {
+            // Check before creating the function, a rejected one must not run at all. A PIVOT IN subquery that
+            // derives an ordinary view's metadata rejects administrative functions, and a compile that stores
+            // what the function returns in a materialized or live view, at CREATE or at refresh, rejects
+            // administrative and catalogue functions alike.
             try {
-                SqlExecutionRequirements.checkStoredView(
-                        factoryExecutionRequirements,
-                        requirementPosition,
-                        node.token,
-                        false,
-                        view,
-                        sqlExecutionContext
-                );
+                if (sqlExecutionContext.isViewMetadataSubquery()) {
+                    checkViewMetadataSubquery(factoryExecutionRequirements, requirementPosition, node.token, false);
+                }
+                if (!sqlExecutionContext.allowNonDeterministicFunctions()) {
+                    SqlExecutionRequirements.checkStoredView(
+                            factoryExecutionRequirements,
+                            requirementPosition,
+                            node.token,
+                            false,
+                            view,
+                            sqlExecutionContext
+                    );
+                }
             } catch (Throwable th) {
                 Misc.freeObjList(args, th);
                 throw th;
@@ -842,6 +917,19 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         }
         lastFunctionFactorySignature = factory.getSignature();
         return function;
+    }
+
+    private void checkViewMetadataSubquery(
+            int requirements,
+            int position,
+            CharSequence name,
+            boolean isStatement
+    ) throws SqlException {
+        if (deferredViewMetadataRequirements != null) {
+            deferredViewMetadataRequirements.add(requirements, position, name, isStatement, null);
+        } else {
+            SqlExecutionRequirements.checkViewMetadataSubquery(requirements, position, name, isStatement);
+        }
     }
 
     private Function createBindVariable0(int position, CharSequence name) throws SqlException {
@@ -1128,6 +1216,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 return args.getQuick(0);
             }
 
+            // A NULL constant casts to a NULL string, as a NULL value does at runtime. The casts
+            // to text fold a constant by formatting it, which would turn the NULL into its
+            // sentinel's text, such as 'NaN'.
+            if (arg0.isConstant() && arg0.isNullConstant() && ColumnType.isSymbolOrStringOrVarchar(castToType)) {
+                arg0.close();
+                return Constants.getNullConstant(castToType);
+            }
+
             // We manually handle the float/double to decimal cast here to avoid precision loss
             if (node.lhs.type == ExpressionNode.CONSTANT && ColumnType.isDecimal(castToType) &&
                     (fromType == ColumnType.DOUBLE || fromType == ColumnType.FLOAT)) {
@@ -1177,6 +1273,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     return arg0;
                 }
             }
+        }
+
+        // These functions compare symbol keys directly, so the cast would only add per-row text hashing.
+        CastSymbolToStrFunctionFactory.Func elidedCast = null;
+        if (
+                argCount > 0
+                        && args.getQuick(0) instanceof CastSymbolToStrFunctionFactory.Func cast
+                        && isSymbolCastElidable(node.token, cast)
+        ) {
+            elidedCast = cast;
+            args.setQuick(0, cast.getArg());
         }
 
         undefinedVariables.clear();
@@ -1299,7 +1406,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                                     sigArgTypeTag == ColumnType.STRING &&  // for both string and char, otherwise ? > 'a' matches char function even though
                                     factory.supportImplicitCastCharToStr() &&
                                     arg.isConstant() && // bind variable parameter might be a string and throw error during execution.
-                                    arg != CharTypeConstant.INSTANCE) ||   // Ignore type constant to keep cast(X as char) working
+                                    arg != CharTypeConstant.INSTANCE &&    // Ignore type constant to keep cast(X as char) working
+                                    !isNullCharOrderedAgainstNullOrChar(node, args, argIdx)) ||
                             (sigArgTypeTag == ColumnType.GEOHASH && ColumnType.isGeoHash(argType)) ||
                             (sigArgTypeTag == ColumnType.DECIMAL && ColumnType.isDecimal(argType))) {
                         match = mergeWithExactMatch(match);
@@ -1403,6 +1511,10 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         }
 
         if (candidate == null) {
+            if (elidedCast != null) {
+                // Errors name the type the user wrote; a retry below elides the cast again.
+                args.setQuick(0, elidedCast);
+            }
             // no signature match. A CURSOR argument may be a scalar boolean sub-query used in
             // boolean context (e.g. "a and (select b from x)"); coerce such arguments to
             // BOOLEAN and retry once. Coerced arguments are no longer CURSOR-typed, so the
@@ -1488,9 +1600,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             } else if (argTypeTag == ColumnType.DOUBLE && arg.isConstant() && Numbers.isNull(arg.getDouble(null))) {
                 // substitute NaNs with appropriate types
                 if (sigArgTypeTag == ColumnType.LONG) {
-                    args.setQuick(k, LongConstant.NULL);
+                    setConvertedArg(args, k, arg, LongConstant.NULL);
                 } else if (sigArgTypeTag == ColumnType.INT) {
-                    args.setQuick(k, IntConstant.NULL);
+                    setConvertedArg(args, k, arg, IntConstant.NULL);
                 }
             } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()) {
                 if (sigArgTypeTag == ColumnType.TIMESTAMP) {
@@ -1499,26 +1611,28 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     // Adaptive precision: prefer nano if the string has nanosecond precision
                     int adaptiveType = getAdaptiveTimestampType(timestampStr, sigArgType);
                     long timestamp = parseTimestamp(adaptiveType, timestampStr, position);
-                    args.set(k, TimestampConstant.newInstance(timestamp, adaptiveType));
+                    setConvertedArg(args, k, arg, TimestampConstant.newInstance(timestamp, adaptiveType));
                 } else if (sigArgTypeTag == ColumnType.DATE) {
                     int position = argPositions.getQuick(k);
                     long millis = parseDate(arg.getStrA(null), position);
-                    args.set(k, DateConstant.newInstance(millis));
+                    setConvertedArg(args, k, arg, DateConstant.newInstance(millis));
                 }
             } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
                 args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
             } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.STRING) {
                 args.setQuick(k, new CastIPv4ToStrFunctionFactory.Func(arg));
+            } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.VARCHAR) {
+                args.setQuick(k, new CastIPv4ToVarcharFunctionFactory.Func(arg));
             } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
                 args.setQuick(k, new CastIntervalToStrFunctionFactory.Func(arg));
             } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                setConvertedArg(args, k, arg, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
             } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
+                setConvertedArg(args, k, arg, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
             } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                setConvertedArg(args, k, arg, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
             } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                setConvertedArg(args, k, arg, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
             }
         }
         // An untyped NULL literal as the value argument of a polymorphic window function (lead, min,

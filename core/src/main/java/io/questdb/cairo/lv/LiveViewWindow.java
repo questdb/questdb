@@ -1527,6 +1527,24 @@ public class LiveViewWindow implements QuietCloseable {
     }
 
     /**
+     * Test-only {@link #borrowCheckpointKeySchema()}: the caller must not mutate the array
+     * it returns.
+     */
+    @TestOnly
+    public byte[] borrowCheckpointKeySchemaForTest() {
+        return borrowCheckpointKeySchema();
+    }
+
+    /**
+     * Test-only {@link #borrowCheckpointWindowNameUtf8()}: the caller must not mutate the
+     * array it returns.
+     */
+    @TestOnly
+    public byte[] borrowCheckpointWindowNameUtf8ForTest() {
+        return borrowCheckpointWindowNameUtf8();
+    }
+
+    /**
      * Initialises the anchor expression against {@code baseCursor} so that
      * bind variables, symbol tables, etc. resolve correctly for the rows this
      * window will process. Called once per refresh cycle by the wrapping cursor.
@@ -1541,9 +1559,22 @@ public class LiveViewWindow implements QuietCloseable {
      * own gate and additionally demands the dirty map, which the first processed row
      * allocates; this reads the flag on its own
      */
-    @TestOnly
     public boolean isCheckpointFullScanRequired() {
         return isCheckpointFullScanRequired;
+    }
+
+    /**
+     * Moves this window's incremental baseline from {@code fromGeneration} onto
+     * {@code toGeneration}, a publication that kept every root and only advanced the base
+     * coordinate the generation is valid at
+     * ({@link LiveViewCheckpointTimelineStoreWriter#publishWatermark}). The newest root
+     * is the same one, so the dirty map, the logical bytes and the full-scan latch all
+     * stay. A window whose baseline names another generation keeps it.
+     */
+    public void onCheckpointBaselineCarried(long fromGeneration, long toGeneration) {
+        if (checkpointBaselineGeneration == fromGeneration) {
+            checkpointBaselineGeneration = toGeneration;
+        }
     }
 
     /**

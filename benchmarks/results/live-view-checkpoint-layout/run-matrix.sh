@@ -69,23 +69,25 @@ BATCH=1000
 
 mkdir -p "$OUT"
 
-# shape-label:extra-arguments. The labels are the matrix's rows.
+# shape-label|extra-arguments. The labels are the matrix's rows. A '|' rather than a ':'
+# separates the two, since the secret scanner reads a label ending in "key:" followed by an
+# argument as an API key.
 SHAPES=(
-    "anchor-only-decimal:--shape=decimal-sum"
-    "anchor-only-unfused-control:--shape=sum-unfused"
-    "narrow-sum:--shape=sum"
-    "narrow-sum-avg-count:--shape=sum-avg-count"
-    "narrow-count-star-key:--shape=count-star-key --null-key-percent=5"
-    "wide-below-budget:--shape=sum --sum-columns=14"
-    "wide-at-budget:--shape=count --sum-columns=15"
-    "wide-above-budget:--shape=sum --sum-columns=15"
-    "residual-heavy:--shape=residual"
+    "anchor-only-decimal|--shape=decimal-sum"
+    "anchor-only-unfused-control|--shape=sum-unfused"
+    "narrow-sum|--shape=sum"
+    "narrow-sum-avg-count|--shape=sum-avg-count"
+    "narrow-count-star-key|--shape=count-star-key --null-key-percent=5"
+    "wide-below-budget|--shape=sum --sum-columns=14"
+    "wide-at-budget|--shape=count --sum-columns=15"
+    "wide-above-budget|--shape=sum --sum-columns=15"
+    "residual-heavy|--shape=residual"
 )
 
 REPAIR_COMMON="--shape=sum --index=true --anchor-period=1m --ts-step-us=60000 --o3-percent=0.1 --o3-lag=10m --o3-from-batch=20 --oracle=true"
 REPAIR_SHAPES=(
-    "repair-closed-whole:$REPAIR_COMMON --repair-keyed-replay=false"
-    "repair-closed-keyed:$REPAIR_COMMON --repair-keyed-replay=true"
+    "repair-closed-whole|$REPAIR_COMMON --repair-keyed-replay=false"
+    "repair-closed-keyed|$REPAIR_COMMON --repair-keyed-replay=true"
 )
 
 # The label suffix and the extra arguments a mode adds to every steady row.
@@ -143,8 +145,8 @@ for keys in $CARDINALITIES; do
     for fusion in true false; do
         [ -n "${MATRIX_FUSION:-}" ] && [ "$MATRIX_FUSION" != "$fusion" ] && continue
         for entry in "${SHAPES[@]}"; do
-            label="${entry%%:*}$SUFFIX"
-            args="${entry#*:} $MODE_ARGS"
+            label="${entry%%|*}$SUFFIX"
+            args="${entry#*|} $MODE_ARGS"
             is_selected "$label" || continue
             for run in $(seq 1 "$RUNS"); do
                 file="$OUT/${label}__fusion-${fusion}__keys-${keys}__run-${run}.tsv"

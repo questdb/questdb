@@ -39,19 +39,25 @@ import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointLifecycle;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
+import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
+import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointRowPositionDeltaReader;
+import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
 import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.vm.api.MemoryCR;
+import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
@@ -65,8 +71,11 @@ import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.nanotime.NanosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -77,9 +86,18 @@ import org.junit.Assert;
 import org.junit.Before;
 
 import java.io.File;
-import java.lang.reflect.Field;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Shared driver helpers for the live view tests. Every test in this package advances a live view by
@@ -98,6 +116,22 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     // Longer than the 100ms FLUSH EVERY the tests declare, so one pass always crosses a flush
     // deadline rather than leaving the view waiting on the clock.
     protected static final long CLOCK_ADVANCE_MICROS = 250_000;
+    // Past the default five-minute checkpoint duration cadence, so the next commit after the
+    // clock moves this far seals a root at its newest row.
+    protected static final long DURATION_CADENCE_ELAPSED_MICROS = 6 * 60 * 1_000_000L;
+    // How a zero-row end-of-table head-miss rebuild derives the state at the view's new frontier:
+    // its replay already holds it, it restores the newest root below the frontier and folds the
+    // base rows above it, or it folds the base rows from the frontier's dependency floor up.
+    // See assertZeroRowDepartureSealsTheFrontier.
+    protected static final int FRONTIER_STATE_RESTORE = 1;
+    protected static final int FRONTIER_STATE_SKIP = 0;
+    protected static final int FRONTIER_STATE_WARM_UP = 2;
+    // A filtered view whose one-minute RANGE frame lets a localized rebuild warm its state from
+    // one minute below a correction. Under the default checkpoint cadence its roots are sparse,
+    // so a correction of its newest rows prices that rebuild below a resume from the root under
+    // them, and the rebuild runs to the end of the base table: a head-miss end-of-table splice.
+    protected static final String HEAD_MISS_DEPARTURE_VIEW_SQL = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
+            + "RANGE BETWEEN '1' MINUTE PRECEDING AND CURRENT ROW) s FROM base WHERE x > 0";
     protected static final int REFRESH_QUIESCENCE_PASSES = 512;
     // The refresh-retry backoff LiveViewRefreshJob documents: after a faulting turn no worker
     // re-drives the view for the first wait, each consecutive faulting turn doubles it, and no wait
@@ -116,6 +150,8 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     // when the helper was still copy-pasted). The loop exits as soon as the view leaves the
     // SEEDING state, so a generous bound costs nothing on the tests that converge quickly.
     protected static final int SEED_COMPLETION_PASSES = 2000;
+    // How long a test waits for a thread it started to reach a point or to finish; only a broken run waits it out.
+    protected static final long THREAD_JOIN_MILLIS = 60_000;
     // Hosted Windows CI agents run these suites about 15-20x slower than Linux/mac (measured
     // against build 280635: LiveViewConcurrencyTest 205s vs 9.5s, LiveViewCheckpointKeyedScanTest
     // 235s vs 15s). The soak tests are pure redundancy: each extra row only deepens race exposure,
@@ -145,10 +181,10 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
-     * Scales a soak/fuzz redundancy count down on Windows (see {@link #isReducedWindowsLoad}),
+     * Scales a soak redundancy count down on Windows (see {@link #isReducedWindowsLoad}),
      * never below {@code min}, and leaves it untouched on every other platform. Only pure
-     * redundancy counts - rows a soak churns, runs a fuzz repeats - pass through here; a count a
-     * test asserts against or a threshold it must cross never does.
+     * redundancy counts, such as the rows a soak churns, pass through here; a count a test
+     * asserts against or a threshold it must cross never does.
      */
     protected static int reducedOnWindows(int full, int min) {
         return isReducedWindowsLoad ? Math.max(min, full / 2) : full;
@@ -552,6 +588,22 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * Spins until the checkpoint agent blocks on the view's monitor, which the caller holds. The agent publishes
+     * the freeze intent before it waits for the refresh latch, and {@code startCheckpoint} enters the monitor only
+     * once it holds the latch, so from here on every free that CASes the latch loses until the caller lets the
+     * monitor go.
+     */
+    protected static void awaitAgentBlockedHoldingTheLatch(Thread agent, LiveViewInstance instance) {
+        final long deadlineNanos = System.nanoTime() + THREAD_JOIN_MILLIS * 1_000_000L;
+        while (!(instance.isFreezeArmed() && agent.getState() == Thread.State.BLOCKED)) {
+            if (agent.getState() == Thread.State.TERMINATED || System.nanoTime() > deadlineNanos) {
+                Assert.fail("the checkpoint agent never blocked holding the refresh latch [state=" + agent.getState() + ']');
+            }
+            Os.pause();
+        }
+    }
+
+    /**
      * Waits until {@code instance} has been marked dropped, then returns. This is the deterministic
      * fence a concurrent {@code engine.dropLiveView} crosses: {@code markDroppedAndAwaitCheckpoint}
      * publishes {@code dropped = true} (a volatile) BEFORE it commits to its blocking branch - the
@@ -573,17 +625,164 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
-     * The refresh job's private checkpoint timeline writer, for the tests that read what a seal
-     * or a repair left behind in it.
+     * Spins until the thread parks on a monitor's {@code wait()}: a checkpoint freeze's {@code waitForUnfrozen()} in
+     * the tests that call it.
      */
-    protected static LiveViewCheckpointTimelineStoreWriter checkpointTimelineStoreWriter(
-            LiveViewRefreshJob job
-    ) throws ReflectiveOperationException {
-        final Field field = LiveViewRefreshJob.class.getDeclaredField("checkpointTimelineStoreWriter");
-        field.setAccessible(true);
-        final LiveViewCheckpointTimelineStoreWriter writer = (LiveViewCheckpointTimelineStoreWriter) field.get(job);
+    protected static void awaitWaiting(Thread thread) {
+        final long deadlineNanos = System.nanoTime() + THREAD_JOIN_MILLIS * 1_000_000L;
+        while (thread.getState() != Thread.State.WAITING) {
+            if (thread.getState() == Thread.State.TERMINATED || System.nanoTime() > deadlineNanos) {
+                Assert.fail(thread.getName() + " never parked [state=" + thread.getState() + ']');
+            }
+            Os.pause();
+        }
+    }
+
+    /**
+     * Joins a thread a test started, whose body records what it threw in {@code error}, and fails when the
+     * thread is still running after {@link #THREAD_JOIN_MILLIS} or threw.
+     */
+    protected static void joinWithoutError(Thread thread, AtomicReference<Throwable> error) throws InterruptedException {
+        thread.join(THREAD_JOIN_MILLIS);
+        Assert.assertFalse(thread.getName() + " must complete", thread.isAlive());
+        if (error.get() != null) {
+            throw new AssertionError(thread.getName() + " failed", error.get());
+        }
+    }
+
+    /**
+     * A thread, not started yet, that runs {@code startCheckpoint} on the view, as {@code DatabaseCheckpointAgent}
+     * does for CHECKPOINT CREATE, and records whether it published the freeze in {@code isFrozen} and what it
+     * threw in {@code error}.
+     */
+    protected static Thread newCheckpointAgentThread(
+            LiveViewInstance instance,
+            AtomicBoolean isFrozen,
+            AtomicReference<Throwable> error
+    ) {
+        return new Thread(() -> {
+            try {
+                isFrozen.set(instance.startCheckpoint(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                clearWorkerThreadLocals();
+            }
+        }, "lv-checkpoint-agent");
+    }
+
+    /**
+     * Starts a thread named {@code name} that runs {@code body} and records what it threw in {@code error}, for
+     * {@link #joinWithoutError} to report.
+     */
+    protected static Thread startThread(String name, AtomicReference<Throwable> error, Runnable body) {
+        final Thread thread = new Thread(() -> {
+            try {
+                body.run();
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                clearWorkerThreadLocals();
+            }
+        }, name);
+        thread.start();
+        return thread;
+    }
+
+    /**
+     * One WAL segment per base commit, so the count {@link #purgeBaseWalAndCountSegments} returns
+     * reads the purge floor, and a purge job that runs whenever that helper drives it.
+     */
+    protected static void configureWalPurge() {
+        setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 1);
+        // WalPurgeJob is interval-gated off the simulated clock.
+        setProperty(PropertyKey.CAIRO_WAL_PURGE_INTERVAL, 0);
+    }
+
+    /**
+     * Runs the purge job over the table {@code base} with every hold but the views' lifted, and
+     * returns the WAL segments its WAL directories still hold.
+     */
+    protected static long purgeBaseWalAndCountSegments() {
+        return purgeBaseWalAndCountSegments("base");
+    }
+
+    /**
+     * Runs the purge job over the table {@code baseTableName} with every hold but the views' lifted,
+     * and returns the WAL segments its WAL directories still hold.
+     */
+    protected static long purgeBaseWalAndCountSegments(String baseTableName) {
+        releaseSavePointHolds(baseTableName);
+        engine.releaseInactive();
+        setCurrentMicros(currentMicros + 60_000_000L);
+        try (WalPurgeJob purgeJob = new WalPurgeJob(engine)) {
+            purgeJob.drain(0);
+        }
+        final File tableDir = new File(engine.getConfiguration().getDbRoot(), engine.verifyTableName(baseTableName).getDirName());
+        final File[] walDirs = tableDir.listFiles(f -> f.isDirectory() && f.getName().startsWith(WalUtils.WAL_NAME_BASE));
+        if (walDirs == null) {
+            return 0;
+        }
+        long segments = 0;
+        for (File walDir : walDirs) {
+            final File[] segmentDirs = walDir.listFiles(File::isDirectory);
+            if (segmentDirs != null) {
+                segments += segmentDirs.length;
+            }
+        }
+        return segments;
+    }
+
+    /**
+     * The refresh job's checkpoint timeline writer, for the tests that read what a seal or a
+     * repair left behind in it.
+     */
+    protected static LiveViewCheckpointTimelineStoreWriter checkpointTimelineStoreWriter(LiveViewRefreshJob job) {
+        final LiveViewCheckpointTimelineStoreWriter writer = job.getCheckpointTimelineStoreWriterForTest();
         Assert.assertNotNull("the job must have sealed through its timeline writer", writer);
         return writer;
+    }
+
+    /**
+     * Asserts every repair root {@code instance} tracks is one of the two newest roots of its
+     * published timeline: the store writer removes the second-newest root only when it is one,
+     * so a tracked id below them would never go, and one the timeline does not hold names a root
+     * of another history.
+     */
+    protected static void assertRepairRootsAmongTheTwoNewest(LiveViewInstance instance) {
+        final LongList repairRootIds = instance.getCheckpointRepairRootIds();
+        if (repairRootIds.size() == 0) {
+            return;
+        }
+        final LongList ids = checkpointTimelineIds(instance);
+        final int n = ids.size();
+        for (int i = 0, m = repairRootIds.size(); i < m; i++) {
+            final long id = repairRootIds.getQuick(i);
+            Assert.assertTrue(
+                    "live view '" + instance.getDefinition().getViewName() + "' tracks repair root " + id
+                            + ", which is not one of the two newest roots of " + ids,
+                    (n > 0 && ids.getQuick(n - 1) == id) || (n > 1 && ids.getQuick(n - 2) == id)
+            );
+        }
+    }
+
+    /**
+     * The checkpoint ids of {@code instance}'s published timeline, in key order.
+     */
+    protected static LongList checkpointTimelineIds(LiveViewInstance instance) {
+        final LongList ids = new LongList();
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore store = new LiveViewCheckpointMetaStore(configuration);
+                LiveViewCheckpointTimelineReader reader = new LiveViewCheckpointTimelineReader(configuration)
+        ) {
+            store.of(dir);
+            reader.of(dir);
+            try (LiveViewCheckpointGenerationPin pin = store.pin()) {
+                reader.iterateAll(pin.getTimelineRootRef(), entry -> ids.add(entry.checkpointId));
+            }
+        }
+        return ids;
     }
 
     /**
@@ -591,6 +790,319 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
      */
     protected static LiveViewTestRefreshHooks hooks(LiveViewRefreshJob job) {
         return LiveViewTestRefreshHooks.install(job);
+    }
+
+    /**
+     * The view rows the head-miss departure fixture leaves: when {@code isDayRowKept}, the row
+     * {@code 2025-12-31T23:55 a 0.5} that the base may since have lost, then a row of {@code a}
+     * a minute from {@code 2026-01-01T00:00} to {@code 00:lastMinute}, each of {@code x = 1.0}.
+     * The one-minute frame of each holds itself and the row a minute below it, and the 23:55 row
+     * sits five minutes under the first: {@code s} is 1.0 at 00:00 and 2.0 above it.
+     */
+    protected static String headMissDepartureRows(boolean isDayRowKept, int lastMinute) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tsym\tx\ts\n");
+        if (isDayRowKept) {
+            sink.put("2025-12-31T23:55:00.000000Z\ta\t0.5\t0.5\n");
+        }
+        for (int minute = 0; minute <= lastMinute; minute++) {
+            sink.put("2026-01-01T00:").put(minute < 10 ? "0" : "").put(minute).put(":00.000000Z\ta\t1.0\t")
+                    .put(minute == 0 ? "1.0" : "2.0").put('\n');
+        }
+        return sink.toString();
+    }
+
+    /**
+     * Repairs the head-miss executor published on {@code job}: every route but the two resumes
+     * from a sealed anchor.
+     */
+    protected static long countHeadMissRepairs(LiveViewRefreshJob job) {
+        long repairs = 0;
+        for (int route = 0; route < LiveViewCheckpointRepairRoute.ROUTE_COUNT; route++) {
+            if (route != LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR
+                    && route != LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR) {
+                repairs += job.getStatsForTest().getRouteCount(route);
+            }
+        }
+        return repairs;
+    }
+
+    /**
+     * Rows of {@code a}, one a minute from {@code 2026-01-01T00:fromMinute} to
+     * {@code 00:toMinute}, each holding {@code x}, as the VALUES list of one INSERT.
+     */
+    protected static String minuteRowsOfA(int fromMinute, int toMinute, String x) {
+        final StringSink sink = new StringSink();
+        for (int minute = fromMinute; minute <= toMinute; minute++) {
+            if (minute > fromMinute) {
+                sink.put(", ");
+            }
+            sink.put("('2026-01-01T00:").put(minute < 10 ? "0" : "").put(minute).put(":00.000000Z', 'a', ").put(x).put(')');
+        }
+        return sink.toString();
+    }
+
+    /**
+     * Every catalogued segment the selected generation still references must have its file,
+     * whichever directory its kind puts it in. This is the assertion a reference count that
+     * retired one page too early fails.
+     */
+    protected static void assertCatalogueMatchesDisk(LiveViewInstance instance) {
+        final Set<Long> metaFiles = metaSegmentIds(instance);
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            metaStore.of(dir);
+            Assert.assertTrue("the generation must be readable", metaStore.isValid());
+            try (
+                    LiveViewCheckpointGenerationPin pin = metaStore.pin();
+                    LiveViewCheckpointSegmentDirectoryReader directory =
+                            new LiveViewCheckpointSegmentDirectoryReader(configuration)
+            ) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                final List<String> missing = new ArrayList<>();
+                directory.iterateAll(entry -> {
+                    if (entry.referenceCount <= 0) {
+                        return;
+                    }
+                    final boolean exists = entry.isMetadata()
+                            ? metaFiles.contains(entry.segmentId)
+                            : dataSegmentFileExists(instance, entry.segmentId);
+                    if (!exists) {
+                        missing.add((entry.isMetadata() ? "m." : "d.") + entry.segmentId);
+                    }
+                });
+                Assert.assertEquals(
+                        "the selected generation references unlinked segments " + missing,
+                        0,
+                        missing.size()
+                );
+                // The root the superblock names is the one page nothing may have
+                // reclaimed; a pending directory segment is not catalogued at all,
+                // so the check above cannot speak for it.
+                final long pending = metaStore.getSuperblock().pendingDirectorySegmentId;
+                if (pending != Numbers.LONG_NULL) {
+                    Assert.assertTrue(
+                            "the unregistered directory segment must survive, segmentId=" + pending,
+                            metaFiles.contains(pending)
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * The catalogued segment ids of the selected generation, whatever their kind.
+     */
+    protected static Set<Long> catalogue(LiveViewInstance instance) {
+        final Set<Long> ids = new HashSet<>();
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            metaStore.of(dir);
+            try (
+                    LiveViewCheckpointGenerationPin pin = metaStore.pin();
+                    LiveViewCheckpointSegmentDirectoryReader directory =
+                            new LiveViewCheckpointSegmentDirectoryReader(configuration)
+            ) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                directory.iterateAll(entry -> ids.add(entry.segmentId));
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * The number of entries the selected generation's segment catalogue holds.
+     */
+    protected static long catalogueSize(LiveViewInstance instance) {
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            metaStore.of(dir);
+            try (
+                    LiveViewCheckpointGenerationPin pin = metaStore.pin();
+                    LiveViewCheckpointSegmentDirectoryReader directory = new LiveViewCheckpointSegmentDirectoryReader(configuration)
+            ) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                return directory.size();
+            }
+        }
+    }
+
+    /**
+     * The files under the view's checkpoint directory, counted through every subdirectory.
+     */
+    protected static int checkpointFileCount(LiveViewInstance instance) {
+        return countFiles(new File(
+                new File(configuration.getDbRoot(), instance.getLiveViewToken().getDirName()),
+                LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME
+        ));
+    }
+
+    protected static boolean dataSegmentFileExists(LiveViewInstance instance, long segmentId) {
+        try (Path checkpointsDir = checkpointsDir(instance); Path path = new Path()) {
+            LiveViewCheckpointLayout.dataSegmentPath(path, checkpointsDir, segmentId);
+            return configuration.getFilesFacade().exists(path.$());
+        }
+    }
+
+    /**
+     * Catalogued segments with no file on disk. Every one is dead weight: a sweep
+     * has already unlinked what the entry names, so nothing can ever read it and
+     * no count decides anything about it.
+     */
+    protected static Set<Long> deadCatalogueEntries(LiveViewInstance instance) {
+        final Set<Long> metaFiles = metaSegmentIds(instance);
+        final Set<Long> dead = new HashSet<>();
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            metaStore.of(dir);
+            Assert.assertTrue("the generation must be readable", metaStore.isValid());
+            try (
+                    LiveViewCheckpointGenerationPin pin = metaStore.pin();
+                    LiveViewCheckpointSegmentDirectoryReader directory =
+                            new LiveViewCheckpointSegmentDirectoryReader(configuration)
+            ) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                directory.iterateAll(entry -> {
+                    final boolean exists = entry.isMetadata()
+                            ? metaFiles.contains(entry.segmentId)
+                            : dataSegmentFileExists(instance, entry.segmentId);
+                    if (!exists) {
+                        dead.add(entry.segmentId);
+                    }
+                });
+            }
+        }
+        return dead;
+    }
+
+    /**
+     * The metadata segment ids with a final-name file on disk. A purge unlinks the
+     * file but leaves the catalogue entry, so on-disk presence is the reclaim test.
+     */
+    protected static Set<Long> metaSegmentIds(LiveViewInstance instance) {
+        final Set<Long> ids = new HashSet<>();
+        try (Path checkpointsDir = checkpointsDir(instance); Path metaDir = new Path()) {
+            LiveViewCheckpointLayout.metaDirPath(metaDir, checkpointsDir);
+            final String[] names = new File(metaDir.toString()).list();
+            if (names != null) {
+                for (String name : names) {
+                    if (name.endsWith(LiveViewCheckpointLayout.TMP_SUFFIX)
+                            || !Chars.startsWith(name, LiveViewCheckpointLayout.META_SEGMENT_PREFIX)) {
+                        continue;
+                    }
+                    try {
+                        ids.add(Long.parseLong(name.substring(LiveViewCheckpointLayout.META_SEGMENT_PREFIX.length())));
+                    } catch (NumberFormatException ignore) {
+                        // A name that is not m.<number> is not a segment we track.
+                    }
+                }
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * The generation the superblock of {@code instance}'s checkpoint timeline names.
+     */
+    protected static long publishedCheckpointGeneration(LiveViewInstance instance) {
+        try (
+                Path checkpointsDir = new Path().of(configuration.getDbRoot())
+                        .concat(instance.getLiveViewToken())
+                        .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+                LiveViewCheckpointMetaStore store = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            store.of(checkpointsDir);
+            return store.getSuperblock().generation;
+        }
+    }
+
+    /**
+     * The length of the view's durable retirement queue, {@code _retirements}, or -1 when the
+     * view has none.
+     */
+    protected static long retirementQueueBytes(LiveViewInstance instance) {
+        final File retirements = retirementQueueFile(instance);
+        return retirements.exists() ? retirements.length() : -1;
+    }
+
+    /**
+     * The segment ids of the work items the view's durable retirement queue holds: after a
+     * 32-byte header, whose int at offset 12 counts the items, one 32-byte item each, whose first
+     * long is the segment id.
+     */
+    protected static Set<Long> retirementQueueSegmentIds(LiveViewInstance instance) throws IOException {
+        final Set<Long> ids = new HashSet<>();
+        final File retirements = retirementQueueFile(instance);
+        if (retirements.exists()) {
+            final ByteBuffer queue = ByteBuffer.wrap(Files.readAllBytes(retirements.toPath())).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0, n = queue.getInt(12); i < n; i++) {
+                ids.add(queue.getLong(32 + i * 32));
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * Catalogued segments no root of the selected generation references any more,
+     * whose file is nevertheless still on disk. Each one is collectable garbage
+     * waiting for a sweep - modulo the handful the fallback slot or a reader pin
+     * still protects, which is what keeps the bound above zero rather than at it.
+     */
+    protected static int uncollectedSegmentCount(LiveViewInstance instance) {
+        final Set<Long> metaFiles = metaSegmentIds(instance);
+        final int[] count = {0};
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            metaStore.of(dir);
+            Assert.assertTrue("the generation must be readable", metaStore.isValid());
+            try (
+                    LiveViewCheckpointGenerationPin pin = metaStore.pin();
+                    LiveViewCheckpointSegmentDirectoryReader directory =
+                            new LiveViewCheckpointSegmentDirectoryReader(configuration)
+            ) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                directory.iterateAll(entry -> {
+                    if (entry.referenceCount != 0) {
+                        return;
+                    }
+                    final boolean exists = entry.isMetadata()
+                            ? metaFiles.contains(entry.segmentId)
+                            : dataSegmentFileExists(instance, entry.segmentId);
+                    if (exists) {
+                        count[0]++;
+                    }
+                });
+            }
+        }
+        return count[0];
+    }
+
+    /**
+     * Commits a REPLACE_RANGE over {@code [lo, hi)} on the base table {@code (ts, sym, x)},
+     * holding one row {@code (lo, 'a', keptX)}, or none for a NaN {@code keptX}: what a
+     * materialized view's incremental refresh writes over a bucket range. The commit is left to
+     * the WAL apply job.
+     */
+    protected static void replaceBaseRange(long lo, long hi, double keptX) {
+        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("base"))) {
+            if (!Double.isNaN(keptX)) {
+                final TableWriter.Row row = walWriter.newRow(lo);
+                row.putSym(1, "a");
+                row.putDouble(2, keptX);
+                row.append();
+            }
+            walWriter.commitWithParams(lo, hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+        }
     }
 
     /**
@@ -644,6 +1156,29 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
         );
     }
 
+    private static Path checkpointsDir(LiveViewInstance instance) {
+        return new Path().of(configuration.getDbRoot())
+                .concat(instance.getLiveViewToken())
+                .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+    }
+
+    private static File retirementQueueFile(LiveViewInstance instance) {
+        return new File(
+                new File(new File(configuration.getDbRoot(), instance.getLiveViewToken().getDirName()), LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME),
+                LiveViewCheckpointLayout.RETIREMENT_QUEUE_FILE_NAME
+        );
+    }
+
+    private static int countFiles(File dir) {
+        final File[] files = dir.listFiles();
+        Assert.assertNotNull(files);
+        int count = 0;
+        for (File file : files) {
+            count += file.isDirectory() ? countFiles(file) : 1;
+        }
+        return count;
+    }
+
     // A keyed WINDOW JOIN from `left` onto the base, sorted on every output column so the
     // view and its copy compare row for row whatever order their tied rows scan in.
     private static String windowJoinSql(String left, String baseName, String keyColumn, String baseValueColumn, String filter) {
@@ -687,18 +1222,19 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     // A stalled stdout backs the async log ring up, and a full ring drops every record that
     // does not wait for a slot. Hosted CI agents stall it for seconds at a time, which dropped
     // the refresh job lines tests assert through LogCapture. A guaranteed logger waits instead.
-    // Both hooks carry their own names, so a subclass overriding setUp() or tearDown() without
-    // calling super cannot skip them.
+    // LiveViewCheckpointLifecycle, whose purge sweep runs inside the refresh job's seals, gets
+    // the same logger mode. Both hooks carry their own names, so a subclass overriding setUp()
+    // or tearDown() without calling super cannot skip them.
     @Before
     public void enableGuaranteedRefreshJobLogging() {
         if (isRefreshJobLoggingGuaranteed()) {
-            LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class);
+            LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
         }
     }
 
     @After
     public void restoreRefreshJobLogging() {
-        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class);
+        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
     }
 
     @Before
@@ -866,6 +1402,167 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
                 );
             }
         }
+    }
+
+    /**
+     * Asserts no root of {@code instance}'s checkpoint timeline, when it has one, sits above the
+     * newest row the view's table holds. A restart, and an in-place restore of the runtime, floor
+     * their restore at that row and put the head there, so a root above it makes every later
+     * publication of the timeline fail.
+     */
+    protected void assertNoCheckpointRootAboveTheNewestRow(LiveViewInstance instance) {
+        try (
+                Path checkpointsDir = new Path().of(engine.getConfiguration().getDbRoot())
+                        .concat(instance.getLiveViewToken())
+                        .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+                Path timelinePath = new Path()
+        ) {
+            LiveViewCheckpointLayout.timelinePath(timelinePath, checkpointsDir);
+            if (!engine.getConfiguration().getFilesFacade().exists(timelinePath.$())) {
+                return;
+            }
+        }
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        if (ladder.size() == 0) {
+            return;
+        }
+        final long newestRootTs = ladder.getQuick(ladder.size() - 2);
+        long durableMaxTs = Numbers.LONG_NULL;
+        try (TableReader reader = engine.getReader(instance.getLiveViewToken())) {
+            if (reader.size() > 0) {
+                durableMaxTs = reader.getMaxTimestamp();
+            }
+        }
+        if (durableMaxTs == Numbers.LONG_NULL || newestRootTs > durableMaxTs) {
+            Assert.fail("live view '" + instance.getDefinition().getViewName() + "' keeps a checkpoint root above the newest row its table holds [root="
+                    + newestRootTs + ", newestRow=" + durableMaxTs + ']');
+        }
+    }
+
+    /**
+     * Commits {@code departure}, which leaves the view's newest rows to a localized end-of-table
+     * head-miss rebuild that emits no row, and asserts the rebuild derived the state at the view's
+     * new frontier {@code frontierTs} the way {@code frontierStateRoute} names
+     * ({@link #FRONTIER_STATE_SKIP}, {@link #FRONTIER_STATE_RESTORE} or
+     * {@link #FRONTIER_STATE_WARM_UP}) and sealed a root there instead of retiring the timeline:
+     * one head-miss repair, {@code frontierTruncates} truncates of a splice at the frontier, the
+     * replay's and the derivation's base rows together {@code scanRows} (not asserted when
+     * negative: a repair that parks counts a row twice per park), the head at the frontier
+     * at the departure's base commit, no marker, and {@code ladder}. Over a timeline the frontier
+     * truncate retired, when {@code isFreshHistory}, the seal opens generation 1; otherwise the
+     * generation moves {@code generations} on.
+     */
+    protected void assertZeroRowDepartureSealsTheFrontier(
+            LiveViewRefreshJob job,
+            ZeroRowDeparture departure,
+            String frontierTs,
+            int frontierStateRoute,
+            long frontierTruncates,
+            long scanRows,
+            long generations,
+            boolean isFreshHistory,
+            String ladder
+    ) throws Exception {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        final LiveViewRefreshStats stats = job.getStatsForTest();
+        final long headMissRepairsBefore = countHeadMissRepairs(job);
+        final long generationBefore = publishedCheckpointGeneration(instance);
+        final long resetsBefore = instance.getCheckpointTimelineResets();
+        final long scanRowsBefore = instance.getO3ReplayScanRows();
+        final long sealsBefore = stats.get(LiveViewRefreshStats.HEAD_MISS_ZERO_ROW_FRONTIER_SEAL_COUNT);
+        final long restoresBefore = stats.get(LiveViewRefreshStats.HEAD_MISS_FRONTIER_STATE_RESTORE_COUNT);
+        final long warmUpsBefore = stats.get(LiveViewRefreshStats.HEAD_MISS_FRONTIER_STATE_WARM_UP_COUNT);
+        final long truncatesBefore = stats.get(LiveViewRefreshStats.HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT);
+        final long retiresBefore = stats.get(LiveViewRefreshStats.HEAD_MISS_SPLICE_ZERO_ROW_RETIRE_COUNT);
+        final long keepsBefore = stats.get(LiveViewRefreshStats.HEAD_MISS_TRUNCATE_ZERO_ROW_KEEP_COUNT);
+        departure.run();
+        drainWalQueue();
+        driveRefreshToQuiescence(job);
+        final long departureSeqTxn = engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("base"));
+        Assert.assertEquals("the head-miss rebuild repairs the departure", headMissRepairsBefore + 1, countHeadMissRepairs(job));
+        Assert.assertEquals("the seal lands at the frontier", sealsBefore + 1, stats.get(LiveViewRefreshStats.HEAD_MISS_ZERO_ROW_FRONTIER_SEAL_COUNT));
+        Assert.assertEquals(
+                "a restore derives the frontier state",
+                restoresBefore + (frontierStateRoute == FRONTIER_STATE_RESTORE ? 1 : 0),
+                stats.get(LiveViewRefreshStats.HEAD_MISS_FRONTIER_STATE_RESTORE_COUNT)
+        );
+        Assert.assertEquals(
+                "a warm-up derives the frontier state",
+                warmUpsBefore + (frontierStateRoute == FRONTIER_STATE_WARM_UP ? 1 : 0),
+                stats.get(LiveViewRefreshStats.HEAD_MISS_FRONTIER_STATE_WARM_UP_COUNT)
+        );
+        Assert.assertEquals(truncatesBefore + frontierTruncates, stats.get(LiveViewRefreshStats.HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT));
+        Assert.assertEquals("nothing retires", retiresBefore, stats.get(LiveViewRefreshStats.HEAD_MISS_SPLICE_ZERO_ROW_RETIRE_COUNT));
+        Assert.assertEquals("no watermark publishes a root", keepsBefore, stats.get(LiveViewRefreshStats.HEAD_MISS_TRUNCATE_ZERO_ROW_KEEP_COUNT));
+        if (scanRows >= 0) {
+            Assert.assertEquals("the replay's and the derivation's base rows", scanRows, instance.getO3ReplayScanRows() - scanRowsBefore);
+        }
+        if (isFreshHistory) {
+            Assert.assertEquals("the frontier truncate keeps no root", resetsBefore + 1, instance.getCheckpointTimelineResets());
+            Assert.assertEquals("the seal opens a fresh history", 1, publishedCheckpointGeneration(instance));
+        } else {
+            Assert.assertEquals("the timeline stays", resetsBefore, instance.getCheckpointTimelineResets());
+            Assert.assertEquals(generationBefore + generations, publishedCheckpointGeneration(instance));
+        }
+        assertCheckpointLadder(instance, ColumnType.isTimestampNano(instance.getDefinition().getBaseTimestampType()), ladder);
+        Assert.assertEquals("the head sits at the frontier", parseBaseTimestamp(instance, frontierTs), instance.getHeadCheckpointMaxTs());
+        Assert.assertEquals("at the departure's commit", departureSeqTxn, instance.getHeadCheckpointBaseSeqTxn());
+        try (Path dir = new Path().of(configuration.getDbRoot()).concat(instance.getLiveViewToken()).concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME)) {
+            Assert.assertFalse("the seal resolves the marker", LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir));
+        }
+        assertNoRefreshFaults("lv");
+    }
+
+    /**
+     * The restart after a zero-row departure sealed the view's frontier restores from that root,
+     * with the view holding {@code rows}; rows committed in order at exactly the frontier, and
+     * above it, by {@code tieValues}, fold over the restored state into {@code rowsWithTie}; and the
+     * next restart restores again, replaying their commit over the root from its own timestamp.
+     */
+    protected void assertTieAtTheFrontierFoldsOntoTheRestoredRoot(String rows, String tieValues, String rowsWithTie) throws Exception {
+        assertTieAtTheFrontierFoldsOntoTheRestoredRoot("SELECT ts, sym, x, s FROM lv", rows, tieValues, rowsWithTie);
+    }
+
+    /**
+     * As above, with the view's rows read through {@code rowsSql}, a query over {@code lv}
+     * ordered by its designated timestamp {@code ts}.
+     */
+    protected void assertTieAtTheFrontierFoldsOntoTheRestoredRoot(
+            String rowsSql,
+            String rows,
+            String tieValues,
+            String rowsWithTie
+    ) throws Exception {
+        restartLiveViewsAndRecover();
+        assertZeroRowDepartureRestored(rowsSql, rows);
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            execute("INSERT INTO base VALUES " + tieValues);
+            drainWalQueue();
+            driveRefreshToQuiescence(job);
+        }
+        assertZeroRowDepartureRows(rowsSql, rowsWithTie);
+        restartLiveViewsAndRecover();
+        assertZeroRowDepartureRestored(rowsSql, rowsWithTie);
+    }
+
+    /**
+     * Asserts every logical root of {@code instance}'s checkpoint timeline, ascending, one line
+     * each as {@code maxTimestamp -> effective row position}, with the timestamp printed in
+     * microseconds, or in nanoseconds when {@code isNanos}. See {@link #snapshotCheckpointLadder}.
+     */
+    protected void assertCheckpointLadder(LiveViewInstance instance, boolean isNanos, String expected) {
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        final StringSink sink = new StringSink();
+        for (int i = 0, n = ladder.size(); i < n; i += 2) {
+            if (isNanos) {
+                NanosFormatUtils.appendDateTimeNSec(sink, ladder.getQuick(i));
+            } else {
+                MicrosFormatUtils.appendDateTimeUSec(sink, ladder.getQuick(i));
+            }
+            sink.put(" -> ").put(ladder.getQuick(i + 1)).put('\n');
+        }
+        TestUtils.assertEquals("checkpoint ladder of live view '" + instance.getDefinition().getViewName() + "'", expected, sink);
     }
 
     /**
@@ -1064,11 +1761,11 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
-     * Whether {@link LiveViewRefreshJob} logs through a guaranteed logger for the test. A
-     * guaranteed record waits for a ring slot, so while stdout stalls the refresh job stalls
-     * with it. A suite that asserts no refresh job lines and runs refresh workers under a
-     * liveness deadline overrides this to return false, keeping a stdout stall out of its
-     * refresh workers.
+     * Whether {@link LiveViewRefreshJob} and {@link LiveViewCheckpointLifecycle} log through a
+     * guaranteed logger for the test. A guaranteed record waits for a ring slot, so while stdout
+     * stalls the refresh job stalls with it. A suite that asserts no refresh job lines and runs
+     * refresh workers under a liveness deadline overrides this to return false, keeping a stdout
+     * stall out of its refresh workers.
      */
     protected boolean isRefreshJobLoggingGuaranteed() {
         return true;
@@ -1109,6 +1806,22 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * Stops every live view the way a process stop does - the registry drops its instances and
+     * every reader and writer goes back - then registers them again from disk and drives the
+     * restart recovery to quiescence.
+     */
+    protected void restartLiveViewsAndRecover() {
+        engine.getLiveViewRegistry().clear();
+        engine.releaseAllReaders();
+        engine.releaseAllWriters();
+        engine.releaseInactive();
+        engine.buildViewGraphs();
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            driveRefreshToQuiescence(job);
+        }
+    }
+
+    /**
      * Removes every WAL directory of the base table, which is what a restore that captured the
      * applied table and not its WAL leaves behind.
      */
@@ -1141,6 +1854,35 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
         }
     }
 
+    private static long parseBaseTimestamp(LiveViewInstance instance, String timestamp) {
+        try {
+            return ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType()).parseFloorLiteral(timestamp);
+        } catch (NumericException e) {
+            throw new AssertionError("not a timestamp: " + timestamp, e);
+        }
+    }
+
+    private void assertZeroRowDepartureRestored(String rowsSql, String rows) throws Exception {
+        assertRestoredFromTimeline("lv");
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+        assertQuery("SELECT view_status FROM live_views() WHERE view_name = 'lv'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("view_status\nactive\n");
+        assertZeroRowDepartureRows(rowsSql, rows);
+        assertNoRefreshFaults("lv");
+    }
+
+    private void assertZeroRowDepartureRows(String rowsSql, String rows) throws Exception {
+        assertQuery(rowsSql)
+                .noLeakCheck()
+                .timestamp("ts")
+                .sizeMayVary()
+                .returns(rows);
+    }
+
     private LiveViewInstance restoreWitnessInstance(String viewName) {
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(viewName);
         Assert.assertNotNull("live view '" + viewName + "' is not registered", instance);
@@ -1150,5 +1892,14 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
                 instance.isCheckpointRestoreAttempted()
         );
         return instance;
+    }
+
+    /**
+     * A commit that moves the view's newest rows out of it: a REPLACE_RANGE, or an upsert over a
+     * deduplicating base.
+     */
+    @FunctionalInterface
+    protected interface ZeroRowDeparture {
+        void run() throws Exception;
     }
 }

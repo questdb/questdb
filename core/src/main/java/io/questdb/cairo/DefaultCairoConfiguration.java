@@ -230,7 +230,7 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getCommitMode() {
-        return CommitMode.NOSYNC;
+        return CommitMode.DEFAULT;
     }
 
     @Override
@@ -687,6 +687,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public long getMatViewRefreshMemoryLimitBytes() {
         return 0;
+    }
+
+    @Override
+    public int getMatViewRowExpiryCleanupMaxCachedPartitions() {
+        return 16_384;
+    }
+
+    @Override
+    public double getMatViewRowExpiryCleanupMinExpiredFraction() {
+        return 0.5;
     }
 
     @Override
@@ -1411,6 +1421,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlMaxGroupingSets() {
+        return 4096;
+    }
+
+    @Override
     public int getSqlMaxNegativeLimit() {
         return 10_000;
     }
@@ -1617,6 +1632,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getSymbolCacheMaxSize() {
+        return 256 * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getSymbolPatternIndexThreshold() {
         return 100;
     }
@@ -1667,6 +1687,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getTableStorageCacheTTL() {
+        return 600_000;
+    }
+
+    @Override
     public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
         return telemetryConfiguration;
     }
@@ -1699,6 +1724,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public int getVectorAggregateQueueCapacity() {
         return 1024;
+    }
+
+    @Override
+    public long getViewCompileBusyRetryTimeout() {
+        return 1000;
     }
 
     @Override
@@ -1896,6 +1926,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isCommitModeAdaptiveDowngrade() {
+        return false;
+    }
+
+    @Override
     public boolean isCopierChunkedEnabled() {
         return true;
     }
@@ -1983,6 +2018,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public boolean isMatViewRefreshMissingWalFilesFatal() {
         return false;
+    }
+
+    @Override
+    public boolean isMatViewRowExpiryCleanupEnabled() {
+        return true;
     }
 
     @Override
@@ -2102,6 +2142,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isSqlParquetRowGroupPruningEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlStreamGroupByEnabled() {
         return true;
     }
 

@@ -40,77 +40,76 @@ import org.jetbrains.annotations.NotNull;
 
 /**
  * The durable "prefix-preserving out-of-order repair in progress" marker,
- * {@code _checkpoints/_repairing}. It closes the crash-safety gap a
- * prefix-preserving repair opens: such a repair truncates the timeline down to
- * its surviving prefix (making an old prefix root the head) and only re-seals a
- * fresh head after the replay. Between the truncate and the re-seal the
- * superblock's watermark still names the discarded higher head, so an
- * incremental restore of the truncated head would replay base WAL from the
- * wrong coordinate and rehydrate silently wrong state.
+ * {@code _checkpoints/_repairing}. Such a repair truncates the timeline to its
+ * surviving prefix (making an old prefix root the head) and re-seals a fresh head
+ * only after the replay. In between, the superblock watermark still names the
+ * discarded head, so an incremental restore of the truncated head would replay base
+ * WAL from the wrong coordinate and rehydrate silently wrong state. The repair writes
+ * the marker durably <em>before</em> the truncate and clears it only <em>after</em>
+ * the post-replay seal. A restart that finds it treats the timeline as retired and
+ * rebuilds from the durable applied base table (see {@code LiveViewRefreshJob}'s
+ * restore path), which is always correct.
  * <p>
- * The marker forecloses that: it is written durably <em>before</em> the
- * truncate and cleared only <em>after</em> the post-replay seal. A restart that
- * finds it present treats the timeline as if retired and rebuilds from the
- * fully durable applied base table (see {@code LiveViewRefreshJob}'s restore
- * path), which is always correct.
+ * <b>Stale markers.</b> Two recorded fields let a restart ignore a marker that a crash
+ * left behind:
+ * <ul>
+ *   <li>{@link #readBaseGeneration(CairoConfiguration, Path) Base generation}: the
+ *   truncate publishes {@code baseGeneration + 1} and the seal
+ *   {@code baseGeneration + 2}, so a superblock generation above
+ *   {@code baseGeneration + 1} proves the repair completed.</li>
+ *   <li>{@link #readLvSeqTxn(CairoConfiguration, Path) Live view seqTxn}: the last txn
+ *   the view's own WAL had committed when the marker was written, immediately before
+ *   the commit that replaces the output. A truncate or splice publishes a generation
+ *   past {@code baseGeneration}, so a superblock still at {@code baseGeneration}, a
+ *   view sequencer still ending at the recorded seqTxn and a view table that applied
+ *   nothing past it prove the repair moved nothing durable. The table's applied
+ *   seqTxn is part of the proof because, under NOSYNC and ASYNC commit modes, an OS
+ *   crash can drop the sequencer's record of a replacement the table kept.
+ *   {@link Numbers#LONG_NULL} means not recorded, and the generation rule decides
+ *   alone. A marker written after the replacement commit, which the frontier truncate
+ *   that follows a published splice writes, records {@code LONG_NULL}: no seqTxn read
+ *   then can prove the repair moved nothing. So does a marker a repair writes ahead of
+ *   its commit over a live one: the generation it names was not restorable before it,
+ *   so proving that nothing moved would not make it restorable.</li>
+ * </ul>
+ * A torn or unreadable marker (reachable only when the marker write itself crashed,
+ * before any truncate) reads as {@link Numbers#LONG_NULL} and forces the conservative
+ * rebuild.
  * <p>
- * A recorded {@link #readBaseGeneration(CairoConfiguration, Path) base
- * generation} - the timeline generation the repair started from - lets a
- * restart distinguish a live repair from a stale marker that a crash left
- * behind after a successful seal: the truncate publishes
- * {@code baseGeneration + 1} and the seal publishes
- * {@code baseGeneration + 2}, so a superblock generation strictly greater than
- * {@code baseGeneration + 1} proves the repair completed and the marker is safe
- * to ignore. A torn or unreadable marker (only reachable if the marker write
- * itself crashed, before any truncate) reads as {@link Numbers#LONG_NULL} and
- * forces the conservative rebuild.
+ * <b>Layouts.</b> Fields the two versions share sit at the same offsets. Version 2
+ * ({@link #SIZE} bytes, written by this build) carries the seqTxn at
+ * {@link #LV_SEQ_TXN_OFFSET} and the CRC after it. Version 1 ({@link #V1_SIZE} bytes,
+ * written by older builds including 10.0.x) ends at the floor timestamp, has its CRC
+ * at {@link #V1_CRC_OFFSET} and reports no seqTxn. A version-1-only reader rejects a
+ * version 2 record on its size as torn. 10.0.x never meets one: its startup
+ * reconciliation first removes a checkpoint directory in this build's format.
  * <p>
- * A recorded {@link #readLvSeqTxn(CairoConfiguration, Path) live view seqTxn} -
- * the last transaction the view's own WAL had committed when the marker was
- * written - covers the other end of the window. A repair writes the marker
- * immediately before the commit that replaces its output, and a truncate or a
- * splice publishes a generation past {@code baseGeneration}. So a superblock
- * still at {@code baseGeneration}, a view sequencer that still ends at the
- * recorded seqTxn and a view table that has applied nothing past it prove the
- * repair moved nothing durable: the timeline still describes the output on
- * disk, and the marker is stale. The table's own applied seqTxn is part of the
- * proof because, under the NOSYNC and ASYNC commit modes, an OS crash can drop
- * the sequencer's record of a replacement the table kept. {@link Numbers#LONG_NULL}
- * means the seqTxn was not recorded, and the generation rule decides alone.
+ * <b>Crash safety of the write.</b> The file is one fixed-size, CRC-checked record
+ * staged through a {@code .tmp} sibling and renamed into place. If a crash precedes
+ * the rename, a previous record under the final name decides. Without one, the
+ * staged record decides - complete or torn depending on when the crash hit. The
+ * staged write maps an existing {@code .tmp} without truncating it, so a crash before
+ * it changes any byte of a complete leftover record leaves that older CRC-valid
+ * record to decide. An older record decides soundly. A marker written ahead of its
+ * repair's truncate and commit was interrupted before that repair moved anything
+ * durable. The frontier truncate that follows a published splice writes its marker
+ * after the commit, over the splice's own record, which names the generation before
+ * the splice: under the splice's generation it reads as live, as the truncate's own
+ * record does. Rewriting is atomic on POSIX; on Windows it briefly unlinks the previous
+ * record first, so a crash in that window leaves only the complete staged record (see
+ * {@link LiveViewCheckpointLayout#publishOverwrite}). {@link #exists} counts a staged
+ * record as a marker and the reads fall back to it when no final name exists. A
+ * publication that fails with no final record left keeps the staged one for the same
+ * reason: the record the rewrite unlinked may have been a live marker.
  * <p>
- * Two layouts exist, and every field both carry sits at the same offset.
- * Format version 2 ({@link #SIZE} bytes) carries the seqTxn at
- * {@link #LV_SEQ_TXN_OFFSET} and its CRC after it. Version 1
- * ({@link #V1_SIZE} bytes), which builds before it wrote (10.0.x among them),
- * ends at the floor timestamp and has its CRC at {@link #V1_CRC_OFFSET}. This
- * build writes version 2 and reads both; a version 1 record reports no seqTxn.
- * A build that reads only version 1 rejects a version 2 record on its size and
- * reads it as torn, which forces the conservative rebuild. 10.0.x never meets
- * one: its startup reconciliation removes a checkpoint directory in this
- * build's timeline format before anything reads the marker.
+ * <b>Markers beside no generation.</b> The marker goes with the timeline it guards, but a
+ * retire can remove {@code _timeline} and fail to unlink the marker. Nothing on disk tells
+ * that timeline's history from the next one, so the append that opens the next history
+ * removes the marker first, and a runtime history opens only once it is gone (see
+ * {@link LiveViewCheckpointTimelineStoreWriter#append}). No runtime history therefore
+ * stands beside a marker written for an older one.
  * <p>
- * The file is a single fixed-size, CRC-checked record staged through a
- * {@code .tmp} sibling and renamed into place. A crash ahead of the rename that
- * rewrites an existing marker keeps the previous record under the final name
- * beside the staged one, and the final name decides. With no previous record,
- * the crash leaves the record under the staged name alone: complete when the
- * crash came after the staged write, torn when it came during it. The staged
- * write maps an existing {@code .tmp} without truncating it, though: when it
- * runs over a complete leftover record and the crash comes before it has
- * changed any of that record's bytes, the older record survives intact and
- * CRC-valid, and that record decides. Either older record decides soundly: the
- * marker write precedes the interrupted repair's truncate and commit, so that
- * repair moved nothing durable and the older record's staleness verdict still
- * holds. Rewriting an existing marker is atomic on POSIX; on Windows it
- * briefly unlinks the previous record first, so a crash inside that window
- * leaves the staged record alone after all - the older record gone, the
- * complete new one staged - see
- * {@link LiveViewCheckpointLayout#publishOverwrite}. {@link #exists} counts the
- * staged record as a marker, and the reads fall back to it when no final name
- * exists, so a restart decides on a complete staged record exactly as it would
- * once the rename had published it. A torn one reads as
- * {@link Numbers#LONG_NULL} and forces the conservative rebuild. This type is
- * stateless; every method is static.
+ * This type is stateless; every method is static.
  */
 public final class LiveViewCheckpointRepairMarker {
 
@@ -147,8 +146,10 @@ public final class LiveViewCheckpointRepairMarker {
      * {@code LiveViewRefreshJob.isRepairMarkerLive}: the record carries a seqTxn,
      * the view's sequencer still ends at it, and the view's table has applied
      * nothing past it. Otherwise it sends a restart to the conservative rebuild,
-     * which the restatement guard may refuse. A crash between the two unlinks
-     * leaves the staged record alone, which the reads then fall back to.
+     * which the restatement guard may refuse. A record left once its timeline is
+     * retired goes at the next history opening, and no runtime history opens
+     * beside it (see the class doc). A crash between the two unlinks leaves the
+     * staged record alone, which the reads then fall back to.
      */
     public static void clear(@NotNull FilesFacade ff, @Transient @NotNull Path checkpointsDir) {
         try (Path path = new Path()) {
@@ -178,8 +179,10 @@ public final class LiveViewCheckpointRepairMarker {
      * torn record reports {@link Numbers#LONG_NULL} for both fields. With no
      * generation to test nothing proves the timeline unmoved, so the restart
      * reads it as live and rebuilds. That rebuild retires the timeline, which
-     * removes both names, but the restatement guard may refuse it, and a refused
-     * rebuild leaves the torn record in place for the next restart to meet again.
+     * removes both names once it removes {@code _timeline}, but the restatement
+     * guard may refuse it, and a refused rebuild, or a retire that cannot remove
+     * {@code _timeline}, leaves the torn record in place for the next restart to
+     * meet again.
      * A final record that fails its checks reads as torn too; the reads never
      * fall back from it to a staged one, since the final name is the record that
      * took effect.
@@ -224,13 +227,19 @@ public final class LiveViewCheckpointRepairMarker {
 
     /**
      * Durably writes the marker, staged through {@code _repairing.tmp} and
-     * renamed into place. Must be ordered before the repair's truncate
-     * publication and its replacement commit.
+     * renamed into place. Must be ordered before the truncate or splice
+     * publication it guards, and before the repair's replacement commit when
+     * that has not landed yet. A rename that fails keeps the staged record when
+     * no final record is left, so it counts as the marker until the caller's
+     * retire removes it with the timeline.
      *
      * @param baseGeneration the timeline generation the repair started from
      * @param floorTimestamp the truncate floor {@code R} (diagnostic)
-     * @param lvSeqTxn       the last seqTxn the live view's own WAL has committed;
-     *                       the repair's replacement must be the next commit
+     * @param lvSeqTxn       the last seqTxn the live view's own WAL has committed,
+     *                       when the repair's replacement must be the next commit,
+     *                       or {@link Numbers#LONG_NULL} when the replacement has
+     *                       already committed or a live marker stood over the
+     *                       generation
      */
     public static void write(
             @NotNull CairoConfiguration configuration,
@@ -272,8 +281,16 @@ public final class LiveViewCheckpointRepairMarker {
             // A second repair rewrites the fixed-name marker, so the destination
             // can already exist.
             if (LiveViewCheckpointLayout.publishOverwrite(ff, tmpPath.$(), finalPath.$()) != Files.FILES_RENAME_OK) {
-                ff.removeQuiet(tmpPath.$());
-                throw CairoException.critical(ff.errno())
+                // Read ahead of the probe below, which can overwrite it.
+                final int errno = ff.errno();
+                // The staged record goes only while a final record still decides. With
+                // none - a first write, or a Windows rewrite that unlinked the previous
+                // record, which can be a live marker - it is the complete record the
+                // rename would have published, and the only marker left on disk.
+                if (ff.exists(finalPath.$())) {
+                    ff.removeQuiet(tmpPath.$());
+                }
+                throw CairoException.critical(errno)
                         .put("could not publish live view checkpoint repair marker");
             }
         }

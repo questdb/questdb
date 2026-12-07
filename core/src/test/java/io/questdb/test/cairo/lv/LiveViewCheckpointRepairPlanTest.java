@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.lv.LiveViewCheckpointAnchorPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts.HighBoundTag;
 import io.questdb.cairo.lv.LiveViewCheckpointOutputKeyDomain;
@@ -877,6 +878,81 @@ public class LiveViewCheckpointRepairPlanTest {
     }
 
     @Test
+    public void testDependencyFloorOfARangeArmIsTheFrameFloorAtItsOutputFloor() {
+        // A frame [t - W, t] reaches its floor inclusively, so the state serving a row at exactly
+        // the output floor depends on the rows at outputFloor - W.
+        Assert.assertEquals(7_000, LiveViewCheckpointRepairPlan.dependencyFloor(10_000, BEGINNING, 3_000, NO_ANCHOR));
+        // A zero-width frame depends on the output floor's own rows only.
+        Assert.assertEquals(10_000, LiveViewCheckpointRepairPlan.dependencyFloor(10_000, BEGINNING, 0, NO_ANCHOR));
+        // Clamped up to the view's start, and saturating instead of wrapping below it.
+        Assert.assertEquals(8_000, LiveViewCheckpointRepairPlan.dependencyFloor(10_000, 8_000, 3_000, NO_ANCHOR));
+        Assert.assertEquals(Long.MIN_VALUE, LiveViewCheckpointRepairPlan.dependencyFloor(Long.MIN_VALUE + 5, BEGINNING, 100, NO_ANCHOR));
+        Assert.assertEquals(-50, LiveViewCheckpointRepairPlan.dependencyFloor(Long.MIN_VALUE + 5, -50, 100, NO_ANCHOR));
+        // Neither arm: nothing bounds the floor.
+        Assert.assertEquals(Long.MAX_VALUE, LiveViewCheckpointRepairPlan.dependencyFloor(10_000, BEGINNING, NO_RANGE, NO_ANCHOR));
+    }
+
+    @Test
+    public void testDependencyFloorOfAnAnchorArmIsItsOutputFloorsSegmentStart() {
+        Assert.assertEquals(8_000, LiveViewCheckpointRepairPlan.dependencyFloor(9_000, BEGINNING, NO_RANGE, SEGMENTS_OF_4000));
+        // An output floor on a segment start is its own floor.
+        Assert.assertEquals(8_000, LiveViewCheckpointRepairPlan.dependencyFloor(8_000, BEGINNING, NO_RANGE, SEGMENTS_OF_4000));
+        // One on the last tick of a segment depends on that whole segment, not on the next one.
+        Assert.assertEquals(4_000, LiveViewCheckpointRepairPlan.dependencyFloor(7_999, BEGINNING, NO_RANGE, SEGMENTS_OF_4000));
+        Assert.assertEquals(8_500, LiveViewCheckpointRepairPlan.dependencyFloor(9_000, 8_500, NO_RANGE, SEGMENTS_OF_4000));
+        // Both arms: the lower floor of the two.
+        Assert.assertEquals(8_000, LiveViewCheckpointRepairPlan.dependencyFloor(9_000, BEGINNING, 500, SEGMENTS_OF_4000));
+        Assert.assertEquals(7_500, LiveViewCheckpointRepairPlan.dependencyFloor(9_000, BEGINNING, 1_500, SEGMENTS_OF_4000));
+        // A non-zero origin leaves the segments below it and the first aligned one above it open
+        // below: the floor clamps to the view's start.
+        final LiveViewCheckpointAnchorPlan shifted = LiveViewCheckpointAnchorPlan.of('U', 4_000, 2_000, ColumnType.TIMESTAMP_MICRO);
+        Assert.assertNotNull(shifted);
+        Assert.assertEquals(BEGINNING, LiveViewCheckpointRepairPlan.dependencyFloor(1_000, BEGINNING, NO_RANGE, shifted));
+        Assert.assertEquals(BEGINNING, LiveViewCheckpointRepairPlan.dependencyFloor(5_000, BEGINNING, NO_RANGE, shifted));
+        Assert.assertEquals(500, LiveViewCheckpointRepairPlan.dependencyFloor(5_000, 500, NO_RANGE, shifted));
+        Assert.assertEquals(6_000, LiveViewCheckpointRepairPlan.dependencyFloor(7_000, BEGINNING, NO_RANGE, shifted));
+    }
+
+    @Test
+    public void testDependencyFloorOfAZonedAnchorIsNotMonotoneAcrossATransition() {
+        // ANCHOR DAILY '02:30' Europe/Berlin around the 2025 transitions. The half hour the
+        // fall-back repeats, 02:30 CEST on 10-26, carries an anchor value no instant below it
+        // carries, and the half hour after it floors back to 10-25's: its segment has no start of
+        // its own, so the floor drops to the view's start between two finite starts. So does the
+        // spring-forward day, whose run starts half an hour below its own anchor value.
+        final LiveViewCheckpointAnchorPlan berlin = LiveViewCheckpointAnchorPlan.ofTimeZone(
+                'd',
+                1,
+                MicrosTimestampDriver.floor("1970-01-01T02:30:00.000000Z"),
+                ColumnType.TIMESTAMP_MICRO,
+                "Europe/Berlin"
+        );
+        Assert.assertNotNull(berlin);
+        final long previousDayStart = MicrosTimestampDriver.floor("2025-10-25T00:30:00.000000Z");
+        Assert.assertEquals(previousDayStart, dependencyFloorOf(berlin, "2025-10-26T00:25:00.000000Z", BEGINNING));
+        Assert.assertEquals(BEGINNING, dependencyFloorOf(berlin, "2025-10-26T00:30:00.000000Z", BEGINNING));
+        Assert.assertEquals(BEGINNING, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", BEGINNING));
+        Assert.assertEquals(previousDayStart, dependencyFloorOf(berlin, "2025-10-26T01:10:00.000000Z", BEGINNING));
+        Assert.assertEquals(
+                MicrosTimestampDriver.floor("2025-10-26T01:30:00.000000Z"),
+                dependencyFloorOf(berlin, "2025-10-26T02:00:00.000000Z", BEGINNING)
+        );
+        Assert.assertEquals(BEGINNING, dependencyFloorOf(berlin, "2025-03-30T12:00:00.000000Z", BEGINNING));
+        Assert.assertEquals(
+                MicrosTimestampDriver.floor("2025-03-29T01:30:00.000000Z"),
+                dependencyFloorOf(berlin, "2025-03-30T00:50:00.000000Z", BEGINNING)
+        );
+        // A finite view start clamps the open-below floor, below and above the previous day's
+        // start alike.
+        final long startBelow = MicrosTimestampDriver.floor("2025-10-24T00:00:00.000000Z");
+        final long startAbove = MicrosTimestampDriver.floor("2025-10-26T00:21:00.000000Z");
+        Assert.assertEquals(previousDayStart, dependencyFloorOf(berlin, "2025-10-26T00:25:00.000000Z", startBelow));
+        Assert.assertEquals(startBelow, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", startBelow));
+        Assert.assertEquals(startAbove, dependencyFloorOf(berlin, "2025-10-26T00:25:00.000000Z", startAbove));
+        Assert.assertEquals(startAbove, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", startAbove));
+    }
+
+    @Test
     public void testDenialReasonNamesWhichBoundTheRepairLost() throws SqlException {
         // Localization is denied by a chain of guards, each describing a different lost
         // bound, and isLocalized() collapses all of them to false. The denial code is
@@ -1411,6 +1487,104 @@ public class LiveViewCheckpointRepairPlanTest {
     }
 
     @Test
+    public void testRemovedOutputFloorLeavesABoundaryRebuildAsItIs() throws SqlException {
+        // A boundary rebuild replaces from the lower of the trigger and the lowest row its
+        // replay emits, whatever the base lost below them, so its floor S is never one a
+        // removal can sit above.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        plan.of(new TestAnchors(), 5_000, 1_000, 9, 9, Numbers.LONG_NULL, NO_RANGE, NO_ROWS, NO_ANCHOR, true, 9_000, 6_000, 9_000, UNPRICED);
+        Assert.assertFalse(plan.isOutputFloorBelow(Long.MAX_VALUE));
+
+        plan.denyRemovedOutputFloor(1_000);
+        Assert.assertFalse(plan.isLocalized());
+        Assert.assertFalse(plan.isResumeFromAnchor());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DENIAL_NO_DEPENDENCY, plan.getDenialReason());
+        Assert.assertEquals(1_000, plan.getOutputLowTs());
+        Assert.assertEquals(1_000, plan.getReplayLowTs());
+    }
+
+    @Test
+    public void testRemovedOutputFloorTurnsALocalizedRebuildIntoTheBoundaryRebuild() throws SqlException {
+        // The shape the denial exists for: the trigger at 800, a row apply raced past it at
+        // 600, so R = 600 sits below the trigger, and L = R - W = 500.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        plan.of(new TestAnchors(), 800, BEGINNING, 7, 10, 600, 100, NO_ROWS, NO_ANCHOR, true, 1_000, 850, 1_000, UNPRICED);
+        Assert.assertTrue(plan.isLocalized());
+        Assert.assertEquals(600, plan.getOutputLowTs());
+        Assert.assertEquals(500, plan.getReplayLowTs());
+        Assert.assertEquals(951, plan.getHighTsExclusive());
+        Assert.assertFalse(plan.isOutputFloorBelow(600));
+        Assert.assertTrue(plan.isOutputFloorBelow(601));
+
+        plan.denyRemovedOutputFloor(BEGINNING);
+        Assert.assertFalse(plan.isLocalized());
+        Assert.assertFalse(plan.isResumeFromAnchor());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DISPOSITION_BOUNDARY_REBUILD, plan.getDisposition());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DENIAL_REMOVED_OUTPUT_FLOOR, plan.getDenialReason());
+        Assert.assertEquals("boundary rebuild",
+                LiveViewCheckpointRepairPlan.dispositionName(plan.getDisposition(), plan.getDenialReason()));
+        Assert.assertEquals("removed output floor",
+                LiveViewCheckpointRepairPlan.denialReasonName(plan.getDenialReason()));
+        Assert.assertEquals(BEGINNING, plan.getOutputLowTs());
+        Assert.assertEquals(BEGINNING, plan.getReplayLowTs());
+        Assert.assertTrue(plan.isHighBoundEof());
+        Assert.assertEquals(Numbers.LONG_NULL, plan.getHighTsExclusive());
+        Assert.assertFalse(plan.isRuntimeStatePreserved());
+        Assert.assertFalse(plan.isReplayStateKeyComplete());
+        Assert.assertFalse(plan.isOutputFloorBelow(Long.MAX_VALUE));
+    }
+
+    @Test
+    public void testRemovedOutputFloorTurnsAPricedRowsRebuildIntoTheBoundaryRebuild() throws SqlException {
+        // A ROWS localization with a priced interval and a proven key domain, so every
+        // coordinate the denial has to put back is set. R = 5_000, L = 3_000, H = 7_000.
+        final TestRowsBounds rows = new TestRowsBounds(3_000, HighBoundTag.FINITE, 7_000);
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        plan.of(new TestAnchors().add(2_000, 11), 5_000, 1_000, 9, 9, Numbers.LONG_NULL, NO_RANGE, rows, NO_ANCHOR, true, 9_000, 6_000, 9_000, new TestScanCost(1_000, 100_000));
+        Assert.assertTrue(plan.isLocalized());
+        Assert.assertEquals(5_000, plan.getOutputLowTs());
+        Assert.assertEquals(4_000, plan.getRebuildScanRows());
+        Assert.assertTrue(plan.hasOutputKeyDomain());
+        Assert.assertNotNull(plan.getOutputKeyDomain());
+
+        plan.denyRemovedOutputFloor(1_000);
+        Assert.assertFalse(plan.isLocalized());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DENIAL_REMOVED_OUTPUT_FLOOR, plan.getDenialReason());
+        Assert.assertEquals(1_000, plan.getOutputLowTs());
+        Assert.assertEquals(1_000, plan.getReplayLowTs());
+        Assert.assertEquals(HighBoundTag.EOF, plan.getHighBoundTag());
+        Assert.assertFalse(plan.hasOutputKeyDomain());
+        Assert.assertNull(plan.getOutputKeyDomain());
+        Assert.assertEquals(Numbers.LONG_NULL, plan.getRebuildScanRows());
+        Assert.assertEquals(Numbers.LONG_NULL, plan.getAnchorCheckpointId());
+    }
+
+    @Test
+    public void testRemovedOutputFloorTurnsAResumeIntoTheBoundaryRebuild() throws SqlException {
+        // A resume from the anchor at 300 reads and replaces from 301, below the trigger at
+        // 500.
+        final TestAnchors anchors = new TestAnchors().add(100, 11).add(300, 12);
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        plan.of(anchors, 500, BEGINNING, 9, 9, Numbers.LONG_NULL, 100, NO_ROWS, NO_ANCHOR, NOT_INSERT_ONLY, 900, NO_CHANGE_MAX_TS, NO_RUNTIME_FRONTIER, UNPRICED);
+        Assert.assertTrue(plan.isResumeFromAnchor());
+        Assert.assertEquals(301, plan.getOutputLowTs());
+        Assert.assertFalse(plan.isOutputFloorBelow(301));
+        Assert.assertTrue(plan.isOutputFloorBelow(302));
+
+        plan.denyRemovedOutputFloor(BEGINNING);
+        Assert.assertFalse(plan.isResumeFromAnchor());
+        Assert.assertFalse(plan.isLocalized());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DISPOSITION_BOUNDARY_REBUILD, plan.getDisposition());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DENIAL_REMOVED_OUTPUT_FLOOR, plan.getDenialReason());
+        Assert.assertEquals(Numbers.LONG_NULL, plan.getAnchorCheckpointId());
+        Assert.assertEquals(Numbers.LONG_NULL, plan.getAnchorMaxTs());
+        Assert.assertEquals(0, plan.getAnchorLogicalStateBytes());
+        Assert.assertEquals(BEGINNING, plan.getOutputLowTs());
+        Assert.assertEquals(BEGINNING, plan.getReplayLowTs());
+        Assert.assertTrue(plan.isHighBoundEof());
+    }
+
+    @Test
     public void testResumeOutputFloorEqualsScanFloorAndNeverLocalizes() throws SqlException {
         // A resume restores the anchor's state instead of warming one up, so every row
         // it reads is a row it emits: L and R coincide. Localization is a property of
@@ -1606,6 +1780,104 @@ public class LiveViewCheckpointRepairPlanTest {
     }
 
     @Test
+    public void testTriggerCorrectionClampsToStartFrom() throws SqlException {
+        // A trigger commit that reaches below the view's boundary at 1_000 corrects the view from
+        // the boundary, below the residual's floor at 1_500.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        planResidualAboveStartFrom(plan);
+
+        plan.bindCorrectionToTrigger(500, 1_000);
+        Assert.assertEquals(1_000, plan.getCorrectionTs());
+        Assert.assertEquals(1_500, plan.getRetireLowTs());
+        Assert.assertEquals(1_500, plan.getOutputLowTs());
+        Assert.assertEquals(1_400, plan.getReplayLowTs());
+        Assert.assertTrue(plan.isLocalized());
+    }
+
+    @Test
+    public void testTriggerCorrectionKeepsTheResidualFloor() throws SqlException {
+        // A residual whose floor at 600 is a row apply raced past the trigger at 800, which an
+        // eviction on the same apply may have taken. The residual's floor bounds what the repair
+        // re-reads, re-emits and re-versions: R = 600, L = R - W = 500 and H = 850 + W + 1 = 951.
+        // What a boundary rebuild may delete below the lowest row it re-emits stays the trigger's.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        planResidualBelowTheTrigger(plan);
+        Assert.assertEquals(600, plan.getCorrectionTs());
+        Assert.assertEquals(600, plan.getRetireLowTs());
+
+        plan.bindCorrectionToTrigger(800, BEGINNING);
+        Assert.assertEquals(800, plan.getCorrectionTs());
+        Assert.assertEquals(600, plan.getRetireLowTs());
+        Assert.assertEquals(600, plan.getOutputLowTs());
+        Assert.assertEquals(500, plan.getReplayLowTs());
+        Assert.assertEquals(HighBoundTag.FINITE, plan.getHighBoundTag());
+        Assert.assertEquals(951, plan.getHighTsExclusive());
+        Assert.assertTrue(plan.isLocalized());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DISPOSITION_BOUNDARY_REBUILD, plan.getDisposition());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DENIAL_NONE, plan.getDenialReason());
+    }
+
+    @Test
+    public void testTriggerCorrectionLowersCBelowTheResidualFloor() throws SqlException {
+        // A trigger below the residual's floor, in a closed segment the loop already repaired,
+        // corrects the view from the trigger, while the residual keeps its own floor.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        planResidualAboveStartFrom(plan);
+
+        plan.bindCorrectionToTrigger(1_200, 1_000);
+        Assert.assertEquals(1_200, plan.getCorrectionTs());
+        Assert.assertEquals(1_500, plan.getRetireLowTs());
+        Assert.assertEquals(1_500, plan.getOutputLowTs());
+        Assert.assertEquals(1_400, plan.getReplayLowTs());
+        Assert.assertTrue(plan.isLocalized());
+    }
+
+    @Test
+    public void testTriggerCorrectionOfANonDataTrigger() throws SqlException {
+        // A trigger that carries no timestamp authorises no deletion, whatever the view's boundary.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        planResidualAboveStartFrom(plan);
+
+        plan.bindCorrectionToTrigger(Numbers.LONG_NULL, 1_000);
+        Assert.assertEquals(Numbers.LONG_NULL, plan.getCorrectionTs());
+        Assert.assertEquals(1_500, plan.getRetireLowTs());
+        Assert.assertEquals(1_500, plan.getOutputLowTs());
+    }
+
+    @Test
+    public void testTriggerCorrectionSurvivesTheRemovedOutputFloorDenial() throws SqlException {
+        // The denial turns the localized rebuild into the boundary rebuild, which replaces from the
+        // lower of the trigger and the lowest row its replay emits.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        planResidualBelowTheTrigger(plan);
+        plan.bindCorrectionToTrigger(800, BEGINNING);
+
+        plan.denyRemovedOutputFloor(BEGINNING);
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DISPOSITION_BOUNDARY_REBUILD, plan.getDisposition());
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DENIAL_REMOVED_OUTPUT_FLOOR, plan.getDenialReason());
+        Assert.assertFalse(plan.isLocalized());
+        Assert.assertEquals(800, plan.getCorrectionTs());
+        Assert.assertEquals(600, plan.getRetireLowTs());
+        Assert.assertEquals(BEGINNING, plan.getOutputLowTs());
+        Assert.assertEquals(BEGINNING, plan.getReplayLowTs());
+    }
+
+    @Test
+    public void testTriggerCorrectionTravelsWithACopy() throws SqlException {
+        // A parked repair runs on its own copy of the plan.
+        final LiveViewCheckpointRepairPlan plan = newPlan();
+        planResidualBelowTheTrigger(plan);
+        plan.bindCorrectionToTrigger(800, BEGINNING);
+
+        final LiveViewCheckpointRepairPlan copy = newPlan();
+        copy.copyFrom(plan);
+        Assert.assertEquals(800, copy.getCorrectionTs());
+        Assert.assertEquals(600, copy.getRetireLowTs());
+        Assert.assertEquals(600, copy.getOutputLowTs());
+        Assert.assertEquals(500, copy.getReplayLowTs());
+    }
+
+    @Test
     public void testApplyAheadClassificationIsRequiredOnlyWhenItCanChangeThePlan() {
         // No gap: nothing to classify.
         Assert.assertFalse(LiveViewCheckpointRepairPlan.isApplyAheadClassificationRequired(100, 7, 7));
@@ -1705,6 +1977,16 @@ public class LiveViewCheckpointRepairPlanTest {
         Assert.assertEquals(BEGINNING, plan.getReplayLowTs());
     }
 
+    // The anchor arm's dependency floor alone, at a microsecond output floor.
+    private static long dependencyFloorOf(LiveViewCheckpointAnchorPlan anchorPlan, String outputFloor, long viewLowerBoundTimestamp) {
+        return LiveViewCheckpointRepairPlan.dependencyFloor(
+                MicrosTimestampDriver.floor(outputFloor),
+                viewLowerBoundTimestamp,
+                NO_RANGE,
+                anchorPlan
+        );
+    }
+
     /**
      * @return the native bytes a fresh plan holds once it has copied {@code plan}
      */
@@ -1715,6 +1997,24 @@ public class LiveViewCheckpointRepairPlanTest {
             Assert.assertEquals(plan.hasOutputKeyDomain(), copy.hasOutputKeyDomain());
             return Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LIVE_VIEW_IN_MEM) - before;
         }
+    }
+
+    /**
+     * A preclassified residual of a view whose {@code START FROM} boundary is 1_000: floor 1_500,
+     * ceiling 1_600, a RANGE look-behind of 100, so R = 1_500 and L = 1_400.
+     */
+    private static void planResidualAboveStartFrom(LiveViewCheckpointRepairPlan plan) throws SqlException {
+        plan.of(new TestAnchors(), 1_500, 1_000, 9, 9, Numbers.LONG_NULL, 100, NO_ROWS, NO_ANCHOR, true, 2_000, 1_600, 2_000, UNPRICED);
+        Assert.assertEquals(1_500, plan.getCorrectionTs());
+        Assert.assertTrue(plan.isLocalized());
+    }
+
+    /**
+     * A preclassified residual of a {@code START FROM BEGINNING} view: floor 600, ceiling 850, a
+     * RANGE look-behind of 100, and the durable output and the runtime at 1_000.
+     */
+    private static void planResidualBelowTheTrigger(LiveViewCheckpointRepairPlan plan) throws SqlException {
+        plan.of(new TestAnchors(), 600, BEGINNING, 9, 9, Numbers.LONG_NULL, 100, NO_ROWS, NO_ANCHOR, true, 1_000, 850, 1_000, UNPRICED);
     }
 
     /**

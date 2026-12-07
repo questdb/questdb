@@ -78,29 +78,38 @@ public class CaseFunctionFactory implements FunctionFactory {
 
             vars.add(bool);
             vars.add(value);
-
-            argsToPoke.add(bool);
-            argsToPoke.add(value);
         }
 
         if (elseBranch != null) {
             returnType = CaseCommon.getCommonType(returnType, elseBranch.getType(), elseBranchPosition, "CASE values cannot be bind variables");
-            argsToPoke.add(elseBranch);
         }
 
-        // next calculate cast functions
+        // Next calculate cast functions. A cast can close the value it replaces, so it replaces the
+        // value in args too: when this method throws, the caller closes the casts, not the values
+        // they replaced.
         for (int i = 1; i < n; i += 2) {
-            vars.setQuick(i, CaseCommon.getCastFunction(
+            final Function cast = CaseCommon.getCastToCommonTypeFunction(
                     vars.getQuick(i),
                     argPositions.getQuick(i),
                     returnType,
                     configuration,
                     sqlExecutionContext
-            ));
+            );
+            args.setQuick(i, cast);
+            vars.setQuick(i, cast);
         }
 
         if (elseBranch != null) {
-            elseBranch = CaseCommon.getCastFunction(elseBranch, elseBranchPosition, returnType, configuration, sqlExecutionContext);
+            elseBranch = CaseCommon.getCastToCommonTypeFunction(elseBranch, elseBranchPosition, returnType, configuration, sqlExecutionContext);
+            args.setQuick(n, elseBranch);
+        }
+
+        // args() holds what the picker evaluates, the casts to the common type rather than the
+        // values they wrap: isThreadSafe(), init() and close() read it, and a decimal cast is
+        // not thread-safe.
+        argsToPoke.addAll(vars);
+        if (elseBranch != null) {
+            argsToPoke.add(elseBranch);
         }
 
         final int argsLen = vars.size();

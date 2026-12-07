@@ -50,16 +50,17 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_REPAIR_COUNT;
 import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_YIELD_COUNT;
@@ -95,6 +96,12 @@ import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_YIELD_COUNT;
  */
 public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
 
+    // What startCheckpoint logs when the frees it retries once it lets the refresh latch go fail.
+    private static final String FAILED_FREEZE_FREE_LINE = "could not free live view runtime state after a checkpoint freeze";
+    // The reason the checkpoint freeze cases invalidate their view with.
+    private static final String FREEZE_HOLD_REASON = "invalidated during the freeze";
+    // The message of the failure the checkpoint freeze cases inject into the release of a parked capture's scratch.
+    private static final String INJECTED_RELEASE_FAILURE = "injected repair scratch release failure";
     // The route a repair took beside the rows it replayed taking it, which is the pair a
     // park holds apart for as many turns as it lasts.
     private static final String REPAIR_READING =
@@ -1170,7 +1177,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                 Assert.assertNotNull("the repair must park for the case to reach a second park", parked);
                 Assert.assertNotNull(
                         "the parked repair must hold a staged capture, or there is nothing to strand",
-                        stagedCapture(parked)
+                        parked.getCaptureForTest()
                 );
 
                 final ThrowingGroupKeySet injected = failTheNextUniquenessCopy(parked);
@@ -1796,6 +1803,80 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testCheckpointFreezeDiscardsTheParkedRepairOfAViewInvalidatedDuringItsHold() throws Exception {
+        // A checkpoint freeze takes the refresh latch of the view a repair is parked on and waits for the view's
+        // monitor, and the base-table writer invalidates the view meanwhile. The invalidation's free of the view's
+        // runtime state, which discards the parked repair, loses its latch CAS to the freeze, and the freeze makes
+        // it on its own thread once it lets the latch go: the capture hands its scratch and the payloads it froze
+        // back to the worker's writer, and the view keeps nothing in memory.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
+        assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                parkAStagedCapture(job);
+                final LiveViewInstance instance = viewInstance();
+                final LiveViewCheckpointTimelineStoreWriter writer = checkpointTimelineStoreWriter(job);
+                Assert.assertEquals("the parked capture must hold its scratch lease", 1, writer.getLeasedRepairScratchCountForTest());
+                Assert.assertTrue("the parked capture must hold the payloads it froze", writer.getRetainedFrozenPayloadBytesForTest() > 0);
+                final AtomicBoolean isFrozen = new AtomicBoolean();
+                final AtomicReference<Throwable> agentError = new AtomicReference<>();
+                final Thread agent = newCheckpointAgentThread(instance, isFrozen, agentError);
+                capture.start();
+                try {
+                    invalidateWhileTheAgentHoldsTheLatch(instance, agent);
+                    joinWithoutError(agent, agentError);
+                    capture.drain();
+                    capture.assertNotLogged(FAILED_FREEZE_FREE_LINE);
+                } finally {
+                    capture.stop();
+                }
+                Assert.assertTrue("the freeze of a view that is not dropped must be published", isFrozen.get());
+                Assert.assertTrue(instance.isFreezeInProgress());
+                Assert.assertNull("the freeze must discard the parked repair", instance.getSuspendedRepair());
+                Assert.assertEquals("the discard must return the capture's scratch lease", 0, writer.getLeasedRepairScratchCountForTest());
+                Assert.assertEquals("the discard must free the payloads the capture froze", 0, writer.getRetainedFrozenPayloadBytesForTest());
+                Assert.assertEquals("the discard must unlink the staged segment", 0, stagedTmpSegmentCount(instance));
+                Assert.assertNull(instance.getCompiledFactory());
+                Assert.assertNull(instance.getInMemoryTier());
+                Assert.assertNull(instance.getMemoryTracker());
+
+                // The worker's next pass finds the repair it parked gone, and leaves the view alone.
+                runOneRefreshPass(job);
+                Assert.assertTrue(instance.isInvalid());
+                TestUtils.assertEquals(FREEZE_HOLD_REASON, instance.getInvalidationReason());
+                Assert.assertNull(instance.getSuspendedRepair());
+                Assert.assertNull(instance.getCompiledFactory());
+                instance.endCheckpoint();
+                Assert.assertFalse(instance.isFreezeArmed());
+                execute("DROP LIVE VIEW lv");
+                Assert.assertFalse(engine.getLiveViewRegistry().hasView("lv"));
+            }
+        });
+    }
+
+    @Test
+    public void testCheckpointFreezeSurvivesAFailedFreeOfAParkedRepair() throws Exception {
+        // As testCheckpointFreezeDiscardsTheParkedRepairOfAViewInvalidatedDuringItsHold, but the discard of the
+        // parked repair fails on the freeze's thread. startCheckpoint has published its freeze by then, so it logs
+        // the failure and returns normally: a throw would keep the checkpoint from the endCheckpoint it owes, and the
+        // view would stay frozen with every later DROP parked behind the freeze.
+        assertCheckpointFreezeSurvivesAFailedFreeOfAParkedRepair(() -> {
+            throw CairoException.critical(0).put(INJECTED_RELEASE_FAILURE);
+        });
+    }
+
+    @Test
+    public void testCheckpointFreezeSurvivesAFreeOfAParkedRepairThatFailsWithAnError() throws Exception {
+        // As testCheckpointFreezeSurvivesAFailedFreeOfAParkedRepair, but the discard fails with an Error, as a
+        // close-time assert does under -ea. An Error that escaped startCheckpoint after it published its freeze would
+        // cost the endCheckpoint the agent owes just as an exception would, so startCheckpoint swallows it too.
+        assertCheckpointFreezeSurvivesAFailedFreeOfAParkedRepair(() -> {
+            throw new AssertionError(INJECTED_RELEASE_FAILURE);
+        });
+    }
+
+    @Test
     public void testDecliningTheIsolatedRuntimeUnderAParkedLoopLosesNoCorrection() throws Exception {
         // The runtime a parked repair is standing in can drift out from under it, and an
         // operator declining the isolated runtime mid-repair is the deterministic way to
@@ -1931,16 +2012,9 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
      *
      * @return the injected set, which records whether it actually fired
      */
-    private static ReadThrowingGroupKeySet failTheFirstUniquenessCopy(LiveViewRefreshJob job) throws Exception {
-        final Field jobUniquenessField = LiveViewRefreshJob.class.getDeclaredField("outputUniqueness");
-        jobUniquenessField.setAccessible(true);
-        final LiveViewCheckpointOutputUniqueness uniqueness =
-                (LiveViewCheckpointOutputUniqueness) jobUniquenessField.get(job);
+    private static ReadThrowingGroupKeySet failTheFirstUniquenessCopy(LiveViewRefreshJob job) {
         final ReadThrowingGroupKeySet injected = new ReadThrowingGroupKeySet();
-        final Field groupKeysField =
-                LiveViewCheckpointOutputUniqueness.class.getDeclaredField("groupKeys");
-        groupKeysField.setAccessible(true);
-        groupKeysField.set(uniqueness, injected);
+        job.getOutputUniquenessForTest().setGroupKeysForTest(injected);
         return injected;
     }
 
@@ -1958,18 +2032,12 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
      *
      * @return the injected set, which records whether it actually fired
      */
-    private static ThrowingGroupKeySet failTheNextUniquenessCopy(LiveViewCheckpointRepairSession session)
-            throws Exception {
+    private static ThrowingGroupKeySet failTheNextUniquenessCopy(LiveViewCheckpointRepairSession session) {
         final LiveViewCheckpointOutputUniqueness uniqueness = session.getOutputUniqueness();
-        final Field keyColumnIndexField =
-                LiveViewCheckpointOutputUniqueness.class.getDeclaredField("keyColumnIndex");
-        keyColumnIndexField.setAccessible(true);
-        keyColumnIndexField.setInt(uniqueness, LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN);
+        // of() empties the set the detector holds, so the seeded set goes in after it.
+        uniqueness.of(LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN);
         final ThrowingGroupKeySet injected = new ThrowingGroupKeySet(SEEDED_GROUP_KEY);
-        final Field groupKeysField =
-                LiveViewCheckpointOutputUniqueness.class.getDeclaredField("groupKeys");
-        groupKeysField.setAccessible(true);
-        groupKeysField.set(uniqueness, injected);
+        uniqueness.setGroupKeysForTest(injected);
         return injected;
     }
 
@@ -1978,12 +2046,22 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
      * fails on the first key {@code copyFrom} adds - which is what an allocation failure inside
      * {@link GroupKeySet#add(int)} looks like from suspend()'s side.
      */
-    private static void failTheUniquenessCopy(LiveViewCheckpointRepairSession session) throws Exception {
-        final LiveViewCheckpointOutputUniqueness uniqueness = session.getOutputUniqueness();
-        final Field groupKeysField =
-                LiveViewCheckpointOutputUniqueness.class.getDeclaredField("groupKeys");
-        groupKeysField.setAccessible(true);
-        groupKeysField.set(uniqueness, new ThrowingGroupKeySet());
+    private static void failTheUniquenessCopy(LiveViewCheckpointRepairSession session) {
+        session.getOutputUniqueness().setGroupKeysForTest(new ThrowingGroupKeySet());
+    }
+
+    // Holds the view's monitor while the checkpoint agent takes the refresh latch and blocks on that monitor, and
+    // invalidates the view through the base-table writer meanwhile: the invalidation's free, which discards the
+    // repair parked on the view, loses its latch CAS to the agent, which makes it once it lets the latch go.
+    private static void invalidateWhileTheAgentHoldsTheLatch(LiveViewInstance instance, Thread agent) {
+        synchronized (instance) {
+            agent.start();
+            awaitAgentBlockedHoldingTheLatch(agent, instance);
+            engine.invalidateLiveViewsForBaseTable(engine.verifyTableName("tx"), FREEZE_HOLD_REASON);
+            Assert.assertTrue(instance.isInvalid());
+            Assert.assertNotNull("the invalidation's free must lose to the freeze", instance.getSuspendedRepair());
+            Assert.assertNotNull(instance.getCompiledFactory());
+        }
     }
 
     private static boolean isFrame(StackTraceElement frame, Class<?> frameClass, String methodName) {
@@ -2006,25 +2084,64 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
     }
 
     /**
-     * The staged capture {@code session} is holding, read straight off the field rather than
-     * through {@code takeCapture()}, which would take it away from the parked repair.
+     * The freeze scratch the staged capture of {@code session} leased from its writer, for an
+     * identity comparison. It reads the capture rather than taking it, so the parked repair
+     * keeps it.
      */
-    private static Object stagedCapture(LiveViewCheckpointRepairSession session) throws Exception {
-        final Field captureField = LiveViewCheckpointRepairSession.class.getDeclaredField("capture");
-        captureField.setAccessible(true);
-        return captureField.get(session);
+    private static Object stagedCaptureScratch(LiveViewCheckpointRepairSession session) {
+        final LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = session.getCaptureForTest();
+        Assert.assertNotNull("the parked repair must hold a staged capture", capture);
+        return capture.getScratchForTest();
     }
 
-    /**
-     * The freeze scratch the staged capture of {@code session} leased from its writer, read off
-     * the capture's field for an identity comparison.
-     */
-    private static Object stagedCaptureScratch(LiveViewCheckpointRepairSession session) throws Exception {
-        final Object capture = stagedCapture(session);
-        Assert.assertNotNull("the parked repair must hold a staged capture", capture);
-        final Field scratchField = LiveViewCheckpointTimelineStoreWriter.RepairCapture.class.getDeclaredField("scratch");
-        scratchField.setAccessible(true);
-        return scratchField.get(capture);
+    // Parks a staged capture, invalidates its view while the checkpoint agent holds the refresh latch, and fails the
+    // agent's retried free of the view's runtime state: the release of the capture's scratch runs failRelease, which
+    // throws, once on the agent's thread. startCheckpoint logs the failure once and still returns with its freeze
+    // published, endCheckpoint ends that freeze, and DROP LIVE VIEW frees what the failed free left.
+    private void assertCheckpointFreezeSurvivesAFailedFreeOfAParkedRepair(Runnable failRelease) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
+        assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                parkAStagedCapture(job);
+                final LiveViewInstance instance = viewInstance();
+                final LiveViewCheckpointTimelineStoreWriter writer = checkpointTimelineStoreWriter(job);
+                final AtomicBoolean isFrozen = new AtomicBoolean();
+                final AtomicReference<Throwable> agentError = new AtomicReference<>();
+                final Thread agent = newCheckpointAgentThread(instance, isFrozen, agentError);
+                final AtomicReference<Thread> failedReleaseThread = new AtomicReference<>();
+                writer.setRepairScratchReleaseHookForTest(() -> {
+                    if (Thread.currentThread() == agent && failedReleaseThread.compareAndSet(null, agent)) {
+                        failRelease.run();
+                    }
+                });
+                capture.start();
+                try {
+                    invalidateWhileTheAgentHoldsTheLatch(instance, agent);
+                    joinWithoutError(agent, agentError);
+                    capture.drain();
+                    Assert.assertEquals(1, capture.countOccurrences(FAILED_FREEZE_FREE_LINE + " [view=lv"));
+                    Assert.assertEquals(1, capture.countOccurrences(INJECTED_RELEASE_FAILURE));
+                } finally {
+                    capture.stop();
+                    writer.setRepairScratchReleaseHookForTest(null);
+                }
+                Assert.assertSame("the discard must fail on the freeze's thread", agent, failedReleaseThread.get());
+                Assert.assertTrue("a freeze whose free failed must still be published", isFrozen.get());
+                Assert.assertTrue(instance.isFreezeInProgress());
+                instance.endCheckpoint();
+                Assert.assertFalse(instance.isFreezeArmed());
+                Assert.assertFalse(instance.isFreezeInProgress());
+
+                // With the freeze ended, DROP LIVE VIEW does not wait for it, and frees what the failed free left.
+                execute("DROP LIVE VIEW lv");
+                Assert.assertFalse(engine.getLiveViewRegistry().hasView("lv"));
+                Assert.assertNull(engine.getTableTokenIfExists("lv"));
+                Assert.assertNull(instance.getCompiledFactory());
+                Assert.assertNull(instance.getMemoryTracker());
+            }
+        });
     }
 
     private void assertViewMatchesRecompute() throws Exception {

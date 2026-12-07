@@ -60,11 +60,12 @@ static inline jlong _io_questdb_std_Files_mremap0
 
     void *orgAddr = (void *) address;
     void *newAddr = mmap(orgAddr, (size_t) newLen, prot, MAP_SHARED, (int) fd, offset);
+    if (newAddr == MAP_FAILED) {
+        // As mremap(2) does on Linux, a failed remap leaves the old mapping in place: the caller still owns it.
+        return -1;
+    }
     if (orgAddr != newAddr) {
         munmap(orgAddr, (size_t) previousLen);
-    }
-    if (newAddr == MAP_FAILED) {
-	    return -1;
     }
     return (jlong) newAddr;
 }
@@ -237,20 +238,12 @@ JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_getFileSystemStatus
         // the path, which is usually passed here is 256 chars
         // the FS name is 16
         strcpy((char *) lpszName, sb.f_fstypename);
-        switch (sb.f_type) {
-            // known apfs types
-            case 0x1C: // apfs
-            case 0x1a: // apfs too
-            case 0x19: // apfs, since MacOS 15.0.z Sequoia
-                return FLAG_FS_SUPPORTED * ((jlong) sb.f_type);
-            default:
-                // new MacOS releases change apfs f_type, so we need to check the name
-                // to prevent false negatives and scary messages in the logs and web console
-                if (strncmp((const char *) lpszName, "apfs", 4) == 0) {
-                    return FLAG_FS_SUPPORTED * ((jlong) sb.f_type);
-                }
-                return sb.f_type;
+        // macOS numbers file system types in the order it loads them, so a number names no file system: APFS has had
+        // 0x1a, 0x1c and 0x19, and HFS+ has 0x19 on macOS 26. Only the name tells APFS apart.
+        if (strncmp(sb.f_fstypename, "apfs", 4) == 0) {
+            return FLAG_FS_SUPPORTED * ((jlong) sb.f_type);
         }
+        return sb.f_type;
     }
     return 0;
 }

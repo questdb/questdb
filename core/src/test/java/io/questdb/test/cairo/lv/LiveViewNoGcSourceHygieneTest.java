@@ -24,8 +24,21 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.cairo.lv.LiveViewCheckpointByteArrayPool;
 import io.questdb.cairo.lv.LiveViewCheckpointCompaction;
+import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
+import io.questdb.cairo.lv.LiveViewCheckpointFunctionRoot;
+import io.questdb.cairo.lv.LiveViewCheckpointFunctionRootBuilder;
+import io.questdb.cairo.lv.LiveViewCheckpointKeyIndex;
+import io.questdb.cairo.lv.LiveViewCheckpointKeys;
+import io.questdb.cairo.lv.LiveViewCheckpointMetadata;
+import io.questdb.cairo.lv.LiveViewCheckpointRecordArena;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewCheckpointWindowRoot;
+import io.questdb.cairo.lv.LiveViewCheckpointWindowRootBuilder;
+import io.questdb.cairo.lv.LiveViewWindow;
+import io.questdb.cairo.lv.LiveViewWindowStateManifest;
+import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -122,11 +135,13 @@ public class LiveViewNoGcSourceHygieneTest {
                 1 byte[] getEncoded()
                 1 new byte[]
             LiveViewCheckpointByteArrayPool.java
-                # The pool of decoded per-root metadata images.
-                1 LiveViewCheckpointByteArrayPool
+                # The pool of decoded per-root metadata images, and the @TestOnly wrappers
+                # that reach them.
+                4 LiveViewCheckpointByteArrayPool
                 1 ObjList<byte[]> arrays
                 1 byte[] copy()
                 1 byte[] next()
+                1 byte[] nextForTest()
                 1 byte[] out
                 1 byte[] source
                 2 byte[] value
@@ -138,9 +153,12 @@ public class LiveViewNoGcSourceHygieneTest {
                 3 byte[] identity
                 1 byte[] previous
             LiveViewCheckpointFunctionIdentity.java
-                # A compiled function's identity and key schema, encoded once.
+                # A compiled function's identity and key schema, encoded once, and the
+                # @TestOnly wrappers that reach them.
                 1 byte[] borrowEncoded()
+                1 byte[] borrowEncodedForTest()
                 1 byte[] borrowEncodedKeySchema()
+                1 byte[] borrowEncodedKeySchemaForTest()
                 1 byte[] encode()
                 2 byte[] encoded
                 1 byte[] encodedKeySchema
@@ -148,30 +166,33 @@ public class LiveViewNoGcSourceHygieneTest {
                 1 byte[] sink
                 1 new byte[]
             LiveViewCheckpointFunctionRoot.java
-                # The identity and key schema a function root decodes once per root.
+                # The identity and key schema a function root decodes once per root, and the
+                # @TestOnly wrappers that reach them.
                 2 LiveViewCheckpointByteArrayPool
-                3 byte[] functionIdentity
+                4 byte[] functionIdentity
                 1 byte[] getFunctionIdentity()
                 1 byte[] getKeySchema()
-                3 byte[] keySchema
+                4 byte[] keySchema
                 2 new byte[]
             LiveViewCheckpointFunctionRootBuilder.java
-                # The identity and key schema a function root is built under.
-                5 byte[] functionIdentity
-                5 byte[] keySchema
+                # The identity and key schema a function root is built under, and the
+                # @TestOnly wrappers that reach them.
+                6 byte[] functionIdentity
+                6 byte[] keySchema
                 2 new byte[]
             LiveViewCheckpointMetadata.java
                 # The metadata codec's encoders and decoders for identities, key schemas
-                # and names.
+                # and names, and the @TestOnly wrappers that reach them.
                 1 LiveViewCheckpointByteArrayPool
                 1 byte[] EMPTY_KEY_SCHEMA
                 5 byte[] bytes
                 1 byte[] encodeKeySchema()
+                1 byte[] encodeKeySchemaForTest()
                 1 byte[] encodeUtf8()
                 1 byte[] encoded
-                1 byte[] left
+                2 byte[] left
                 2 byte[] readBytes()
-                1 byte[] right
+                2 byte[] right
                 3 byte[] sink
                 3 new byte[]
             LiveViewCheckpointPartitionMapEntry.java
@@ -181,9 +202,11 @@ public class LiveViewNoGcSourceHygieneTest {
                 1 byte[] copyScalarStateForTest()
                 2 new byte[]
             LiveViewCheckpointRootBuilder.java
-                # One function identity per function root a checkpoint root names.
+                # One function identity per function root a checkpoint root names, and the
+                # @TestOnly wrapper that reaches them.
                 2 LiveViewCheckpointByteArrayPool
                 1 ObjList<byte[]> functionIdentities
+                1 ObjList<byte[]> getFunctionIdentitiesForTest()
                 1 byte[] identity
             LiveViewCheckpointTimelineStoreReader.java
                 # The compiled function identity a restore looks its root up by.
@@ -200,39 +223,48 @@ public class LiveViewNoGcSourceHygieneTest {
                 1 byte[] resolvedIdentity
                 6 byte[] windowIdentity
             LiveViewCheckpointWindowRoot.java
-                # The identity, key schema and manifest a window root decodes once per root.
+                # The identity, key schema and manifest a window root decodes once per root,
+                # and the @TestOnly wrappers that reach them.
                 2 LiveViewCheckpointByteArrayPool
                 1 byte[] borrowWindowIdentity()
                 1 byte[] getKeySchema()
                 1 byte[] getManifest()
                 1 byte[] getWindowIdentity()
-                3 byte[] keySchema
-                3 byte[] manifest
-                3 byte[] windowIdentity
+                4 byte[] keySchema
+                4 byte[] manifest
+                4 byte[] windowIdentity
                 3 new byte[]
             LiveViewCheckpointWindowRootBuilder.java
-                # The identity, key schema and manifest a window root is built under.
-                6 byte[] keySchema
-                6 byte[] manifest
-                6 byte[] windowIdentity
+                # The identity, key schema and manifest a window root is built under, and the
+                # @TestOnly wrappers that reach them.
+                7 byte[] keySchema
+                7 byte[] manifest
+                7 byte[] windowIdentity
                 3 new byte[]
             LiveViewWindow.java
-                # The window's compiled key schema and name, encoded once.
+                # The window's compiled key schema and name, encoded once, and the @TestOnly
+                # wrappers that reach them.
                 1 byte[] borrowCheckpointKeySchema()
+                1 byte[] borrowCheckpointKeySchemaForTest()
                 1 byte[] borrowCheckpointWindowNameUtf8()
+                1 byte[] borrowCheckpointWindowNameUtf8ForTest()
                 1 byte[] checkpointKeySchema
                 1 byte[] checkpointWindowNameUtf8
             LiveViewWindowStateManifest.java
-                # The compiled manifest, encoded once from its component identities.
+                # The compiled manifest, encoded once from its component identities, and the
+                # @TestOnly wrapper that reaches it.
                 1 byte[] borrowEncoded()
+                1 byte[] borrowEncodedForTest()
                 1 byte[] encode()
                 2 byte[] encoded
                 1 byte[] getEncoded()
                 1 byte[] identity
                 1 new byte[]
             LiveViewWindowStatePlan.java
-                # The compiled window identity, encoded once and compared whole.
+                # The compiled window identity, encoded once and compared whole, and the
+                # @TestOnly wrapper that reaches it.
                 1 byte[] borrowWindowIdentity()
+                1 byte[] borrowWindowIdentityForTest()
                 1 byte[] candidateWindowIdentity
                 1 byte[] encodeWindowIdentity()
                 1 byte[] encoded
@@ -295,6 +327,15 @@ public class LiveViewNoGcSourceHygieneTest {
             "\\b(?:[Ff]enced[A-Za-z0-9_$]*[Cc]ommit|[Cc]ommit[A-Za-z0-9_$]*)\\s*\\([^)]*"
                     + "\\b(?:Callable|Consumer|Function|Runnable|Supplier)\\b",
             Pattern.DOTALL
+    );
+    /**
+     * A test reaching a member by reflection: opening it up, looking it up by name, or loading
+     * a class by name. The plural lookups, which list members without opening any up, do not
+     * match.
+     */
+    private static final Pattern REFLECTIVE_REACH = Pattern.compile(
+            "\\b(?:setAccessible|getDeclaredConstructor|getDeclaredField|getDeclaredMethod)\\s*\\("
+                    + "|\\bClass\\s*\\.\\s*forName\\s*\\("
     );
     // The tokens a specialized commit fence must show. Each names an API the fence cannot drop
     // without losing the property it exists for. Two of them pin a name instead of an API, and
@@ -598,6 +639,126 @@ public class LiveViewNoGcSourceHygieneTest {
                 sourceRoot.resolve("io/questdb/cairo/lv/LiveViewCheckpointCompaction.java"),
                 LiveViewCheckpointCompaction.class,
                 "compact"
+        );
+    }
+
+    @Test
+    public void testTestSeamsKeepPackageInternalsOffTheApi() {
+        // The live-view tests reach package-private members of io.questdb.cairo.lv through
+        // @TestOnly ...ForTest wrappers rather than by making them public, because a member's
+        // visibility is part of its contract. A borrowing or lending member - one that takes
+        // or hands out a compiled array without copying it, or nulls what a public getter
+        // returns - stays package-private. A class made public only so that tests can name it
+        // publishes no constructor, no field and no method besides the clear() and close() it
+        // implements for Mutable and QuietCloseable. A public field would hand every module a
+        // constant it inlines, or an array such as EMPTY_KEY_SCHEMA that every empty key
+        // schema shares.
+        final Object[][] borrowingMembers = {
+                {LiveViewCheckpointFunctionRootBuilder.class, new String[]{"clearBorrowedCompiled", "ofBorrowedCompiled"}},
+                {LiveViewCheckpointWindowRootBuilder.class, new String[]{"clearBorrowedCompiled", "ofBorrowedCompiled"}},
+                {LiveViewCheckpointFunctionRoot.class, new String[]{"clearBorrowedCompiled", "ofBuilder"}},
+                {LiveViewCheckpointWindowRoot.class, new String[]{"borrowWindowIdentity", "clearBorrowedCompiled", "ofBuilder"}},
+                {LiveViewWindow.class, new String[]{"borrowCheckpointKeySchema", "borrowCheckpointWindowNameUtf8"}},
+                {LiveViewCheckpointFunctionIdentity.class, new String[]{"borrowEncoded", "borrowEncodedKeySchema"}},
+                {LiveViewWindowStatePlan.class, new String[]{"borrowWindowIdentity"}},
+                {LiveViewWindowStateManifest.class, new String[]{"borrowEncoded"}}
+        };
+        for (Object[] owner : borrowingMembers) {
+            final Class<?> type = (Class<?>) owner[0];
+            final String[] names = (String[]) owner[1];
+            final List<String> found = new ArrayList<>();
+            for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+                final String name = method.getName();
+                if (name.equals("clearBorrowedCompiled")
+                        || name.equals("ofBorrowedCompiled")
+                        || name.equals("ofBuilder")
+                        || (name.startsWith("borrow") && !name.endsWith("ForTest"))) {
+                    Assert.assertFalse(
+                            type.getSimpleName() + '.' + name + " lends or borrows compiled state and must stay off the API",
+                            java.lang.reflect.Modifier.isPublic(method.getModifiers())
+                    );
+                    found.add(name);
+                }
+            }
+            found.sort(Comparator.naturalOrder());
+            Assert.assertEquals("the borrowing members of " + type.getSimpleName(), List.of(names), found);
+        }
+
+        final Class<?>[] testNamedTypes = {
+                LiveViewCheckpointByteArrayPool.class,
+                LiveViewCheckpointKeyIndex.class,
+                LiveViewCheckpointKeys.class,
+                LiveViewCheckpointMetadata.class,
+                LiveViewCheckpointRecordArena.class
+        };
+        for (Class<?> type : testNamedTypes) {
+            Assert.assertTrue(type.getSimpleName() + " must be public for the tests to name it", java.lang.reflect.Modifier.isPublic(type.getModifiers()));
+            Assert.assertEquals(type.getSimpleName() + " must declare no public constructor", 0, type.getConstructors().length);
+            Assert.assertEquals(type.getSimpleName() + " must declare no public field", List.of(), List.of(type.getFields()));
+            int testOnlyCount = 0;
+            for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+                final String name = method.getName();
+                if (java.lang.reflect.Modifier.isPublic(method.getModifiers())) {
+                    Assert.assertTrue(
+                            type.getSimpleName() + '.' + name + " is public but neither clear(), close() nor a test-only wrapper",
+                            name.equals("clear") || name.equals("close") || name.endsWith("ForTest")
+                    );
+                    if (name.endsWith("ForTest")) {
+                        testOnlyCount++;
+                    }
+                }
+            }
+            Assert.assertTrue(type.getSimpleName() + " must carry the test-only wrappers its tests call", testOnlyCount > 0);
+        }
+    }
+
+    @Test
+    public void testTestsReachPackageInternalsWithoutReflection() throws IOException {
+        // CLAUDE.md forbids tests to reach private state by reflection: a test that names a member
+        // by string still compiles after a rename, then fails or silently stops injecting at run
+        // time. The live-view tests reach io.questdb.cairo.lv through @TestOnly seams instead, so
+        // no source under io/questdb/test/cairo/lv may open a member up, look one up by name or
+        // load a class by name. The scan strips comments and literals, which keeps the samples
+        // below out of it. Reading public shape, as getDeclaredMethods(), getConstructors() and
+        // getFields() do in testTestSeamsKeepPackageInternalsOffTheApi, stays allowed.
+        final String[] reaches = {
+                "field.setAccessible(true);",
+                "type.getDeclaredConstructor();",
+                "type.getDeclaredField(\"slots\");",
+                "type.getDeclaredMethod(\"next\", int.class);",
+                "Class.forName(\"io.questdb.cairo.lv.LiveViewCheckpointKeys\");"
+        };
+        for (String reach : reaches) {
+            Assert.assertTrue("the scan must see " + reach, REFLECTIVE_REACH.matcher(stripCommentsAndLiterals(reach)).find());
+        }
+        Assert.assertFalse(
+                "the scan must let public-shape reads through",
+                REFLECTIVE_REACH.matcher("type.getDeclaredMethods(); type.getConstructors(); type.getFields();").find()
+        );
+
+        final Path testSourceRoot = findSourceRoot().getParent().resolveSibling("test").resolve("java");
+        final Path testPackageRoot = testSourceRoot.resolve("io/questdb/test/cairo/lv");
+        final List<Path> files;
+        try (Stream<Path> tree = Files.walk(testPackageRoot)) {
+            files = tree.filter(file -> Files.isRegularFile(file) && file.toString().endsWith(".java"))
+                    .sorted()
+                    .toList();
+        }
+        Assert.assertTrue("the live-view tests must be scanned", files.size() > 100);
+        final List<String> violations = new ArrayList<>();
+        for (int i = 0, n = files.size(); i < n; i++) {
+            final Path file = files.get(i);
+            final String code = stripCommentsAndLiterals(Files.readString(file, StandardCharsets.UTF_8));
+            final Matcher matcher = REFLECTIVE_REACH.matcher(code);
+            while (matcher.find()) {
+                addViolation(testSourceRoot, file, code, matcher.start(), matcher.group(), violations);
+            }
+        }
+        Assert.assertTrue(
+                "live-view tests reach production members by reflection; reach them through a @TestOnly"
+                        + " ...ForTest seam on the owning class instead:" + System.lineSeparator()
+                        + String.join(System.lineSeparator(), violations),
+                violations.isEmpty()
         );
     }
 
@@ -1170,6 +1331,88 @@ public class LiveViewNoGcSourceHygieneTest {
         );
     }
 
+    static Path findSourceRoot() {
+        Path current = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        while (current != null) {
+            final Path repositorySourceRoot = current.resolve("core/src/main/java");
+            if (Files.isDirectory(repositorySourceRoot.resolve("io/questdb/cairo/lv"))) {
+                return repositorySourceRoot;
+            }
+
+            final Path moduleSourceRoot = current.resolve("src/main/java");
+            if (Files.isDirectory(moduleSourceRoot.resolve("io/questdb/cairo/lv"))) {
+                return moduleSourceRoot;
+            }
+            current = current.getParent();
+        }
+        throw new AssertionError("cannot find core/src/main/java from " + System.getProperty("user.dir"));
+    }
+
+    static String stripCommentsAndLiterals(String source) {
+        final StringBuilder code = new StringBuilder(source.length());
+        int state = 0;
+        for (int i = 0, n = source.length(); i < n; i++) {
+            final char c = source.charAt(i);
+            final char next = i + 1 < n ? source.charAt(i + 1) : 0;
+            if (state == 0) {
+                if (c == '/' && next == '/') {
+                    code.append("  ");
+                    i++;
+                    state = 1;
+                } else if (c == '/' && next == '*') {
+                    code.append("  ");
+                    i++;
+                    state = 2;
+                } else if (c == '"' && next == '"' && i + 2 < n && source.charAt(i + 2) == '"') {
+                    code.append("   ");
+                    i += 2;
+                    state = 5;
+                } else if (c == '"') {
+                    code.append(' ');
+                    state = 3;
+                } else if (c == '\'') {
+                    code.append(' ');
+                    state = 4;
+                } else {
+                    code.append(c);
+                }
+            } else if (state == 1) {
+                if (c == '\n') {
+                    code.append('\n');
+                    state = 0;
+                } else {
+                    code.append(' ');
+                }
+            } else if (state == 2) {
+                if (c == '*' && next == '/') {
+                    code.append("  ");
+                    i++;
+                    state = 0;
+                } else {
+                    code.append(c == '\n' ? '\n' : ' ');
+                }
+            } else if (state == 3 || state == 4) {
+                final char delimiter = state == 3 ? '"' : '\'';
+                if (c == '\\' && next != 0) {
+                    code.append("  ");
+                    i++;
+                } else {
+                    code.append(c == '\n' ? '\n' : ' ');
+                    if (c == delimiter) {
+                        state = 0;
+                    }
+                }
+            } else if (c == '"' && next == '"' && i + 2 < n && source.charAt(i + 2) == '"') {
+                code.append("   ");
+                i += 2;
+                state = 0;
+            } else {
+                code.append(c == '\n' ? '\n' : ' ');
+            }
+        }
+        return code.toString();
+    }
+
     private static void assertEntrySetDetected(String source) {
         final List<String> violations = new ArrayList<>();
         findEntrySetIteration(
@@ -1732,23 +1975,6 @@ public class LiveViewNoGcSourceHygieneTest {
         final List<String> violations = new ArrayList<>();
         findPathToStringCalls(Path.of("source"), Path.of("source/Snippet.java"), code, violations);
         return !violations.isEmpty();
-    }
-
-    private static Path findSourceRoot() {
-        Path current = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
-        while (current != null) {
-            final Path repositorySourceRoot = current.resolve("core/src/main/java");
-            if (Files.isDirectory(repositorySourceRoot.resolve("io/questdb/cairo/lv"))) {
-                return repositorySourceRoot;
-            }
-
-            final Path moduleSourceRoot = current.resolve("src/main/java");
-            if (Files.isDirectory(moduleSourceRoot.resolve("io/questdb/cairo/lv"))) {
-                return moduleSourceRoot;
-            }
-            current = current.getParent();
-        }
-        throw new AssertionError("cannot find core/src/main/java from " + System.getProperty("user.dir"));
     }
 
     private static void findBoxedCollectionTypes(
@@ -2726,71 +2952,6 @@ public class LiveViewNoGcSourceHygieneTest {
 
     private static String singleLine(String value) {
         return value.replaceAll("\\s+", " ").trim();
-    }
-
-    private static String stripCommentsAndLiterals(String source) {
-        final StringBuilder code = new StringBuilder(source.length());
-        int state = 0;
-        for (int i = 0, n = source.length(); i < n; i++) {
-            final char c = source.charAt(i);
-            final char next = i + 1 < n ? source.charAt(i + 1) : 0;
-            if (state == 0) {
-                if (c == '/' && next == '/') {
-                    code.append("  ");
-                    i++;
-                    state = 1;
-                } else if (c == '/' && next == '*') {
-                    code.append("  ");
-                    i++;
-                    state = 2;
-                } else if (c == '"' && next == '"' && i + 2 < n && source.charAt(i + 2) == '"') {
-                    code.append("   ");
-                    i += 2;
-                    state = 5;
-                } else if (c == '"') {
-                    code.append(' ');
-                    state = 3;
-                } else if (c == '\'') {
-                    code.append(' ');
-                    state = 4;
-                } else {
-                    code.append(c);
-                }
-            } else if (state == 1) {
-                if (c == '\n') {
-                    code.append('\n');
-                    state = 0;
-                } else {
-                    code.append(' ');
-                }
-            } else if (state == 2) {
-                if (c == '*' && next == '/') {
-                    code.append("  ");
-                    i++;
-                    state = 0;
-                } else {
-                    code.append(c == '\n' ? '\n' : ' ');
-                }
-            } else if (state == 3 || state == 4) {
-                final char delimiter = state == 3 ? '"' : '\'';
-                if (c == '\\' && next != 0) {
-                    code.append("  ");
-                    i++;
-                } else {
-                    code.append(c == '\n' ? '\n' : ' ');
-                    if (c == delimiter) {
-                        state = 0;
-                    }
-                }
-            } else if (c == '"' && next == '"' && i + 2 < n && source.charAt(i + 2) == '"') {
-                code.append("   ");
-                i += 2;
-                state = 0;
-            } else {
-                code.append(c == '\n' ? '\n' : ' ');
-            }
-        }
-        return code.toString();
     }
 
     private static final class MethodRegion {

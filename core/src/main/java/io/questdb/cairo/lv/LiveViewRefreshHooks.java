@@ -51,6 +51,35 @@ public interface LiveViewRefreshHooks {
     }
 
     /**
+     * Called by the corrupt-root heal once it has checked the view's table against the roots it
+     * heals, immediately before it waits for the base apply, restores the predecessor root and
+     * scans the base. Inside the heal's try, so whatever the call throws reaches the heal's own
+     * error handling.
+     */
+    default void beforeCorruptRootHealScan() {
+    }
+
+    /**
+     * Called by a zero-row end-of-table head-miss rebuild that derives the window state at the
+     * view's new frontier, ahead of its replacement commit, once it has read that frontier and
+     * found its replay does not already hold the state there: immediately before it looks up the
+     * newest root at or below the frontier, and so ahead of the root's restore and of the fold of
+     * base rows that follows either route. Inside the replay's try, with the refresh latch held.
+     */
+    default void beforeHeadMissFrontierStateFold() {
+    }
+
+    /**
+     * Called by a head-miss rebuild on the turn that finishes it, once its replacement is
+     * applied and the consumed seqTxn advanced, immediately before its head seal and the
+     * resolution of its repair marker. When the rebuild's end-of-table splice kept roots
+     * above the view's new frontier, the truncate that drops them has run by then, whether
+     * it kept a prefix or retired the timeline.
+     */
+    default void beforeHeadMissHeadSeal() {
+    }
+
+    /**
      * Called by a keyed repair's hand-back right before it restores each frozen key into the
      * primary runtime, with that key's position in the hand-back. Position 0 follows
      * {@link #beforeKeyedTransplantRestore()}; at a higher position every key below it is
@@ -67,6 +96,14 @@ public interface LiveViewRefreshHooks {
     }
 
     /**
+     * Called by a refresh cycle that consumed base commits and emitted no row, once it has
+     * persisted the consumed watermark and before it decides whether the head checkpoint
+     * moves for those commits, with the refresh latch held.
+     */
+    default void beforeNoRowHeadCheckpoint() {
+    }
+
+    /**
      * Called by the WAL-loss re-derive after its entry broken-dependency check and before
      * its replay, with the refresh latch held, inside the try whose catch logs and refuses.
      */
@@ -78,6 +115,27 @@ public interface LiveViewRefreshHooks {
      * before it tries the latch, with no latch held.
      */
     default void beforeRefreshLatch() {
+    }
+
+    /**
+     * Called by a whole-range predecessor resume whose replay emitted no row from an anchor above
+     * the view's new frontier, which derives the window state at that frontier ahead of its
+     * replacement commit, once it has read the frontier: immediately before it looks up the newest
+     * root at or below the frontier, and so ahead of the root's restore and of the fold of base rows
+     * that follows either route. Inside the replay's try, with the refresh latch held.
+     */
+    default void beforeResumeFrontierStateFold() {
+    }
+
+    /**
+     * Called by a predecessor resume immediately before its head seal, once its replacement
+     * is applied and the consumed seqTxn advanced. When the resume's output ended below the
+     * newest root its splice kept, the truncate that drops the roots above the new frontier
+     * has run by then, whether it kept a prefix or retired the timeline. A resume holding no
+     * capture whose replay emitted no row calls it ahead of its read of the view's new
+     * frontier, and so ahead of the truncate and the publication that put the head there.
+     */
+    default void beforeResumeHeadSeal() {
     }
 
     /**
@@ -152,6 +210,37 @@ public interface LiveViewRefreshHooks {
      */
     default @Nullable Throwable onBaseMetadataClose() {
         return null;
+    }
+
+    /**
+     * Called by the derivation of the window state at a view's new frontier F, for a resume
+     * and for a head miss alike, once it has derived that state: right after it counts the
+     * route it took and ahead of the log line that reports it. A derivation that has nothing
+     * to derive or that throws does not reach it. Inside the replay's try, with the refresh
+     * latch held.
+     *
+     * @param viewName    the view's name
+     * @param isResume    true for a whole-range predecessor resume, false for a head miss
+     * @param isRestored  true when the state starts from a restored root, false when the fold
+     *                    starts from identity
+     * @param frontierTs  F
+     * @param floorTs     the dependency floor the derivation computed for F
+     * @param isOpenBelow whether F's anchor segment is open below
+     * @param rootMaxTs   the timestamp of the newest root at or below F, complete or not, or
+     *                    {@link io.questdb.std.Numbers#LONG_NULL} when the lookup found none or
+     *                    could not read the timeline
+     * @param foldRows    the base rows the fold read; zero when the restored root sits at F
+     */
+    default void onFrontierStateDerived(
+            String viewName,
+            boolean isResume,
+            boolean isRestored,
+            long frontierTs,
+            long floorTs,
+            boolean isOpenBelow,
+            long rootMaxTs,
+            long foldRows
+    ) {
     }
 
     /**

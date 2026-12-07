@@ -32,6 +32,7 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
@@ -41,6 +42,7 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractBootstrapTest;
@@ -48,6 +50,7 @@ import io.questdb.test.TestServerMain;
 import io.questdb.test.cutlass.qwp.e2e.RestartableQwpServer;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -95,6 +98,8 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     private static final String DEDUP_BASE = "quotes";
     private static final int DEDUP_SEED_COMMITS = 6;
     private static final String DEDUP_VIEW = "quotes_lv";
+    private static final String DEPARTED_BASE = "readings";
+    private static final String DEPARTED_VIEW = "readings_lv";
     private static final long FIRST_TS = MicrosTimestampDriver.floor("2026-02-02T00:00:00.000000Z");
     private static final String IN_MEMORY_VIEW = "trades_lv_mem";
     private static final Log LOG = LogFactory.getLog(LiveViewServerRestartTest.class);
@@ -174,6 +179,12 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     @Before
     @Override
     public void setUp() {
+        // A full async log ring drops every record that does not wait for a slot, and a hosted
+        // CI agent that starves the logging worker fills it: a Windows run lost every INFO line
+        // of 750ms of a server's life, the refresh job's among them. The cases assert those
+        // lines through LogCapture, so the refresh job gets a logger that waits instead, as
+        // AbstractLiveViewTest gives it.
+        LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class);
         super.setUp();
         TestUtils.unchecked(() -> {
             // Free ports rather than the class-wide offset, so a run on a shared machine does not
@@ -197,6 +208,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     @Override
     public void tearDown() throws Exception {
         capture.stop();
+        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class);
         super.tearDown();
     }
 
@@ -216,6 +228,8 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
         // hydrator starts from - and drives the upsert through the server while the base is
         // still missing from it. The two cold-catalogue checks around the upsert keep the case
         // honest: something that warmed the base in between would make it a test of nothing.
+        // That server runs without the row-expiry cleanup job, whose discovery hydrates every
+        // table while the catalogue is incomplete.
         assertMemoryLeak(() -> {
             final long frontierTs = seedTs(DEDUP_SEED_ROWS - 1);
             final String beforeRestart;
@@ -232,7 +246,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 beforeRestart = readRows(conn, viewRowsSql(DEDUP_VIEW));
             }
 
-            try (TestServerMain serverMain = startServer(); Connection conn = connect()) {
+            try (TestServerMain serverMain = startServerWithoutRowExpiryCleanup(); Connection conn = connect()) {
                 serverMain.awaitStartup();
                 final CairoEngine engine = serverMain.getEngine();
                 assertRestartRestoredFromTimeline(serverMain, conn, DEDUP_VIEW);
@@ -271,6 +285,232 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 assertNoRefreshFaults(serverMain, DEDUP_VIEW);
             }
         });
+    }
+
+    @Test
+    public void testDepartedNewestRowsOfAHeadMissRebuildSurviveAServerRestart() throws Exception {
+        // The three newest rows of a filtered view with a one-minute RANGE frame go in one upsert,
+        // the oldest of them to a new value and the two others out of the filter. A root every 29
+        // rows leaves the root below them half an hour under them, so a rebuild warming its frame
+        // from a minute below them repairs the view, and its output ends below the root it spliced
+        // at the newest row: the repair truncates at the new frontier and seals a root there. The
+        // base lost the day of the view's oldest row, which only the timeline keeps: each cold
+        // boot must restore from it rather than rebuild from the base.
+        assertMemoryLeak(() -> {
+            final String rowsSql = "SELECT ts::varchar, sym, x, s FROM " + DEPARTED_VIEW + " ORDER BY 1";
+            final StringBuilder expected = new StringBuilder("2025-12-31T23:55:00.000000Z\ta\t0.5\t0.5\n");
+            final StringBuilder firstBatch = new StringBuilder();
+            final StringBuilder secondBatch = new StringBuilder();
+            for (int minute = 0; minute <= 59; minute++) {
+                final String ts = "2026-01-01T00:" + (minute < 10 ? "0" : "") + minute + ":00.000000Z";
+                final StringBuilder batch = minute <= 30 ? firstBatch : secondBatch;
+                batch.append(batch.length() > 0 ? ", " : "").append("('").append(ts).append("', 'a', 1.0)");
+                if (minute <= 56) {
+                    expected.append(ts).append("\ta\t1.0\t").append(minute == 0 ? "1.0" : "2.0").append('\n');
+                }
+            }
+            expected.append("2026-01-01T00:57:00.000000Z\ta\t5.0\t6.0\n");
+            try (TestServerMain serverMain = startServer(29); Connection conn = connect()) {
+                execute(conn, "CREATE TABLE " + DEPARTED_BASE + " (ts TIMESTAMP, sym SYMBOL, x DOUBLE)"
+                        + " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
+                execute(conn, "CREATE LIVE VIEW " + DEPARTED_VIEW + " FLUSH EVERY 100ms START FROM BEGINNING AS"
+                        + " SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts RANGE BETWEEN '1' MINUTE PRECEDING AND CURRENT ROW) s"
+                        + " FROM " + DEPARTED_BASE + " WHERE x > 0");
+                final String[] statements = {
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2025-12-31T23:55:00.000000Z', 'a', 0.5)",
+                        "ALTER TABLE " + DEPARTED_BASE + " DROP PARTITION LIST '2025-12-31'",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES " + firstBatch,
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES " + secondBatch,
+                        // The newest rows leave the view, but for the oldest of them.
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:57:00.000000Z', 'a', 5.0),"
+                                + " ('2026-01-01T00:58:00.000000Z', 'a', -1.0), ('2026-01-01T00:59:00.000000Z', 'a', -1.0)"
+                };
+                for (String statement : statements) {
+                    execute(conn, statement);
+                    awaitCaughtUp(serverMain, conn, DEPARTED_BASE, DEPARTED_VIEW);
+                }
+                TestUtils.assertEquals(expected, readRows(conn, rowsSql));
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+            for (int restart = 0; restart < 2; restart++) {
+                try (TestServerMain serverMain = startServer(29); Connection conn = connect()) {
+                    assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
+                    TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", expected, readRows(conn, rowsSql));
+                    assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+                }
+            }
+            capture.drain();
+            capture.assertLogged("live view O3 head miss output ended below its spliced roots, truncating at the frontier [view=" + DEPARTED_VIEW + ",");
+            Assert.assertEquals(
+                    "both restarts must restore from the timeline",
+                    2,
+                    capture.countOccurrences("restored live view from checkpoint timeline [view=" + DEPARTED_VIEW + ",")
+            );
+            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+        });
+    }
+
+    @Test
+    public void testDepartedNewestRowThenCommitsWithoutRowsSurviveTwoServerRestarts() throws Exception {
+        // The newest row of a filtered view over a deduplicating base leaves it through an upsert
+        // to a value the filter rejects, and commits whose rows the filter rejects follow, each
+        // past a one-microsecond duration cadence. The newest timestamp the view has seen stays at
+        // the departed row, above the newest row the view holds, where no root may seal: a boot
+        // puts the head back on the newest row, and each publication after it would fail against
+        // such a root until the timeline retired. The base lost the day of the view's oldest row,
+        // which only the timeline keeps: each cold boot must restore from it, and the commits
+        // without rows between the two boots must publish without a failure.
+        assertMemoryLeak(() -> {
+            final String rowsSql = "SELECT ts::varchar, sym, x, s FROM " + DEPARTED_VIEW + " ORDER BY 1";
+            final String expected = """
+                    2025-12-31T12:00:00.000000Z\ta\t0.5\t0.5
+                    2026-01-01T00:01:00.000000Z\ta\t1.5\t2.0
+                    2026-01-01T00:02:00.000000Z\ta\t2.5\t4.5
+                    """;
+            try (TestServerMain serverMain = startServer(1, 1); Connection conn = connect()) {
+                execute(conn, "CREATE TABLE " + DEPARTED_BASE + " (ts TIMESTAMP, sym SYMBOL, x DOUBLE)"
+                        + " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
+                execute(conn, "CREATE LIVE VIEW " + DEPARTED_VIEW + " FLUSH EVERY 100ms START FROM BEGINNING AS"
+                        + " SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) s"
+                        + " FROM " + DEPARTED_BASE + " WHERE x > 0");
+                final String[] statements = {
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2025-12-31T12:00:00.000000Z', 'a', 0.5)",
+                        "ALTER TABLE " + DEPARTED_BASE + " DROP PARTITION LIST '2025-12-31'",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:01:00.000000Z', 'a', 1.5)",
+                        // One root seals both rows, at the newer of them.
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:02:00.000000Z', 'a', 2.5), ('2026-01-01T00:03:00.000000Z', 'a', 4.5)",
+                        // The newest row leaves the view.
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:03:00.000000Z', 'a', -4.5)",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:04:00.000000Z', 'a', -1.0)",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:05:00.000000Z', 'a', -1.0)",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:06:00.000000Z', 'a', -1.0)"
+                };
+                for (String statement : statements) {
+                    execute(conn, statement);
+                    awaitCaughtUp(serverMain, conn, DEPARTED_BASE, DEPARTED_VIEW);
+                }
+                TestUtils.assertEquals(expected, readRows(conn, rowsSql));
+                assertActive(conn, DEPARTED_VIEW);
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+            try (TestServerMain serverMain = startServer(1, 1); Connection conn = connect()) {
+                assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
+                TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", expected, readRows(conn, rowsSql));
+                for (int minute = 7; minute <= 9; minute++) {
+                    execute(conn, "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:0" + minute + ":00.000000Z', 'a', -1.0)");
+                    awaitCaughtUp(serverMain, conn, DEPARTED_BASE, DEPARTED_VIEW);
+                }
+                // No publication of the commits without rows failed.
+                assertActive(conn, DEPARTED_VIEW);
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+            try (TestServerMain serverMain = startServer(1, 1); Connection conn = connect()) {
+                assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
+                TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", expected, readRows(conn, rowsSql));
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+            capture.drain();
+            Assert.assertEquals(
+                    "both restarts must restore from the timeline",
+                    2,
+                    capture.countOccurrences("restored live view from checkpoint timeline [view=" + DEPARTED_VIEW + ",")
+            );
+            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+        });
+    }
+
+    @Test
+    public void testANewestDayDepartedInTwoCorrectionsKeepsTheRunningSumOfTheDayBeforeAcrossServerRestarts() throws Exception {
+        // The newest day's rows of an anchored view over a deduplicating base leave it in two
+        // upserts. The first takes a localized head miss, whose splice re-versions the new day's
+        // roots from that day's start; the second resumes from the root at 00:01, replays nothing
+        // and seals the state at the view's new frontier 23:58, which it derives from the root at
+        // 23:57 and the base row above it. Each cold boot restores from that root, and the late row
+        // at 23:59 after the first adds to the day's running sum: 1.5 + 2.5 + 1.0.
+        final LiveViewTestRefreshHooks hooks = new LiveViewTestRefreshHooks();
+        assertMemoryLeak(() -> {
+            final String rowsSql = "SELECT ts::varchar, sym, x, s FROM " + DEPARTED_VIEW + " ORDER BY 1";
+            final String keptRows = """
+                    2026-01-01T23:57:00.000000Z\ta\t1.5\t1.5
+                    2026-01-01T23:58:00.000000Z\ta\t2.5\t4.0
+                    """;
+            final String grownRows = keptRows + """
+                    2026-01-01T23:59:00.000000Z\ta\t1.0\t5.0
+                    2026-01-02T00:03:00.000000Z\ta\t3.0\t3.0
+                    """;
+            try (TestServerMain serverMain = startServer(1, hooks); Connection conn = connect()) {
+                execute(conn, "CREATE TABLE " + DEPARTED_BASE + " (ts TIMESTAMP, sym SYMBOL, x DOUBLE)"
+                        + " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
+                execute(conn, "CREATE LIVE VIEW " + DEPARTED_VIEW + " FLUSH EVERY 100ms START FROM BEGINNING AS"
+                        + " SELECT ts, sym, x, sum(x) OVER w s FROM " + DEPARTED_BASE + " WHERE x > 0"
+                        + " WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')");
+                final String[] statements = {
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T23:57:00.000000Z', 'a', 1.5)",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T23:58:00.000000Z', 'a', 2.5), ('2026-01-02T00:01:00.000000Z', 'a', 4.5)",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-02T00:02:00.000000Z', 'a', 8.5)",
+                        // The newest day's rows leave the view, one upsert at a time.
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-02T00:01:00.000000Z', 'a', -4.5)",
+                        "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-02T00:02:00.000000Z', 'a', -8.5)"
+                };
+                for (String statement : statements) {
+                    execute(conn, statement);
+                    awaitCaughtUp(serverMain, conn, DEPARTED_BASE, DEPARTED_VIEW);
+                }
+                TestUtils.assertEquals(keptRows, readRows(conn, rowsSql));
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+            try (TestServerMain serverMain = startServer(1, hooks); Connection conn = connect()) {
+                assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
+                TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", keptRows, readRows(conn, rowsSql));
+                execute(conn, "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T23:59:00.000000Z', 'a', 1.0)");
+                awaitCaughtUp(serverMain, conn, DEPARTED_BASE, DEPARTED_VIEW);
+                execute(conn, "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-02T00:03:00.000000Z', 'a', 3.0)");
+                awaitCaughtUp(serverMain, conn, DEPARTED_BASE, DEPARTED_VIEW);
+                TestUtils.assertEquals(grownRows, readRows(conn, rowsSql));
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+            try (TestServerMain serverMain = startServer(1, hooks); Connection conn = connect()) {
+                assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
+                TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", grownRows, readRows(conn, rowsSql));
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+            // The hooks, not the log: the logger drops an INFO record its ring has no slot for,
+            // which a slow console write can cause. assertRestartRestoredFromTimeline has
+            // checked each restart's route already.
+            final ObjList<LiveViewTestRefreshHooks.FrontierStateDerivation> derivations = hooks.getFrontierStateDerivations();
+            Assert.assertTrue(
+                    "the second correction's resume must derive the state at 23:58 from the root at 23:57: " + derivations,
+                    derivations.contains(new LiveViewTestRefreshHooks.FrontierStateDerivation(
+                            DEPARTED_VIEW,
+                            true,
+                            true,
+                            MicrosTimestampDriver.floor("2026-01-01T23:58:00.000000Z"),
+                            MicrosTimestampDriver.floor("2026-01-01T00:00:00.000000Z"),
+                            false,
+                            MicrosTimestampDriver.floor("2026-01-01T23:57:00.000000Z"),
+                            1
+                    ))
+            );
+            capture.drain();
+            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+        });
+    }
+
+    @Test
+    public void testDepartedNewestRowSurvivesAServerRestart() throws Exception {
+        // The newest row of a filtered view over a deduplicating base leaves it through an
+        // upsert to a value the filter rejects, and a late row lands between the root below it
+        // and the departed row. The base lost the day of the view's oldest row, which only the
+        // timeline keeps: each cold boot must restore from it rather than rebuild from the base.
+        assertMemoryLeak(() -> assertDepartedNewestRowSurvivesAServerRestart(false));
+    }
+
+    @Test
+    public void testDepartedNewestRowWithTheChainDeclinedSurvivesAServerRestart() throws Exception {
+        // As above, with the checkpoint chain declined: the departure's resume truncates at its
+        // anchor and replays nothing, and the anchor, the view's new frontier, is published at
+        // the departure's commit. The late row resumes from it, and each cold boot restores.
+        assertMemoryLeak(() -> assertDepartedNewestRowSurvivesAServerRestart(true));
     }
 
     @Test
@@ -915,6 +1155,51 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 .build();
     }
 
+    private void assertDepartedNewestRowSurvivesAServerRestart(boolean isChainDeclined) throws Exception {
+        final String rowsSql = "SELECT ts::varchar, sym, x, s FROM " + DEPARTED_VIEW + " ORDER BY 1";
+        final String expected = """
+                2025-12-31T12:00:00.000000Z\ta\t0.5\t0.5
+                2026-01-01T00:01:00.000000Z\ta\t1.5\t2.0
+                2026-01-01T00:01:30.000000Z\ta\t3.0\t5.0
+                """;
+        try (TestServerMain serverMain = startServer(1, isChainDeclined); Connection conn = connect()) {
+            execute(conn, "CREATE TABLE " + DEPARTED_BASE + " (ts TIMESTAMP, sym SYMBOL, x DOUBLE)"
+                    + " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
+            execute(conn, "CREATE LIVE VIEW " + DEPARTED_VIEW + " FLUSH EVERY 100ms START FROM BEGINNING AS"
+                    + " SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) s"
+                    + " FROM " + DEPARTED_BASE + " WHERE x > 0");
+            final String[] statements = {
+                    "INSERT INTO " + DEPARTED_BASE + " VALUES ('2025-12-31T12:00:00.000000Z', 'a', 0.5)",
+                    "ALTER TABLE " + DEPARTED_BASE + " DROP PARTITION LIST '2025-12-31'",
+                    "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:01:00.000000Z', 'a', 1.5)",
+                    "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:02:00.000000Z', 'a', 2.5)",
+                    // The newest row leaves the view.
+                    "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:02:00.000000Z', 'a', -2.5)",
+                    "INSERT INTO " + DEPARTED_BASE + " VALUES ('2026-01-01T00:01:30.000000Z', 'a', 3.0)"
+            };
+            for (String statement : statements) {
+                execute(conn, statement);
+                awaitCaughtUp(serverMain, conn, DEPARTED_BASE, DEPARTED_VIEW);
+            }
+            TestUtils.assertEquals(expected, readRows(conn, rowsSql));
+            assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+        }
+        for (int restart = 0; restart < 2; restart++) {
+            try (TestServerMain serverMain = startServer(1, isChainDeclined); Connection conn = connect()) {
+                assertRestartRestoredFromTimeline(serverMain, conn, DEPARTED_VIEW);
+                TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", expected, readRows(conn, rowsSql));
+                assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
+            }
+        }
+        capture.drain();
+        Assert.assertEquals(
+                "both restarts must restore from the timeline",
+                2,
+                capture.countOccurrences("restored live view from checkpoint timeline [view=" + DEPARTED_VIEW + ",")
+        );
+        capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+    }
+
     /**
      * Every row of {@code sql} as the client's QWP query client decodes it, one line each,
      * tab-separated, in the order the query returns them. A DOUBLE prints its shortest round-trip
@@ -969,10 +1254,72 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     }
 
     private TestServerMain startServer() {
+        return startServer(CHECKPOINT_ROWS);
+    }
+
+    private TestServerMain startServer(int checkpointRows) {
+        return startServer(checkpointRows, null);
+    }
+
+    // As above, with hooks, when not null, installed on every refresh job the server runs.
+    private TestServerMain startServer(int checkpointRows, @Nullable LiveViewTestRefreshHooks hooks) {
+        return startWithEnvVariables(
+                root,
+                bootstrap -> hooks == null ? new TestServerMain(bootstrap) : new TestServerMain(bootstrap) {
+                    @Override
+                    protected LiveViewRefreshJob newLiveViewRefreshJob(
+                            int workerId,
+                            int workerCount,
+                            CairoEngine engine,
+                            int sharedQueryWorkerCount
+                    ) {
+                        final LiveViewRefreshJob job = super.newLiveViewRefreshJob(workerId, workerCount, engine, sharedQueryWorkerCount);
+                        job.setHooksForTest(hooks);
+                        return job;
+                    }
+                },
+                PropertyKey.CAIRO_LIVE_VIEW_ENABLED.getEnvVarName(), "true",
+                PropertyKey.LIVE_VIEW_REFRESH_WORKER_COUNT.getEnvVarName(), "2",
+                PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS.getEnvVarName(), String.valueOf(checkpointRows),
+                PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
+                PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false"
+        );
+    }
+
+    // As above, with every resume's checkpoint chain declined when isChainDeclined.
+    private TestServerMain startServer(int checkpointRows, boolean isChainDeclined) {
+        if (!isChainDeclined) {
+            return startServer(checkpointRows);
+        }
+        return startWithEnvVariables(
+                PropertyKey.CAIRO_LIVE_VIEW_ENABLED.getEnvVarName(), "true",
+                PropertyKey.LIVE_VIEW_REFRESH_WORKER_COUNT.getEnvVarName(), "2",
+                PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS.getEnvVarName(), String.valueOf(checkpointRows),
+                PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES.getEnvVarName(), "0",
+                PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
+                PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false"
+        );
+    }
+
+    // As above, with the duration trigger of the seal cadence at checkpointMaxDurationMicros.
+    private TestServerMain startServer(int checkpointRows, long checkpointMaxDurationMicros) {
+        return startWithEnvVariables(
+                PropertyKey.CAIRO_LIVE_VIEW_ENABLED.getEnvVarName(), "true",
+                PropertyKey.LIVE_VIEW_REFRESH_WORKER_COUNT.getEnvVarName(), "2",
+                PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS.getEnvVarName(), String.valueOf(checkpointRows),
+                PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_MAX_DURATION_MICROS.getEnvVarName(), String.valueOf(checkpointMaxDurationMicros),
+                PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
+                PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false"
+        );
+    }
+
+    // As startServer(), without the row-expiry cleanup job.
+    private TestServerMain startServerWithoutRowExpiryCleanup() {
         return startWithEnvVariables(
                 PropertyKey.CAIRO_LIVE_VIEW_ENABLED.getEnvVarName(), "true",
                 PropertyKey.LIVE_VIEW_REFRESH_WORKER_COUNT.getEnvVarName(), "2",
                 PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS.getEnvVarName(), String.valueOf(CHECKPOINT_ROWS),
+                PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_ENABLED.getEnvVarName(), "false",
                 PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
                 PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false"
         );

@@ -27,9 +27,11 @@ package io.questdb.test.cairo.lv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.lv.LiveViewCheckpointCaptureLedger;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
 import io.questdb.cairo.lv.LiveViewCheckpointGenerationPin;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
+import io.questdb.cairo.lv.LiveViewCheckpointLifecycle;
 import io.questdb.cairo.lv.LiveViewCheckpointPurgeState;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointOutputKeyDomain;
@@ -48,6 +50,8 @@ import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
 import io.questdb.cairo.lv.LiveViewFunctionSnapshot;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewRefreshStats;
+import io.questdb.cairo.lv.LiveViewWindow;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -73,7 +77,8 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.lang.reflect.Field;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -159,6 +164,159 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                             capture.getFunctionIdentityQualificationCountForTest()
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testAnUnchainedCaptureCannotBeSeededFromItsPredecessor() throws Exception {
+        // A capture that does not chain re-versions each boundary out of its own pre-repair
+        // root, so it has no first link a predecessor could seed; beginRepair refuses the pair
+        // before it opens anything, and the 4-argument form seeds exactly the chains.
+        assertMemoryLeak(() -> {
+            createView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildHistory(job);
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer =
+                                new LiveViewCheckpointTimelineStoreWriter(configuration);
+                        Path checkpointsDir = checkpointsDir(instance)
+                ) {
+                    try {
+                        writer.beginRepair(checkpointsDir, null, null, false, true);
+                        Assert.fail("an unchained capture has no first link to seed");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(
+                                e.getFlyweightMessage(),
+                                "live view checkpoint repair cannot seed an unchained capture from its predecessor"
+                        );
+                    }
+                    try (LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = writer.beginRepair(checkpointsDir, null, null, true)) {
+                        Assert.assertTrue(capture.isChained());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAChainFromNothingFreezesItsFirstBoundaryComplete() throws Exception {
+        // buildKeyHistory's roots; the runtime holds a, k, c, d and e and carries the provisional
+        // stamp a resume's restore leaves, with nothing dirty. A chain over [00:15, 00:25) has one
+        // boundary, the 00:20 root, and R0 below it holds a alone. Seeded from R0, boundary 0
+        // freezes incrementally over it: 0 keys. A chain that is not seeded stands on nothing,
+        // whatever sits below the interval: boundary 0 freezes complete, the runtime's 5 keys,
+        // and the root it publishes for 00:20 holds exactly those - a seeded publication of the
+        // seeded freeze would hold R0's a alone.
+        assertMemoryLeak(() -> {
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildKeyHistory(job);
+                final LiveViewWindow window = instance.getAnchorWindow();
+                Assert.assertEquals(5, window.getAnchorMapSize());
+                final ObjList<WindowFunction> functions = unwrapWindowFunctions(instance);
+                final ObjList<LiveViewCheckpointTimelineEntry> entries = new ObjList<>();
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer =
+                                new LiveViewCheckpointTimelineStoreWriter(configuration);
+                        Path checkpointsDir = checkpointsDir(instance)
+                ) {
+                    stampRepairBaseline(window, functions);
+                    try (LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = writer.beginRepair(checkpointsDir, null, null, true)) {
+                        capture.collectBoundaries(ts(timestamp(15)), ts(timestamp(25)), entries);
+                        Assert.assertEquals(1, entries.size());
+                        Assert.assertEquals("seeded", "captures=1 incremental=1 keys=0", captureWindow(capture, entries.getQuick(0), functions, window));
+                    }
+                    stampRepairBaseline(window, functions);
+                    try (LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = writer.beginRepair(checkpointsDir, null, null, true, false)) {
+                        capture.collectBoundaries(ts(timestamp(15)), ts(timestamp(25)), entries);
+                        Assert.assertEquals(1, entries.size());
+                        Assert.assertEquals("from nothing", "captures=1 incremental=0 keys=5", captureWindow(capture, entries.getQuick(0), functions, window));
+                        publish(writer, capture, instance, ts(timestamp(25)), 0);
+                    }
+                }
+                final LiveViewCheckpointTimelineEntry boundary = entries.getQuick(0);
+                restoreRoot(instance, functions, boundary.maxTimestamp, boundary.checkpointId);
+                Assert.assertEquals("the 00:20 root holds a, k, c, d and e", 5, window.getAnchorMapSize());
+            }
+        });
+    }
+
+    @Test
+    public void testAChainedWindowFreezeLooksPastEntriesACompleteFreezeOmitted() throws Exception {
+        // Roots R0..R4 of an anchored view: a at 00:10, k at 00:20, c, d and e at 00:30, 00:40
+        // and 00:50, so R0 holds a and R1 holds a and k. A chain from nothing over the 00:30,
+        // 00:40 and 00:50 roots, each boundary frozen complete off a restored root: B0 off R1
+        // (a, k), B1 off R0 (a; k omitted), B2 off R1 again (a, and k back at the bytes B0
+        // staged for it). B2 probes k and finds only B0's entry, staged below B1's complete
+        // freeze, which no longer stands for the tree B2 is built on - B1's root, without k. So
+        // B2 puts k and its root holds a and k; elided against B0's entry, it would hold a alone.
+        assertMemoryLeak(() -> {
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildKeyHistory(job);
+                final ObjList<LiveViewCheckpointTimelineEntry> history = timelineEntries(instance);
+                final LiveViewWindow window = instance.getAnchorWindow();
+                final ObjList<WindowFunction> functions = unwrapWindowFunctions(instance);
+                final ObjList<LiveViewCheckpointTimelineEntry> entries = new ObjList<>();
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer =
+                                new LiveViewCheckpointTimelineStoreWriter(configuration);
+                        Path checkpointsDir = checkpointsDir(instance);
+                        LiveViewCheckpointTimelineStoreWriter.RepairCapture capture =
+                                writer.beginRepair(checkpointsDir, null, null, true, false)
+                ) {
+                    capture.collectBoundaries(ts(timestamp(25)), ts(timestamp(55)), entries);
+                    Assert.assertEquals(3, entries.size());
+                    restoreRoot(instance, functions, history.getQuick(1).maxTimestamp, history.getQuick(1).checkpointId);
+                    Assert.assertEquals("B0", "captures=1 incremental=0 keys=2", captureWindow(capture, entries.getQuick(0), functions, window));
+                    restoreRoot(instance, functions, history.getQuick(0).maxTimestamp, history.getQuick(0).checkpointId);
+                    Assert.assertEquals("B1", "captures=1 incremental=0 keys=1", captureWindow(capture, entries.getQuick(1), functions, window));
+                    restoreRoot(instance, functions, history.getQuick(1).maxTimestamp, history.getQuick(1).checkpointId);
+                    Assert.assertEquals("B2", "captures=1 incremental=0 keys=2", captureWindow(capture, entries.getQuick(2), functions, window));
+                    publish(writer, capture, instance, ts(timestamp(55)), 0);
+                }
+                final LiveViewCheckpointTimelineEntry b2 = entries.getQuick(2);
+                restoreRoot(instance, functions, b2.maxTimestamp, b2.checkpointId);
+                Assert.assertEquals("the 00:50 root holds a and k", 2, window.getAnchorMapSize());
+            }
+        });
+    }
+
+    @Test
+    public void testAChainedWindowFreezeLooksPastAPredecessorACompleteFreezeReplaced() throws Exception {
+        // buildKeyHistory's roots. A chain seeded from R1 (a, k) over the 00:30 and 00:40 roots:
+        // B0 frozen complete off R0 (a; k omitted, so its root, built on R1, drops k), B1 frozen
+        // complete off R1 (k back at the bytes R1 holds for it). B1 probes k, which no boundary
+        // staged, and must not reach the published R1, whose tree B0's complete freeze replaced.
+        // So B1 puts k and its root holds a and k; elided against R1's entry, it would hold a
+        // alone.
+        assertMemoryLeak(() -> {
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildKeyHistory(job);
+                final ObjList<LiveViewCheckpointTimelineEntry> history = timelineEntries(instance);
+                final LiveViewWindow window = instance.getAnchorWindow();
+                final ObjList<WindowFunction> functions = unwrapWindowFunctions(instance);
+                final ObjList<LiveViewCheckpointTimelineEntry> entries = new ObjList<>();
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer =
+                                new LiveViewCheckpointTimelineStoreWriter(configuration);
+                        Path checkpointsDir = checkpointsDir(instance);
+                        LiveViewCheckpointTimelineStoreWriter.RepairCapture capture =
+                                writer.beginRepair(checkpointsDir, null, null, true)
+                ) {
+                    capture.collectBoundaries(ts(timestamp(25)), ts(timestamp(45)), entries);
+                    Assert.assertEquals(2, entries.size());
+                    restoreRoot(instance, functions, history.getQuick(0).maxTimestamp, history.getQuick(0).checkpointId);
+                    Assert.assertEquals("B0", "captures=1 incremental=0 keys=1", captureWindow(capture, entries.getQuick(0), functions, window));
+                    restoreRoot(instance, functions, history.getQuick(1).maxTimestamp, history.getQuick(1).checkpointId);
+                    Assert.assertEquals("B1", "captures=1 incremental=0 keys=2", captureWindow(capture, entries.getQuick(1), functions, window));
+                    publish(writer, capture, instance, ts(timestamp(45)), 0);
+                }
+                final LiveViewCheckpointTimelineEntry b0 = entries.getQuick(0);
+                restoreRoot(instance, functions, b0.maxTimestamp, b0.checkpointId);
+                Assert.assertEquals("the 00:30 root holds a alone", 1, window.getAnchorMapSize());
+                final LiveViewCheckpointTimelineEntry b1 = entries.getQuick(1);
+                restoreRoot(instance, functions, b1.maxTimestamp, b1.checkpointId);
+                Assert.assertEquals("the 00:40 root holds a and k", 2, window.getAnchorMapSize());
             }
         });
     }
@@ -900,6 +1058,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                         "a published splice owes no repair marker",
                         hasRepairMarker()
                 );
+                // The replay emitted rows up to the newest root it re-versioned, so its output
+                // reaches the spliced ladder's top: no root sits above the frontier to truncate.
+                Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_ZERO_ROW_KEEP_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_ZERO_ROW_RETIRE_COUNT));
             }
 
             assertQuery("select ts, sym, s from lv order by ts")
@@ -2587,6 +2750,7 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                                 0,
                                 Numbers.LONG_NULL,
                                 Numbers.LONG_NULL,
+                                null,
                                 null
                         );
                         Assert.fail("expected append definition identity mismatch");
@@ -2634,6 +2798,69 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     }
                     assertLifecycleStateUnchanged("repair", state, lifecycleIdentity, pendingIdentity);
 
+                    // A capture the generation moved past, and watermarks that would move
+                    // backwards: both refusals come before the publication carries anything. A
+                    // writer on a purge state of its own moves the generation, so the engine's
+                    // state stays as the case seeded it.
+                    try (LiveViewCheckpointTimelineStoreWriter.RepairCapture stale =
+                                 writer.beginRepair(checkpointsDir, null, null, false)) {
+                        try (
+                                LiveViewCheckpointTimelineStoreWriter mover = new LiveViewCheckpointTimelineStoreWriter(configuration);
+                                LiveViewCheckpointTimelineStoreWriter.RepairCapture moving =
+                                        mover.beginRepair(checkpointsDir, null, null, false)
+                        ) {
+                            mover.publishRepair(
+                                    moving,
+                                    definitionTxn,
+                                    normalizedBaseSeqTxn(instance),
+                                    coveredLvSeqTxn(instance),
+                                    0,
+                                    lifecycleIdentity,
+                                    true,
+                                    Long.MAX_VALUE,
+                                    0
+                            );
+                        }
+                        try {
+                            writer.publishRepair(
+                                    stale,
+                                    definitionTxn,
+                                    normalizedBaseSeqTxn(instance),
+                                    coveredLvSeqTxn(instance),
+                                    0,
+                                    lifecycleIdentity,
+                                    true,
+                                    Long.MAX_VALUE,
+                                    0
+                            );
+                            Assert.fail("expected the repair capture to be refused over a moved generation");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint timeline moved under the repair capture");
+                        }
+                    }
+                    assertLifecycleStateUnchanged("repair over a moved generation", state, lifecycleIdentity, pendingIdentity);
+
+                    try (LiveViewCheckpointTimelineStoreWriter.RepairCapture capture =
+                                 writer.beginRepair(checkpointsDir, null, null, false)) {
+                        try {
+                            writer.publishRepair(
+                                    capture,
+                                    definitionTxn,
+                                    normalizedBaseSeqTxn(instance) - 1,
+                                    coveredLvSeqTxn(instance),
+                                    0,
+                                    lifecycleIdentity,
+                                    true,
+                                    Long.MAX_VALUE,
+                                    0
+                            );
+                            Assert.fail("expected the repair to be refused for a backward base watermark");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint generation watermarks must not move backwards");
+                        }
+                    }
+                    assertLifecycleStateUnchanged("repair with backward watermarks", state, lifecycleIdentity, pendingIdentity);
+
                     try {
                         writer.publishTruncate(
                                 checkpointsDir,
@@ -2651,6 +2878,226 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testARepairCarriesTheSweptEntriesOutOfTheCatalogue() throws Exception {
+        assertMemoryLeak(() -> {
+            createView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildHistory(job);
+                final LiveViewCheckpointPurgeState state = engine.getLiveViewCheckpointPurgeState();
+                final Set<Long> proposed = assertSweptEntriesPending(instance, state);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration, state);
+                        Path checkpointsDir = checkpointsDir(instance)
+                ) {
+                    Assert.assertTrue(retirementQueueSegmentIds(instance).containsAll(proposed));
+                    publishEmptyRepair(writer, checkpointsDir, instance);
+                    Assert.assertEquals(generationBefore + 1, publishedCheckpointGeneration(instance));
+                    assertNoneCatalogued(instance, proposed);
+                    Assert.assertNull(state.getPendingRetirements(instance.getLifecycleIdentity()));
+                    // Their entries gone, the next sweep drops their durable work items.
+                    writer.sweep(checkpointsDir, instance.getLiveViewToken().getTableId(), 0, instance.getLifecycleIdentity(), true);
+                    final Set<Long> queued = retirementQueueSegmentIds(instance);
+                    for (long segmentId : proposed) {
+                        Assert.assertFalse("the sweep must drop the work item of a carried entry, segmentId=" + segmentId, queued.contains(segmentId));
+                    }
+                }
+                assertCatalogueMatchesDisk(instance);
+            }
+        });
+    }
+
+    @Test
+    public void testAFailedRepairKeepsTheSweptEntriesForTheNextRepair() throws Exception {
+        assertMemoryLeak(() -> {
+            createView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildHistory(job);
+                final long lifecycleIdentity = instance.getLifecycleIdentity();
+                final LiveViewCheckpointPurgeState state = engine.getLiveViewCheckpointPurgeState();
+                final Set<Long> proposed = assertSweptEntriesPending(instance, state);
+                final int pendingIdentity = state.getPendingRetirementIdentityForTest(lifecycleIdentity);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration, state);
+                        Path checkpointsDir = checkpointsDir(instance)
+                ) {
+                    writer.setTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH);
+                    try {
+                        publishEmptyRepair(writer, checkpointsDir, instance);
+                        Assert.fail("the injected failure after the metadata publication must propagate");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "test failure after live view checkpoint metadata publication");
+                    }
+                    // The generation that names the entries stays authoritative, and so does the
+                    // proposal: the next publication carries them.
+                    Assert.assertEquals(generationBefore, publishedCheckpointGeneration(instance));
+                    Assert.assertTrue(catalogue(instance).containsAll(proposed));
+                    Assert.assertEquals(pendingIdentity, state.getPendingRetirementIdentityForTest(lifecycleIdentity));
+                    Assert.assertEquals(proposed, pendingRetirements(state, lifecycleIdentity));
+
+                    writer.setTestFailureStage(0);
+                    publishEmptyRepair(writer, checkpointsDir, instance);
+                    Assert.assertEquals(generationBefore + 1, publishedCheckpointGeneration(instance));
+                    assertNoneCatalogued(instance, proposed);
+                    Assert.assertNull(state.getPendingRetirements(lifecycleIdentity));
+                }
+                // The failed attempt renamed its catalogue segment into place, and no generation
+                // catalogues it, so a reconciliation reclaims it.
+                Assert.assertFalse(uncataloguedMetaSegmentIds(instance).isEmpty());
+                reconcile(instance);
+                Assert.assertEquals(Set.of(), uncataloguedMetaSegmentIds(instance));
+                assertCatalogueMatchesDisk(instance);
+            }
+        });
+    }
+
+    @Test
+    public void testARepairRefusesToRetireAReferencedEntry() throws Exception {
+        assertMemoryLeak(() -> {
+            createView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildHistory(job);
+                final LiveViewCheckpointPurgeState state = engine.getLiveViewCheckpointPurgeState();
+                final long referencedSegmentId = newestReferencedDataSegmentId(instance);
+                final LongList proposal = new LongList();
+                proposal.add(referencedSegmentId);
+                state.replacePendingRetirements(instance.getLifecycleIdentity(), proposal);
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration, state);
+                        Path checkpointsDir = checkpointsDir(instance)
+                ) {
+                    try {
+                        publishEmptyRepair(writer, checkpointsDir, instance);
+                        Assert.fail("a repair must refuse to retire the entry of a referenced segment");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(
+                                e.getFlyweightMessage(),
+                                "cannot retire the entry of a referenced live view checkpoint segment [segmentId=" + referencedSegmentId + ","
+                        );
+                    }
+                }
+                Assert.assertEquals(generationBefore, publishedCheckpointGeneration(instance));
+                Assert.assertTrue(catalogue(instance).contains(referencedSegmentId));
+                assertCatalogueMatchesDisk(instance);
+            }
+        });
+    }
+
+    @Test
+    public void testARepairSkipsAProposedEntryTheCatalogueNoLongerHolds() throws Exception {
+        assertMemoryLeak(() -> {
+            createView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildHistory(job);
+                final long lifecycleIdentity = instance.getLifecycleIdentity();
+                final LiveViewCheckpointPurgeState state = engine.getLiveViewCheckpointPurgeState();
+                final Set<Long> proposed = assertSweptEntriesPending(instance, state);
+                final LongList carried = new LongList();
+                carried.addAll(state.getPendingRetirements(lifecycleIdentity));
+                final long generationBefore = publishedCheckpointGeneration(instance);
+                try (
+                        LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration, state);
+                        Path checkpointsDir = checkpointsDir(instance)
+                ) {
+                    publishEmptyRepair(writer, checkpointsDir, instance);
+                    assertNoneCatalogued(instance, proposed);
+                    // Proposed once more, as a sweep that ran ahead of the carry would have: the
+                    // entries are gone, so the next repair skips them and publishes.
+                    state.replacePendingRetirements(lifecycleIdentity, carried);
+                    publishEmptyRepair(writer, checkpointsDir, instance);
+                    Assert.assertEquals(generationBefore + 2, publishedCheckpointGeneration(instance));
+                    assertNoneCatalogued(instance, proposed);
+                    Assert.assertNull(state.getPendingRetirements(lifecycleIdentity));
+                }
+                assertCatalogueMatchesDisk(instance);
+            }
+        });
+    }
+
+    private static void assertNoneCatalogued(LiveViewInstance instance, Set<Long> segmentIds) {
+        final Set<Long> catalogue = catalogue(instance);
+        for (long segmentId : segmentIds) {
+            Assert.assertFalse("a carried entry must leave the catalogue, segmentId=" + segmentId, catalogue.contains(segmentId));
+        }
+    }
+
+    /**
+     * The proposal the last seal's sweep left: entries the catalogue holds whose files the sweep
+     * unlinked.
+     */
+    private static Set<Long> assertSweptEntriesPending(LiveViewInstance instance, LiveViewCheckpointPurgeState state) {
+        final Set<Long> proposed = pendingRetirements(state, instance.getLifecycleIdentity());
+        Assert.assertFalse("the sweep after the last seal must have proposed entries", proposed.isEmpty());
+        Assert.assertTrue(deadCatalogueEntries(instance).containsAll(proposed));
+        return proposed;
+    }
+
+    // The referenced data segment with the highest id: the newest root's.
+    private static long newestReferencedDataSegmentId(LiveViewInstance instance) {
+        final long[] newest = {Numbers.LONG_NULL};
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            metaStore.of(dir);
+            try (
+                    LiveViewCheckpointGenerationPin pin = metaStore.pin();
+                    LiveViewCheckpointSegmentDirectoryReader directory = new LiveViewCheckpointSegmentDirectoryReader(configuration)
+            ) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                directory.iterateAll(entry -> {
+                    if (entry.kind == LiveViewCheckpointSegmentDirectory.SEGMENT_KIND_DATA && entry.referenceCount > 0) {
+                        newest[0] = Math.max(newest[0], entry.segmentId);
+                    }
+                });
+            }
+        }
+        Assert.assertNotEquals(Numbers.LONG_NULL, newest[0]);
+        return newest[0];
+    }
+
+    private static Set<Long> pendingRetirements(LiveViewCheckpointPurgeState state, long lifecycleIdentity) {
+        final Set<Long> ids = new HashSet<>();
+        final LongList pending = state.getPendingRetirements(lifecycleIdentity);
+        if (pending != null) {
+            for (int i = 0, n = pending.size(); i < n; i++) {
+                ids.add(pending.getQuick(i));
+            }
+        }
+        return ids;
+    }
+
+    private static void reconcile(LiveViewInstance instance) {
+        try (Path dir = checkpointsDir(instance)) {
+            final LiveViewCheckpointLifecycle.ReconcileResult result = LiveViewCheckpointLifecycle.reconcile(
+                    configuration,
+                    dir,
+                    instance.getLiveViewToken().getTableId(),
+                    0,
+                    true
+            );
+            Assert.assertEquals(0, result.getFailedPurgeCount());
+            Assert.assertEquals(0, result.getFailedOrphanCount());
+        }
+    }
+
+    // Metadata files on disk no catalogue entry and no pending directory segment names.
+    private static Set<Long> uncataloguedMetaSegmentIds(LiveViewInstance instance) {
+        final Set<Long> uncatalogued = new HashSet<>(metaSegmentIds(instance));
+        uncatalogued.removeAll(catalogue(instance));
+        try (
+                Path dir = checkpointsDir(instance);
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration)
+        ) {
+            metaStore.of(dir);
+            uncatalogued.remove(metaStore.getSuperblock().pendingDirectorySegmentId);
+        }
+        return uncatalogued;
     }
 
     private static void assertLifecycleStateUnchanged(
@@ -3153,6 +3600,24 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         }
     }
 
+    // Captures one boundary at its own row position and returns what that freeze added to the
+    // capture's window ledger.
+    private static String captureWindow(
+            LiveViewCheckpointTimelineStoreWriter.RepairCapture capture,
+            LiveViewCheckpointTimelineEntry boundary,
+            ObjList<WindowFunction> functions,
+            LiveViewWindow window
+    ) {
+        final LiveViewCheckpointCaptureLedger ledger = capture.getCaptureLedger();
+        final long captures = ledger.getWindowCaptures();
+        final long incremental = ledger.getWindowIncrementalCaptures();
+        final long keys = ledger.getWindowKeysImaged();
+        capture.capture(boundary, functions, window, boundary.baseLvRowPosition);
+        return "captures=" + (ledger.getWindowCaptures() - captures)
+                + " incremental=" + (ledger.getWindowIncrementalCaptures() - incremental)
+                + " keys=" + (ledger.getWindowKeysImaged() - keys);
+    }
+
     private static Path checkpointsDir(LiveViewInstance instance) {
         return new Path().of(configuration.getDbRoot())
                 .concat(instance.getLiveViewToken())
@@ -3175,15 +3640,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
     /**
      * @return the copy of Q the staged capture of the parked repair {@code parked} owns
      */
-    private static LiveViewCheckpointOutputKeyDomain parkedCaptureKeys(LiveViewCheckpointRepairSession parked) throws Exception {
-        final Field captureField = LiveViewCheckpointRepairSession.class.getDeclaredField("capture");
-        captureField.setAccessible(true);
-        final LiveViewCheckpointTimelineStoreWriter.RepairCapture capture =
-                (LiveViewCheckpointTimelineStoreWriter.RepairCapture) captureField.get(parked);
+    private static LiveViewCheckpointOutputKeyDomain parkedCaptureKeys(LiveViewCheckpointRepairSession parked) {
+        final LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = parked.getCaptureForTest();
         Assert.assertNotNull("the parked repair must hold its staged capture", capture);
-        final Field keysField = LiveViewCheckpointTimelineStoreWriter.RepairCapture.class.getDeclaredField("outputKeys");
-        keysField.setAccessible(true);
-        return (LiveViewCheckpointOutputKeyDomain) keysField.get(capture);
+        return capture.getOutputKeysForTest();
     }
 
     /**
@@ -3294,6 +3754,18 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         return result;
     }
 
+    // What a resume's restore leaves on the runtime before its chain's first freeze: the
+    // provisional repair stamp on the window and every function that is not latched.
+    private static void stampRepairBaseline(LiveViewWindow window, ObjList<WindowFunction> functions) {
+        window.onCheckpointPersisted(window.getCheckpointLogicalStateBytes(), LiveViewCheckpointContracts.REPAIR_BASELINE_GENERATION);
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            final WindowFunction function = functions.getQuick(i);
+            if (!function.isCheckpointFullScanRequired()) {
+                function.onCheckpointPersisted(function.getCheckpointLogicalStateBytes(), LiveViewCheckpointContracts.REPAIR_BASELINE_GENERATION);
+            }
+        }
+    }
+
     // A 2026-01-01 microsecond literal at the given second-of-day offset. The whole
     // history sits inside one calendar day, so the base's DAY partitioning never
     // enters the picture.
@@ -3351,6 +3823,50 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
             }
             execute("DROP LIVE VIEW lv");
             execute("DROP TABLE base");
+        });
+    }
+
+    @Test
+    public void testRowsSpliceThroughThePrimaryIsNotPriced() throws Exception {
+        // testRowsSpliceLocalizesFromTheDiscoveredBounds's converging ROWS splice with the
+        // isolated runtime off, so it replays through the primary copied aside. Its capture
+        // carries the repair's key domain and does not chain, and the price is for chains
+        // reaching the end of the table: with scan.max.keys = 1 the ring's keys would refuse
+        // any priced boundary, yet the splice still re-versions the 30s, 40s and 50s roots.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_ISOLATED_RUNTIME_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
+        assertMemoryLeak(() -> {
+            createRowsView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = buildHistory(job);
+                final LongList before = snapshotTimeline(instance);
+                final long generationBefore = generation(instance);
+                final long declinesBefore = job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_KEY_BUDGET_DECLINE_COUNT);
+                final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+
+                appendAndRefresh(job, 25, 100);
+
+                Assert.assertEquals(4, instance.getO3BoundaryReplayRows());
+                Assert.assertEquals(3, instance.getCheckpointRepairRootsVersioned() - versionedBefore);
+                Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_KEY_BUDGET_DECLINE_COUNT) - declinesBefore);
+                Assert.assertEquals(HISTORY_COMMITS, entryCount(instance));
+                Assert.assertEquals(generationBefore + 1, generation(instance));
+                final LongList after = snapshotTimeline(instance);
+                assertSameRoot(before, after, 1);
+                assertNewRoot(before, after, 2);
+                assertNewRoot(before, after, 3);
+                assertNewRoot(before, after, 4);
+                assertSameRoot(before, after, 5);
+                assertNoRefreshFaults("lv");
+            }
+            TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "SELECT ts, sym, sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM base",
+                    "SELECT ts, sym, s FROM lv",
+                    LOG,
+                    true
+            );
         });
     }
 
@@ -3885,6 +4401,26 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         return instance;
     }
 
+    // An anchored view sealed one root per commit, all in one day: a (x = 1) at 00:10, k (x = 5)
+    // at 00:20, then c, d and e at 00:30, 00:40 and 00:50 - R0 holds a, R1 a and k.
+    private LiveViewInstance buildKeyHistory(LiveViewRefreshJob job) throws Exception {
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS SELECT ts, sym, sum(x) OVER w s FROM base"
+                + " WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')");
+        final String[] syms = {"a", "k", "c", "d", "e"};
+        for (int i = 0; i < syms.length; i++) {
+            setCurrentMicros(currentMicros + 200_000);
+            execute("INSERT INTO base VALUES ('" + timestamp((i + 1) * 10) + "', '" + syms[i] + "', " + (i == 1 ? 5 : 1) + ")");
+            drainWalQueue();
+            drainJob(job);
+            drainWalQueue();
+        }
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        Assert.assertEquals(5, entryCount(instance));
+        return instance;
+    }
+
     /**
      * The same forward history {@link #buildHistory(LiveViewRefreshJob, int)}
      * drives, for a cadence coarser than one root per commit: the caller sets
@@ -4119,6 +4655,27 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         }
     }
 
+    // A repair that froze no boundary and moved no row, published at the generation's own watermarks.
+    private void publishEmptyRepair(
+            LiveViewCheckpointTimelineStoreWriter writer,
+            Path checkpointsDir,
+            LiveViewInstance instance
+    ) {
+        try (LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = writer.beginRepair(checkpointsDir, null, null, false)) {
+            writer.publishRepair(
+                    capture,
+                    instance.getLiveViewToken().getTableId(),
+                    normalizedBaseSeqTxn(instance),
+                    coveredLvSeqTxn(instance),
+                    0,
+                    instance.getLifecycleIdentity(),
+                    true,
+                    Long.MAX_VALUE,
+                    0
+            );
+        }
+    }
+
     private long normalizedBaseSeqTxn(LiveViewInstance instance) {
         try (LiveViewCheckpointMetaStore store = openStore(instance)) {
             return store.getSuperblock().normalizedBaseSeqTxn;
@@ -4318,6 +4875,18 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
             });
         }
         return rows;
+    }
+
+    private ObjList<LiveViewCheckpointTimelineEntry> timelineEntries(LiveViewInstance instance) {
+        final ObjList<LiveViewCheckpointTimelineEntry> entries = new ObjList<>();
+        try (
+                LiveViewCheckpointMetaStore store = openStore(instance);
+                LiveViewCheckpointGenerationPin pin = store.pin();
+                LiveViewCheckpointTimelineReader reader = openTimelineReader(instance)
+        ) {
+            reader.iterateAll(pin.getTimelineRootRef(), entry -> entries.add(new LiveViewCheckpointTimelineEntry().copyFrom(entry)));
+        }
+        return entries;
     }
 
     /**

@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -35,6 +36,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
@@ -44,12 +46,14 @@ import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 import static io.questdb.cairo.lv.LiveViewRefreshStats.*;
 
@@ -113,6 +117,8 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     // case stays a sub-second unit test.
     private static final int FORWARD_COMMITS = 32;
     private static final int ROWS_PER_ACCOUNT_PER_DAY = 4;
+    // The WHERE clause of every view the case creates; see filterTheViews().
+    private String viewWhereClause = "";
 
     @Test
     public void testABoundaryTheKeyedScanNeverCrossesKeepsItsOwnPosition() throws Exception {
@@ -301,6 +307,47 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testARepeatedPairLogsItsSegmentRepairAndItsDuplicateInTheViewsUnitOverANanosecondBase() throws Exception {
+        // The case above over a base whose created_at has nanosecond precision. The keyed repair of
+        // the closed day 2026-01-02 logs, in nanoseconds, the day's start as its segment and replay
+        // floor, the correction 00:30 as its output floor and the next day's start as its high
+        // bound. It replays acct-1's six rows of the day - the correction, the four seeded ones and
+        // the repeat - and the repeated pair's instant, 01:00:01, is the first duplicate.
+        armSparseRepair();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(() -> {
+                createBase("tx", seedAccountsOverThreeDays() + ", " + repeatOfTheFirstRow(2, 1), "", "TIMESTAMP_NS");
+                createViewOverBase("100ms");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                    commit(row(5, 1, 0, 0, "acct-1"), job);
+
+                    capture.start();
+                    commit(correction("acct-1"), job);
+                    capture.drain();
+                    capture.stop();
+
+                    Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                    Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
+                    capture.assertLogged("live view segment keyed scan priced [view=lv, segmentStart=2026-01-02T00:00:00.000000000Z, keys=1, ");
+                    capture.assertLogged("live view segment repair [view=lv, segmentStart=2026-01-02T00:00:00.000000000Z, queued=0, "
+                            + "repaired=0, replayLowTs=2026-01-02T00:00:00.000000000Z, outputLowTs=2026-01-02T00:30:00.000000000Z, "
+                            + "highTsExclusive=2026-01-03T00:00:00.000000000Z, commitSeqTxn=");
+                    capture.assertLogged("live view repair output uniqueness [view=lv, keyed=true, rows=6, duplicateRows=1, "
+                            + "maxGroupRows=2, firstDuplicateTs=2026-01-02T01:00:01.000000000Z, unique=false]");
+                    capture.assertLoggedRE(Pattern.quote("live view keyed repair abandoned its sparse publication [view=lv, "
+                            + "replayedRows=6, mergedRows=") + "\\d+" + Pattern.quote(", duplicateRows=1, "
+                            + "firstDuplicateTs=2026-01-02T01:00:01.000000000Z, unpairedSupersededRows="));
+                    assertViewMatchesRecompute();
+                }
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
     public void testASparselyPublishedSegmentSurvivesARestartAndAFurtherRepair() throws Exception {
         // The ladder a sparse publication leaves behind, end to end. Its cadence
         // boundaries carry cumulative live-view row positions, and a sparse commit
@@ -420,8 +467,10 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // removal: every pass over it is insert-only. The stored acct-1 row at 10:00
         // outlives its evicted base row all the same. The correction below it lands in an
         // hour past the TTL horizon too, so the apply writes it and evicts it again, and
-        // the repair it triggers recomputes acct-1 from what the base still holds.
+        // the repair it triggers recomputes acct-1 from what the base still holds. Over a
+        // filtered view, so the merge's pairing is what notices, see filterTheViews().
         armSparseRepair();
+        filterTheViews();
         assertMemoryLeak(() -> {
             final StringBuilder seed = new StringBuilder();
             seed.append(row(2, 10, 0, 0, "acct-1", 2.0))
@@ -465,6 +514,498 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testALateRowOfAnotherKeyOverADroppedPartitionReadsTheClosedDayWhole() throws Exception {
+        // The drop takes acct-1's row at 10:00, and a late acct-2 row at 05:00 then repairs the
+        // closed day. A read by key follows acct-2 alone and keeps acct-1's stored rows: the one
+        // the view derived from the dropped hour, at 3.0, and 12:00's running sum, at 7.0, which
+        // still counts it. The day's whole read restates both, so the view is unfiltered and its
+        // stored rows of the day are not the base rows it consumed there, the keyed read has to
+        // decline. acct-1 then runs 1.0 at 01:00 and 5.0 at 12:00, as the base says.
+        armSparseRepair();
+        assertLateRowOverARemovalReadsTheClosedDayWhole(
+                "ALTER TABLE tx DROP PARTITION LIST '2026-01-02T10'",
+                "TIMESTAMP",
+                """
+                        created_at\taccount_id\tcumulative_sum
+                        2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-02T12:00:00.000000Z\tacct-1\t5.0
+                        2026-01-03T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-04T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                        """,
+                true,
+                null
+        );
+    }
+
+    @Test
+    public void testALateRowOfAnotherKeyOverADroppedPartitionReadsTheClosedDayWholeWithoutTheDedupKeys() throws Exception {
+        // The same over a view created without the identity, whose read by key merges every
+        // other key's stored rows into its replacement rather than upserting: the merge would
+        // copy acct-1's stale rows forward just the same.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_REPLAY_ENABLED, "true");
+        assertLateRowOverARemovalReadsTheClosedDayWhole(
+                "ALTER TABLE tx DROP PARTITION LIST '2026-01-02T10'",
+                "TIMESTAMP",
+                """
+                        created_at\taccount_id\tcumulative_sum
+                        2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-02T12:00:00.000000Z\tacct-1\t5.0
+                        2026-01-03T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-04T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                        """,
+                true,
+                null
+        );
+    }
+
+    @Test
+    public void testALateRowOfAnotherKeyOverADetachedPartitionReadsTheClosedDayWhole() throws Exception {
+        // DETACH PARTITION retires the row the way DROP PARTITION does, and the count cannot
+        // tell the two apart.
+        armSparseRepair();
+        assertLateRowOverARemovalReadsTheClosedDayWhole(
+                "ALTER TABLE tx DETACH PARTITION LIST '2026-01-02T10'",
+                "TIMESTAMP",
+                """
+                        created_at\taccount_id\tcumulative_sum
+                        2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-02T12:00:00.000000Z\tacct-1\t5.0
+                        2026-01-03T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-04T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                        """,
+                true,
+                null
+        );
+    }
+
+    @Test
+    public void testALateRowOfAnotherKeyOverADroppedPartitionLogsItsCountInTheViewsUnitOverANanosecondBase() throws Exception {
+        // The first case over a base whose created_at has nanosecond precision. The day held 65
+        // rows in both tables before the late row: acct-1's three, acct-2's two and acct-3's
+        // sixty. The drop took one from the base and the late row added one, so the base holds
+        // the 65 the view holds, one short of the view's 65 and the late row. Nothing sits
+        // below the day's start, and the line names the day's start, the late row and the next
+        // day's start in nanoseconds.
+        armSparseRepair();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertLateRowOverARemovalReadsTheClosedDayWhole(
+                    "ALTER TABLE tx DROP PARTITION LIST '2026-01-02T10'",
+                    "TIMESTAMP_NS",
+                    """
+                            created_at\taccount_id\tcumulative_sum
+                            2026-01-02T01:00:00.000000000Z\tacct-1\t1.0
+                            2026-01-02T12:00:00.000000000Z\tacct-1\t5.0
+                            2026-01-03T01:00:00.000000000Z\tacct-1\t1.0
+                            2026-01-04T01:00:00.000000000Z\tacct-1\t1.0
+                            2026-01-05T01:00:00.000000000Z\tacct-1\t1.0
+                            """,
+                    true,
+                    capture
+            );
+            capture.assertLogged("live view segment keyed replay declined, stored rows at or above its floor are not the base"
+                    + " rows it consumed [view=lv, replayLowTs=2026-01-02T00:00:00.000000000Z,"
+                    + " outputLowTs=2026-01-02T05:00:00.000000000Z, highTsExclusive=2026-01-03T00:00:00.000000000Z,"
+                    + " storedRows=65, storedRowsBelow=0, baseRows=65, baseRowsBelow=0, insertedRowDelta=1]");
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    public void testALateRowOfAnotherKeyOverARemovalBelowItsFloorReadsTheClosedDayWhole() throws Exception {
+        // The drop takes acct-1's row at 01:00, below the late acct-2 row at 05:00 and so below
+        // every row either read writes. Both keep the stored 01:00 row, but acct-1's rows above
+        // 05:00 still count it: a read by key keeps them at 3.0 and 7.0, while the day's whole
+        // read replays acct-1 from the day's start and restates them as 2.0 and 6.0. The count
+        // therefore starts at the day's start, where the whole read does, and not at 05:00.
+        armSparseRepair();
+        assertLateRowOverARemovalReadsTheClosedDayWhole(
+                "ALTER TABLE tx DROP PARTITION LIST '2026-01-02T01'",
+                "TIMESTAMP",
+                """
+                        created_at\taccount_id\tcumulative_sum
+                        2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-02T10:00:00.000000Z\tacct-1\t2.0
+                        2026-01-02T12:00:00.000000Z\tacct-1\t6.0
+                        2026-01-03T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-04T01:00:00.000000Z\tacct-1\t1.0
+                        2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                        """,
+                // A repair converges only the range it replaces, so the stored 01:00 row outlives
+                // its base row either way.
+                false,
+                null
+        );
+    }
+
+    @Test
+    public void testALateRowOverATtlEvictedPartitionOfAnotherKeyReadsTheClosedDayWhole() throws Exception {
+        // TTL evicts the 10:00 hour as the apply commits the head, with no sequencer entry of its
+        // own, so no walk of the base's log sees the removal. The count sees it all the same.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            final StringBuilder seed = new StringBuilder();
+            seed.append(row(2, 10, 0, 0, "acct-1", 2.0))
+                    .append(", ").append(row(2, 12, 0, 0, "acct-1", 4.0));
+            for (int minute = 1; minute < 60; minute++) {
+                seed.append(", ").append(row(2, 12, minute, 0, "acct-3"));
+            }
+            seed.append(", ").append(row(2, 13, 0, 0, "acct-2", 32.0))
+                    .append(", ").append(row(3, 1, 0, 0, "acct-1"))
+                    .append(", ").append(row(3, 1, 10, 0, "acct-2"));
+            createBase(seed.toString());
+            execute("ALTER TABLE tx SET TTL 24 HOURS");
+            drainWalQueue();
+            createViewOverBase("100ms");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+                // The head. Its apply ages the 10:00 hour of 2026-01-02 past the horizon and
+                // keeps the 12:00 hour, which ends 23 hours below it.
+                commit(row(3, 12, 0, 0, "acct-2"), job);
+                Assert.assertEquals(1, rowsAt("2026-01-02T10:00:00.000000Z", "acct-1"));
+
+                // A late acct-2 row at 05:00, past the horizon too, so the apply writes it and
+                // evicts it again. The repair still reads the day from 05:00 up, where a read by
+                // acct-2 would keep acct-1's stale 10:00 row and its 12:00 sum of 6.0.
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                assertClosedDayReadWhole(job);
+                Assert.assertEquals(0, rowsAt("2026-01-02T10:00:00.000000Z", "acct-1"));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T12:00:00.000000Z\tacct-1\t4.0
+                                2026-01-03T01:00:00.000000Z\tacct-1\t1.0
+                                """,
+                        dumpRowsOf("acct-1")
+                );
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+            assertRestartRestoresFromTimeline(row(3, 12, 10, 0, "acct-2"));
+        });
+    }
+
+    @Test
+    public void testALateRowOverARemovalOnAnotherDayStillReadsTheClosedDayByKey() throws Exception {
+        // The drop takes every row of 2026-01-03, above the repaired day's end. Neither read of
+        // 2026-01-02 reads it, so the count of the day balances and the read by key stays. The
+        // view keeps the rows it derived from the dropped day, as it keeps every such row.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-03T01'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T02:00:00.000000Z\tacct-2\t8.0
+                                2026-01-02T05:00:00.000000Z\tacct-2\t108.0
+                                2026-01-02T13:00:00.000000Z\tacct-2\t140.0
+                                2026-01-03T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-04T01:10:00.000000Z\tacct-2\t1.0
+                                """,
+                        dumpRowsOf("acct-2")
+                );
+                Assert.assertEquals(1, rowsAt("2026-01-03T01:00:00.000000Z", "acct-1"));
+                Assert.assertEquals(1, rowsAt("2026-01-03T01:20:00.000000Z", "acct-3"));
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testALateRowAfterAnAttachOnAnotherDayStillReadsTheClosedDayByKey() throws Exception {
+        // A closed day's read by key takes no ATTACH PARTITION guard, unlike the open day's: the
+        // base detaches 2026-01-03 and takes the same rows back, which moves its truncate version
+        // and puts an attach on record in this process, and the repair of 2026-01-02 still reads
+        // by key. Its count balances, since neither read reads 2026-01-03.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-03T01'");
+                drainWalQueue();
+                attachDetached("2026-01-03T01");
+                driveRefreshToQuiescence(job);
+                Assert.assertNotEquals(
+                        "the attach must be on record, or the case covers nothing",
+                        Numbers.LONG_NULL,
+                        engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("tx")).getPartitionAttachTruncateVersion()
+                );
+
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+            assertRestartRestoresFromTimeline(row(5, 2, 0, 0, "acct-2"));
+        });
+    }
+
+    @Test
+    public void testALateRowAfterARestartOverABaseWithAPartitionHistoryStillReadsTheClosedDayByKey() throws Exception {
+        // The open day's routes read whole after a restart over a base whose truncate version is
+        // off zero, until a whole-range repair records a match. A closed day's count needs no
+        // match, so its read by key survives the restart.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-04T01'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+            }
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commit(row(5, 2, 0, 0, "acct-2"), job);
+                assertRestoredFromTimeline("lv");
+                Assert.assertEquals(Numbers.LONG_NULL, instanceOf("lv").getBaseMatchTruncateVersion());
+
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                // The view keeps the 2026-01-04 row the drop took.
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T02:00:00.000000Z\tacct-2\t8.0
+                                2026-01-02T05:00:00.000000Z\tacct-2\t108.0
+                                2026-01-02T13:00:00.000000Z\tacct-2\t140.0
+                                2026-01-03T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-04T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-05T02:00:00.000000Z\tacct-2\t1.0
+                                """,
+                        dumpRowsOf("acct-2")
+                );
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testALateRowOverADropAndAnAttachOfAsManyRowsInItsDayKeepsTheOtherKeysAsTheyStood() throws Exception {
+        // The tradeoff a closed day's count leaves: the base detaches an acct-3 row at 11:00
+        // before the view exists, drops acct-1's row at 10:00 once the view holds it, and
+        // takes the acct-3 row back, which the view never consumes. One row out and one in
+        // balance the day's count, so the late acct-2 row reads by key, and the rows of acct-1
+        // and acct-3 stay as they stood: the stale 10:00 row and the 12:00 sum that counts it,
+        // and no row for the attached one. acct-2, the key the repair follows, is exact.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createBase(seedWithALoneRowAtTen() + ", " + row(2, 11, 0, 0, "acct-3", 16.0));
+            execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-02T11'");
+            drainWalQueue();
+            createViewOverBase("100ms");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-02T10'");
+                drainWalQueue();
+                attachDetached("2026-01-02T11");
+                driveRefreshToQuiescence(job);
+
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-02T10:00:00.000000Z\tacct-1\t3.0
+                                2026-01-02T12:00:00.000000Z\tacct-1\t7.0
+                                2026-01-03T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-04T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                """,
+                        dumpRowsOf("acct-1")
+                );
+                Assert.assertEquals(0, rowsAt("2026-01-02T11:00:00.000000Z", "acct-3"));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T02:00:00.000000Z\tacct-2\t8.0
+                                2026-01-02T05:00:00.000000Z\tacct-2\t108.0
+                                2026-01-02T13:00:00.000000Z\tacct-2\t140.0
+                                2026-01-03T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-04T01:10:00.000000Z\tacct-2\t1.0
+                                """,
+                        dumpRowsOf("acct-2")
+                );
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testALateRowOfAnotherKeyInAFilteredViewKeepsTheDroppedRowsOutput() throws Exception {
+        // The other tradeoff. A filtered view emits no row for a base row its filter rejects, so
+        // no count pairs its stored rows with base rows, and its read by key stays over the
+        // drop: acct-1's stale 10:00 row and the 12:00 sum that counts it stay as they stood
+        // until a repair reads them whole. acct-2, the key the repair follows, is exact.
+        armSparseRepair();
+        filterTheViews();
+        assertMemoryLeak(() -> {
+            createView(seedWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-02T10'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-02T10:00:00.000000Z\tacct-1\t3.0
+                                2026-01-02T12:00:00.000000Z\tacct-1\t7.0
+                                2026-01-03T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-04T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                """,
+                        dumpRowsOf("acct-1")
+                );
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T02:00:00.000000Z\tacct-2\t8.0
+                                2026-01-02T05:00:00.000000Z\tacct-2\t108.0
+                                2026-01-02T13:00:00.000000Z\tacct-2\t140.0
+                                2026-01-03T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-04T01:10:00.000000Z\tacct-2\t1.0
+                                """,
+                        dumpRowsOf("acct-2")
+                );
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testAClosedDayWhoseStoredRowCountFaultsReadsTheDayWhole() throws Exception {
+        // A count that could not be taken proves nothing about the stored rows, so the closed
+        // day reads whole, as it does on a mismatch: no refresh fault, and no replay left armed.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                hooks(job).setSimulateStoredSuffixCountFault();
+
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                Assert.assertFalse(
+                        "the count must have faulted, or the case covers nothing",
+                        hooks(job).isStoredSuffixCountFaultArmed()
+                );
+                assertClosedDayReadWhole(job);
+                Assert.assertFalse(job.isKeyedReplayArmedForTest());
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testClosedDaysBehindAParkKeepTheirInsertCounts() throws Exception {
+        // One commit corrects 2026-01-02 and 2026-01-03, and one replayed row per refresh turn
+        // parks the first day's replay, so the second day's count reads its insert delta off the
+        // loop the park carried across turns. A loop that lost it would find the second day one
+        // row short and read it whole.
+        armSparseRepair();
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
+        assertMemoryLeak(() -> {
+            createView(seedAccountsOverThreeDays());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+
+                commit(correction("acct-2") + ", " + row(3, 0, 30, 0, "acct-3"), job);
+
+                Assert.assertTrue("the first day's replay must park, or the case covers nothing",
+                        job.getStatsForTest().get(SEGMENT_YIELD_COUNT) > 0);
+                Assert.assertEquals(2, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+                Assert.assertEquals(2, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testAClosedDayUnderTheViewsStartFromStillReadsByKey() throws Exception {
+        // The view starts at 02:00 on 2026-01-02, so acct-1's base row at 01:00 produces no
+        // output. The count starts where the read does, at the view's boundary rather than at
+        // the day's start, and balances: the read by key stays.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createBase(seedWithALoneRowAtTen());
+            execute("create live view lv flush every 100ms start from '2026-01-02T02:00:00.000000Z' as "
+                    + "select created_at, account_id, sum(amount) over w as cumulative_sum "
+                    + "from tx window w as (partition by account_id order by created_at anchor daily '00:00')");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T02:00:00.000000Z\tacct-2\t8.0
+                                2026-01-02T05:00:00.000000Z\tacct-2\t108.0
+                                2026-01-02T13:00:00.000000Z\tacct-2\t140.0
+                                2026-01-03T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-04T01:10:00.000000Z\tacct-2\t1.0
+                                """,
+                        dumpRowsOf("acct-2")
+                );
+                Assert.assertEquals(0, rowsAt("2026-01-02T01:00:00.000000Z", "acct-1"));
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
     public void testAColdKeyedHeadMissOverADetachedPartitionReplacesItsRange() throws Exception {
         // DETACH PARTITION takes the acct-1 row at 10:00 the way DROP PARTITION does, and the
         // cold route has to notice it the same way.
@@ -490,14 +1031,248 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAColdKeyedHeadMissOverADropAndAnAttachOfAsManyRowsReplacesItsRange() throws Exception {
+        // The drop takes the acct-1 row at 10:00, which the view keeps, and the attach brings
+        // in an acct-2 row at 11:00, detached before the view existed, which the view never
+        // consumed. One row out and one in leave the count above the correction at 05:00
+        // balanced, so the count cannot tell the stored acct-1 row at 10:00 from one whose
+        // base row is still there, and the cold route would upsert acct-1's recomputed rows
+        // beside it. The attach has to decline the route, and the replacement drops the stale
+        // row and picks the attached one up.
+        assertOpenDayCorrectionOverADropAndAnAttachRepairsByReplacement(false, "timestamp");
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverADropAndAnAttachLogsItsFloorInTheViewsUnitOverANanosecondBase() throws Exception {
+        // The case above over a base whose created_at has nanosecond precision: the floor the
+        // decline logs and the floor the replacement's match records are in nanoseconds.
+        assertOpenDayCorrectionOverADropAndAnAttachRepairsByReplacement(false, "TIMESTAMP_NS");
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverADropAndAnAttachTheWalNeverCarriedReplacesItsRange() throws Exception {
+        // The case above with the attach forced onto the suspended base, past its WAL: the view
+        // walks no commit for it, and only the base's table writer sees it happen.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertOpenDayCorrectionOverADropAndAnAttachRepairsByReplacement(true, "timestamp");
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverAPartitionReplacedByAnImageOfAsManyRowsReplacesItsRange() throws Exception {
+        // The hour 11 the view consumed holds an acct-1 row. DROP and ATTACH swap it for an
+        // image detached before the view existed, which holds an acct-2 row instead. The
+        // partition and its row count stay as they were, so neither the count above the
+        // correction nor a count per partition can see that the view's acct-1 row at 11:00
+        // lost its base row, and the cold route would upsert acct-1's rows beside it.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createBase(seedAnOpenDayWithALoneRowAtTen() + ", " + row(5, 11, 0, 0, "acct-2", 16.0));
+            execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-05T11'");
+            drainWalQueue();
+            execute("INSERT INTO tx VALUES " + row(5, 11, 0, 0, "acct-1", 3.0));
+            drainWalQueue();
+            createViewOverBase("100ms");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-05T11'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                attachDetached("2026-01-05T11");
+                driveRefreshToQuiescence(job);
+                Assert.assertEquals("the view keeps the row it derived from the dropped hour", 1, rowsAt("2026-01-05T11:00:00.000000Z", "acct-1"));
+                Assert.assertEquals("and never consumed the attached one", 0, rowsAt("2026-01-05T11:00:00.000000Z", "acct-2"));
+                Assert.assertEquals(
+                        "the replacement keeps the hour's row count",
+                        1,
+                        count("select count() from tx where created_at in '2026-01-05T11'")
+                );
+
+                commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T05:00:00.000000Z\tacct-1\t101.0
+                                2026-01-05T10:00:00.000000Z\tacct-1\t103.0
+                                2026-01-05T12:00:00.000000Z\tacct-1\t107.0
+                                """,
+                        dumpRowsOf("acct-1")
+                );
+                Assert.assertEquals(1, rowsAt("2026-01-05T11:00:00.000000Z", "acct-2"));
+                assertViewMatchesRecompute();
+                assertColdKeyedRouteDeclined(job);
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+            assertRestartRestoresFromTimeline(row(5, 14, 0, 0, "acct-2"));
+        });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverADropAboveItsMatchFloorThatAnAttachBelowOffsetsReplacesItsRange() throws Exception {
+        // The attach guard trusts the match from 05:00 up, where no attached row can sit, but
+        // the count runs from the day's origin, which takes in the attached acct-2 row at 04:00.
+        // That row offsets the acct-1 row at 10:00 the drop took, so the count balances while
+        // the view keeps the stale 10:00 row, and the cold route would upsert acct-1's
+        // recomputed rows beside it. A second count from the correction at 06:00 up has to
+        // decline the route.
+        armSparseRepair();
+        assertOpenDayCorrectionOverADropAboveAMatchFloorThatAnAttachBelowOffsets("timestamp", 60);
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverADropAboveItsMatchFloorThatAnAttachBelowOffsetsReplacesItsRangeAtServerDefaults() throws Exception {
+        // The case above with every setting at the server default. A denser 03:00 hour is what
+        // makes the read by key price cheaper at the default keyed-scan price, so the cold route
+        // is the one the repair would take.
+        assertOpenDayCorrectionOverADropAboveAMatchFloorThatAnAttachBelowOffsets("timestamp", 180);
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverADropAboveItsMatchFloorThatAnAttachBelowOffsetsLogsItsFloorInTheViewsUnitOverANanosecondBase() throws Exception {
+        // The first case above over a base whose created_at has nanosecond precision: the floor
+        // the decline logs and the floor the matches record are in nanoseconds.
+        armSparseRepair();
+        assertOpenDayCorrectionOverADropAboveAMatchFloorThatAnAttachBelowOffsets("TIMESTAMP_NS", 60);
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverADropBelowItsFloorThatAnAttachOffsetsStillPublishesSparsely() throws Exception {
+        // The case above with the drop moved below the correction: it takes acct-2's row at
+        // 02:00, which the attached acct-2 row at 04:00 offsets in the count from the day's
+        // origin. Nothing at or above the correction at 06:00 changed, so the count from there
+        // balances too, and the cold route keeps its keyed read. Both reads give acct-1 the same
+        // rows. acct-2's 13:00 row keeps the 56.0 the repair at 05:00 gave it, which still
+        // counts the dropped 8.0, where a whole read would restate it as 48.0: an attach that
+        // offsets a removal below the floor leaves the other keys' rows as they stood, as it
+        // does in a closed segment.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createBaseWithAnHourTheViewNeverConsumes("timestamp", 60);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                attachBelowAMatchFloor(job, 1);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-05T02'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                final int countsBefore = hooks(job).getStoredRowCounts();
+
+                commit(row(5, 6, 0, 0, "acct-1", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_CHEAPER_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                Assert.assertEquals("one count from the origin, one from the floor", 2, hooks(job).getStoredRowCounts() - countsBefore);
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T06:00:00.000000Z\tacct-1\t101.0
+                                2026-01-05T10:00:00.000000Z\tacct-1\t103.0
+                                2026-01-05T12:00:00.000000Z\tacct-1\t107.0
+                                """,
+                        dumpRowsOf("acct-1")
+                );
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-05T02:00:00.000000Z\tacct-2\t8.0
+                                2026-01-05T13:00:00.000000Z\tacct-2\t56.0
+                                """,
+                        dumpRowsOf("acct-2")
+                );
+                assertNoRefreshFaults("lv");
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissAboveAMatchFloorOverAPristineBaseCountsOnce() throws Exception {
+        // A restart leaves the view without a match, so the acct-3 correction at 05:00, which
+        // repairs whole, records one from 05:00, above the day's origin, as in the cases above,
+        // but over a base no partition change ever touched. No attached row can sit anywhere in
+        // the count from the origin, so a second count from the acct-1 correction at 06:00
+        // would only repeat it, and the cold route takes one.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedAnOpenDayWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commit(row(5, 14, 0, 0, "acct-2"), job);
+                assertRestoredFromTimeline("lv");
+                commit(row(5, 5, 0, 0, "acct-3"), job);
+                final LiveViewInstance instance = instanceOf("lv");
+                Assert.assertEquals("the base is pristine", 0, instance.getBaseMatchTruncateVersion());
+                Assert.assertEquals(ts("2026-01-05T05:00:00.000000Z"), instance.getBaseMatchFloorTs());
+                Assert.assertEquals(0, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                final int countsBefore = hooks(job).getStoredRowCounts();
+
+                commit(row(5, 6, 0, 0, "acct-1", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                Assert.assertEquals(1, hooks(job).getStoredRowCounts() - countsBefore);
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverAnAttachTheSeedReadStillPublishesSparsely() throws Exception {
+        // The base detached and re-attached hour 10 before the view existed, so its truncate
+        // version is off zero, yet the seed read the attached row like any other. The match
+        // the seed records stands at that version and no partition was attached since, so
+        // the count is trusted, and the cold route keeps its keyed read.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createBase(seedAnOpenDayWithALoneRowAtTen());
+            execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-05T10'");
+            drainWalQueue();
+            attachDetached("2026-01-05T10");
+            createViewOverBase("100ms");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                final LiveViewInstance instance = instanceOf("lv");
+                Assert.assertEquals("the detach and the attach", 2, instance.getBaseMatchTruncateVersion());
+                Assert.assertEquals("from the view's START FROM BEGINNING", Numbers.LONG_NULL, instance.getBaseMatchFloorTs());
+                Assert.assertEquals(1, rowsAt("2026-01-05T10:00:00.000000Z", "acct-1"));
+                final int countsBefore = hooks(job).getStoredRowCounts();
+
+                commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+
+                Assert.assertEquals(0, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                Assert.assertEquals(
+                        "a match below the day's origin leaves no attached row in the count from there, so it is the only one",
+                        1,
+                        hooks(job).getStoredRowCounts() - countsBefore
+                );
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
     public void testAColdKeyedHeadMissOverAnAttachedPartitionReplacesItsRange() throws Exception {
-        // The count has to balance in both directions, not only when the view holds more rows
-        // than the base. The acct-1 row at 10:00 was detached before the view existed, so the
-        // view never derived a row from it, and ATTACH PARTITION brings it back as a non-DATA
-        // commit the view walks past. The cold route would recompute acct-1 with it and add
-        // one row more than its insert delta says, which only its post-apply row count would
-        // notice, after the commit. The count has to decline first, and the replacement picks
-        // the row up.
+        // The acct-1 row at 10:00 was detached before the view existed, so the view never
+        // derived a row from it, and ATTACH PARTITION brings it back as a non-DATA commit the
+        // view walks past. The cold route would recompute acct-1 with it and add one row more
+        // than its insert delta says, which only its post-apply row count would notice, after
+        // the commit. The attach declines the route before the count is taken, and the
+        // replacement picks the row up.
         armSparseRepair();
         assertMemoryLeak(() -> {
             createBase(seedAnOpenDayWithALoneRowAtTen());
@@ -506,16 +1281,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
             createViewOverBase("100ms");
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
-                final TableToken baseToken = engine.verifyTableName("tx");
-                try (Path detached = new Path(); Path attachable = new Path()) {
-                    detached.of(configuration.getDbRoot()).concat(baseToken).concat("2026-01-05T10")
-                            .put(TableUtils.DETACHED_DIR_MARKER).$();
-                    attachable.of(configuration.getDbRoot()).concat(baseToken).concat("2026-01-05T10")
-                            .put(configuration.getAttachPartitionSuffix()).$();
-                    Assert.assertTrue(Files.rename(detached.$(), attachable.$()) > -1);
-                }
-                execute("ALTER TABLE tx ATTACH PARTITION LIST '2026-01-05T10'");
-                drainWalQueue();
+                attachDetached("2026-01-05T10");
                 driveRefreshToQuiescence(job);
                 Assert.assertEquals(1, count("select count() from tx where created_at = '2026-01-05T10:00:00.000000Z'"));
                 Assert.assertEquals(
@@ -529,6 +1295,7 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 Assert.assertEquals(1, rowsAt("2026-01-05T10:00:00.000000Z", "acct-1"));
                 assertViewMatchesRecompute();
                 assertColdKeyedRouteDeclined(job);
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
                 assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
             }
             assertRestartRestoresFromTimeline(row(5, 14, 0, 0, "acct-2"));
@@ -536,18 +1303,339 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAColdKeyedHeadMissOverARemovalBelowItsFloorStillPublishesSparsely() throws Exception {
+    public void testAColdKeyedHeadMissAfterARestartOverABaseWithAPartitionHistoryReplacesItsRangeOnce() throws Exception {
+        // A restart leaves the view without a match: the rows it holds came in an earlier
+        // process, where an attach left nothing this one can read. Over a base whose truncate
+        // version is off zero, the first cold repair after it therefore replaces its range,
+        // and the match that replacement records is what the next one stands on - from its
+        // floor up, and only from there.
+        armSparseRepair();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(() -> {
+                createBase(seedAnOpenDayWithALoneRowAtTen());
+                execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-05T10'");
+                drainWalQueue();
+                attachDetached("2026-01-05T10");
+                createViewOverBase("100ms");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    commit(row(5, 14, 0, 0, "acct-2"), job);
+                    assertRestoredFromTimeline("lv");
+                    final LiveViewInstance instance = instanceOf("lv");
+                    Assert.assertEquals(Numbers.LONG_NULL, instance.getBaseMatchTruncateVersion());
+
+                    capture.start();
+                    commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+                    capture.drain();
+                    capture.stop();
+
+                    assertColdKeyedRouteDeclined(job);
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                    capture.assertLogged("live view open segment keyed replay declined, the base may hold attached rows at or above"
+                            + " its floor [view=lv, outputLowTs=2026-01-05T05:00:00.000000Z, truncateVersion=2,"
+                            + " attachTruncateVersion=2, matchTruncateVersion=null, matchFloorTs=]");
+                    assertViewMatchesRecompute();
+                    Assert.assertEquals(2, instance.getBaseMatchTruncateVersion());
+                    Assert.assertEquals(ts("2026-01-05T05:00:00.000000Z"), instance.getBaseMatchFloorTs());
+
+                    // At the match's floor and above it, the cold route keeps its keyed read.
+                    commit(row(5, 6, 0, 0, "acct-1", 10.0), job);
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                    Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                    assertViewMatchesRecompute();
+
+                    // A whole-range repair above the floor, with no attach since the match,
+                    // leaves the floor where it was: the rows between the two came off the
+                    // first replay and the drain since, as before.
+                    setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_OPEN_SEGMENT_KEYED_REPLAY_ENABLED, "false");
+                    commit(row(5, 7, 0, 0, "acct-1", 10.0), job);
+                    setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_OPEN_SEGMENT_KEYED_REPLAY_ENABLED, "true");
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                    Assert.assertEquals(ts("2026-01-05T05:00:00.000000Z"), instance.getBaseMatchFloorTs());
+                    assertViewMatchesRecompute();
+
+                    // Below the floor the count is not trusted again until a replacement
+                    // reaches there.
+                    commit(row(5, 4, 0, 0, "acct-1", 10.0), job);
+                    Assert.assertEquals(2, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                    Assert.assertEquals(ts("2026-01-05T04:00:00.000000Z"), instance.getBaseMatchFloorTs());
+                    assertViewMatchesRecompute();
+                    assertLadderCountsRowsAtOrBelowEachBoundary("after the repairs");
+                }
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissAfterASeedResumedAcrossARestartReplacesItsRange() throws Exception {
+        // A sweep that resumes over rows an earlier process wrote read them off a snapshot it
+        // no longer holds, so its finished output matches no one read of the base, and the
+        // seed records no match. Over a base with a partition history, the first cold repair
+        // after it then replaces its range, as it does after any restart.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createBase(seedAnOpenDayWithALoneRowAtTen());
+            execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-05T10'");
+            drainWalQueue();
+            attachDetached("2026-01-05T10");
+            createViewOverBase("100ms");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // One sweep turn, which at one row a turn yields with rows on disk.
+                job.run();
+                drainWalQueue();
+                final LiveViewInstance instance = instanceOf("lv");
+                Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+                Assert.assertTrue("the sweep must have written rows, or the case covers nothing", durableRows() > 0);
+                Assert.assertEquals("the sweep's own snapshot", 2, instance.getBaseMatchTruncateVersion());
+            }
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                final LiveViewInstance instance = instanceOf("lv");
+                Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
+                Assert.assertEquals(Numbers.LONG_NULL, instance.getBaseMatchTruncateVersion());
+                assertViewMatchesRecompute();
+
+                commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+
+                assertColdKeyedRouteDeclined(job);
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testAColdKeyedRepairThatAbandonsItsSparsePublicationRecordsNoMatch() throws Exception {
+        // The repeated pair turns the cold route's upsert into a replacement whose rows of every
+        // other key are the view's own, copied forward rather than read off the base, so the
+        // replacement matches the view to nothing. Run after a restart, which leaves no match
+        // to keep, over a base whose truncate version is zero, where the route needs none.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedAnOpenDayWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commit(row(5, 14, 0, 0, "acct-2"), job);
+                assertRestoredFromTimeline("lv");
+
+                commit(row(5, 10, 0, 0, "acct-1", 100.0), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
+                Assert.assertEquals(2, rowsAt("2026-01-05T10:00:00.000000Z", "acct-1"));
+                Assert.assertEquals(Numbers.LONG_NULL, instanceOf("lv").getBaseMatchTruncateVersion());
+                assertViewMatchesRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAClosedSegmentReplacementRecordsNoMatch() throws Exception {
+        // A closed segment's whole read replaces its rows up to the next segment's start and no
+        // further, so the rows above that bound match no read of the base. As above, after a
+        // restart over a base whose truncate version is zero.
+        armSparseRepair();
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_REPLAY_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            createView(seedWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                // The head, which closes 2026-01-02 below it.
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+            }
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commit(row(5, 2, 0, 0, "acct-2"), job);
+                assertRestoredFromTimeline("lv");
+
+                commit(correction("acct-1"), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_SEGMENT_REBUILD));
+                Assert.assertEquals(Numbers.LONG_NULL, instanceOf("lv").getBaseMatchTruncateVersion());
+                assertViewMatchesRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAKeyedResumeThatAbandonsItsSparsePublicationRecordsNoMatch() throws Exception {
+        // The keyed resume's counterpart of the cold case above: its fallback writes every other
+        // key's stored rows back rather than reading them off the base.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(hoursOfFourAccounts(2, 0, 10) + ", " + hoursOfFourAccounts(3, 0, 10));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                for (int hour = 0; hour < 10; hour++) {
+                    commit(hoursOfFourAccounts(4, hour, hour + 1), job);
+                }
+            }
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commit(row(4, 10, 10, 0, "acct-1"), job);
+                assertRestoredFromTimeline("lv");
+
+                // acct-1's 02:10 row already holds this instant.
+                commit(row(4, 2, 10, 0, "acct-1"), job);
+
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
+                Assert.assertEquals(2, rowsAt("2026-01-04T02:10:00.000000Z", "acct-1"));
+                Assert.assertEquals(Numbers.LONG_NULL, instanceOf("lv").getBaseMatchTruncateVersion());
+                assertViewMatchesRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissAfterARestartOverAPristineBaseStillPublishesSparsely() throws Exception {
+        // The control for the case above: a base whose truncate version is still zero has never
+        // removed or attached a partition, so no base row can be one the view never consumed,
+        // and the restart costs the cold route nothing, match or none.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedAnOpenDayWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commit(row(5, 14, 0, 0, "acct-2"), job);
+                assertRestoredFromTimeline("lv");
+                Assert.assertEquals(Numbers.LONG_NULL, instanceOf("lv").getBaseMatchTruncateVersion());
+
+                commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+
+                Assert.assertEquals(0, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                assertViewMatchesRecompute();
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverARemovalBetweenItsOriginAndItsFloorReplacesItsRange() throws Exception {
         // The drop takes the acct-1 row at 01:00, below the correction at 05:00 and so below
-        // every row the repair rewrites. The rows the cold route recomputes and the rows it
-        // leaves in place are exactly what replacing [05:00, +inf) would leave, so the count
-        // has to balance and the route has to stay. The stored 01:00 row stays either way: a
-        // repair converges only the range it replaces.
+        // every row the repair rewrites, but above the open day's origin, where the cold route
+        // and the whole-range read both start reading. The count starts there too, because a
+        // removed row there feeds the running values above 05:00 of every key the whole read
+        // restates, so the route declines. The row is acct-1's, the key the cold route would
+        // follow, so both reads leave the same rows here: the stored 01:00 row stays, as a
+        // repair converges only the range it replaces, and acct-1 above it restarts from 100.0.
         armSparseRepair();
         assertMemoryLeak(() -> {
             createView(seedAnOpenDayWithALoneRowAtTen());
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
                 execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-05T01'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+
+                commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+
+                assertColdKeyedRouteDeclined(job);
+                Assert.assertEquals("the count, not the attach guard, declines it", 0, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                2026-01-05T05:00:00.000000Z\tacct-1\t100.0
+                                2026-01-05T10:00:00.000000Z\tacct-1\t102.0
+                                2026-01-05T12:00:00.000000Z\tacct-1\t106.0
+                                """,
+                        dumpRowsOf("acct-1")
+                );
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+        });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverARemovalOfAnotherKeyBelowItsFloorReplacesItsRange() throws Exception {
+        // The drop takes acct-2's row at 02:00, between the open day's origin and the acct-1
+        // correction at 05:00. A read by acct-1 keeps acct-2's 13:00 row at 40.0, its running
+        // sum still counting the dropped 8.0; the whole-range read replays acct-2 from the
+        // origin and restates it as 32.0. The count from the origin declines the cold route,
+        // so the row does not depend on which read priced cheaper. The stored 02:00 row stays,
+        // below every row either read rewrites.
+        armSparseRepair();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(() -> {
+                createView(seedAnOpenDayWithALoneRowAtTen());
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                    execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-05T02'");
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+
+                    capture.start();
+                    commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+                    capture.drain();
+                    capture.stop();
+
+                    assertColdKeyedRouteDeclined(job);
+                    TestUtils.assertEquals(
+                            """
+                                    created_at\taccount_id\tcumulative_sum
+                                    2026-01-02T01:10:00.000000Z\tacct-2\t1.0
+                                    2026-01-05T02:00:00.000000Z\tacct-2\t8.0
+                                    2026-01-05T13:00:00.000000Z\tacct-2\t32.0
+                                    """,
+                            dumpRowsOf("acct-2")
+                    );
+                    TestUtils.assertEquals(
+                            """
+                                    created_at\taccount_id\tcumulative_sum
+                                    2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                    2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                    2026-01-05T05:00:00.000000Z\tacct-1\t101.0
+                                    2026-01-05T10:00:00.000000Z\tacct-1\t103.0
+                                    2026-01-05T12:00:00.000000Z\tacct-1\t107.0
+                                    """,
+                            dumpRowsOf("acct-1")
+                    );
+                    // The day held 65 rows in both tables, 2026-01-02 two more below the origin.
+                    // The drop took one from the base and the correction added one.
+                    capture.assertLogged("live view open segment keyed replay declined, stored rows at or above its floor are"
+                            + " not the base rows it consumed [view=lv, replayLowTs=2026-01-05T00:00:00.000000Z,"
+                            + " outputLowTs=2026-01-05T05:00:00.000000Z, storedRows=67, storedRowsBelow=2, baseRows=67,"
+                            + " baseRowsBelow=2, insertedRowDelta=1]");
+                    assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+                }
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissOverARemovalBelowItsOriginStillPublishesSparsely() throws Exception {
+        // The drop takes both rows of 2026-01-02, below the open day's origin. Neither read of
+        // the open day reads them, so the count balances and the cold route stays. The view
+        // keeps the rows it derived from the dropped hour, as it keeps every such row.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createView(seedAnOpenDayWithALoneRowAtTen());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-02T01'");
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
 
@@ -561,9 +1649,9 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                                 created_at\taccount_id\tcumulative_sum
                                 2026-01-02T01:00:00.000000Z\tacct-1\t1.0
                                 2026-01-05T01:00:00.000000Z\tacct-1\t1.0
-                                2026-01-05T05:00:00.000000Z\tacct-1\t100.0
-                                2026-01-05T10:00:00.000000Z\tacct-1\t102.0
-                                2026-01-05T12:00:00.000000Z\tacct-1\t106.0
+                                2026-01-05T05:00:00.000000Z\tacct-1\t101.0
+                                2026-01-05T10:00:00.000000Z\tacct-1\t103.0
+                                2026-01-05T12:00:00.000000Z\tacct-1\t107.0
                                 """,
                         dumpRowsOf("acct-1")
                 );
@@ -632,12 +1720,13 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
 
     @Test
     public void testAColdKeyedHeadMissWhoseFloorSitsInAParquetPartitionReplacesItsRange() throws Exception {
-        // The count needs the first base row at or above the correction, and a Parquet
-        // partition has no mapped timestamp column to binary-search for it. The correction
-        // lands in one, so the count is unavailable and the cold route has to decline. The
-        // fixture holds no base row below the correction and one stored row above it whose
-        // base row is gone, which is the shape where taking the unsearchable partition's -1
-        // for a row count would balance the comparison.
+        // The correction lands in a Parquet partition, which has no mapped timestamp column to
+        // binary-search. The count starts at the open day's origin, below that partition's own
+        // start, so it takes the partition's rows off its metadata without searching it, and
+        // the stored row above the correction whose base row is gone declines the cold route.
+        // The fixture holds no base row below the correction, which is the shape where a
+        // count that took an unsearchable partition's -1 for a row count would balance the
+        // comparison.
         armSparseRepair();
         assertMemoryLeak(() -> {
             final StringBuilder seed = new StringBuilder();
@@ -671,6 +1760,18 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                 assertColdKeyedRouteDeclined(job);
             }
         });
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissLogsItsOpenHighBoundInTheViewsUnit() throws Exception {
+        assertAColdKeyedHeadMissLogsItsBounds("TIMESTAMP", "2026-01-05T05:00:00.000000Z", "294247-01-10T04:00:54.775807Z");
+    }
+
+    @Test
+    public void testAColdKeyedHeadMissLogsItsOpenHighBoundInTheViewsUnitOverANanosecondBase() throws Exception {
+        // The open high bound is the largest timestamp: over a nanosecond base it prints as the
+        // largest nanosecond one, Long.MAX_VALUE ns being 9_223_372_036 s and 854_775_807 ns.
+        assertAColdKeyedHeadMissLogsItsBounds("TIMESTAMP_NS", "2026-01-05T05:00:00.000000000Z", "2262-04-11T23:47:16.854775807Z");
     }
 
     @Test
@@ -708,11 +1809,108 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAKeyedResumeOverADropAndAnAttachOfAsManyRowsReplacesItsRange() throws Exception {
+        // The anchored sibling of the cold drop-and-attach case. The drop takes hour 05 of the
+        // open day, one row of each account, after the view derived rows from it, and the
+        // attach brings in hour 12, four rows the base detached before the view existed. The
+        // count above the root at 01:40 balances, so a keyed resume of the acct-1 correction
+        // at 02:35 would upsert acct-1's rows beside its stale one at 05:10. The attach has to
+        // decline it, and the resume reads every key above the root instead.
+        armSparseRepair();
+        assertMemoryLeak(() -> {
+            createBase(hoursOfFourAccounts(2, 0, 10) + ", " + hoursOfFourAccounts(3, 0, 10)
+                    + ", " + hoursOfFourAccounts(4, 12, 13) + ", " + row(4, 13, 0, 0, "acct-1"));
+            // Hour 13 only keeps hour 12 from being the partition the base appends to, which
+            // DETACH refuses; dropped, it leaves the base ending on 2026-01-03.
+            execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-04T12'");
+            execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-04T13'");
+            drainWalQueue();
+            createViewOverBase("100ms");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                for (int hour = 0; hour < 10; hour++) {
+                    commit(hoursOfFourAccounts(4, hour, hour + 1), job);
+                }
+                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-04T05'");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                attachDetached("2026-01-04T12");
+                driveRefreshToQuiescence(job);
+                Assert.assertEquals("the view keeps the rows it derived from the dropped hour", 1, rowsAt("2026-01-04T05:10:00.000000Z", "acct-1"));
+                Assert.assertEquals("and never consumed the attached ones", 0, count("select count() from lv where created_at in '2026-01-04T12'"));
+
+                commit(row(4, 2, 35, 0, "acct-1"), job);
+
+                Assert.assertEquals(0, rowsAt("2026-01-04T05:10:00.000000Z", "acct-1"));
+                Assert.assertEquals(4, count("select count() from lv where created_at in '2026-01-04T12'"));
+                assertViewMatchesRecompute();
+                Assert.assertEquals(
+                        "the keyed resume must have priced cheaper, or the case covers nothing",
+                        1,
+                        job.getStatsForTest().get(OPEN_SEGMENT_KEYED_CHEAPER_COUNT)
+                );
+                Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(OPEN_SEGMENT_ARITHMETIC_ROW_POSITION_COUNT));
+                Assert.assertEquals(0, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                Assert.assertNull(
+                        "a declined resume must not build the isolated runtime a keyed one replays in",
+                        instanceOf("lv").getRepairRuntime()
+                );
+                Assert.assertFalse(
+                        "the declined resume must leave its keyed replay unarmed",
+                        job.isKeyedReplayArmedForTest()
+                );
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+            }
+            assertRestartRestoresFromTimeline(row(4, 13, 10, 0, "acct-1"));
+        });
+    }
+
+    @Test
     public void testAKeyedResumeWithoutARemovalStillPublishesSparsely() throws Exception {
         // The control for the case above: nothing removed, so the count balances and the
         // resume follows acct-1 alone.
         armSparseRepair();
         assertOpenDayResumeAfter(null);
+    }
+
+    @Test
+    public void testAKeyedResumeLogsItsFloorsInTheViewsUnitOverANanosecondBase() throws Exception {
+        // The control above over a base whose created_at has nanosecond precision. The resume
+        // restores the root at 01:40 and replays and publishes from one nanosecond above it. It
+        // replays acct-1's 9 rows there, 02:10 to 09:10 and the correction 02:35, so 8 supersede
+        // stored rows, and the other three accounts' 24 rows above the root stay where they are.
+        armSparseRepair();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertOpenDayResumeAfter(null, "TIMESTAMP_NS", capture);
+            capture.assertLogged("live view open segment resumed by key [view=lv, keys=1, "
+                    + "replayLowTs=2026-01-04T01:40:00.000000001Z, anchorMaxTs=2026-01-04T01:40:00.000000000Z]");
+            capture.assertLogged("live view open segment resumed sparsely [view=lv, replayedRows=9, supersededRows=8, "
+                    + "rowsKept=24, outputLowTs=2026-01-04T01:40:00.000000001Z]");
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    public void testAKeyedResumeOverADroppedPartitionLogsItsFloorInTheViewsUnitOverANanosecondBase() throws Exception {
+        // testAKeyedResumeOverADroppedPartitionReplacesItsRange over a base whose created_at has
+        // nanosecond precision. The view holds 120 rows, 88 of them at or below the root at 01:40,
+        // and the base the same 88 below it, but 117 in all: the drop took hour 05's four rows and
+        // the correction added one. The count above the floor does not balance, and the line names
+        // the floor, one nanosecond above the root.
+        armSparseRepair();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertOpenDayResumeAfter("ALTER TABLE tx DROP PARTITION LIST '2026-01-04T05'", "TIMESTAMP_NS", capture);
+            capture.assertLogged("live view open segment keyed replay declined, stored rows at or above its floor are not "
+                    + "the base rows it consumed [view=lv, outputLowTs=2026-01-04T01:40:00.000000001Z, storedRows=120, "
+                    + "storedRowsBelow=88, baseRows=117, baseRowsBelow=88, insertedRowDelta=1]");
+        } finally {
+            capture.stop();
+        }
     }
 
     @Test
@@ -1059,8 +2257,9 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // the pair both stored rows wait for. The upsert would give each stored row that
         // one row's values and leave two identical rows where the base holds one. A
         // pairing that counted the stored repeat as one waiting row would let the single
-        // replayed row pair both.
+        // replayed row pair both. Over a filtered view, see filterTheViews().
         armSparseRepair();
+        filterTheViews();
         assertMemoryLeak(() -> {
             createView(seedWithALoneRowAtTen() + ", " + row(2, 10, 0, 0, "acct-1", 3.0));
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -1151,7 +2350,9 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         // replayed instant with a late acct-9 row. tx names acct-9 with tx2's integer for
         // acct-2, and lv stores acct-2 under lv2's integer for it, so a cache that outlived
         // lv2's repair would resolve the acct-9 row to lv's acct-2 and pair the stale row.
+        // Both views are filtered, see filterTheViews().
         armSparseRepair();
+        filterTheViews();
         assertMemoryLeak(() -> {
             createView(seedWithALoneRowAtTenInAnotherSymbolOrder());
             createBase("tx2", seedWithALoneRowAtTen(), "");
@@ -1309,6 +2510,23 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         armSparseRepair();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
         assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(true);
+    }
+
+    @Test
+    public void testStoredRowsOfTwoCorrectedKeysAtOneInstantPairAcrossAParkOverANanosecondBase() throws Exception {
+        // The case above over a base whose created_at has nanosecond precision. The segment loop
+        // parks inside the only segment it queued, the closed day 2026-01-02, and its line names
+        // that day's start in nanoseconds.
+        armSparseRepair();
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
+        final LogCapture capture = new LogCapture();
+        try {
+            assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(true, "TIMESTAMP_NS", capture);
+            capture.assertLogged("live view segment loop parked with its repair [view=lv, "
+                    + "inFlightSegmentStart=2026-01-02T00:00:00.000000000Z, queued=0, repaired=0]");
+        } finally {
+            capture.stop();
+        }
     }
 
     @Test
@@ -2202,6 +3420,41 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     /**
+     * {@link #testAColdKeyedHeadMissWithoutARemovalStillPublishesSparsely}'s repair over a base
+     * whose created_at is of {@code timestampType}. The cold route replays acct-1 from the day's
+     * origin and emits its rows at 05:00, 10:00 and 12:00; the view held 10:00, 12:00 and acct-2's
+     * 13:00 at or above the correction, so with the one row the correction inserted it supersedes
+     * two of them and keeps one. Its influence reaches the end of the table, so the range it
+     * publishes has no high bound: the line prints the largest timestamp of the unit.
+     */
+    private void assertAColdKeyedHeadMissLogsItsBounds(String timestampType, String outputLowTs, String highTsExclusive) throws Exception {
+        armSparseRepair();
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(() -> {
+                createBase("tx", seedAnOpenDayWithALoneRowAtTen(), "", timestampType);
+                createViewOverBase("100ms");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+
+                    capture.start();
+                    commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+                    capture.drain();
+                    capture.stop();
+
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+                    Assert.assertEquals(1, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+                    capture.assertLogged("live view keyed repair published sparsely [view=lv, origin=segment start, replayedRows=3, "
+                            + "supersededRows=2, rowsKept=1, outputLowTs=" + outputLowTs + ", highTsExclusive=" + highTsExclusive + "]");
+                    assertViewMatchesRecompute();
+                }
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    /**
      * The differential the item 7 cases stand on: the two arms hold the same output, and
      * each holds the output its base says it should. The second half is not redundant - two
      * arms that lost the same row agree with each other and with nothing else - and the
@@ -2213,6 +3466,127 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         Assert.assertEquals(durableRows("lv_plain"), durableRows("lv"));
         assertViewMatchesRecompute("lv");
         assertViewMatchesRecompute("lv_plain");
+    }
+
+    /**
+     * Drains the view {@link #createBaseWithAnHourTheViewNeverConsumes} created, attaches the
+     * hour that left the base before it, and commits an acct-3 correction at 05:00. acct-3's
+     * read by key does not price cheaper, so the repair reads the day whole, replaces its rows
+     * from 05:00 up and records a match from there, above the attached row, which the view
+     * still never consumed.
+     *
+     * @param unitsPerMicro the base timestamp's units in a microsecond
+     */
+    private void attachBelowAMatchFloor(LiveViewRefreshJob job, long unitsPerMicro) throws Exception {
+        driveRefreshToQuiescence(job);
+        attachDetached("2026-01-05T04");
+        driveRefreshToQuiescence(job);
+        commit(row(5, 5, 0, 0, "acct-3"), job);
+        Assert.assertEquals("the repair read the day whole", 0, job.getStatsForTest().get(OPEN_SEGMENT_COLD_KEYED_REPLAY_COUNT));
+        final LiveViewInstance instance = instanceOf("lv");
+        Assert.assertEquals("the detach and the attach", 2, instance.getBaseMatchTruncateVersion());
+        Assert.assertEquals(ts("2026-01-05T05:00:00.000000Z") * unitsPerMicro, instance.getBaseMatchFloorTs());
+        Assert.assertEquals("the view never consumed the attached row", 0, rowsAt("2026-01-05T04:00:00.000000Z", "acct-2"));
+    }
+
+    /**
+     * Takes back the image of {@code partition} the base detached: renames it to the name
+     * ATTACH PARTITION looks for and attaches it, which the base applies as a commit that
+     * carries no row. Over a suspended base whose writes are denied, the attach goes past
+     * the WAL straight to the table writer instead.
+     */
+    private void attachDetached(String partition) throws Exception {
+        final TableToken baseToken = engine.verifyTableName("tx");
+        try (Path detached = new Path(); Path attachable = new Path()) {
+            detached.of(configuration.getDbRoot()).concat(baseToken).concat(partition)
+                    .put(TableUtils.DETACHED_DIR_MARKER).$();
+            attachable.of(configuration.getDbRoot()).concat(baseToken).concat(partition)
+                    .put(configuration.getAttachPartitionSuffix()).$();
+            Assert.assertTrue(Files.rename(detached.$(), attachable.$()) > -1);
+        }
+        execute("ALTER TABLE tx ATTACH PARTITION LIST '" + partition + "'");
+        drainWalQueue();
+    }
+
+    /**
+     * Holds a closed day's repair to its whole read: the read by key priced cheaper, so it was
+     * the one the repair would have taken, and the count declined it, so the repair replayed
+     * nothing by key and published nothing sparsely.
+     */
+    private void assertClosedDayReadWhole(LiveViewRefreshJob job) {
+        Assert.assertEquals(
+                "the read by key must have priced cheaper, or the case covers nothing",
+                1,
+                job.getStatsForTest().get(KEYED_SCAN_CHEAPER_COUNT)
+        );
+        Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_STORED_ROWS_DECLINE_COUNT));
+        Assert.assertEquals(0, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
+        Assert.assertEquals(0, job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_CLOSED_SEGMENT));
+        Assert.assertEquals(1, job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_SEGMENT_REBUILD));
+        Assert.assertEquals(0, job.getStatsForTest().get(SPARSE_PUBLICATION_COUNT));
+        Assert.assertEquals(0, job.getStatsForTest().get(SPARSE_PUBLICATION_FALLBACK_COUNT));
+    }
+
+    /**
+     * Drives a late acct-2 row at 05:00 into the closed day 2026-01-02 of
+     * {@link #seedWithALoneRowAtTen()}, after {@code removal} took one of its acct-1 rows, over
+     * a base whose created_at is of {@code timestampType}. Holds the repair to the day's whole
+     * read and acct-1's rows to {@code expectedAcct1}, written in microseconds. acct-2's rows
+     * of the day, the key the late row corrects, run 8.0, 108.0 and 140.0 either way.
+     *
+     * @param isRecomputed whether the view then equals a from-base recompute, which it does
+     *                     not when the removed row sat below the late one
+     * @param capture      the log of the repair, or null
+     */
+    private void assertLateRowOverARemovalReadsTheClosedDayWhole(
+            String removal,
+            String timestampType,
+            String expectedAcct1,
+            boolean isRecomputed,
+            @Nullable LogCapture capture
+    ) throws Exception {
+        final String fraction = ColumnType.isTimestampNano(ColumnType.typeOf(timestampType)) ? ".000000000Z" : ".000000Z";
+        assertMemoryLeak(() -> {
+            createBase("tx", seedWithALoneRowAtTen(), "", timestampType);
+            createViewOverBase("100ms");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                // The head, which closes 2026-01-02 below it.
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                execute(removal);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+
+                if (capture != null) {
+                    capture.start();
+                }
+                commit(row(2, 5, 0, 0, "acct-2", 100.0), job);
+                if (capture != null) {
+                    capture.drain();
+                    capture.stop();
+                }
+
+                assertClosedDayReadWhole(job);
+                TestUtils.assertEquals(expectedAcct1.replace(".000000Z", fraction), dumpRowsOf("acct-1"));
+                TestUtils.assertEquals(
+                        """
+                                created_at\taccount_id\tcumulative_sum
+                                2026-01-02T02:00:00.000000Z\tacct-2\t8.0
+                                2026-01-02T05:00:00.000000Z\tacct-2\t108.0
+                                2026-01-02T13:00:00.000000Z\tacct-2\t140.0
+                                2026-01-03T01:10:00.000000Z\tacct-2\t1.0
+                                2026-01-04T01:10:00.000000Z\tacct-2\t1.0
+                                """.replace(".000000Z", fraction),
+                        dumpRowsOf("acct-2")
+                );
+                assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+                if (!isRecomputed) {
+                    return;
+                }
+                assertViewMatchesRecompute();
+            }
+            assertRestartRestoresFromTimeline(row(5, 2, 0, 0, "acct-2"));
+        });
     }
 
     /**
@@ -2262,6 +3636,8 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
      * Drives a correction over a closed day from which {@code removal} took one row, and
      * holds the repair to what a from-base recompute produces: rows first, then a restart
      * that has to come back on the timeline the repair published rather than stop the view.
+     * The view is filtered, so the keyed route reaches the merge, whose pairing has to notice
+     * the stored row the replay does not re-emit.
      *
      * @param seedRows          the base's rows, which put the removed row alone in its
      *                          hourly partition on 2026-01-02
@@ -2283,6 +3659,8 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
             boolean isSparseAttempted,
             boolean isParked
     ) throws Exception {
+        // The merge's pairing is what catches the removed row here, see filterTheViews().
+        filterTheViews();
         assertMemoryLeak(() -> {
             createView(seedRows);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -2321,14 +3699,37 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
             int correctedRows,
             boolean isParked
     ) throws Exception {
+        assertCorrectionPublishesSparsely(seedRows, correction, correctedRows, isParked, "timestamp", null);
+    }
+
+    /**
+     * As above, over a base whose created_at is of {@code timestampType}, with the correction's
+     * repair logged to {@code capture} when it is not null.
+     */
+    private void assertCorrectionPublishesSparsely(
+            String seedRows,
+            String correction,
+            int correctedRows,
+            boolean isParked,
+            String timestampType,
+            @Nullable LogCapture capture
+    ) throws Exception {
         assertMemoryLeak(() -> {
-            createView(seedRows);
+            createBase("tx", seedRows, "", timestampType);
+            createViewOverBase("100ms");
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
                 commit(row(5, 1, 0, 0, "acct-1"), job);
                 final long rowsBefore = count("select count() from lv");
 
+                if (capture != null) {
+                    capture.start();
+                }
                 commit(correction, job);
+                if (capture != null) {
+                    capture.drain();
+                    capture.stop();
+                }
 
                 Assert.assertEquals(1, job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT));
                 Assert.assertEquals(isParked, job.getStatsForTest().get(SEGMENT_YIELD_COUNT) > 0);
@@ -2376,14 +3777,19 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
      * timestamp, read off the published ladder and off the table it describes.
      */
     private void assertLadderCountsRowsAtOrBelowEachBoundary(String stage) throws Exception {
-        final LongList ladder = snapshotCheckpointLadder(engine.getLiveViewRegistry().getViewInstance("lv"));
+        final LiveViewInstance instance = instanceOf("lv");
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        // A boundary is a timestamp of the view's own unit, nanoseconds over a nanosecond base.
+        final String cast = ColumnType.isTimestampNano(instance.getDefinition().getBaseTimestampType())
+                ? "::timestamp_ns"
+                : "::timestamp";
         Assert.assertTrue(stage + ": the view must have sealed a ladder to check", ladder.size() > 0);
         for (int i = 0, n = ladder.size() / 2; i < n; i++) {
             final long maxTimestamp = ladder.getQuick(i * 2);
             Assert.assertEquals(
                     stage + ": boundary " + i + " at " + maxTimestamp
                             + " must count the rows at or below it",
-                    count("select count() from lv where created_at <= " + maxTimestamp + "::timestamp"),
+                    count("select count() from lv where created_at <= " + maxTimestamp + cast),
                     ladder.getQuick(i * 2 + 1)
             );
         }
@@ -2423,6 +3829,203 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     /**
+     * The drop-and-attach cases over {@link #seedAnOpenDayWithALoneRowAtTen()} plus an acct-2
+     * row at 11:00, which the base detaches before the view exists. Once the view has drained,
+     * DROP PARTITION takes the acct-1 row at 10:00, which the view keeps, and the attach
+     * brings the acct-2 row back, which the view never consumes. The acct-1 correction at
+     * 05:00 then has to decline the cold keyed route and replace its range: the stale row
+     * gone, the attached one in, and the view equal to a from-base recompute.
+     *
+     * @param isAttachForced whether the attach goes past the WAL of a suspended base, which
+     *                       the case has to have denied writes to
+     * @param timestampType  the type of the base's created_at
+     */
+    private void assertOpenDayCorrectionOverADropAndAnAttachRepairsByReplacement(
+            boolean isAttachForced,
+            String timestampType
+    ) throws Exception {
+        armSparseRepair();
+        final boolean isNanos = ColumnType.isTimestampNano(ColumnType.typeOf(timestampType));
+        // The view's timestamps print in the base's unit, and its match floor counts in it.
+        final String fraction = isNanos ? ".000000000Z" : ".000000Z";
+        final long unitsPerMicro = isNanos ? 1000 : 1;
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(() -> {
+                createBase("tx", seedAnOpenDayWithALoneRowAtTen() + ", " + row(5, 11, 0, 0, "acct-2", 16.0), "", timestampType);
+                execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-05T11'");
+                drainWalQueue();
+                createViewOverBase("100ms");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                    final LiveViewInstance instance = instanceOf("lv");
+                    Assert.assertEquals("the seed read the base after the detach", 1, instance.getBaseMatchTruncateVersion());
+                    execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-05T10'");
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+                    if (isAttachForced) {
+                        execute("ALTER TABLE tx SUSPEND WAL");
+                        attachDetached("2026-01-05T11");
+                        Assert.assertEquals(
+                                "the attach must have gone past the WAL, or the case covers nothing",
+                                1,
+                                count("select count() from tx where created_at in '2026-01-05T11'")
+                        );
+                        execute("ALTER TABLE tx RESUME WAL");
+                        drainWalQueue();
+                    } else {
+                        attachDetached("2026-01-05T11");
+                    }
+                    driveRefreshToQuiescence(job);
+                    Assert.assertEquals("the view keeps the row it derived from the dropped hour", 1, rowsAt("2026-01-05T10:00:00.000000Z", "acct-1"));
+                    Assert.assertEquals("and never consumed the attached one", 0, rowsAt("2026-01-05T11:00:00.000000Z", "acct-2"));
+                    Assert.assertEquals(
+                            "one row out and one in leave the base as many rows as the view holds",
+                            count("select count() from tx"),
+                            durableRows()
+                    );
+
+                    capture.start();
+                    commit(row(5, 5, 0, 0, "acct-1", 100.0), job);
+                    capture.drain();
+                    capture.stop();
+
+                    TestUtils.assertEquals(
+                            """
+                                    created_at\taccount_id\tcumulative_sum
+                                    2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                    2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                    2026-01-05T05:00:00.000000Z\tacct-1\t101.0
+                                    2026-01-05T12:00:00.000000Z\tacct-1\t105.0
+                                    """.replace(".000000Z", fraction),
+                            dumpRowsOf("acct-1")
+                    );
+                    TestUtils.assertEquals(
+                            """
+                                    created_at\taccount_id\tcumulative_sum
+                                    2026-01-02T01:10:00.000000Z\tacct-2\t1.0
+                                    2026-01-05T02:00:00.000000Z\tacct-2\t8.0
+                                    2026-01-05T11:00:00.000000Z\tacct-2\t24.0
+                                    2026-01-05T13:00:00.000000Z\tacct-2\t56.0
+                                    """.replace(".000000Z", fraction),
+                            dumpRowsOf("acct-2")
+                    );
+                    assertViewMatchesRecompute();
+                    assertColdKeyedRouteDeclined(job);
+                    Assert.assertEquals(1, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                    // The detach, the drop and the attach each moved the truncate version.
+                    capture.assertLogged("live view open segment keyed replay declined, the base may hold attached rows at or above"
+                            + " its floor [view=lv, outputLowTs=2026-01-05T05:00:00" + fraction + ", truncateVersion=3,"
+                            + " attachTruncateVersion=3, matchTruncateVersion=1, matchFloorTs=]");
+                    Assert.assertEquals("the replacement matched the view to the base again", 3, instance.getBaseMatchTruncateVersion());
+                    Assert.assertEquals(
+                            "from its own floor up",
+                            ts("2026-01-05T05:00:00.000000Z") * unitsPerMicro,
+                            instance.getBaseMatchFloorTs()
+                    );
+                    assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+                }
+                assertRestartRestoresFromTimeline(row(5, 14, 0, 0, "acct-2"));
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    /**
+     * {@link #attachBelowAMatchFloor}'s open day, where DROP PARTITION then takes the acct-1
+     * row at 10:00, which the view keeps, and an acct-1 correction at 06:00 lands between the
+     * match's floor and the dropped row. The attached row below the floor and the dropped row
+     * above it leave the day as many base rows as the view holds, so only a count from the
+     * correction up sees the stale row. The repair has to decline the cold keyed route and
+     * replace its range: the stale row gone, acct-1 restated from the base, and the attached
+     * row, below every row a repair rewrote, still missing.
+     *
+     * @param timestampType the type of the base's created_at
+     * @param denseHourRows the acct-3 rows of the 03:00 hour, see
+     *                      {@link #seedAnOpenDayWithALoneRowAtTen(int)}
+     */
+    private void assertOpenDayCorrectionOverADropAboveAMatchFloorThatAnAttachBelowOffsets(
+            String timestampType,
+            int denseHourRows
+    ) throws Exception {
+        final boolean isNanos = ColumnType.isTimestampNano(ColumnType.typeOf(timestampType));
+        // The view's timestamps print in the base's unit, and its match floor counts in it.
+        final String fraction = isNanos ? ".000000000Z" : ".000000Z";
+        final long unitsPerMicro = isNanos ? 1000 : 1;
+        final LogCapture capture = new LogCapture();
+        try {
+            assertMemoryLeak(() -> {
+                createBaseWithAnHourTheViewNeverConsumes(timestampType, denseHourRows);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    attachBelowAMatchFloor(job, unitsPerMicro);
+                    execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-05T10'");
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+                    Assert.assertEquals("the view keeps the row it derived from the dropped hour", 1, rowsAt("2026-01-05T10:00:00.000000Z", "acct-1"));
+                    Assert.assertEquals(
+                            "the attach and the drop leave the day as many base rows as the view holds",
+                            count("select count() from tx where created_at >= '2026-01-05'"),
+                            count("select count() from lv where created_at >= '2026-01-05'")
+                    );
+                    final int countsBefore = hooks(job).getStoredRowCounts();
+
+                    capture.start();
+                    commit(row(5, 6, 0, 0, "acct-1", 100.0), job);
+                    capture.drain();
+                    capture.stop();
+
+                    TestUtils.assertEquals(
+                            """
+                                    created_at\taccount_id\tcumulative_sum
+                                    2026-01-02T01:00:00.000000Z\tacct-1\t1.0
+                                    2026-01-05T01:00:00.000000Z\tacct-1\t1.0
+                                    2026-01-05T06:00:00.000000Z\tacct-1\t101.0
+                                    2026-01-05T12:00:00.000000Z\tacct-1\t105.0
+                                    """.replace(".000000Z", fraction),
+                            dumpRowsOf("acct-1")
+                    );
+                    TestUtils.assertEquals(
+                            """
+                                    created_at\taccount_id\tcumulative_sum
+                                    2026-01-02T01:10:00.000000Z\tacct-2\t1.0
+                                    2026-01-05T02:00:00.000000Z\tacct-2\t8.0
+                                    2026-01-05T13:00:00.000000Z\tacct-2\t56.0
+                                    """.replace(".000000Z", fraction),
+                            dumpRowsOf("acct-2")
+                    );
+                    // Every row but the attached one is what the base makes of it.
+                    assertViewRowsMatchRecompute("lv", "tx", "created_at != '2026-01-05T04:00:00.000000Z'");
+                    assertNoRefreshFaults("lv");
+                    assertColdKeyedRouteDeclined(job);
+                    Assert.assertEquals("the count, not the attach guard, declines it", 0, job.getStatsForTest().get(OPEN_SEGMENT_ATTACH_DECLINE_COUNT));
+                    Assert.assertEquals("one count from the origin, one from the floor", 2, hooks(job).getStoredRowCounts() - countsBefore);
+                    capture.assertNotLogged("not the base rows it consumed [view=lv, replayLowTs=");
+                    // Above 06:00 the base holds the correction, 12:00 and 13:00, and the view the
+                    // stale 10:00, 12:00 and 13:00. Below it the base holds two rows on
+                    // 2026-01-02, then 01:00, 02:00, the 03:00 hour, the attached 04:00 and 05:00;
+                    // the view holds all of them but the attached row.
+                    capture.assertLogged("live view open segment keyed replay declined, stored rows at or above its floor are"
+                            + " not the base rows it consumed [view=lv, outputLowTs=2026-01-05T06:00:00" + fraction
+                            + ", storedRows=" + (denseHourRows + 8) + ", storedRowsBelow=" + (denseHourRows + 5)
+                            + ", baseRows=" + (denseHourRows + 9) + ", baseRowsBelow=" + (denseHourRows + 6)
+                            + ", insertedRowDelta=1]");
+                    final LiveViewInstance instance = instanceOf("lv");
+                    Assert.assertEquals("the replacement matched the view to the base again", 3, instance.getBaseMatchTruncateVersion());
+                    Assert.assertEquals(
+                            "with no attach since the match from 05:00, which still holds",
+                            ts("2026-01-05T05:00:00.000000Z") * unitsPerMicro,
+                            instance.getBaseMatchFloorTs()
+                    );
+                    assertLadderCountsRowsAtOrBelowEachBoundary("after the repair");
+                }
+            });
+        } finally {
+            capture.stop();
+        }
+    }
+
+    /**
      * Drives the open day 2026-01-04 in order, one commit per hour so the cadence seals a
      * root inside it, then commits an acct-1 correction at 02:35, above the root at 01:40.
      * The repair resumes from that root. With nothing removed it follows acct-1 alone and
@@ -2432,8 +4035,21 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
      * @param removal the statement that takes hour 05 out of the base, or null for none
      */
     private void assertOpenDayResumeAfter(@Nullable String removal) throws Exception {
+        assertOpenDayResumeAfter(removal, "timestamp", null);
+    }
+
+    /**
+     * As above, over a base whose created_at is of {@code timestampType}, with the correction's
+     * repair logged to {@code capture} when it is not null.
+     */
+    private void assertOpenDayResumeAfter(
+            @Nullable String removal,
+            String timestampType,
+            @Nullable LogCapture capture
+    ) throws Exception {
         assertMemoryLeak(() -> {
-            createView(hoursOfFourAccounts(2, 0, 10) + ", " + hoursOfFourAccounts(3, 0, 10));
+            createBase("tx", hoursOfFourAccounts(2, 0, 10) + ", " + hoursOfFourAccounts(3, 0, 10), "", timestampType);
+            createViewOverBase("100ms");
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
                 for (int hour = 0; hour < 10; hour++) {
@@ -2450,7 +4066,20 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                     );
                 }
 
+                final int countsBefore = hooks(job).getStoredRowCounts();
+                if (capture != null) {
+                    capture.start();
+                }
                 commit(row(4, 2, 35, 0, "acct-1"), job);
+                if (capture != null) {
+                    capture.drain();
+                    capture.stop();
+                }
+                Assert.assertEquals(
+                        "the resume replays and publishes from one floor, so it counts from there once",
+                        1,
+                        hooks(job).getStoredRowCounts() - countsBefore
+                );
 
                 if (removal != null) {
                     Assert.assertEquals(0, rowsAt("2026-01-04T05:10:00.000000Z", "acct-1"));
@@ -2554,11 +4183,23 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     private void assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(boolean isParked) throws Exception {
+        assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(isParked, "timestamp", null);
+    }
+
+    // As above, over a base whose created_at is of timestampType, with the correction's repair
+    // logged to capture when it is not null.
+    private void assertStoredRowsOfTwoCorrectedKeysAtOneInstantPair(
+            boolean isParked,
+            String timestampType,
+            @Nullable LogCapture capture
+    ) throws Exception {
         assertCorrectionPublishesSparsely(
                 seedWithALoneRowAtTen() + ", " + row(2, 10, 0, 0, "acct-2", 16.0),
                 row(2, 5, 0, 0, "acct-1", 100.0) + ", " + row(2, 6, 0, 0, "acct-2", 100.0),
                 2,
-                isParked
+                isParked,
+                timestampType,
+                capture
         );
     }
 
@@ -2594,6 +4235,16 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
      * faulted on purpose and so cannot hold to a fault count of zero.
      */
     private void assertViewRowsMatchRecompute(String viewName, String baseName) throws Exception {
+        assertViewRowsMatchRecompute(viewName, baseName, null);
+    }
+
+    /**
+     * As above, holding the view only to the recomputed rows {@code outputFilter} keeps: a
+     * case whose view rightly lacks a row the base makes, such as one derived from an
+     * attached row no repair has reached, names it here. The recompute still reads every
+     * base row, so the running values the excluded rows feed stay in the rows compared.
+     */
+    private void assertViewRowsMatchRecompute(String viewName, String baseName, @Nullable String outputFilter) throws Exception {
         final String bucket = "timestamp_floor('1d', created_at, '1970-01-01T00:00:00.000000Z'::timestamp)";
         final String recompute = "select created_at, account_id, "
                 + "sum(amount) over (partition by account_id, bucket order by created_at "
@@ -2602,7 +4253,9 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
         TestUtils.assertSqlCursors(
                 engine,
                 sqlExecutionContext,
-                "(" + recompute + ") order by 2, 1, 3",
+                outputFilter != null
+                        ? "select * from (" + recompute + ") where " + outputFilter + " order by 2, 1, 3"
+                        : "(" + recompute + ") order by 2, 1, 3",
                 "(" + viewName + ") order by 2, 1, 3",
                 LOG,
                 true
@@ -2652,10 +4305,27 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     }
 
     private void createBase(String tableName, String seedRows, String dedupClause) throws Exception {
-        execute("create table " + tableName + " (created_at timestamp, account_id symbol nocache index capacity 8, "
+        createBase(tableName, seedRows, dedupClause, "timestamp");
+    }
+
+    // As above, with created_at of timestampType.
+    private void createBase(String tableName, String seedRows, String dedupClause, String timestampType) throws Exception {
+        execute("create table " + tableName + " (created_at " + timestampType + ", account_id symbol nocache index capacity 8, "
                 + "amount double) timestamp(created_at) partition by hour wal" + dedupClause);
         execute("insert into " + tableName + " values " + seedRows);
         drainWalQueue();
+    }
+
+    /**
+     * The base over {@link #seedAnOpenDayWithALoneRowAtTen(int)} plus an acct-2 row at 04:00,
+     * which the base detaches before the view exists, and the view over it, which never
+     * consumes that row.
+     */
+    private void createBaseWithAnHourTheViewNeverConsumes(String timestampType, int denseHourRows) throws Exception {
+        createBase("tx", seedAnOpenDayWithALoneRowAtTen(denseHourRows) + ", " + row(5, 4, 0, 0, "acct-2", 16.0), "", timestampType);
+        execute("ALTER TABLE tx DETACH PARTITION LIST '2026-01-05T04'");
+        drainWalQueue();
+        createViewOverBase("100ms");
     }
 
     /**
@@ -2738,7 +4408,21 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
     private void createViewOverBase(String viewName, String baseName, String flushEvery) throws Exception {
         execute("create live view " + viewName + " flush every " + flushEvery + " start from beginning as "
                 + "select created_at, account_id, sum(amount) over w as cumulative_sum "
-                + "from " + baseName + " window w as (partition by account_id order by created_at anchor daily '00:00')");
+                + "from " + baseName + viewWhereClause
+                + " window w as (partition by account_id order by created_at anchor daily '00:00')");
+    }
+
+    /**
+     * Gives every view the case creates from here on a filter that keeps every row the
+     * fixtures write, all of which carry a positive amount. The view holds what the unfiltered
+     * one holds, so the from-base recompute still describes it, but no count pairs a filtered
+     * view's stored rows with base rows: a closed segment's keyed route then stands on the
+     * merge's pairing alone, which is what the cases over a removed row of a corrected key
+     * exercise. Over an unfiltered view the count declines that route before the merge pairs
+     * anything.
+     */
+    private void filterTheViews() {
+        viewWhereClause = " where amount > 0";
     }
 
     /**
@@ -2943,14 +4627,23 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
      * its hourly partition, and so does the acct-1 row at 01:00.
      */
     private String seedAnOpenDayWithALoneRowAtTen() {
+        return seedAnOpenDayWithALoneRowAtTen(60);
+    }
+
+    /**
+     * As above, with {@code denseHourRows} acct-3 rows spread evenly over the 03:00 hour, the
+     * first of them 64.0 and every other 1.0. A denser hour lets a read by key price cheaper
+     * than reading the day whole at a larger keyed-scan price.
+     */
+    private String seedAnOpenDayWithALoneRowAtTen(int denseHourRows) {
         final StringBuilder rows = new StringBuilder();
         rows.append(row(2, 1, 0, 0, "acct-1"))
                 .append(", ").append(row(2, 1, 10, 0, "acct-2"))
                 .append(", ").append(row(5, 1, 0, 0, "acct-1", 1.0))
-                .append(", ").append(row(5, 2, 0, 0, "acct-2", 8.0))
-                .append(", ").append(row(5, 3, 0, 0, "acct-3", 64.0));
-        for (int minute = 1; minute < 60; minute++) {
-            rows.append(", ").append(row(5, 3, minute, 0, "acct-3"));
+                .append(", ").append(row(5, 2, 0, 0, "acct-2", 8.0));
+        for (int i = 0; i < denseHourRows; i++) {
+            final int second = i * 3600 / denseHourRows;
+            rows.append(", ").append(row(5, 3, second / 60, second % 60, "acct-3", i == 0 ? 64.0 : 1.0));
         }
         rows.append(", ").append(row(5, 10, 0, 0, "acct-1", 2.0))
                 .append(", ").append(row(5, 12, 0, 0, "acct-1", 4.0))
