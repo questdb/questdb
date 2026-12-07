@@ -33,6 +33,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UuidFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -55,7 +56,9 @@ public class RndUuidCCFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        return new RndFunction(args.getQuick(0).getInt(null));
+        final Function result = new RndFunction(args.getQuick(0).getInt(null));
+        Misc.freeObjList(args);
+        return result;
     }
 
     private static class RndFunction extends UuidFunction implements Function {

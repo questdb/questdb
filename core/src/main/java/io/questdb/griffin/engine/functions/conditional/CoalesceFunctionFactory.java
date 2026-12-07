@@ -106,10 +106,6 @@ public class CoalesceFunctionFactory implements FunctionFactory {
         if (args == null || args.size() < 2) {
             throw SqlException.$(position, "coalesce can be used with 2 or more arguments");
         }
-        if (args.size() > 2) {
-            // copy, args collection will be reused by sql parser
-            args = new ObjList<>(args);
-        }
 
         final int argsSize = args.size();
         final IntList argTypes = ResultTypes.argTypes(args);
@@ -120,8 +116,14 @@ public class CoalesceFunctionFactory implements FunctionFactory {
         }
         final int returnType = CaseCommon.getFoldCommonType(fold);
 
+        // A cast can close the argument it replaces, so it replaces the argument in args: when this
+        // method throws, the caller closes the casts, not the arguments they replaced.
         for (int i = 0; i < argsSize; i++) {
             args.setQuick(i, CaseCommon.getCastFunction(args.getQuick(i), argPositions.getQuick(i), returnType, configuration, sqlExecutionContext));
+        }
+        if (argsSize > 2) {
+            // copy, args collection will be reused by sql parser
+            args = new ObjList<>(args);
         }
 
         return switch (tagOf(returnType)) {

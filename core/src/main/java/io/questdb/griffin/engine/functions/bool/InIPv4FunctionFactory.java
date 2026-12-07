@@ -109,7 +109,12 @@ public final class InIPv4FunctionFactory implements FunctionFactory {
 
             Function keyFunc = args.getQuick(0);
             if (keyFunc.isConstant()) {
-                return BooleanConstant.of(set.contains(keyFunc.getIPv4(null)));
+                final boolean isContained = set.contains(keyFunc.getIPv4(null));
+                Misc.freeObjList(args);
+                return BooleanConstant.of(isContained);
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
             }
             return new InIPv4ConstFunction(keyFunc, set);
         }

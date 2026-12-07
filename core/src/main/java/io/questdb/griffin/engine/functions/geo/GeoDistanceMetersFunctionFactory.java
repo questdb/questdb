@@ -97,6 +97,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
 
             // NaN check - return NaN-producing function
             if (Numbers.isNull(lat1) || Numbers.isNull(lon1)) {
+                Misc.freeObjList(args);
                 return new ConstNaNFunction();
             }
 
@@ -116,6 +117,8 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
             final double cosLat = Math.cos(Math.toRadians(lat1));
             final double metersPerDegLon = METERS_PER_DEG * cosLat;
 
+            Misc.free(lat1Func);
+            Misc.free(lon1Func);
             return new ConstPoint1GeoDistanceFunction(
                     lat1, lon1, lat2Func, lon2Func,
                     metersPerDegLon,

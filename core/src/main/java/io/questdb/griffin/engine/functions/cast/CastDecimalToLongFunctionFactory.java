@@ -39,6 +39,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -52,7 +53,9 @@ public class CastDecimalToLongFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         if (arg.isConstant()) {
-            return newConstantInstance(sqlExecutionContext, position, arg);
+            final Function result = newConstantInstance(sqlExecutionContext, position, arg);
+            Misc.free(arg);
+            return result;
         }
 
         final int fromType = arg.getType();
@@ -89,7 +92,9 @@ public class CastDecimalToLongFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return newInstance(position, args.getQuick(0), sqlExecutionContext);
+        final Function result = newInstance(position, args.getQuick(0), sqlExecutionContext);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static Function newConstantInstance(

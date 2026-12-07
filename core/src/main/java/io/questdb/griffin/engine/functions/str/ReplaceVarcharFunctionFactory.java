@@ -63,6 +63,7 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
             return VarcharConstant.NULL;
         }
         final Function lookFor = args.getQuick(1);
+        final Function value = args.getQuick(0);
         if (lookFor.isConstant()) {
             if (lookFor.getVarcharSize(null) < 0) {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
@@ -77,7 +78,6 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
         }
 
         final int maxSize = configuration.getStrFunctionMaxBufferLength();
-        final Function value = args.getQuick(0);
         if (value.isConstant()) {
             final Utf8Sequence valueValue = value.getVarcharA(null);
             if (valueValue == null) {
@@ -90,7 +90,7 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
 
             if (lookFor.isConstant() && replaceWith.isConstant()) {
                 try {
-                    return VarcharConstant.fromValue(
+                    final VarcharConstant result = VarcharConstant.fromValue(
                             replace(
                                     valueValue,
                                     lookFor.getVarcharA(null),
@@ -98,6 +98,8 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
                                     new Utf8StringSink(4),
                                     maxSize
                             ));
+                    Misc.freeObjList(args);
+                    return result;
                 } catch (CairoException e) {
                     // We can get an exception if the output string exceeds the size limit.
                     // However, factory.newInstance() shouldn't throw it, so ignore the exception

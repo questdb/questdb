@@ -139,6 +139,8 @@ public final class TableUtils {
     // their SELECT: most file systems allow a file name of at most 255 bytes.
     public static final int MAX_SELECT_COLUMN_NAME_LENGTH = 255;
     public static final int MAX_SYMBOL_NULL_SCAN_ROWS = 1 << 20;
+    // Largest data file of a var-size column (STRING, BINARY, VARCHAR, arrays) that readers accept
+    public static final long MAX_VAR_COLUMN_DATA_SIZE = 32 * Numbers.SIZE_1TB;
     public static final long META_COLUMN_DATA_SIZE = 32;
     public static final String META_FILE_NAME = "_meta";
     // The dedup mode header field came after the EXPIRE ROWS trailing section (v3), so a v3 _meta that a
@@ -2643,7 +2645,7 @@ public final class TableUtils {
                             partitionDescriptor.setSecondaryColumnAddr(auxVectorAddr, auxVectorSize);
 
                             final long dataSize = columnTypeDriver.getDataVectorSizeAt(auxVectorAddr, columnRowCount - 1);
-                            if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= (1L << 40)) {
+                            if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= MAX_VAR_COLUMN_DATA_SIZE) {
                                 LOG.critical().$("Invalid var len column size [column=").$safe(columnName)
                                         .$(", size=").$(dataSize)
                                         .$(", path=").$(path)

@@ -654,9 +654,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 } else if (argTypeTag == ColumnType.DOUBLE && arg.isConstant() && Numbers.isNull(arg.getDouble(null))) {
                     // substitute NaNs with appropriate types
                     if (sigArgTypeTag == ColumnType.LONG) {
-                        args.setQuick(k, LongConstant.NULL);
+                        setConvertedArg(args, k, arg, LongConstant.NULL);
                     } else if (sigArgTypeTag == ColumnType.INT) {
-                        args.setQuick(k, IntConstant.NULL);
+                        setConvertedArg(args, k, arg, IntConstant.NULL);
                     }
                 } else if (argTypeTag == ColumnType.SYMBOL && sigArgTypeTag == ColumnType.INT) {
                     args.setQuick(k, new CastSymbolToIntFunctionFactory.Func(arg));
@@ -666,14 +666,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     if (sigArgTypeTag == ColumnType.TIMESTAMP) {
                         final CharSequence timestampStr = arg.getStrA(null);
                         try {
-                            args.set(k, timestampConstant(timestampStr, sigArgType));
+                            setConvertedArg(args, k, arg, timestampConstant(timestampStr, sigArgType));
                         } catch (NumericException e) {
                             assert argPositions != null;
                             throw timestampTextError.timestampTextError(name, k, timestampStr, argPositions.getQuick(k));
                         }
                     } else if (sigArgTypeTag == ColumnType.DATE) {
                         assert argPositions != null;
-                        args.set(k, DateConstant.newInstance(parseDate(arg.getStrA(null), argPositions.getQuick(k))));
+                        setConvertedArg(args, k, arg, DateConstant.newInstance(parseDate(arg.getStrA(null), argPositions.getQuick(k))));
                     }
                 } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
                     args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
@@ -689,19 +689,19 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     implicitConversions.setQuick(k, castConversion(CastIntervalToStrFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
-                    args.setQuick(k, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                    setConvertedArg(args, k, arg, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
                     implicitConversions.setQuick(k, castConversion(CastIntToDecimalFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
-                    args.setQuick(k, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
+                    setConvertedArg(args, k, arg, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
                     implicitConversions.setQuick(k, castConversion(CastLongToDecimalFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
-                    args.setQuick(k, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                    setConvertedArg(args, k, arg, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
                     implicitConversions.setQuick(k, castConversion(CastShortToDecimalFunctionFactory.class));
                 } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
                     assert argPositions != null;
-                    args.setQuick(k, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                    setConvertedArg(args, k, arg, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
                     implicitConversions.setQuick(k, castConversion(CastByteToDecimalFunctionFactory.class));
                 } else if (sigArgTypeTag == ColumnType.LONG256) {
                     final Class<? extends FunctionFactory> widening = AbstractCastToLong256Function.widenInteger(args, k);
@@ -1817,6 +1817,17 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private static void putArgType(ObjList<Function> args, int i, SqlException ex) {
         Function arg = args.getQuick(i);
         ex.put(ColumnType.nameOf(arg.getType()));
+    }
+
+    /**
+     * Puts the converted argument in place of the original one. A conversion that produces a
+     * constant keeps nothing of the original, so this method closes the original.
+     */
+    private static void setConvertedArg(ObjList<Function> args, int index, Function original, Function converted) {
+        args.setQuick(index, converted);
+        if (converted != original && converted instanceof ConstantFunction) {
+            Misc.free(original);
+        }
     }
 
     // Checks a call or SHOW statement before it is constructed, a rejected one must not run at all. A PIVOT IN subquery

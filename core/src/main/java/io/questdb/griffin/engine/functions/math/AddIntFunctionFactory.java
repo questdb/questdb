@@ -75,12 +75,8 @@ public class AddIntFunctionFactory implements FunctionFactory, ArithmeticFunctio
         // null + x and x + null always evaluate to null. Fold to an int null constant at
         // construction time, so the non-null operand (which may be a column reference that
         // needs a record to evaluate) is never asked for its value with a null record.
-        if (left.isNullConstant()) {
-            Misc.free(right);
-            return IntConstant.NULL;
-        }
-        if (right.isNullConstant()) {
-            Misc.free(left);
+        if (left.isNullConstant() || right.isNullConstant()) {
+            Misc.freeObjList(args);
             return IntConstant.NULL;
         }
         return new AddIntFunc(left, right);

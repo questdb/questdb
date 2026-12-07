@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class SimulateWarningsFunctionFactory implements FunctionFactory {
@@ -67,8 +68,10 @@ public class SimulateWarningsFunctionFactory implements FunctionFactory {
         if (configuration.isDevModeEnabled()) {
             final String tag = args.get(0).getStrA(null).toString();
             final String warning = args.get(1).getStrA(null).toString();
+            Misc.freeObjList(args);
             return new SimulateWarningsFunction(tag, warning);
         }
+        Misc.freeObjList(args);
         return BooleanConstant.FALSE;
     }
 

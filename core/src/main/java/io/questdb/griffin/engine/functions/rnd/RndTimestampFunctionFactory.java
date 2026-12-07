@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -80,6 +81,7 @@ public class RndTimestampFunctionFactory implements FunctionFactory {
         }
 
         if (lo < hi) {
+            Misc.freeObjList(args);
             return new RndTimestampFunctionFactory.Func(NAME, lo, hi, nanRate, ColumnType.TIMESTAMP_MICRO);
         }
 

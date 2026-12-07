@@ -28,8 +28,9 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TxnScoreboard;
-import io.questdb.cairo.wal.TableWriterPressureControl;
+import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.mp.continuation.FiberWalWaitQueue;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.SourceRegistrationResult;
@@ -170,6 +171,8 @@ public class SeqTxnTracker {
     // cairo.wal.apply.suspended.tables config list is an additional source checked by the engine.
     private volatile boolean hardSuspended;
     private volatile ErrorTag errorTag = ErrorTag.NONE;
+    // Read and written only in initWalRowCountFloor(), under this tracker's monitor.
+    private boolean isWalRowCountFloorInitialized;
     // Live-view attach signal: the highest truncate version the table's _txn reached through an
     // ATTACH PARTITION in this process, or LONG_NULL. An attach is the one partition-level change
     // that adds rows no WAL commit carried, so a live view never consumes them, and the truncate
@@ -247,7 +250,7 @@ public class SeqTxnTracker {
         return Math.max(0, this.dirtyWriterTxn - this.writerTxn);
     }
 
-    public TableWriterPressureControl getMemPressureControl() {
+    public TableWriterPressureControlImpl getMemPressureControl() {
         return pressureControl;
     }
 
@@ -1006,6 +1009,17 @@ public class SeqTxnTracker {
             fireWaiters();
         }
         return writerTxn < seqTxn;
+    }
+
+    // The first local WAL writer and the startup scan can race. Publish the floor before either
+    // can queue a WAL apply. A later rescan must not move it past rows counted by this process.
+    synchronized void initWalRowCountFloor(RecentWriteTracker recentWrites, TableToken token, long appliedTxn, long logTxn) {
+        if (!isWalRowCountFloorInitialized) {
+            if (logTxn > 0 && appliedTxn < logTxn) {
+                recentWrites.setFloorSeqTxn(token, logTxn);
+            }
+            isWalRowCountFloorInitialized = true;
+        }
     }
 
     private void fireWaiters() {

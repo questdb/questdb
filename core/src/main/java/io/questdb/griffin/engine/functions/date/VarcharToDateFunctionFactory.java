@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DateFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -65,8 +66,10 @@ public class VarcharToDateFunctionFactory implements FunctionFactory {
         DateLocale defaultDateLocale = configuration.getDefaultDateLocale();
         final DateFormat dateFormat = DateFormatFactory.INSTANCE.get(pattern);
         if (VarcharDateFunctionUtils.isAsciiOnlyPattern(pattern)) {
+            Misc.free(args.getQuick(1));
             return new ToAsciiDateFunction(arg, dateFormat, defaultDateLocale, pattern);
         }
+        Misc.free(args.getQuick(1));
         return new ToUtf8DateFunction(arg, dateFormat, defaultDateLocale, pattern);
     }
 

@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
@@ -72,6 +73,7 @@ public class SplitPartVarcharFunctionFactory implements FunctionFactory {
         if (indexFunc.isConstant()) {
             int index = indexFunc.getInt(null);
             if (index == Numbers.INT_NULL) {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             } else if (index == 0) {
                 throw SqlException.$(indexPosition, "field position must not be zero");

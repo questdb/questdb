@@ -458,8 +458,14 @@ cd java-questdb-client/core
 export MACOSX_DEPLOYMENT_TARGET=13.0   # macOS only
 cmake -B cmake-build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build cmake-build-release --config Release
+rm -f target/questdb-client-*.jar
 cd .. && mvn install -DskipTests && cd -
 ```
+
+Delete the client jar before the install, as the `rm` above does. `mvn install`
+can repackage a jar it finds in `target/` and keep the old `libquestdb` entry, so
+the jar in the Maven cache still carries the old native and tests keep failing
+with `UnsatisfiedLinkError`.
 
 Do not copy natives out of an older cached jar to repair this. The client's C
 sources change between versions, so an older `libquestdb` links against a

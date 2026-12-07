@@ -31,6 +31,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class RTrimStrFunctionFactory implements FunctionFactory {
@@ -55,6 +56,7 @@ public class RTrimStrFunctionFactory implements FunctionFactory {
         final Function arg = args.get(0);
         if (arg.isConstant()) {
             if (arg.getStrA(null) == null) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             } else {
                 return new TrimStrConstFunction(args.getQuick(0), TrimType.RTRIM);

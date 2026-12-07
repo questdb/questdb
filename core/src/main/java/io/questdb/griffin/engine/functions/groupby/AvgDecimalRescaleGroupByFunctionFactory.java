@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -99,7 +100,9 @@ public class AvgDecimalRescaleGroupByFunctionFactory implements AvgAggregate {
     ) throws SqlException {
         final Function arg = args.getQuick(0);
         final int targetType = getRescaledType(arg.getType(), args.getQuick(1), argPositions.getQuick(1));
-        return newInstance(arg, position, ColumnType.getDecimalScale(targetType));
+        final Function result = newInstance(arg, position, ColumnType.getDecimalScale(targetType));
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static int getRescaledPrecision(int argType, int targetScale) {

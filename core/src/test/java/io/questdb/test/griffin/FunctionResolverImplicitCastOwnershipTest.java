@@ -33,13 +33,23 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ByteFunction;
+import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.ShortFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -47,6 +57,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.List;
+import java.util.function.IntSupplier;
 
 public class FunctionResolverImplicitCastOwnershipTest extends AbstractCairoTest {
     @Test
@@ -145,6 +156,125 @@ public class FunctionResolverImplicitCastOwnershipTest extends AbstractCairoTest
     }
 
     @Test
+    public void testCoercionToConstantClosesOriginalOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionResolver resolver = new FunctionParser(configuration, engine.getFunctionFactoryCache()).getFunctionResolver();
+            final TrackingString timestampText = new TrackingString("1970-01-01T00:00:00.000001Z", true);
+            Assert.assertEquals(1, assertCoercedToConstant(resolver, "p(N)", timestampText, () -> timestampText.closeCount).getTimestamp(null));
+            final TrackingString dateText = new TrackingString("1970-01-02", true);
+            Assert.assertEquals(86_400_000, assertCoercedToConstant(resolver, "p(M)", dateText, () -> dateText.closeCount).getDate(null));
+
+            final int[] closeCount = {0};
+            Assert.assertEquals(Numbers.LONG_NULL, assertCoercedToConstant(resolver, "p(L)", new DoubleFunction() {
+                @Override
+                public void close() {
+                    closeCount[0]++;
+                }
+
+                @Override
+                public double getDouble(Record rec) {
+                    return Double.NaN;
+                }
+
+                @Override
+                public boolean isConstant() {
+                    return true;
+                }
+            }, () -> closeCount[0]).getLong(null));
+
+            closeCount[0] = 0;
+            Assert.assertEquals(Numbers.INT_NULL, assertCoercedToConstant(resolver, "p(I)", new DoubleFunction() {
+                @Override
+                public void close() {
+                    closeCount[0]++;
+                }
+
+                @Override
+                public double getDouble(Record rec) {
+                    return Double.NaN;
+                }
+
+                @Override
+                public boolean isConstant() {
+                    return true;
+                }
+            }, () -> closeCount[0]).getInt(null));
+
+            closeCount[0] = 0;
+            Assert.assertTrue(ColumnType.isDecimal(assertCoercedToConstant(resolver, "p(Ξ)", new IntFunction() {
+                @Override
+                public void close() {
+                    closeCount[0]++;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 12_345;
+                }
+
+                @Override
+                public boolean isConstant() {
+                    return true;
+                }
+            }, () -> closeCount[0]).getType()));
+
+            closeCount[0] = 0;
+            Assert.assertTrue(ColumnType.isDecimal(assertCoercedToConstant(resolver, "p(Ξ)", new LongFunction() {
+                @Override
+                public void close() {
+                    closeCount[0]++;
+                }
+
+                @Override
+                public long getLong(Record rec) {
+                    return 12_345_678_901L;
+                }
+
+                @Override
+                public boolean isConstant() {
+                    return true;
+                }
+            }, () -> closeCount[0]).getType()));
+
+            closeCount[0] = 0;
+            Assert.assertTrue(ColumnType.isDecimal(assertCoercedToConstant(resolver, "p(Ξ)", new ShortFunction() {
+                @Override
+                public void close() {
+                    closeCount[0]++;
+                }
+
+                @Override
+                public short getShort(Record rec) {
+                    return -7;
+                }
+
+                @Override
+                public boolean isConstant() {
+                    return true;
+                }
+            }, () -> closeCount[0]).getType()));
+
+            closeCount[0] = 0;
+            Assert.assertTrue(ColumnType.isDecimal(assertCoercedToConstant(resolver, "p(Ξ)", new ByteFunction() {
+                @Override
+                public void close() {
+                    closeCount[0]++;
+                }
+
+                @Override
+                public byte getByte(Record rec) {
+                    return 3;
+                }
+
+                @Override
+                public boolean isConstant() {
+                    return true;
+                }
+            }, () -> closeCount[0]).getType()));
+        });
+    }
+
+    @Test
     public void testConstantWrapperClosesInputOnce() throws Exception {
         assertMemoryLeak(() -> {
             final TrackingString input = new TrackingString("1970-01-01T00:00:00.000001Z", true);
@@ -237,6 +367,33 @@ public class FunctionResolverImplicitCastOwnershipTest extends AbstractCairoTest
             }
             Assert.assertEquals(1, input.closeCount);
         });
+    }
+
+    private Function assertCoercedToConstant(FunctionResolver resolver, String signature, Function input, IntSupplier closeCount) throws SqlException {
+        final ObjList<Function> args = new ObjList<>();
+        args.add(input);
+        final IntList positions = new IntList();
+        positions.add(17);
+        final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return signature;
+            }
+
+            @Override
+            public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
+                                        CairoConfiguration configuration, SqlExecutionContext context) {
+                throw new UnsupportedOperationException();
+            }
+        });
+        resolver.coerceArguments(descriptor, 0, "p", args, positions, FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+        final Function converted = args.getQuick(0);
+        Assert.assertNotSame(input, converted);
+        Assert.assertTrue(converted instanceof ConstantFunction);
+        Assert.assertEquals(1, closeCount.getAsInt());
+        Misc.freeObjList(args);
+        Assert.assertEquals(1, closeCount.getAsInt());
+        return converted;
     }
 
     private static class TrackingString extends StrFunction {

@@ -84,9 +84,14 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
             // Check for NaN or inverted box - if invalid, always return false
             if (Numbers.isNull(minX) || Numbers.isNull(minY) || Numbers.isNull(maxX) || Numbers.isNull(maxY)
                     || minX > maxX || minY > maxY) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
 
+            Misc.free(minXFunc);
+            Misc.free(minYFunc);
+            Misc.free(maxXFunc);
+            Misc.free(maxYFunc);
             return new ConstBoxGeoWithinBoxFunction(xFunc, yFunc, minX, minY, maxX, maxY);
         }
 

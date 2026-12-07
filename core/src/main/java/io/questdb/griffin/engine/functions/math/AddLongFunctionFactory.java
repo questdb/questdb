@@ -75,12 +75,8 @@ public class AddLongFunctionFactory implements FunctionFactory, ArithmeticFuncti
         // null + x and x + null always evaluate to null. Fold at construction time so the
         // non-null operand (potentially a column reference) is never evaluated with a null
         // record via FunctionResolver.functionToConstant().
-        if (left.isNullConstant()) {
-            Misc.free(right);
-            return LongConstant.NULL;
-        }
-        if (right.isNullConstant()) {
-            Misc.free(left);
+        if (left.isNullConstant() || right.isNullConstant()) {
+            Misc.freeObjList(args);
             return LongConstant.NULL;
         }
         return new AddLongFunc(left, right);

@@ -48,7 +48,8 @@ import java.math.RoundingMode;
 
 public class RoundDecimalFunctionFactory implements FunctionFactory {
     /**
-     * Generates a function that will round the provided value.
+     * Generates a function that will round the provided value. It closes its arguments the same way
+     * {@link FunctionFactory#newInstance} does.
      *
      * @param position      of the function, reported when the rounded value overflows its type
      * @param value         to be rounded
@@ -63,7 +64,9 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
             return value;
         }
         if (roundingScale.isConstant()) {
-            return newConstantInstance(position, value, roundingScale.getInt(null), roundingMode);
+            final Function result = newConstantInstance(position, value, roundingScale.getInt(null), roundingMode);
+            Misc.free(roundingScale);
+            return result;
         }
 
         // If the rounding scale is dynamic, we will keep the same target scale as the original type for representation
@@ -111,6 +114,7 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         final int scale = ColumnType.getDecimalScale(type);
 
         if (roundingScale == Numbers.INT_NULL) {
+            Misc.free(value);
             return DecimalUtil.createNullDecimalConstant(1, 0);
         }
 

@@ -39,6 +39,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -67,7 +68,9 @@ public class CastStrToDoubleArrayFunctionFactory implements FunctionFactory {
         if (ColumnType.decodeWeakArrayDimensionality(type) == -1) {
             throw SqlException.$(argPositions.getQuick(1), "cannot cast string to array with unknown number of dimensions");
         }
-        return new Func(args.getQuick(0), type);
+        final Function result = new Func(args.getQuick(0), type);
+        Misc.free(typeFunc);
+        return result;
     }
 
     public static class Func extends ArrayFunction implements UnaryFunction {

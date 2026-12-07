@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 /**
@@ -63,7 +64,7 @@ public class LttbGapFunctionFactory extends AbstractWindowFunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return LttbFunctionFactory.newInstance0(
+        final Function result = LttbFunctionFactory.newInstance0(
                 position,
                 args,
                 argPositions,
@@ -72,5 +73,8 @@ public class LttbGapFunctionFactory extends AbstractWindowFunctionFactory {
                 true,
                 supportNullsDesc()
         );
+        // the returned function keeps the gap threshold it parsed, not its argument
+        Misc.free(args.getQuick(3));
+        return result;
     }
 }

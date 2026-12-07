@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class WaitWalTableFunctionFactory implements FunctionFactory {
@@ -59,6 +60,7 @@ public class WaitWalTableFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final CharSequence tableName = SqlUtil.getTableName(args.getQuick(0), argPositions.getQuick(0));
+        Misc.freeObjList(args);
         return new WaitWalFunction(tableName, null);
     }
 }

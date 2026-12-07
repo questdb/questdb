@@ -31,7 +31,6 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class JsonExtractVarcharFunctionFactory implements FunctionFactory {
@@ -64,7 +63,6 @@ public class JsonExtractVarcharFunctionFactory implements FunctionFactory {
         final Function path = args.getQuick(1);
 
         if (path.getType() != ColumnType.UNDEFINED && !path.isConstant() && !path.isRuntimeConstant()) {
-            Misc.freeObjList(args);
             throw SqlException.$(argPositions.getQuick(1), "constant or bind variable expected");
         }
 

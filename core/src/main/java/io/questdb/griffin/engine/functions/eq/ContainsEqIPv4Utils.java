@@ -51,6 +51,7 @@ public class ContainsEqIPv4Utils {
             final CharSequence constValue = strFunc.getStrA(null);
             if (constValue == null) {
                 Misc.free(ipv4Func);
+                Misc.free(strFunc);
                 return BooleanConstant.FALSE;
             }
 
@@ -58,6 +59,7 @@ public class ContainsEqIPv4Utils {
                 long subnetAndNetmask = getIPv4Subnet(constValue);
                 int subnet = (int) (subnetAndNetmask >> 32);
                 int netmask = (int) subnetAndNetmask;
+                Misc.free(strFunc);
                 return new ConstStrFunc(ipv4Func, subnet & netmask, netmask);
             } catch (NumericException ne) {
                 throw SqlException.$(strFuncPosition, "invalid argument: ").put(constValue);
@@ -73,6 +75,7 @@ public class ContainsEqIPv4Utils {
             final CharSequence constValue = varcharFunc.getStrA(null);
             if (constValue == null) {
                 Misc.free(ipv4Func);
+                Misc.free(varcharFunc);
                 return BooleanConstant.FALSE;
             }
 
@@ -80,6 +83,7 @@ public class ContainsEqIPv4Utils {
                 long subnetAndNetmask = getIPv4Subnet(constValue);
                 int subnet = (int) (subnetAndNetmask >> 32);
                 int netmask = (int) subnetAndNetmask;
+                Misc.free(varcharFunc);
                 return new ConstStrFunc(ipv4Func, subnet & netmask, netmask);
             } catch (NumericException ne) {
                 throw SqlException.$(varcharFuncPosition, "invalid argument: ").put(constValue);

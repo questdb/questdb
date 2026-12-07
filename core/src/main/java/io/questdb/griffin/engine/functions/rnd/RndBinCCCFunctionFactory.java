@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinFunction;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
@@ -81,10 +82,12 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
         }
 
         if (lo < hi) {
+            Misc.freeObjList(args);
             return new VarLenFunction(lo, hi, nullRate);
         }
 
         // lo == hi
+        Misc.freeObjList(args);
         return new FixLenFunction(lo, nullRate);
     }
 

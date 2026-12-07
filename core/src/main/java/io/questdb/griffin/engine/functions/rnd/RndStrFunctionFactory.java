@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
@@ -72,8 +73,10 @@ public class RndStrFunctionFactory implements FunctionFactory {
         }
 
         if (lo < hi && lo > 0) {
+            Misc.freeObjList(args);
             return new RndStrFunction(lo, hi, nullRate + 1);
         } else if (lo == hi) {
+            Misc.freeObjList(args);
             return new FixedFunction(lo, nullRate + 1);
         }
 

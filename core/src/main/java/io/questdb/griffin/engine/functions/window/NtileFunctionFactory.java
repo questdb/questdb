@@ -128,8 +128,9 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
                     false,
                     false
             );
+            final Function result;
             try {
-                return new NtileOverPartitionFunction(
+                result = new NtileOverPartitionFunction(
                         bucketCount,
                         map,
                         windowContext.getPartitionByRecord(),
@@ -139,7 +140,10 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
                 Misc.free(map);
                 throw t;
             }
+            Misc.freeObjList(args);
+            return result;
         } else {
+            Misc.freeObjList(args);
             return new NtileFunction(bucketCount);
         }
     }

@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
@@ -72,6 +73,7 @@ public class RndVarcharListFunctionFactory implements FunctionFactory {
 
         final ObjList<Utf8String> symbols = new ObjList<>(args.size());
         copyConstants(args, argPositions, symbols);
+        Misc.freeObjList(args);
         return new RndVarcharListFunction(symbols);
     }
 

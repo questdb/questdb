@@ -65,10 +65,12 @@ public class RoundUpDoubleFunctionFactory implements FunctionFactory {
         Function scale = args.getQuick(1);
         if (isNullScale(scale)) {
             Misc.free(args.getQuick(0));
+            Misc.free(scale);
             return DoubleConstant.NULL;
         }
         if (scale.isConstant()) {
             final int scaleValue = scale.getInt(null);
+            Misc.free(scale);
             return scaleValue > -1 ? new FuncPosConst(args.getQuick(0), scaleValue) : new FuncNegConst(args.getQuick(0), -scaleValue);
         }
         return new Func(args.getQuick(0), args.getQuick(1));

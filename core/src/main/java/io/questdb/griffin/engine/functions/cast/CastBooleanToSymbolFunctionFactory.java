@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -76,8 +77,11 @@ public class CastBooleanToSymbolFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            return SymbolConstant.newInstance(arg.getSymbol(null));
+            final Function result = SymbolConstant.newInstance(arg.getSymbol(null));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 

@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.LongLongHashSet;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -110,10 +111,14 @@ public final class InUuidFunctionFactory implements FunctionFactory {
             if (keyFunc.isConstant()) {
                 long lo = keyFunc.getLong128Lo(null);
                 long hi = keyFunc.getLong128Hi(null);
+                Misc.freeObjList(args);
                 if (Uuid.isNull(lo, hi)) {
                     return BooleanConstant.FALSE;
                 }
                 return BooleanConstant.of(set.contains(lo, hi));
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
             }
             return new InUUIDConstFunction(keyFunc, set);
         }

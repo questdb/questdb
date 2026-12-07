@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateFormat;
@@ -81,15 +82,18 @@ public class ToStrTimestampFunctionFactory implements FunctionFactory {
         if (var.isConstant()) {
             long value = var.getTimestamp(null);
             if (value == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
 
             StringSink sink = tlSink.get();
             sink.clear();
             timestampFormat.format(value, configuration.getDefaultDateLocale(), "Z", sink);
+            Misc.freeObjList(args);
             return StrConstant.fromValue(sink);
         }
 
+        Misc.free(args.getQuick(1));
         return new ToCharDateFFunc(args.getQuick(0), timestampFormat, configuration.getDefaultDateLocale());
     }
 

@@ -37,6 +37,7 @@ import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 /**
@@ -67,7 +68,7 @@ public class NthValueTimestampWindowFunctionFactory extends AbstractWindowFuncti
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         checkTimestampArg(NthValueWindowFunctionFactoryHelper.NAME, args.getQuick(0), argPositions.getQuick(0));
-        return NthValueWindowFunctionFactoryHelper.newInstance(
+        final Function result = NthValueWindowFunctionFactoryHelper.newInstance(
                 position,
                 args,
                 argPositions,
@@ -86,6 +87,9 @@ public class NthValueTimestampWindowFunctionFactory extends AbstractWindowFuncti
                 RowsUnboundedTimestamp::new,
                 RowsTimestamp::new
         );
+        // the function keeps the value of n
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     static final class CurrentRowTimestamp extends NthValueWindowFunctionFactoryHelper.NthValueOverCurrentRowBase implements WindowTimestampFunction {

@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.CommonUtils;
@@ -98,7 +99,9 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
             case 'T':
             case 'U':
             case 'n':
-                return new TimestampCeilFunction(args.getQuick(1), c, ColumnType.getImplicitTimestampType(args.getQuick(1).getType()));
+                final Function result = new TimestampCeilFunction(args.getQuick(1), c, ColumnType.getImplicitTimestampType(args.getQuick(1).getType()));
+                Misc.free(kind);
+                return result;
             default:
                 throw invalidUnit(c, argPositions.getQuick(0));
         }

@@ -60,6 +60,7 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
         }
 
         final Function term = args.getQuick(1);
+        final Function value = args.getQuick(0);
         if (term.isConstant()) {
             if (term.getStrLen(null) < 0) {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
@@ -73,7 +74,6 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
             }
         }
 
-        final Function value = args.getQuick(0);
         if (value.isConstant()) {
             int len = value.getStrLen(null);
             if (len < 1) {

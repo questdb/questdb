@@ -111,6 +111,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         };
 
         if (valueFunction.isNullConstant()) {
+            Misc.free(valueFunction);
             return new StrInCursorFunc(NullConstant.NULL, cursorFunction, func);
         }
 

@@ -61,8 +61,11 @@ public class CastLongToVarcharFunctionFactory implements FunctionFactory {
         if (func.isConstant()) {
             StringSink sink = Misc.getThreadLocalSink();
             sink.put(func.getLong(null));
-            return new VarcharConstant(Chars.toString(sink));
+            final Function result = new VarcharConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

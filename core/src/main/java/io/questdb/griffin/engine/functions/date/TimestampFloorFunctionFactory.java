@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -99,7 +100,9 @@ public class TimestampFloorFunctionFactory implements FunctionFactory, Monotonic
         final char c = stride > 0 ? unit(str) : 1;
         Function arg = args.getQuick(1);
         int timestampType = ColumnType.getImplicitTimestampType(arg.getType());
-        return createFloorFunction(arg, unitName(c, str, argPositions.getQuick(0)), stride, timestampType);
+        final String unit = unitName(c, str, argPositions.getQuick(0));
+        Misc.free(args.getQuick(0));
+        return createFloorFunction(arg, unit, stride, timestampType);
     }
 
     @Override

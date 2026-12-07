@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class StringAggGroupByFunctionFactory implements FunctionFactory {
@@ -62,11 +63,13 @@ public class StringAggGroupByFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new StringAggGroupByFunction(
+        final Function result = new StringAggGroupByFunction(
                 args.getQuick(0),
                 argPositions.getQuick(0),
                 args.getQuick(1).getChar(null),
                 configuration.getStrFunctionMaxBufferLength()
         );
+        Misc.free(args.getQuick(1));
+        return result;
     }
 }

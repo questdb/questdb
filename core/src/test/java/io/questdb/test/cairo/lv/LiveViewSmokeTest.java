@@ -16617,9 +16617,9 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
         // output. The two keyed open-segment execution counters are appended so
         // operators can distinguish a healthy checkpoint resume from a cold
         // bootstrap without binding to refresh-job test hooks. The two recovery
-        // columns follow, and the two base_apply_wait_* columns close the set:
-        // the last group an operator reads, and the only one about a view that is
-        // waiting rather than stopped.
+        // columns follow, then the two base_apply_wait_* columns: the only group
+        // about a view that is waiting rather than stopped. o3_lost_rows_rebuild_count
+        // is appended last, so clients binding by ordinal keep their shape.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT, pg SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
@@ -16654,7 +16654,8 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                         + "checkpoint_last_correction_depth_micros\t"
                         + "checkpoint_correction_depth_sample_count\t"
                         + "checkpoint_recovery_phase\tcheckpoint_recovery_reason\t"
-                        + "base_apply_wait_seqtxn\tbase_apply_wait_micros\n");
+                        + "base_apply_wait_seqtxn\tbase_apply_wait_micros\t"
+                        + "o3_lost_rows_rebuild_count\n");
             } finally {
                 execute("DROP LIVE VIEW lv");
             }

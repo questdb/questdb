@@ -92,7 +92,12 @@ public class InVarcharFunctionFactory implements FunctionFactory {
 
             final Function arg = args.getQuick(0);
             if (arg.isConstant()) {
-                return BooleanConstant.of(set.contains(arg.getVarcharA(null)));
+                final boolean isContained = set.contains(arg.getVarcharA(null));
+                Misc.freeObjList(args);
+                return BooleanConstant.of(isContained);
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
             }
             return new ConstFunc(arg, set);
         }

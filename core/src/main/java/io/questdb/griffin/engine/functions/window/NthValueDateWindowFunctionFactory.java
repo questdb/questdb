@@ -35,6 +35,7 @@ import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 /**
@@ -65,7 +66,7 @@ public class NthValueDateWindowFunctionFactory extends AbstractWindowFunctionFac
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return NthValueWindowFunctionFactoryHelper.newInstance(
+        final Function result = NthValueWindowFunctionFactoryHelper.newInstance(
                 position,
                 args,
                 argPositions,
@@ -84,6 +85,9 @@ public class NthValueDateWindowFunctionFactory extends AbstractWindowFunctionFac
                 RowsUnboundedDate::new,
                 RowsDate::new
         );
+        // the function keeps the value of n
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     static final class CurrentRowDate extends NthValueWindowFunctionFactoryHelper.NthValueOverCurrentRowBase implements WindowDateFunction {

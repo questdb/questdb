@@ -225,15 +225,23 @@ public class SwitchFunctionFactory implements FunctionFactory {
                     configuration,
                     sqlExecutionContext
             );
+            args.setQuick(n, elseBranch);
         }
 
         if (isOperandKnown) {
             return getNullOperandFunction(args, position, n, nullKeyIndex, keyFunction, returnType, elseBranch);
         }
-        if (equalities == null) {
-            return getKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
+        final Function caseFunction = equalities == null
+                ? getKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch)
+                : getEqualityFunction(args, argPositions, position, n, equalities, returnType, elseBranch);
+        // The keys only picked the branch, and the CASE does not hold them, the = arms aside. Free them once it
+        // exists: on an earlier error the caller frees them with the rest of args.
+        for (int i = 1, when = 0; i < n; i += 2, when++) {
+            if (equalities == null || !equalities.isArm(when)) {
+                args.setQuick(i, Misc.free(args.getQuick(i)));
+            }
         }
-        return getEqualityFunction(args, argPositions, position, n, equalities, returnType, elseBranch);
+        return caseFunction;
     }
 
     @Override
@@ -358,11 +366,14 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final int constantType = constant.getType();
         final short keyTag = ColumnType.tagOf(keyType);
         if (keyTag == ColumnType.BOOLEAN && ColumnType.isNull(constantType)) {
+            Misc.free(constant);
             return null;
         }
         if (isIntegral(keyTag) || isTemporal(keyType)) {
             if (ColumnType.isNull(constantType) || isIntegral(ColumnType.tagOf(constantType)) || isTemporal(constantType)) {
-                return getIntegralKey(keyType, constantType, ColumnType.isNull(constantType) ? Numbers.LONG_NULL : constant.getLong(null));
+                final Function key = getIntegralKey(keyType, constantType, ColumnType.isNull(constantType) ? Numbers.LONG_NULL : constant.getLong(null));
+                Misc.free(constant);
+                return key;
             }
             if (isTemporal(keyType) && ColumnType.isVarcharOrString(constantType)) {
                 final CharSequence text = constant.getStrA(null);
@@ -372,8 +383,10 @@ public class SwitchFunctionFactory implements FunctionFactory {
                 } catch (NumericException e) {
                     throw ImplicitCastException.inconvertibleValue(text, constantType, keyType).position(position);
                 }
+                Misc.free(constant);
                 return getIntegralKey(keyType, instant.getType(), instant.getValue());
             } else if ((keyTag == ColumnType.BYTE || keyTag == ColumnType.SHORT) && isText(constantType) && constant.getStrA(null) == null) {
+                Misc.free(constant);
                 return null;
             }
         }
@@ -907,12 +920,16 @@ public class SwitchFunctionFactory implements FunctionFactory {
                 && keyBranches.getQuick(0).isConstant()
                 && elseB.isConstant()
         ) {
-            return new SymbolSwitchConstIntFunction(
+            final Function constIntFunction = new SymbolSwitchConstIntFunction(
                     keyFunction,
                     strKeys.getQuick(0),
                     keyBranches.getQuick(0).getInt(null),
                     elseB.getInt(null)
             );
+            // the function keeps only the values of the THEN and ELSE constants
+            Misc.free(keyBranches.getQuick(0));
+            Misc.free(elseBranch);
+            return constIntFunction;
         }
 
         final SymbolPicker picker;

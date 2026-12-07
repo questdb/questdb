@@ -90,10 +90,14 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
 
             // Check for NaN or negative radius - if invalid, always return false
             if (Numbers.isNull(centerX) || Numbers.isNull(centerY) || Numbers.isNull(radius) || radius < 0) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
 
             final double radiusSq = radius * radius;
+            Misc.free(centerXFunc);
+            Misc.free(centerYFunc);
+            Misc.free(radiusFunc);
             return new ConstRadiusGeoWithinRadiusFunction(xFunc, yFunc, centerX, centerY, radius, radiusSq);
         }
 

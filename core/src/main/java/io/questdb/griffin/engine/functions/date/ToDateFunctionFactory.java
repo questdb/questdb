@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DateFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -62,7 +63,9 @@ public class ToDateFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final CharSequence pattern = pattern(args.getQuick(1), argPositions);
-        return new ToDateFunction(args.getQuick(0), DateFormatFactory.INSTANCE.get(pattern), configuration.getDefaultDateLocale(), pattern);
+        final Function result = new ToDateFunction(args.getQuick(0), DateFormatFactory.INSTANCE.get(pattern), configuration.getDefaultDateLocale(), pattern);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     /**

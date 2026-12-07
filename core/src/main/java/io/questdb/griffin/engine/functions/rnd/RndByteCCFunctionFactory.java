@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ByteFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
@@ -61,6 +62,7 @@ public class RndByteCCFunctionFactory implements FunctionFactory {
         byte hi = (byte) args.getQuick(1).getInt(null);
 
         if (lo < hi) {
+            Misc.freeObjList(args);
             return new RndFunction(lo, hi);
         }
 

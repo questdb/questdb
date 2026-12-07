@@ -69,6 +69,7 @@ public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
         int type2p = geohash2.getType();
 
         if (ColumnType.isNull(type1p) && ColumnType.isNull(type2p)) {
+            Misc.freeObjList(args);
             return BooleanConstant.of(true);
         }
         if (ColumnType.isNull(type1p)) {
@@ -80,17 +81,21 @@ public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
             geohash2 = Constants.getNullConstant(type1p);
         }
 
+        // geohash1 and geohash2 can be shared NULL constants at this point, so the closing
+        // below goes through args, which holds the original arguments
         if (geohash1.isConstant()) {
             final long hash1 = getGeoLong(type1p, geohash1, null);
             if (geohash2.isConstant()) {
                 // both constants, we do not need to do null check
                 // null values across types are equal as it is
                 long hash2 = getGeoLong(type2p, geohash2, null);
+                Misc.freeObjList(args);
                 return BooleanConstant.of((type1p == type2p && hash1 == hash2) || (hash1 == GeoHashes.NULL && hash2 == GeoHashes.NULL));
             }
 
             if (hash1 == GeoHashes.NULL || type1p == type2p) {
                 // continue only if types match or we have constant NULL
+                Misc.free(args.getQuick(0));
                 return createConstCheckFunc(geohash2, hash1, type1p);
             }
 
@@ -101,6 +106,7 @@ public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
         if (geohash2.isConstant()) {
             final long hash2 = getGeoLong(type2p, geohash2, null);
             if (hash2 == GeoHashes.NULL || type1p == type2p) {
+                Misc.free(args.getQuick(1));
                 return createConstCheckFunc(geohash1, hash2, type1p);
             }
             Misc.freeObjList(args);

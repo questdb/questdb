@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
@@ -63,7 +64,9 @@ public class StartsWithVarcharFunctionFactory implements FunctionFactory {
         Function varcharFunc = args.get(0);
         Function prefixFunc = args.get(1);
         if (prefixFunc.isConstant()) {
-            return new ConstFunc(varcharFunc, prefixFunc.getVarcharA(null));
+            final Function result = new ConstFunc(varcharFunc, prefixFunc.getVarcharA(null));
+            Misc.free(prefixFunc);
+            return result;
         }
         return new Func(varcharFunc, prefixFunc);
     }

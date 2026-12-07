@@ -333,6 +333,11 @@ public class ConcatFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void close() {
+            Misc.freeObjList(functions);
+        }
+
+        @Override
         public CharSequence getStrA(Record rec) {
             return sink;
         }

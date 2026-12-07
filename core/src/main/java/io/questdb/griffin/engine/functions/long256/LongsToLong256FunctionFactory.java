@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
@@ -60,7 +61,9 @@ public final class LongsToLong256FunctionFactory implements FunctionFactory {
         final Function l3 = args.getQuick(3);
 
         if (l0.isConstant() && l1.isConstant() && l2.isConstant() && l3.isConstant()) {
-            return new Long256Constant(l0.getLong(null), l1.getLong(null), l2.getLong(null), l3.getLong(null));
+            final Function result = new Long256Constant(l0.getLong(null), l1.getLong(null), l2.getLong(null), l3.getLong(null));
+            Misc.freeObjList(args);
+            return result;
         }
         return new LongsToLong256Function(l0, l1, l2, l3);
     }

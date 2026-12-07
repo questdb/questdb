@@ -76,6 +76,7 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
             }
+            Misc.free(arg);
             return new TimestampSequenceFunctionFactory.TimestampSequenceFunction(NAME, start, args.getQuick(1), timestampType);
         } else {
             return new TimestampSequenceFunctionFactory.TimestampSequenceVariableFunction(NAME, args.getQuick(0), args.getQuick(1), timestampType);

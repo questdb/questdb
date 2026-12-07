@@ -609,11 +609,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private long o3MoveUncommittedMaxTimestamp = Long.MIN_VALUE;
     private ObjList<Runnable> o3NullSetters1;
     private ObjList<Runnable> o3NullSetters2;
+    private volatile CairoException o3OutOfMemory;
     private PagedDirectLongList o3PartitionUpdateSink;
     private long o3RowCount;
     private MemoryMAT o3TimestampMem;
     private MemoryARW o3TimestampMemCpy;
-    private volatile boolean o3oomObserved;
     // Index versions an in-place parquet O3 superseded (versionRebuiltParquetIndexes).
     // Separate from purgingOperator: getPurgingOperator() clears that one, and an
     // UPDATE or DDL holding entries in it can commit through commit() -> housekeep().
@@ -4591,7 +4591,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     /**
      * Keeps the covered values of the posting indexes that INCLUDE a column readable after the column moved to a new
      * name txn in a partition without its data changing, as DROP INDEX moves it, and UPDATE moves the column of an
-     * index it rebuilds. See {@link #linkCoveringSidecars(int, int, long, long, long)}.
+     * index it rebuilds. See {@link #linkCoveringSidecars(int, int, long, long, long, boolean)}.
      */
     public void linkCoveringSidecars(
             int coveredColumnIndex,
@@ -4603,7 +4603,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         try {
             setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
             setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
-            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, coveredColumnNameTxn, newCoveredColumnNameTxn);
+            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, coveredColumnNameTxn, newCoveredColumnNameTxn, false);
         } finally {
             path.trimTo(pathSize);
             other.trimTo(pathSize);
@@ -4827,15 +4827,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     public void o3BumpErrorCount(Throwable failure) {
-        o3BumpErrorCount(failure, CairoException.isCairoOomError(failure));
+        o3BumpErrorCount(failure, true);
     }
 
-    public void o3BumpErrorCount(Throwable failure, boolean oom) {
+    public void o3BumpErrorCount(Throwable failure, boolean isOomTracked) {
         recordO3DataSyncFailure(failure);
-        o3ErrorCount.incrementAndGet();
-        if (oom) {
-            o3oomObserved = true;
+        if (isOomTracked && failure instanceof CairoException e && e.isOutOfMemory()) {
+            o3OutOfMemory = e;
         }
+        o3ErrorCount.incrementAndGet();
     }
 
     public void openLastPartition() {
@@ -6308,6 +6308,26 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Removes the links {@link #linkCoveringSidecars(int, long, long, long, long)} makes under the new name txn, for
+     * an operation that fails before the commit that names them.
+     */
+    public void unlinkCoveringSidecars(
+            int coveredColumnIndex,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            long newCoveredColumnNameTxn
+    ) {
+        try {
+            setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+            setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+            linkCoveringSidecars(path.size(), coveredColumnIndex, partitionTimestamp, TableUtils.COLUMN_NAME_TXN_NONE, newCoveredColumnNameTxn, true);
+        } finally {
+            path.trimTo(pathSize);
+            other.trimTo(pathSize);
+        }
     }
 
     public void updateTableToken(TableToken tableToken) {
@@ -8151,12 +8171,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                             tableToken.getTableName() + ", tableDir=" + tableToken.getDirName() + "]");
                 }
             }
-            throw o3TaskFailure(lastErrno)
-                    .setOutOfMemory(o3oomObserved)
-                    .put("commit failed, see logs for details [table=")
-                    .put(tableToken.getTableName())
-                    .put(", tableDir=").put(tableToken.getDirName())
-                    .put(']');
+            throw o3TaskFailure(lastErrno, "commit failed, see logs for details [table=" + tableToken.getTableName()
+                    + ", tableDir=" + tableToken.getDirName() + ']');
         }
     }
 
@@ -9241,7 +9257,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * Points the live posting indexes that INCLUDE the column at its current name and name txn in the last open
      * partition, after RENAME or DROP INDEX moved it to a new one. A seal names the covered values it writes after
      * the name txn the index was configured with, while readers look them up under the column's current one. See
-     * {@link #linkCoveringSidecars(int, int, long, long, long)} for the values sealed before the move.
+     * {@link #linkCoveringSidecars(int, int, long, long, long, boolean)} for the values sealed before the move.
      */
     private void configureCoveringIndexesOf(int coveredColumnIndex) {
         if (lastOpenPartitionTs == Long.MIN_VALUE) {
@@ -10575,6 +10591,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         o3DoneLatch.reset();
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
+        o3OutOfMemory = null;
         lastErrno = 0;
         int queuedCount = 0;
 
@@ -12117,8 +12134,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             long long3,
             Throwable e
     ) {
-        recordO3DataSyncFailure(e);
-        o3ErrorCount.incrementAndGet();
+        o3BumpErrorCount(e);
         LogRecord logRecord = LOG.critical().$(message + " [table=").$(tableToken)
                 .$(", column=").$safe(getColumnNameSafe(columnIndex))
                 .$(", type=").$(ColumnType.nameOf(columnType))
@@ -12127,7 +12143,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 .$(", long2=").$(long2)
                 .$(", long3=").$(long3);
         if (e instanceof CairoException) {
-            o3oomObserved = ((CairoException) e).isOutOfMemory();
             lastErrno = lastErrno == 0 ? ((CairoException) e).errno : lastErrno;
             logRecord
                     .$(", msg=").$safe(((CairoException) e).getFlyweightMessage())
@@ -12275,7 +12290,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         valueFileName(indexType, other.trimTo(plen), newName, newColumnNameTxn, newColumnNameTxn));
             }
         }
-        linkCoveringSidecars(plen, columnIndex, partitionTimestamp, columnNameTxn, newColumnNameTxn);
+        linkCoveringSidecars(plen, columnIndex, partitionTimestamp, columnNameTxn, newColumnNameTxn, false);
         // The links are the last names this rename adds to the partition directory.
         fsyncPartitionDirUnderSync(path, plen);
         path.trimTo(pathSize);
@@ -13320,7 +13335,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             int coveredColumnIndex,
             long partitionTimestamp,
             long coveredColumnNameTxn,
-            long newCoveredColumnNameTxn
+            long newCoveredColumnNameTxn,
+            boolean isUnlink
     ) {
         for (int i = 0; i < columnCount; i++) {
             if (i == coveredColumnIndex || metadata.getColumnType(i) <= 0 || !metadata.isColumnIndexed(i)
@@ -13341,9 +13357,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 if (coveredColumns.getQuick(includeIdx) != coveredColumnIndex) {
                     continue;
                 }
+                final LPSZ dst = PostingIndexUtils.coverDataFileName(other.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, newCoveredColumnNameTxn, sealTxn);
+                if (isUnlink) {
+                    ff.removeQuiet(dst);
+                    continue;
+                }
                 final LPSZ src = PostingIndexUtils.coverDataFileName(path.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, coveredColumnNameTxn, sealTxn);
                 if (ff.exists(src)) {
-                    linkFile(ff, src, PostingIndexUtils.coverDataFileName(other.trimTo(plen), indexColumnName, includeIdx, indexColumnNameTxn, newCoveredColumnNameTxn, sealTxn));
+                    linkFile(ff, src, dst);
                 }
             }
         }
@@ -13735,10 +13756,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
-     * Opens, validates, and mmaps every covering column file for the given
-     * partition, populating the {@code o3Seal*} scratch lists that will be
-     * passed to {@code indexer.configureCovering(...)}. Tombstoned slots
-     * (covCol &lt; 0) get sentinel entries with zero address.
+     * Opens, validates, and mmaps the file of every covering column the given
+     * partition holds rows of, populating the {@code o3Seal*} scratch lists that
+     * will be passed to {@code indexer.configureCovering(...)}. Tombstoned slots
+     * (covCol &lt; 0) get sentinel entries with zero address. A column without
+     * rows in the partition keeps a zero address as well: it may have no file
+     * there, and the index writer reads NULL for an address of zero.
      * <p>
      * The path object must already be positioned at the partition directory
      * up to {@code pathLen}; the helper only trims back to that length.
@@ -13749,10 +13772,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      *
      * @param coveringCols       cover column indices; entries &lt; 0 are tombstones
      * @param partitionTimestamp partition this seal targets
+     * @param partitionRowCount  rows of the partition, file rows of a composite one
      * @param pathLen            length to trim {@code path} to before resolving each cover file
      * @param coverCount         length of the covering set
      */
-    private void mapCoveringColumnsForSeal(IntList coveringCols, long partitionTimestamp, int pathLen, int coverCount) {
+    private void mapCoveringColumnsForSeal(IntList coveringCols, long partitionTimestamp, long partitionRowCount, int pathLen, int coverCount) {
         o3SealAddrs.setPos(coverCount);
         o3SealAuxAddrs.setPos(coverCount);
         o3SealAuxMappedSizes.setPos(coverCount);
@@ -13780,6 +13804,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             o3SealTops.setQuick(c, columnVersionWriter.getColumnTopQuick(partitionTimestamp, covCol));
             long covColNameTxn = columnVersionWriter.getColumnNameTxn(partitionTimestamp, covCol);
             o3SealNameTxns.setQuick(c, covColNameTxn);
+            if (PostingIndexUtils.coveredColumnTop(columnVersionWriter.getColumnTop(partitionTimestamp, covCol)) >= partitionRowCount) {
+                continue;
+            }
             LPSZ colFile = TableUtils.dFile(path.trimTo(pathLen), metadata.getColumnName(covCol), covColNameTxn);
             long fd = ff.openRO(colFile);
             if (fd < 0) {
@@ -15407,11 +15434,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    private CairoException o3TaskFailure(int errno) {
+    private CairoException o3TaskFailure(int errno, String message) {
         final String operation = o3DataSyncFailureOperation;
-        return operation != null
-                ? CairoException.dataSyncFailureCarry(o3DataSyncFailureErrno, operation)
-                : CairoException.critical(errno);
+        if (operation != null) {
+            return CairoException.dataSyncFailureCarry(o3DataSyncFailureErrno, operation).put(message);
+        }
+        final CairoException oom = o3OutOfMemory;
+        return oom != null ? oom : CairoException.critical(errno).put(message);
     }
 
     private void o3TimestampSetter(long timestamp) {
@@ -15991,7 +16020,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     ) {
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
-        o3oomObserved = false;
+        o3OutOfMemory = null;
         lastErrno = 0;
         partitionRemoveCandidates.clear();
         o3ColumnCounters.clear();
@@ -16476,7 +16505,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // the engine. Ordinary worker failures are still reported from a successful dispatch only.
             if ((success || o3DataSyncFailureOperation != null) && o3ErrorCount.get() > 0) {
                 //noinspection ThrowFromFinallyBlock
-                throw o3TaskFailure(0).put("bulk update failed and will be rolled back").setOutOfMemory(o3oomObserved);
+                throw o3TaskFailure(0, "bulk update failed and will be rolled back");
             }
         }
 
@@ -17413,6 +17442,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         o3DoneLatch.reset();
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
+        o3OutOfMemory = null;
         lastErrno = 0;
         int queuedCount = 0;
 
@@ -18732,7 +18762,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     path.trimTo(coveringPathLen);
                     int coverCount = coveringCols.size();
                     try {
-                        mapCoveringColumnsForSeal(coveringCols, lastPartitionTimestamp, coveringPathLen, coverCount);
+                        mapCoveringColumnsForSeal(coveringCols, lastPartitionTimestamp, txWriter.getTransientRowCount(), coveringPathLen, coverCount);
                         // configureFollowerAndWriter would close+reopen the
                         // writer, dropping pending entries from
                         // updateIndexesParallel. configureCovering wires the
@@ -20683,6 +20713,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         return overflowLo;
     }
 
+    private void replaceColdDeltaIndexCovers(int columnIndex, long seqTxn) {
+        PartitionDeltaWriter deltaWriter = null;
+        for (int partitionIndex = 0, n = txWriter.getPartitionCount(); partitionIndex < n; partitionIndex++) {
+            if (!txWriter.getPartitionHasDelta(partitionIndex)) {
+                continue;
+            }
+            if (deltaWriter == null) {
+                deltaWriter = getPartitionDeltaWriter();
+                if (deltaWriter == null) {
+                    return;
+                }
+            }
+            deltaWriter.replaceIndexCovers(this, partitionIndex, columnIndex, seqTxn);
+        }
+    }
+
     private void resizePartitionUpdateSink() {
         if (o3PartitionUpdateSink == null) {
             o3PartitionUpdateSink = new PagedDirectLongList(MemoryTag.NATIVE_O3);
@@ -21603,7 +21649,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     int coverCount = coveringCols.size();
 
                     try {
-                        mapCoveringColumnsForSeal(coveringCols, partitionTimestamp, plen, coverCount);
+                        mapCoveringColumnsForSeal(coveringCols, partitionTimestamp, partitionSize, plen, coverCount);
 
                         indexer.configureFollowerAndWriter(
                                 path.trimTo(plen), colName, colNameTxn,
@@ -23588,6 +23634,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     w.tombstoneCover(droppedWriterIdx);
                 }
             }
+            replaceColdDeltaIndexCovers(i, getSeqTxn());
         }
     }
 
@@ -23801,32 +23848,25 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         int serialIndexCount = 0;
 
         // we are going to index the last column in this thread while other columns are on the queue
-        OUT:
         for (int i = 0; i < nParallelIndexes; i++) {
-
+            final ColumnIndexer indexer = denseIndexers.getQuick(i);
             long cursor = indexPubSequence.next();
+            while (cursor == -2) {
+                // CAS issue, retry
+                Os.pause();
+                cursor = indexPubSequence.next();
+            }
+
             if (cursor == -1) {
-                // queue is full, process index in the current thread
-                indexAndCountDown(denseIndexers.getQuick(i), lo, hi, indexLatch);
+                // queue is full, process index in the current thread. The entry keeps indexSequences aligned
+                // with the indexers, and the steal loop skips it: an indexer's sequence starts at 0
+                indexSequences.add(-1);
+                indexAndCountDown(indexer, lo, hi, indexLatch);
                 serialIndexCount++;
                 continue;
             }
 
-            if (cursor == -2) {
-                // CAS issue, retry
-                do {
-                    Os.pause();
-                    cursor = indexPubSequence.next();
-                    if (cursor == -1) {
-                        indexAndCountDown(denseIndexers.getQuick(i), lo, hi, indexLatch);
-                        serialIndexCount++;
-                        continue OUT;
-                    }
-                } while (cursor < 0);
-            }
-
             final ColumnIndexerTask queueItem = indexerQueue.get(cursor);
-            final ColumnIndexer indexer = denseIndexers.getQuick(i);
             final long sequence = indexer.getSequence();
             queueItem.indexer = indexer;
             queueItem.lo = lo;
@@ -23847,8 +23887,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (!indexLatch.await(configuration.getWorkStealTimeoutNanos())) {
             // other columns are still in-flight, we must attempt to steal work from other threads
             for (int i = 0; i < nParallelIndexes; i++) {
-                ColumnIndexer indexer = denseIndexers.getQuick(i);
-                if (indexer.tryLock(indexSequences.getQuick(i))) {
+                final long sequence = indexSequences.getQuick(i);
+                final ColumnIndexer indexer = denseIndexers.getQuick(i);
+                if (sequence != -1 && indexer.tryLock(sequence)) {
                     indexAndCountDown(indexer, lo, hi, indexLatch);
                     serialIndexCount++;
                 }
@@ -23857,15 +23898,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             indexLatch.await();
         }
 
-        // reset lock on completed indexers
-        boolean distressed = false;
-        for (int i = 0; i < indexCount; i++) {
-            ColumnIndexer indexer = denseIndexers.getQuick(i);
-            distressed = distressed | indexer.isDistressed();
+        // The distress error carries the indexer's failure, so WAL apply reports it and sees an out-of-memory error
+        Throwable distressCause = null;
+        for (int i = 0; i < indexCount && distressCause == null; i++) {
+            distressCause = denseIndexers.getQuick(i).getDistressCause();
         }
-
-        if (distressed) {
-            throwDistressException(null);
+        if (distressCause != null) {
+            throwDistressException(distressCause);
         }
 
         LOG.info().$("parallel indexing done [serialCount=").$(serialIndexCount).I$();
@@ -23879,9 +23918,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         for (int i = 0, n = denseIndexers.size(); i < n; i++) {
             try {
                 denseIndexers.getQuick(i).refreshSourceAndIndex(lo, hi);
-            } catch (CairoException e) {
-                // this is pretty severe, we hit some sort of limit
-                throwDistressException(e);
+            } catch (Throwable th) {
+                // The index may hold part of the commit, so the writer must not go on with it
+                throwDistressException(th);
             }
         }
         LOG.debug().$("serial indexing done [table=").$(tableToken).I$();
@@ -24284,8 +24323,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         try {
             indexer.refreshSourceAndIndex(lo, hi);
         } catch (CairoException e) {
-            indexer.distress();
+            indexer.distress(e);
             LOG.critical().$("index error [fd=").$(indexer.getFd()).$("]{").$((Sinkable) e).$('}').$();
+        } catch (Throwable th) {
+            // Any failure must reach the writer, which waits for the indexers it queued before it rethrows it
+            indexer.distress(th);
+            LOG.critical().$("index error [fd=").$(indexer.getFd()).$(", error=").$(th).I$();
         } finally {
             latch.countDown();
         }

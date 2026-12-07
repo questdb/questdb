@@ -35,6 +35,7 @@ import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.*;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -63,12 +64,16 @@ public class CastLongToGeoHashFunctionFactory implements FunctionFactory {
         final int targetType = args.getQuick(1).getType();
         switch (ColumnType.tagOf(targetType)) {
             case ColumnType.GEOBYTE:
+                Misc.free(args.getQuick(1));
                 return new CastGeoByteFunc(targetType, args.getQuick(0));
             case ColumnType.GEOSHORT:
+                Misc.free(args.getQuick(1));
                 return new CastGeoShortFunc(targetType, args.getQuick(0));
             case ColumnType.GEOINT:
+                Misc.free(args.getQuick(1));
                 return new CastGeoIntFunc(targetType, args.getQuick(0));
             default:
+                Misc.free(args.getQuick(1));
                 return new CastGeoLongFunc(targetType, args.getQuick(0));
         }
     }

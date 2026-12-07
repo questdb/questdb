@@ -102,6 +102,8 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                     return BooleanConstant.FALSE;
                 }
+                Misc.free(fromFn);
+                Misc.free(toFn);
                 return new ConstFunc(arg, Math.min(fromFnTimestamp, toFnTimestamp), Math.max(fromFnTimestamp, toFnTimestamp));
             }
             return new VarBetweenFunction(arg, fromFn, toFn);
@@ -120,11 +122,11 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return BooleanConstant.FALSE;
             }
-            return new ConstFunc(
-                    arg,
-                    Math.min(driver.ceilOf(fromFn, fromTimestamp, fromType), driver.ceilOf(toFn, toTimestamp, toType)),
-                    Math.max(driver.floorFrom(fromTimestamp, fromType), driver.floorFrom(toTimestamp, toType))
-            );
+            final long lo = Math.min(driver.ceilOf(fromFn, fromTimestamp, fromType), driver.ceilOf(toFn, toTimestamp, toType));
+            final long hi = Math.max(driver.floorFrom(fromTimestamp, fromType), driver.floorFrom(toTimestamp, toType));
+            Misc.free(fromFn);
+            Misc.free(toFn);
+            return new ConstFunc(arg, lo, hi);
         }
         // a bound read on every row reads its ceiling only when it has one, see Function.hasCeil
         if (isRowCeil(fromFn) || isRowCeil(toFn)) {

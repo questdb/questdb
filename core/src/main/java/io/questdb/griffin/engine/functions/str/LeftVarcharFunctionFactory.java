@@ -77,7 +77,9 @@ public class LeftVarcharFunctionFactory implements FunctionFactory {
             return VarcharConstant.NULL;
         }
         if (countFunc.isConstant()) {
-            return new ConstCountFunc(varcharFunc, countFunc.getInt(null));
+            final int count = countFunc.getInt(null);
+            Misc.free(countFunc);
+            return new ConstCountFunc(varcharFunc, count);
         }
         return new Func(varcharFunc, countFunc);
     }

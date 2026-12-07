@@ -31,6 +31,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 import static io.questdb.griffin.engine.functions.date.ToTimestampVCFunctionFactory.evaluateConstant;
@@ -64,8 +65,11 @@ public class ToNanoTimestampVCFunctionFactory implements FunctionFactory {
         final Function arg = args.getQuick(0);
         final CharSequence pattern = ToTimestampVCFunctionFactory.pattern(args.getQuick(1), argPositions);
         if (arg.isConstant()) {
-            return evaluateConstant(arg, pattern, configuration.getDefaultDateLocale(), ColumnType.TIMESTAMP_NANO);
+            final Function result = evaluateConstant(arg, pattern, configuration.getDefaultDateLocale(), ColumnType.TIMESTAMP_NANO);
+            Misc.freeObjList(args);
+            return result;
         } else {
+            Misc.free(args.getQuick(1));
             return new ToTimestampVCFunctionFactory.Func(arg, pattern, configuration.getDefaultDateLocale(), ColumnType.TIMESTAMP_NANO, NAME);
         }
     }

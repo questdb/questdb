@@ -172,6 +172,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             final IntervalSearch search = boundIntervalSearch(args, timestampType);
             if (search != null) {
                 final CompiledTickExpression compiledExpr = search.getCompiledExpr();
+                Misc.free(args.getQuick(1));
                 return compiledExpr != null ? new EqTimestampCompiledTickExprFunction(key, compiledExpr, timestampType)
                         : new EqTimestampStrConstantFunction(key, search.getIntervals());
             }
@@ -181,6 +182,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 if (right != null && containsDateVariable(right)) {
                     final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                             ColumnType.getTimestampDriver(timestampType), configuration, right, 0, right.length(), argPositions.getQuick(1));
+                    Misc.free(args.getQuick(1));
                     return new EqTimestampCompiledTickExprFunction(key, compiled, timestampType);
                 }
                 final EqTimestampStrConstantFunction func = new EqTimestampStrConstantFunction(
@@ -190,6 +192,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         argPositions.getQuick(1),
                         configuration
                 );
+                Misc.free(args.getQuick(1));
                 if (func.intervals.size() == 0) {
                     // The expression holds no instant, e.g. '2024-01-06#workday', where the day
                     // filter drops the only day, a Saturday. No row matches, NULL included.
@@ -199,7 +202,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 return func;
             }
             final LongList values = new LongList(args.size() - 1);
-            if (parseElements(keyType, args, argPositions, configuration, values, CONSTANT_TEXT_READER.get())) {
+            final boolean hasIntervals = parseElements(keyType, args, argPositions, configuration, values, CONSTANT_TEXT_READER.get());
+            for (int i = 1, n = args.size(); i < n; i++) {
+                Misc.free(args.getQuick(i));
+            }
+            if (hasIntervals) {
                 return new EqTimestampStrConstantFunction(key, values);
             }
             return new InTimestampConstFunction(key, values);

@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 
@@ -98,7 +99,19 @@ public class CastStrToGeoHashFunctionFactory implements FunctionFactory {
         Function value = args.getQuick(0);
         int argPosition = argPositions.getQuick(0);
         int geoType = args.getQuick(1).getType();
-        return newInstance(argPosition, geoType, value);
+        if (value.isConstant()) {
+            final int bits = ColumnType.getGeoHashBits(geoType);
+            assert bits > 0 && bits < GEOLONG_MAX_BITS + 1;
+            final Function result = Constants.getGeoHashConstantWithType(
+                    parseGeoHash(value.getStrA(null), argPosition, bits),
+                    geoType
+            );
+            Misc.freeObjList(args);
+            return result;
+        }
+        final Function result = new Func(geoType, value, argPosition);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     public static class Func extends AbstractCastToGeoHashFunction {

@@ -61,8 +61,11 @@ public class CastIPv4ToVarcharFunctionFactory implements FunctionFactory {
         if (ipv4Func.isConstant()) {
             StringSink sink = Misc.getThreadLocalSink();
             Numbers.intToIPv4Sink(sink, ipv4Func.getIPv4(null));
-            return new VarcharConstant(Chars.toString(sink));
+            final Function result = new VarcharConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

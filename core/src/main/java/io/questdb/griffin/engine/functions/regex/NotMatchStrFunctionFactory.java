@@ -73,6 +73,7 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
 
         try {
             Matcher matcher = Pattern.compile(Chars.toString(regex)).matcher("");
+            Misc.free(args.getQuick(1));
             return new NoMatchStrFunction(value, matcher);
         } catch (PatternSyntaxException e) {
             throw SqlException.$(argPositions.getQuick(1) + e.getIndex() + 1, e.getMessage());

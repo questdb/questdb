@@ -123,6 +123,7 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
                     Misc.freeObjList(args);
                     return BooleanConstant.FALSE;
                 }
+                Misc.free(pattern);
                 return new MatchStaticSymbolTableConstPatternFunction(func, matcher);
             } else if (pattern.isRuntimeConstant()) {
                 return new MatchStaticSymbolTableRuntimeConstPatternFunction(func, pattern, patternPosition);
@@ -134,6 +135,7 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
                     Misc.freeObjList(args);
                     return BooleanConstant.FALSE;
                 }
+                Misc.free(pattern);
                 return new MatchStrFunctionFactory.MatchStrConstPatternFunction(func, matcher);
             } else if (pattern.isRuntimeConstant()) {
                 return new MatchStrFunctionFactory.MatchStrRuntimeConstPatternFunction(func, pattern, patternPosition);
@@ -365,7 +367,7 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(symbolFun).val(" ~ ").val(pattern.toString());
+            sink.val(symbolFun).val(" ~ ").val(pattern);
         }
     }
 }

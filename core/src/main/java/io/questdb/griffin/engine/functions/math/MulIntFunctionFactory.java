@@ -74,12 +74,8 @@ public class MulIntFunctionFactory implements FunctionFactory, ArithmeticFunctio
         // null * x and x * null always evaluate to null. Fold at construction time so the
         // non-null operand (potentially a column reference) is never evaluated with a null
         // record via FunctionResolver.functionToConstant().
-        if (left.isNullConstant()) {
-            Misc.free(right);
-            return IntConstant.NULL;
-        }
-        if (right.isNullConstant()) {
-            Misc.free(left);
+        if (left.isNullConstant() || right.isNullConstant()) {
+            Misc.freeObjList(args);
             return IntConstant.NULL;
         }
         return new Func(left, right);

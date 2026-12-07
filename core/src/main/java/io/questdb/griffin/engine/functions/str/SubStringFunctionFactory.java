@@ -85,6 +85,7 @@ public class SubStringFunctionFactory implements FunctionFactory {
         if (args.getQuick(0).isNullConstant()
                 || startFunc.isConstant() && startFunc.getInt(null) == Numbers.INT_NULL
                 || lenFunc.isConstant() && lenFunc.getInt(null) == Numbers.INT_NULL) {
+            Misc.freeObjList(args);
             return StrConstant.NULL;
         }
         if (lenFunc.isConstant()) {
@@ -92,6 +93,7 @@ public class SubStringFunctionFactory implements FunctionFactory {
             if (len < 0) {
                 throw SqlException.$(position, "negative substring length is not allowed");
             } else if (len == 0) {
+                Misc.freeObjList(args);
                 return StrConstant.EMPTY;
             }
         }

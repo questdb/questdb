@@ -55,11 +55,15 @@ public final class CastUuidToStrFunctionFactory implements FunctionFactory {
         if (func.isConstant()) {
             StringSink sink = Misc.getThreadLocalSink();
             if (SqlUtil.implicitCastUuidAsStr(func.getLong128Lo(null), func.getLong128Hi(null), sink)) {
-                return new StrConstant(Chars.toString(sink));
+                final Function result = new StrConstant(Chars.toString(sink));
+                Misc.freeObjList(args);
+                return result;
             } else {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
         }
+        Misc.free(args.getQuick(1));
         return new Func(func);
     }
 

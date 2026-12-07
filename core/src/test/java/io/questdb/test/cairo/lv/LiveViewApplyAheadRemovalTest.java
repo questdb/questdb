@@ -29,13 +29,21 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Files;
 import io.questdb.std.Misc;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
+import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -301,6 +309,32 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     // An out-of-order row below the view's frontier (day-2 00:00:03): the repair's trigger.
     private static final String TRIGGER = "INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:02.000000Z', 12)";
     private static final String TTL_BASE_DDL = "CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY TTL 2 DAYS WAL";
+    // The schema change cases. The base carries a column z no view reads; the shadow takes every
+    // insert and no removal, so the view's query over it gives the values incremental refresh
+    // keeps after a removal.
+    private static final String SCHEMA_CHANGE_BASE_DDL = "CREATE TABLE %s (ts TIMESTAMP, sym SYMBOL, x LONG, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL";
+    // Three rows on 2026-01-01, nine on 2026-01-02.
+    private static final String SCHEMA_CHANGE_ROWS = """
+            ('2026-01-01T00:00:10.000000Z', 'a', 1),
+            ('2026-01-01T00:00:20.000000Z', 'b', 2),
+            ('2026-01-01T00:00:30.000000Z', 'a', 3),
+            ('2026-01-02T00:00:10.000000Z', 'b', 4),
+            ('2026-01-02T00:00:20.000000Z', 'a', 5),
+            ('2026-01-02T00:00:30.000000Z', 'b', 6),
+            ('2026-01-02T00:00:40.000000Z', 'a', 7),
+            ('2026-01-02T00:00:50.000000Z', 'b', 8),
+            ('2026-01-02T00:01:00.000000Z', 'a', 9),
+            ('2026-01-02T00:01:10.000000Z', 'b', 10),
+            ('2026-01-02T00:01:20.000000Z', 'a', 11),
+            ('2026-01-02T00:01:30.000000Z', 'b', 12)""";
+    private static final String SCHEMA_CHANGE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
+            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM ";
+    private final LogCapture capture = new LogCapture();
+
+    @After
+    public void stopCapture() {
+        capture.stop();
+    }
 
     @Before
     public void pinClockBelowTestData() {
@@ -683,12 +717,13 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
 
     @Test
     public void testDropPartitionRefreshedThenStructuralChangeAheadKeepsEmittedRows() throws Exception {
-        // A structural change ahead of the trigger leaves the apply-ahead range unclassified
-        // whatever the commits after it hold, so the RANGE view's repair does not localize: it
-        // rebuilds from START FROM and keeps the rows the drop froze. The restart recompiles the
-        // view against the added column first. Without it the view's plan, compiled before the
-        // column existed, would not match the base the repair pins, and the refresh would
-        // recover through a full rebuild rather than this repair.
+        // A structural change ahead of the trigger that rewrites rows - a column type change -
+        // leaves the apply-ahead range unclassified whatever the commits after it hold, so the
+        // RANGE view's repair does not localize: it rebuilds from START FROM and keeps the rows
+        // the drop froze. The column added before it changes no row and leaves the range as it
+        // finds it. The restart recompiles the view against the changed columns first. Without it
+        // the view's plan, compiled before they changed, would not match the base the repair pins,
+        // and the refresh would recover through a full rebuild rather than this repair.
         assertMemoryLeak(() -> {
             createBaseAndView(BASE_DDL, "NOW", RANGE_VIEW + " WHERE x < 100");
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -699,6 +734,7 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
 
                 execute(TRIGGER);
                 execute("ALTER TABLE base ADD COLUMN y INT");
+                execute("ALTER TABLE base ALTER COLUMN y TYPE LONG");
                 execute(FILTERED_DAY1_INSERT);
                 drainWalQueue();
             }
@@ -725,6 +761,55 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             assertViewActive();
             execute("DROP LIVE VIEW lv");
         });
+    }
+
+    @Test
+    public void testDropThenLateRowThenColumnAddedAheadResumesOverTheDroppedDay() throws Exception {
+        // A column added to the base behind the late row changes no row, so the repair resumes
+        // from the root below the late row, as it does without the column. The root's state still
+        // holds the dropped day, so every row after it keeps counting it, and the view equals its
+        // SELECT over a table that kept the day.
+        assertSchemaChangeBehindALateRowKeepsTheDroppedDay("ALTER TABLE base ADD COLUMN note INT", false);
+    }
+
+    @Test
+    public void testDropThenLateRowThenColumnAddedAheadOfASeedingViewResumesOverTheDroppedDay() throws Exception {
+        // The same over a view that is still seeding when the base drops the day: its sweep reads
+        // the day off the snapshot it pinned, and the repair after the seed resumes from the root
+        // the seed sealed.
+        assertSchemaChangeBehindALateRowKeepsTheDroppedDay("ALTER TABLE base ADD COLUMN note INT", true);
+    }
+
+    @Test
+    public void testDropThenLateRowThenColumnDroppedAheadResumesOverTheDroppedDay() throws Exception {
+        // The view does not read z, so dropping it leaves the view valid and changes no row.
+        assertSchemaChangeBehindALateRowKeepsTheDroppedDay("ALTER TABLE base DROP COLUMN z", false);
+    }
+
+    @Test
+    public void testDropThenLateRowThenColumnRenamedAheadResumesOverTheDroppedDay() throws Exception {
+        assertSchemaChangeBehindALateRowKeepsTheDroppedDay("ALTER TABLE base RENAME COLUMN z TO w", false);
+    }
+
+    @Test
+    public void testDropThenLateRowThenColumnTypeChangedAheadRecomputesOverTheBase() throws Exception {
+        // A column type change rewrites the values of every row, so the range ahead of the late
+        // row stays unclassified and the repair rebuilds the view from START FROM over the base,
+        // which no longer holds the dropped day. The view keeps that day's rows, and recomputes
+        // every row above them from the rows the base holds, which the repair reports.
+        assertSchemaChangeBehindALateRowRecomputesOverTheBase("ALTER TABLE base ALTER COLUMN z TYPE LONG", null);
+        capture.assertNotLogged("live view could not read a base schema change");
+    }
+
+    @Test
+    public void testDropThenLateRowThenUnreadableColumnAddAheadRecomputesOverTheBase() throws Exception {
+        // A column added behind the late row whose record the repair cannot read off the base's
+        // change log may be any schema change, so the repair takes the rebuild from START FROM, as
+        // for a column type change.
+        final MetadataChangeLogFault fault = new MetadataChangeLogFault();
+        assertSchemaChangeBehindALateRowRecomputesOverTheBase("ALTER TABLE base ADD COLUMN note INT", fault);
+        Assert.assertTrue(fault.getFailedOpens() > 0);
+        capture.assertLogged("live view could not read a base schema change, an out-of-order repair rebuilds from the view's boundary [table=base");
     }
 
     @Test
@@ -3421,6 +3506,157 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     // TTL measures retention against the lower of the newest row and the wall clock, so the
     // clock moves past the data first. The apply of the day-4 row then evicts day 1, which ends
     // more than 2 days before it; day 2 stays.
+    // The base and its shadow over SCHEMA_CHANGE_ROWS, with a view over the base that seeds them.
+    // The view stays seeding unless the caller drives it.
+    private void createSchemaChangeBaseAndView() throws Exception {
+        execute(String.format(SCHEMA_CHANGE_BASE_DDL, "base"));
+        execute(String.format(SCHEMA_CHANGE_BASE_DDL, "shadow"));
+        insertIntoBaseAndShadow(SCHEMA_CHANGE_ROWS);
+        drainWalQueue();
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + SCHEMA_CHANGE_SELECT + "base");
+    }
+
+    // The lagging pass of the schema change cases: an in-order commit, the drop of 2026-01-01, a
+    // commit late against the first one, the schema change and one more commit, all applied
+    // before the refresh that drains them. A seeding view drains them once its seed completes.
+    private void dropThenLateRowThenSchemaChange(LiveViewRefreshJob job, String schemaChange) throws Exception {
+        insertIntoBaseAndShadow("('2026-01-02T00:02:00.000000Z', 'a', 13), ('2026-01-02T00:02:20.000000Z', 'b', 15)");
+        execute(DROP_DAY1);
+        insertIntoBaseAndShadow("('2026-01-02T00:02:10.000000Z', 'b', 14), ('2026-01-02T00:02:30.000000Z', 'a', 16)");
+        execute(schemaChange);
+        insertIntoBaseAndShadow("('2026-01-02T00:02:40.000000Z', 'a', 17), ('2026-01-02T00:02:50.000000Z', 'b', 18)");
+        drainWalQueue();
+        driveSeedToCompletion(job, "lv");
+        refreshAll(job);
+    }
+
+    private void insertIntoBaseAndShadow(String rows) throws Exception {
+        execute("INSERT INTO base (ts, sym, x) VALUES " + rows);
+        execute("INSERT INTO shadow (ts, sym, x) VALUES " + rows);
+    }
+
+    // The view's plan, compiled before the schema change, does not match the base the repair pins:
+    // the repair's first read of it faults, and the recovery of that drift restores the runtime from
+    // the timeline and repairs again. That fault is the only one, and the view stays active.
+    private void assertSchemaChangeMetOnce() throws Exception {
+        capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=base table metadata change");
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
+        assertQuery("SELECT view_status FROM live_views() WHERE view_name = 'lv'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("view_status\nactive\n");
+    }
+
+    private void assertLostRowsRebuilds(long expected) throws Exception {
+        assertQuery("SELECT o3_lost_rows_rebuild_count FROM live_views() WHERE view_name = 'lv'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("o3_lost_rows_rebuild_count\n" + expected + "\n");
+    }
+
+    private void assertSchemaChangeBehindALateRowKeepsTheDroppedDay(String schemaChange, boolean isSeeding) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        assertMemoryLeak(() -> {
+            createSchemaChangeBaseAndView();
+            capture.start();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                if (isSeeding) {
+                    // Two rows swept, one a turn: the sweep has pinned the base before the drop.
+                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                    Assert.assertNotNull(instance);
+                    for (int i = 0; i < 100 && instance.getLvRowsTotal() < 2; i++) {
+                        job.run();
+                        drainWalQueue();
+                    }
+                    Assert.assertEquals(2, instance.getLvRowsTotal());
+                    Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+                    Assert.assertNotNull(instance.getSeedBaseReader());
+                } else {
+                    driveSeedToCompletion(job, "lv");
+                    refreshAll(job);
+                }
+                dropThenLateRowThenSchemaChange(job, schemaChange);
+            }
+            capture.drain();
+            TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + SCHEMA_CHANGE_SELECT + "shadow) ORDER BY ts, sym",
+                    "(SELECT ts, sym, x, v FROM lv) ORDER BY ts, sym",
+                    LOG,
+                    true
+            );
+            // The repair resumes from the root at 00:01:30, the newest one below the late row. The
+            // drained commits hold the drop, which a ROWS frame cannot localize over.
+            capture.assertLogged("resumeFromAnchor=true, denial=not insert only, anchorCheckpointId=");
+            capture.assertNotLogged("resumeFromAnchor=false");
+            assertRepairOutcome("resume from anchor", "not insert only");
+            assertLostRowsRebuilds(0);
+            assertSchemaChangeMetOnce();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    private void assertSchemaChangeBehindALateRowRecomputesOverTheBase(String schemaChange, MetadataChangeLogFault fault) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        assertMemoryLeak(fault, () -> {
+            createSchemaChangeBaseAndView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+                refreshAll(job);
+                capture.start();
+                if (fault != null) {
+                    // Armed once the base has applied the schema change, so only the repair's own
+                    // reads of the change log fail.
+                    insertIntoBaseAndShadow("('2026-01-02T00:02:00.000000Z', 'a', 13), ('2026-01-02T00:02:20.000000Z', 'b', 15)");
+                    execute(DROP_DAY1);
+                    insertIntoBaseAndShadow("('2026-01-02T00:02:10.000000Z', 'b', 14), ('2026-01-02T00:02:30.000000Z', 'a', 16)");
+                    execute(schemaChange);
+                    insertIntoBaseAndShadow("('2026-01-02T00:02:40.000000Z', 'a', 17), ('2026-01-02T00:02:50.000000Z', 'b', 18)");
+                    drainWalQueue();
+                    fault.arm();
+                    refreshAll(job);
+                    fault.disarm();
+                } else {
+                    dropThenLateRowThenSchemaChange(job, schemaChange);
+                }
+            }
+            capture.drain();
+            // The rows of the dropped day keep the values the view emitted, which the shadow, holding
+            // every row, gives.
+            TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + SCHEMA_CHANGE_SELECT + "shadow) WHERE ts < '2026-01-02' ORDER BY ts, sym",
+                    "(SELECT ts, sym, x, v FROM lv WHERE ts < '2026-01-02') ORDER BY ts, sym",
+                    LOG,
+                    true
+            );
+            // Every row above them is the view's SELECT over the base, which lost the day.
+            TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + SCHEMA_CHANGE_SELECT + "base) ORDER BY ts, sym",
+                    "(SELECT ts, sym, x, v FROM lv WHERE ts >= '2026-01-02') ORDER BY ts, sym",
+                    LOG,
+                    true
+            );
+            // The range ahead of the late row denies the root at 00:01:30, and the drop the ROWS frame's
+            // localization.
+            capture.assertLogged("resumeFromAnchor=false, denial=not insert only, anchorCheckpointId=null");
+            capture.assertNotLogged("resumeFromAnchor=true");
+            assertRepairOutcome("boundary rebuild", "not insert only");
+            assertLostRowsRebuilds(1);
+            capture.assertLogged("live view out-of-order repair recomputed the view over a base that lost rows the view keeps, "
+                    + "values those rows fed may have changed [view=lv, lostRowTs=2026-01-01T00:00:10.000000Z, "
+                    + "baseMinTs=2026-01-02T00:00:10.000000Z, replaceLowTs=2026-01-02T00:00:10.000000Z]");
+            assertSchemaChangeMetOnce();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
     private void insertRowEvictingDay1() throws Exception {
         setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
         execute(DAY4_ROW_EVICTING_DAY1_INSERT);
@@ -3511,5 +3747,46 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         LEAD_DRAINED_AGAIN_AFTER_RESTART,
         LEAD_LOST_TO_RESTART,
         FLUSHED_ACROSS_RESTART
+    }
+
+    /**
+     * Fails, while armed, every open of the base's sequencer metadata change log, which is where a
+     * schema change's record is read from.
+     */
+    private static final class MetadataChangeLogFault extends TestFilesFacadeImpl {
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private int failedOpens;
+
+        @Override
+        public long openRO(LPSZ name) {
+            return isFailed(name) ? -1 : super.openRO(name);
+        }
+
+        @Override
+        public long openRONoCache(LPSZ name) {
+            return isFailed(name) ? -1 : super.openRONoCache(name);
+        }
+
+        void arm() {
+            isArmed.set(true);
+        }
+
+        void disarm() {
+            isArmed.set(false);
+        }
+
+        int getFailedOpens() {
+            return failedOpens;
+        }
+
+        private boolean isFailed(LPSZ name) {
+            if (isArmed.get()
+                    && Utf8s.containsAscii(name, Files.SEPARATOR + "base~")
+                    && Utf8s.endsWithAscii(name, Files.SEPARATOR + WalUtils.TXNLOG_FILE_NAME_META_VAR)) {
+                failedOpens++;
+                return true;
+            }
+            return false;
+        }
     }
 }

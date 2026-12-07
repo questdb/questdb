@@ -2364,6 +2364,79 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParallelModeOverOnlyNullGroups() throws Exception {
+        // Group nulls is NULL throughout, group some holds X only in every fourth block of 400 rows, and
+        // group vals holds A on two rows in three and B on the third. Partials that saw only NULLs meet
+        // in merge() under every random setup of this class. Column d holds -0.0 for X and A, and
+        // -0.0 counts as 0.0.
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(rnd));
+            executeWithPool(
+                    pool,
+                    (engine, compiler, sqlExecutionContext) -> {
+                        sqlExecutionContext.setJitMode(enableJitCompiler ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
+                        execute(
+                                compiler,
+                                """
+                                        CREATE TABLE tab AS (
+                                            SELECT
+                                                ts, k,
+                                                CASE g WHEN 1 THEN 'vx' WHEN 2 THEN 'va' WHEN 3 THEN 'vb' END::VARCHAR v,
+                                                CASE g WHEN 1 THEN 'sx' WHEN 2 THEN 'sa' WHEN 3 THEN 'sb' END s,
+                                                CASE g WHEN 1 THEN 'yx' WHEN 2 THEN 'ya' WHEN 3 THEN 'yb' END::SYMBOL sym,
+                                                CASE g WHEN 1 THEN 3L WHEN 2 THEN 1L WHEN 3 THEN 2L END l,
+                                                CASE g WHEN 1 THEN -1.0 * 0.0 WHEN 2 THEN -1.0 * 0.0 WHEN 3 THEN 1.0 END d
+                                            FROM (
+                                                SELECT
+                                                    timestamp_sequence(400_000_000_000, 500_000_000) ts,
+                                                    CASE x % 3 WHEN 0 THEN 'nulls' WHEN 1 THEN 'some' ELSE 'vals' END::SYMBOL k,
+                                                    CASE
+                                                        WHEN x % 3 = 1 AND ((x - 1) / 400) % 4 = 0 THEN 1
+                                                        WHEN x % 3 = 2 AND (x / 3) % 3 <> 0 THEN 2
+                                                        WHEN x % 3 = 2 THEN 3
+                                                        ELSE 0
+                                                    END g
+                                                FROM long_sequence(#ROWS)
+                                            )
+                                        ) TIMESTAMP(ts) PARTITION BY DAY WAL""".replace("#ROWS", String.valueOf(ROW_COUNT)),
+                                sqlExecutionContext
+                        );
+                        TestUtils.drainWalQueue(engine);
+                        if (compositePartition) {
+                            makeComposite(engine, compiler, sqlExecutionContext, "tab", "ts",
+                                    "1970-01-08T12:25:00.000000Z", "1970-01-09T02:18:20.000000Z");
+                        }
+                        if (convertToParquet) {
+                            execute(compiler, "ALTER TABLE tab CONVERT PARTITION TO PARQUET WHERE ts >= 0", sqlExecutionContext);
+                        }
+                        final String plan = enableParallelGroupBy ? "Group By workers: 4" : "GroupBy";
+                        final String modes = "mode(v) v, mode(s) s, mode(sym) sym, mode(l) l, mode(d) d";
+                        final String nulls = "\t\t\tnull\tnull\n";
+                        final String some = "vx\tsx\tyx\t3\t0.0\n";
+                        final String vals = "va\tsa\tya\t1\t0.0\n";
+                        assertQueriesAndPlans(
+                                engine,
+                                sqlExecutionContext,
+                                "SELECT k, " + modes + " FROM tab ORDER BY k",
+                                "k\tv\ts\tsym\tl\td\n" + "nulls\t" + nulls + "some\t" + some + "vals\t" + vals,
+                                plan
+                        );
+                        final String[][] notKeyed = {{"nulls", nulls}, {"some", some}, {"vals", vals}};
+                        for (String[] keyAndRow : notKeyed) {
+                            assertQueriesAndPlans(
+                                    engine,
+                                    sqlExecutionContext,
+                                    "SELECT " + modes + " FROM tab WHERE k = '" + keyAndRow[0] + "'",
+                                    "v\ts\tsym\tl\td\n" + keyAndRow[1],
+                                    plan
+                            );
+                        }
+                    }
+            );
+        });
+    }
+
+    @Test
     public void testParallelMultiJsonKeyGroupBy() throws Exception {
         testParallelJsonKeyGroupBy(
                 "SELECT json_extract(key, '.key')::varchar key, date_trunc('month', ts) ts, max(price) FROM tab ORDER BY key, ts",

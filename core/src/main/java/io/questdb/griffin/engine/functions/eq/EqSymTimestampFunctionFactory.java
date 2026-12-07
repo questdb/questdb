@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -101,7 +102,9 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
         if (symbolFunc.isConstant()) {
             symbol.read(symbolFunc.getSymbol(null));
             if (timestampFunc.isConstant()) {
-                return symbol.isEqual(symbol.operandValue(timestampFunc, null)) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+                final boolean isEqual = symbol.isEqual(symbol.operandValue(timestampFunc, null));
+                Misc.freeObjList(args);
+                return isEqual ? BooleanConstant.TRUE : BooleanConstant.FALSE;
             }
             return new ConstSymbolVarTimestampFunction(symbolFunc, timestampFunc, symbol);
         }

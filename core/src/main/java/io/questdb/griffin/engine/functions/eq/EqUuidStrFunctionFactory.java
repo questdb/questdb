@@ -81,12 +81,14 @@ public final class EqUuidStrFunctionFactory implements FunctionFactory {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return BooleanConstant.FALSE;
             }
+            Misc.free(strFunc);
             return new ConstStrFunc(uuid.getLo(), uuid.getHi(), uuidFunc);
         } else if (strFunc.isRuntimeConstant()) {
             return new RuntimeConstStrFunc(strFunc, uuidFunc);
         } else if (uuidFunc.isConstant()) {
             long lo = uuidFunc.getLong128Lo(null);
             long hi = uuidFunc.getLong128Hi(null);
+            Misc.free(uuidFunc);
             if (Uuid.isNull(lo, hi)) {
                 return new EqStrFunctionFactory.NullCheckFunc(strFunc);
             }

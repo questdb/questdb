@@ -128,7 +128,16 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         SymbolFunction var = (SymbolFunction) args.getQuick(0);
         if (var.isConstant() && deferredValues == null) {
             // Fast path for all constants case.
-            return BooleanConstant.of(set.contains(var.getSymbol(null)));
+            final boolean isContained = set.contains(var.getSymbol(null));
+            Misc.freeObjList(args);
+            return BooleanConstant.of(isContained);
+        }
+        // the returned function keeps the deferred values and closes them
+        for (int i = 1; i < n; i++) {
+            final Function func = args.getQuick(i);
+            if (func.isConstant() || !func.isRuntimeConstant()) {
+                Misc.free(func);
+            }
         }
         return new Func(var, set, deferredValues, deferredValuePositions);
     }

@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -68,9 +69,11 @@ public class EqDoubleFunctionFactory implements FunctionFactory {
         int rightType = right.getType();
 
         if (isNullConstant(left, leftType)) {
+            Misc.free(left);
             return dispatchUnaryFunc(right, rightType);
         }
         if (isNullConstant(right, rightType)) {
+            Misc.free(right);
             return dispatchUnaryFunc(left, leftType);
         }
         return new Func(args.getQuick(0), args.getQuick(1));

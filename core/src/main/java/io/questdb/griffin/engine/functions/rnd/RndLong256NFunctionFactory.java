@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.Long256Function;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -66,6 +67,7 @@ public class RndLong256NFunctionFactory implements FunctionFactory {
         if (count < 1 || count > Integer.MAX_VALUE / 4) {
             throw SqlException.$(argPositions.getQuick(0), "invalid long256 count");
         }
+        Misc.freeObjList(args);
         return new RndFunction(count);
     }
 

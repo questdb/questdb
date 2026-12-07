@@ -61,10 +61,12 @@ public class RoundDoubleFunctionFactory implements FunctionFactory {
         final Function scale = args.getQuick(1);
         if (isNullScale(scale)) {
             Misc.free(arg);
+            Misc.free(scale);
             return DoubleConstant.NULL;
         }
         if (scale.isConstant()) {
             final int scaleValue = scale.getInt(null);
+            Misc.free(scale);
             if (scaleValue == 0) {
                 return new RoundDoubleZeroScaleFunctionFactory.RoundDoubleZeroScaleFunction(arg);
             }

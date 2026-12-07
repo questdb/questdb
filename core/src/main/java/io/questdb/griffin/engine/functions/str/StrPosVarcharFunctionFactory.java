@@ -70,6 +70,7 @@ public class StrPosVarcharFunctionFactory implements FunctionFactory {
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return IntConstant.NULL;
             }
+            Misc.free(substrFunc);
             return new ConstFunc(args.getQuick(0), substr);
         }
         return new Func(args.getQuick(0), substrFunc);

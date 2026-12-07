@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
@@ -65,8 +66,10 @@ public class StrPosCharFunctionFactory implements FunctionFactory {
         if (substrFunc.isConstant()) {
             char substr = substrFunc.getChar(null);
             if (substr == CharConstant.ZERO.getChar(null)) {
+                Misc.freeObjList(args);
                 return IntConstant.NULL;
             }
+            Misc.free(substrFunc);
             return new ConstFunc(args.getQuick(0), substr);
         }
         return new Func(args.getQuick(0), substrFunc);

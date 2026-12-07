@@ -183,7 +183,7 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
             }
         }
 
-        return new CadenceFunction(
+        final Function result = new CadenceFunction(
                 strideArg,
                 stridePosition,
                 resolvedStride,
@@ -193,6 +193,11 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
                 configuration.getSubsampleMaxRows(),
                 position
         );
+        if (seedMode == SEED_MODE_RANDOM) {
+            // the function does not keep the NULL seed
+            Misc.free(args.getQuick(1));
+        }
+        return result;
     }
 
     // cadence(stride[, seed]) over (order by xxx) - no partition by, no framing.

@@ -52,8 +52,11 @@ public class CastLongToStrFunctionFactory implements FunctionFactory {
         if (func.isConstant()) {
             StringSink sink = Misc.getThreadLocalSink();
             sink.put(func.getLong(null));
-            return new StrConstant(Chars.toString(sink));
+            final Function result = new StrConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

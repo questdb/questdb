@@ -64,20 +64,25 @@ public class CastDecimalToStrFunctionFactory implements FunctionFactory {
             Decimal128 decimal128 = sqlExecutionContext.getDecimal128();
             DecimalUtil.load(d, decimal128, arg, null);
             if (d.isNull()) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(d);
-            return new StrConstant(Chars.toString(sink));
+            final Function result = new StrConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
         int tag = ColumnType.tagOf(arg.getType());
-        return switch (tag) {
+        final Function result = switch (tag) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
                     new Func64(Decimal64LoaderFunctionFactory.getInstance(arg));
             case ColumnType.DECIMAL128 -> new Func128(arg);
             case ColumnType.DECIMAL256 -> new Func(arg);
             default -> throw SqlException.$(position, "invalid type for cast to string: " + ColumnType.nameOf(tag));
         };
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     public static class Func extends AbstractCastToStrFunction {

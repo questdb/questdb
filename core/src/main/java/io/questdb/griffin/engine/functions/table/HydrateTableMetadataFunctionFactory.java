@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
@@ -121,7 +122,9 @@ public class HydrateTableMetadataFunctionFactory implements FunctionFactory {
         }
 
         if (tableTokens.size() > 0) {
-            return new HydrateTableMetadataFunction(tableTokens, engine, position);
+            final Function result = new HydrateTableMetadataFunction(tableTokens, engine, position);
+            Misc.freeObjList(args);
+            return result;
         } else {
             throw SqlException.$(position, "no valid table names provided");
         }

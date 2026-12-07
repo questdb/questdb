@@ -82,12 +82,7 @@ public class TimestampDiffFunctionFactory implements FunctionFactory {
                 }
                 return new DiffVarVarFunction(start, end, driver, diffMethod, startType, endType, period);
             }
-            // This result retains neither timestamp argument. Detach each slot
-            // before closing so caller cleanup cannot close it again on failure.
-            args.setQuick(1, null);
-            Misc.free(start);
-            args.setQuick(2, null);
-            Misc.free(end);
+            Misc.freeObjList(args);
             return driver.getTimestampConstantNull();
         }
         return new DateDiffFunc(args.getQuick(0), args.getQuick(1), args.getQuick(2), driver, startType, endType);

@@ -45,6 +45,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -160,6 +161,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         TimeZoneRules tzRules = zoneRules(timezoneFunc, timezonePos, timestampDriver);
         checkOffsetArgument(offsetFunc, offsetPos);
 
+        final Function result;
         if (timezoneFunc.isConstant()) {
             final CharSequence tz = timezoneFunc.getStrA(null);
             final long tzOffset = constantZoneOffset(tz, tzRules, timestampDriver);
@@ -171,21 +173,32 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
 
             if (tzRules == null) { // no timezone or fixed offset rules case
                 if (offsetFunc.isConstant()) {
-                    return createAllConstFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzOffset, tzStr, timestampType);
+                    result = createAllConstFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzOffset, tzStr, timestampType);
+                } else {
+                    result = new RuntimeConstOffsetFunction(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzOffset, tzStr, timestampType);
                 }
-                return new RuntimeConstOffsetFunction(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzOffset, tzStr, timestampType);
+            } else if (offsetFunc.isConstant()) {
+                result = createAllConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzRules, tzStr, timestampType, timestampDriver);
+            } else {
+                result = new RuntimeConstOffsetDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzRules, tzStr, timestampType);
             }
-
-            if (offsetFunc.isConstant()) {
-                return createAllConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzRules, tzStr, timestampType, timestampDriver);
-            }
-            return new RuntimeConstOffsetDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzRules, tzStr, timestampType);
+        } else if (offsetFunc.isConstant()) {
+            result = createRuntimeConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, timezoneFunc, timezonePos, timestampType, timestampDriver);
+        } else {
+            result = new AllRuntimeConstDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, timezoneFunc, timezonePos, timestampType);
         }
 
+        // The returned function keeps the timestamp argument, and keeps the offset and the
+        // timezone arguments only when they are runtime constants.
+        Misc.free(args.getQuick(0));
+        Misc.free(args.getQuick(2));
         if (offsetFunc.isConstant()) {
-            return createRuntimeConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, timezoneFunc, timezonePos, timestampType, timestampDriver);
+            Misc.free(offsetFunc);
         }
-        return new AllRuntimeConstDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, timezoneFunc, timezonePos, timestampType);
+        if (timezoneFunc.isConstant()) {
+            Misc.free(timezoneFunc);
+        }
+        return result;
     }
 
     @Override

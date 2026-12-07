@@ -35,6 +35,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -72,12 +73,16 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
         long start = driver.from(arg.getTimestamp(null), argType);
         long end = driver.from(arg2.getTimestamp(null), arg2Type);
         if (start == Numbers.LONG_NULL || end == Numbers.LONG_NULL) {
-            return driver.getTimestampConstantNull();
+            final Function result = driver.getTimestampConstantNull();
+            Misc.freeObjList(args);
+            return result;
         }
 
         if (start <= end) {
+            Misc.freeObjList(args);
             return new TimestampShuffleFunction(start, end, timestampType);
         } else {
+            Misc.freeObjList(args);
             return new TimestampShuffleFunction(end, start, timestampType);
         }
     }

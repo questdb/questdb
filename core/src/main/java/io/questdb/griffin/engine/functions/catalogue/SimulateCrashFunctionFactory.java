@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 
@@ -68,7 +69,7 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
     ) {
         if (configuration.isDevModeEnabled()) {
             final char crashType = args.getQuick(0).getChar(null);
-            return switch (crashType) {
+            final Function result = switch (crashType) {
                 case 'C' -> SimulateCrashFunction.INSTANCE;
                 case 'M' -> OutOfMemoryFunction.INSTANCE;
                 case 'E' -> CairoErrorFunction.INSTANCE;
@@ -79,7 +80,10 @@ public class SimulateCrashFunctionFactory implements FunctionFactory {
                 case 'A' -> CairoExceptionFunction.INSTANCE_A;
                 default -> throw new UnsupportedOperationException("Unsupported crash type: " + crashType);
             };
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.freeObjList(args);
         return BooleanConstant.FALSE;
     }
 

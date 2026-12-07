@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.CommonUtils;
@@ -85,6 +86,8 @@ public class TimestampFloorFromFunctionFactory implements FunctionFactory, Monot
         final Function timestampFunc = args.getQuick(1);
         int timestampType = ColumnType.getImplicitTimestampType(timestampFunc.getType());
         final long from = floorOrigin(ColumnType.getTimestampDriver(timestampType), args.getQuick(2).getTimestamp(null), args.getQuick(2).getType());
+        Misc.free(args.getQuick(0));
+        Misc.free(args.getQuick(2));
         return new TimestampFloorOffsetFunction(TimestampFloorFunctionFactory.NAME, timestampFunc, unit, stride, from, timestampType);
     }
 

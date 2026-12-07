@@ -136,7 +136,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         if (rowsHi < rowsLo) {
             boolean isRange = windowContext.getFramingMode() == WindowExpression.FRAMING_RANGE;
             VirtualRecord partitionByRecord = windowContext.getPartitionByRecord();
-            return switch (tag) {
+            final Function result = switch (tag) {
                 case ColumnType.DECIMAL8 ->
                         new Decimal8NullFunction(args.get(0), NAME, rowsLo, rowsHi, isRange, partitionByRecord, argType);
                 case ColumnType.DECIMAL16 ->
@@ -150,9 +150,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 default ->
                         new Decimal256NullFunction(args.get(0), NAME, rowsLo, rowsHi, isRange, partitionByRecord, argType);
             };
+            Misc.free(nFunc);
+            return result;
         }
 
-        return switch (tag) {
+        final Function result = switch (tag) {
             case ColumnType.DECIMAL8 -> newInstanceDecimal8(position, args, configuration, windowContext, n, argType);
             case ColumnType.DECIMAL16 -> newInstanceDecimal16(position, args, configuration, windowContext, n, argType);
             case ColumnType.DECIMAL32 -> newInstanceDecimal32(position, args, configuration, windowContext, n, argType);
@@ -164,6 +166,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             default ->
                     throw SqlException.$(argPositions.getQuick(0), "nth_value is not yet implemented for ").put(ColumnType.nameOf(tag));
         };
+        Misc.free(nFunc);
+        return result;
     }
 
     private Function newInstanceDecimal128(

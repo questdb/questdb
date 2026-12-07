@@ -55,6 +55,7 @@ import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -92,6 +93,7 @@ public class LeastNumericFunctionFactory implements FunctionFactory {
         final IntList argTypes = ResultTypes.argTypes(args);
         final int type = getResultType(argTypes);
         if (type == ColumnType.NULL) {
+            Misc.freeObjList(args);
             return NullConstant.NULL;
         }
         final boolean isTimestampConverted = argTypes.contains(ColumnType.DATE)

@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
@@ -81,14 +82,10 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        final String unit = unit(args.getQuick(0).getStrA(null), argPositions.getQuick(0));
-        final Function innerFunction = args.getQuick(1);
-        final int timestampType = timestampType(innerFunction);
-        // optimize, nothing to truncate
-        if (isIdentity(unit, timestampType)) {
-            return innerFunction;
-        }
-        return new TimestampFloorFunctions.TimestampFloorFunction(innerFunction, unit, timestampType);
+        final Function result = newTruncFunction(args, argPositions);
+        // the returned function names its unit itself and does not keep the unit argument
+        Misc.free(args.getQuick(0));
+        return result;
     }
 
     @Override
@@ -118,6 +115,17 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
         }
 
         return false;
+    }
+
+    private static Function newTruncFunction(ObjList<Function> args, IntList argPositions) throws SqlException {
+        final String unit = unit(args.getQuick(0).getStrA(null), argPositions.getQuick(0));
+        final Function innerFunction = args.getQuick(1);
+        final int timestampType = timestampType(innerFunction);
+        // optimize, nothing to truncate
+        if (isIdentity(unit, timestampType)) {
+            return innerFunction;
+        }
+        return new TimestampFloorFunctions.TimestampFloorFunction(innerFunction, unit, timestampType);
     }
 
     private static int timestampType(Function innerFunction) {

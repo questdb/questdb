@@ -63,11 +63,15 @@ public class CastIntervalToStrFunctionFactory implements FunctionFactory {
             StringSink sink = Misc.getThreadLocalSink();
             final Interval interval = intervalFunc.getInterval(null);
             if (Interval.NULL.equals(interval)) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
             interval.toSink(sink, intervalFunc.getType());
-            return new StrConstant(Chars.toString(sink));
+            final Function result = new StrConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

@@ -72,6 +72,7 @@ public class MatchStrFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
+            Misc.free(pattern);
             return new MatchStrConstPatternFunction(value, matcher);
         } else if (pattern.isRuntimeConstant()) {
             return new MatchStrRuntimeConstPatternFunction(value, pattern, patternPosition);
@@ -169,7 +170,7 @@ public class MatchStrFunctionFactory implements FunctionFactory {
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(fun).val(" ~ ").val(pattern.toString());
+            sink.val(fun).val(" ~ ").val(pattern);
         }
     }
 }

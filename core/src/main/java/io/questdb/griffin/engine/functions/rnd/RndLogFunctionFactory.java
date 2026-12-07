@@ -39,6 +39,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
@@ -69,11 +70,14 @@ public class RndLogFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) {
         if (configuration.isDevModeEnabled()) {
-            return new TestLogFunction(
+            final Function result = new TestLogFunction(
                     args.getQuick(0).getLong(null),
                     args.getQuick(1).getDouble(null) % 100d
             );
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.freeObjList(args);
         return BooleanConstant.FALSE;
     }
 

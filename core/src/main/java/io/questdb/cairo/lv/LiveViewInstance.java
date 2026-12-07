@@ -239,6 +239,11 @@ public class LiveViewInstance implements QuietCloseable {
     // LONG_NULL or a near-future floor, so a stale read costs at most one extra re-drain or a
     // one-tick defer, never a permanently wrong skip.
     private volatile long applyLagDeferUntilUs = Numbers.LONG_NULL;
+    // Wall-clock (micros) at which the refresh job last logged a failed read of the apply state of
+    // the view's table at ERROR, LONG_NULL before the first, and the failed reads since then it
+    // logged at debug only. See recordApplyStateReadFault.
+    private long applyStateReadFaultLoggedUs = Numbers.LONG_NULL;
+    private long applyStateReadFaultsUnlogged;
     // Cumulative count of in-order (forward-append) base rows dropped because their
     // timestamp fell below viewLowerBoundTimestamp. Surfaced via
     // live_views().below_lower_bound_count. Complements o3RejectedCount, which
@@ -678,6 +683,13 @@ public class LiveViewInstance implements QuietCloseable {
     // refresh-worker thread; volatile for live_views(). In-memory only - resets
     // to 0 on restart.
     private volatile long o3OpenSegmentColdKeyedReplayCount;
+    // Cumulative count of out-of-order repairs that rebuilt the view from its START FROM
+    // boundary over a base that had lost rows the view keeps (TTL, DROP or DETACH PARTITION,
+    // TRUNCATE): each recomputed the values those rows fed from the rows the base still holds,
+    // and may have changed values the view had already published. Bumped only on the
+    // refresh-worker thread; volatile for live_views().
+    // In-memory only - resets to 0 on restart.
+    private volatile long o3LostRowsRebuildCount;
     // Cumulative count of live-view rows re-emitted by bounded resume-from-anchor O3
     // replays (replayFromAnchor - the tail re-evaluation above the newest logical
     // boundary strictly below the change). Surfaced via
@@ -826,14 +838,12 @@ public class LiveViewInstance implements QuietCloseable {
     private long sealsSincePurge;
     // Base-table reader pinned across the whole multi-turn seed sweep so every
     // turn reads one stable MVCC snapshot. Without it, re-opening the base at the
-    // latest applied seqTxn each turn makes the positional skipRows() resume
-    // unsound: an out-of-order base commit landing below the swept prefix between
-    // turns shifts physical row positions, so the next turn's skipRows() lands on a
-    // different set - silently dropping the back-dated row and re-feeding the old
-    // boundary row (double-advancing the accumulators). Borrowed (not detached) so
-    // any thread can release it via close(); held from the first sweep turn until
-    // the sweep completes or the view is dropped/invalidated/closed. Null when no
-    // sweep is in flight. Accessed under the refresh latch (and the latch-guarded
+    // latest applied seqTxn each turn would let an out-of-order base commit land a
+    // row below the last row the sweep fed between turns, which the next turn,
+    // re-opening at that row, never reads (see setSeedPosition). Borrowed (not
+    // detached) so any thread can release it via close(); held from the first sweep
+    // turn until the sweep completes or the view is dropped/invalidated/closed.
+    // Null when no sweep is in flight. Accessed under the refresh latch (and the latch-guarded
     // free hooks / shutdown).
     private TableReader seedBaseReader;
     // Base data-cursor row offset the newest seed boundary was sealed at, or
@@ -851,22 +861,36 @@ public class LiveViewInstance implements QuietCloseable {
     // refresh latch.
     private volatile long seedCheckpointMaxTs = Numbers.LONG_NULL;
     // In-memory count of base data-cursor rows the seed sweep has consumed
-    // so far - the skipRows() resume position for the next turn. Persists in
-    // memory across in-process turns (window state persists with it), and is
-    // re-seeded from the timeline's newest root on the first turn after a
-    // restart. Numbers.LONG_NULL until the first seed turn initialises it; 0
-    // means "swept nothing yet". Mutated under the refresh latch only.
+    // so far, which a seed checkpoint records as the root's base cursor offset.
+    // Persists in memory across in-process turns (window state persists with it).
+    // After a restart, or any re-arm of the resume, the resume places the sweep on
+    // the pinned snapshot by content, from the timeline's newest root, before the
+    // next turn feeds a row (see LiveViewSeedResumePlan). Numbers.LONG_NULL until
+    // then; 0 means "swept nothing yet". Mutated under the refresh latch only.
     private long seedDataOffset = Numbers.LONG_NULL;
+    // Where the seed sweep's next turn re-opens the pinned snapshot: the designated
+    // timestamp of the last row the sweep fed, or Numbers.LONG_NULL when it has fed
+    // none and the turn opens the snapshot at the view's lower bound. Set together
+    // with seedDataOffset (see setSeedPosition). Mutated under the refresh latch only.
+    private long seedLastFedTs = Numbers.LONG_NULL;
+    // The rows at seedLastFedTs the sweep has fed, all of them rows the view's filter
+    // passed, which the next turn skips there. Mutated under the refresh latch only.
+    private long seedLastFedTsRows;
     // Single-shot flag: the first seed turn of the process restores window
     // state + data offset from the timeline's newest root (if it holds one),
     // then later turns continue from the in-memory state. Mirrors
     // checkpointRestoreAttempted for the seed path. Mutated under the refresh
     // latch only.
     private boolean seedResumeAttempted;
+    // Where the seed sweep resumes on the base snapshot it pins next, and the checks it owes
+    // that snapshot before it feeds a row. Written by the resume setup, settled by the checks.
+    // Mutated under the refresh latch only.
+    private final LiveViewSeedResumePlan seedResumePlan = new LiveViewSeedResumePlan();
     // Skip-write floor for the seed sweep: the LV table's on-disk row count
     // captured on the first turn of the process. Output rows whose position is
-    // below it are already durable (deterministic recompute), so the sweep
-    // recomputes them to advance window state but skips the WAL append. Spans
+    // below it are already durable, and the resume checks the pinned snapshot
+    // still holds them, so the sweep recomputes them to advance window state but
+    // skips the WAL append. Spans
     // however many turns the catch-up needs; persists across turns (the per-turn
     // budget can split the catch-up). Mutated under the refresh latch only.
     private long seedSkipWriteFloor;
@@ -1086,6 +1110,14 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * Records one out-of-order repair that rebuilt the view from its boundary over a base that had
+     * lost rows the view keeps. Exposed via {@code live_views().o3_lost_rows_rebuild_count}.
+     */
+    public void recordO3LostRowsRebuild() {
+        o3LostRowsRebuildCount++;
+    }
+
+    /**
      * Learns a duration cadence from one observed out-of-order correction depth.
      * The configured duration stays the ceiling. The floor depends on whether this
      * view's seals image incrementally: an eligible view - one with an ANCHOR
@@ -1143,6 +1175,25 @@ public class LiveViewInstance implements QuietCloseable {
         adaptiveCheckpointDurationMicros = current >= desired - step
                 ? desired
                 : current + step;
+    }
+
+    /**
+     * Counts a failed read of the apply state of the view's table at {@code nowUs}, and decides
+     * whether it goes to the log at ERROR: the first one does, and after it the first one at least
+     * {@code intervalUs} later. Any worker may call it, without the refresh latch.
+     *
+     * @return the failures since the last one that went to the log, which did not, or -1 when this
+     * one does not go either
+     */
+    public synchronized long recordApplyStateReadFault(long nowUs, long intervalUs) {
+        if (applyStateReadFaultLoggedUs != Numbers.LONG_NULL && nowUs - applyStateReadFaultLoggedUs < intervalUs) {
+            applyStateReadFaultsUnlogged++;
+            return -1;
+        }
+        final long unlogged = applyStateReadFaultsUnlogged;
+        applyStateReadFaultLoggedUs = nowUs;
+        applyStateReadFaultsUnlogged = 0;
+        return unlogged;
     }
 
     /**
@@ -1903,6 +1954,10 @@ public class LiveViewInstance implements QuietCloseable {
         return o3OpenSegmentColdKeyedReplayCount;
     }
 
+    public long getO3LostRowsRebuildCount() {
+        return o3LostRowsRebuildCount;
+    }
+
     public long getO3ResumeReplayRows() {
         return o3ResumeReplayRows;
     }
@@ -2047,6 +2102,27 @@ public class LiveViewInstance implements QuietCloseable {
 
     public long getSeedDataOffset() {
         return seedDataOffset;
+    }
+
+    /**
+     * @return the designated timestamp of the last row the seed sweep fed on its pinned
+     * snapshot, where its next turn re-opens the snapshot, or {@link Numbers#LONG_NULL} when
+     * it has fed none. See {@link #setSeedPosition}
+     */
+    public long getSeedLastFedTs() {
+        return seedLastFedTs;
+    }
+
+    /**
+     * @return the rows at {@link #getSeedLastFedTs()} the seed sweep has fed, which its next
+     * turn skips there
+     */
+    public long getSeedLastFedTsRows() {
+        return seedLastFedTsRows;
+    }
+
+    public LiveViewSeedResumePlan getSeedResumePlan() {
+        return seedResumePlan;
     }
 
     public long getSeedSkipWriteFloor() {
@@ -2789,6 +2865,14 @@ public class LiveViewInstance implements QuietCloseable {
         this.seedCheckpointDataOffset = Numbers.LONG_NULL;
         this.seedCheckpointMaxTs = Numbers.LONG_NULL;
         this.lastCheckpointWrittenUs = Numbers.LONG_NULL;
+    }
+
+    /**
+     * Forgets where the seed sweep stands, which the resume's position check finds on the
+     * snapshot the sweep pins next. Until it does, the sweep feeds no row.
+     */
+    public void clearSeedPosition() {
+        setSeedPosition(Numbers.LONG_NULL, Numbers.LONG_NULL, 0);
     }
 
     /**
@@ -3564,8 +3648,24 @@ public class LiveViewInstance implements QuietCloseable {
         this.storedRowCopierMetadataVersion = metadataVersion;
     }
 
-    public void setSeedDataOffset(long seedDataOffset) {
+    /**
+     * Records where the seed sweep stands on its pinned snapshot: the base rows it has
+     * consumed, and the last row it fed, by content. The next turn re-opens the snapshot at
+     * {@code lastFedTs} and skips the {@code lastFedTsRows} rows there that the view's filter
+     * passes, which costs it the rows at that one timestamp instead of every row the sweep has
+     * consumed. A sweep that has fed no row passes {@link Numbers#LONG_NULL} and has consumed
+     * none it would have to skip.
+     *
+     * @param seedDataOffset the base rows the sweep has consumed from the view's lower bound
+     * @param lastFedTs      the designated timestamp of the last row the sweep fed, or
+     *                       {@link Numbers#LONG_NULL} when it fed none
+     * @param lastFedTsRows  the rows at {@code lastFedTs} the sweep fed
+     */
+    public void setSeedPosition(long seedDataOffset, long lastFedTs, long lastFedTsRows) {
+        assert lastFedTsRows >= 0 && (lastFedTs != Numbers.LONG_NULL || lastFedTsRows == 0);
         this.seedDataOffset = seedDataOffset;
+        this.seedLastFedTs = lastFedTs;
+        this.seedLastFedTsRows = lastFedTsRows;
     }
 
     /**

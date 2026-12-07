@@ -102,19 +102,24 @@ public class CaseFunctionFactory implements FunctionFactory {
         }
         final int returnType = CaseCommon.getFoldCommonType(fold);
 
-        // next calculate cast functions
+        // Next calculate cast functions. A cast can close the value it replaces, so it replaces the
+        // value in args too: when this method throws, the caller closes the casts, not the values
+        // they replaced.
         for (int i = 1; i < n; i += 2) {
-            vars.setQuick(i, CaseCommon.getCastFunction(
+            final Function cast = CaseCommon.getCastFunction(
                     vars.getQuick(i),
                     argPositions.getQuick(i),
                     returnType,
                     configuration,
                     sqlExecutionContext
-            ));
+            );
+            args.setQuick(i, cast);
+            vars.setQuick(i, cast);
         }
 
         if (elseBranch != null) {
             elseBranch = CaseCommon.getCastFunction(elseBranch, elseBranchPosition, returnType, configuration, sqlExecutionContext);
+            args.setQuick(n, elseBranch);
         }
 
         // args() holds what the picker evaluates, the casts to the common type rather than the

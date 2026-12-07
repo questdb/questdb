@@ -38,6 +38,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -72,7 +73,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         if (scale >= 0 && precision > 0 && precision >= scale && precision <= Decimals.MAX_PRECISION) {
             final int decimalType = ColumnType.getDecimalType(precision, scale);
-            return switch (ColumnType.tagOf(decimalType)) {
+            final Function result = switch (ColumnType.tagOf(decimalType)) {
                 case ColumnType.DECIMAL8 -> new Decimal8Func(decimalType, nullRate);
                 case ColumnType.DECIMAL16 -> new Decimal16Func(decimalType, nullRate);
                 case ColumnType.DECIMAL32 -> new Decimal32Func(decimalType, nullRate);
@@ -80,6 +81,8 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
                 case ColumnType.DECIMAL128 -> new Decimal128Func(decimalType, nullRate);
                 default -> new Decimal256Func(decimalType, nullRate);
             };
+            Misc.freeObjList(args);
+            return result;
         }
 
         throw SqlException.$(position, "invalid precision and scale: ").put(precision).put(", ").put(scale);

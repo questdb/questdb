@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.IPv4Function;
 
 import io.questdb.griffin.engine.functions.constants.IPv4Constant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
@@ -62,9 +63,11 @@ public class IPv4VarcharNetmaskFunctionFactory implements FunctionFactory {
         if (varcharFunc.isConstant()) {
             final CharSequence str = varcharFunc.getStrA(null);
             if (str == null) {
+                Misc.free(varcharFunc);
                 return IPv4Constant.NULL;
             }
             final int val = Numbers.getIPv4Netmask(str);
+            Misc.free(varcharFunc);
             return val == Numbers.BAD_NETMASK ? IPv4Constant.NULL : IPv4Constant.newInstance(val);
         }
         return new Func(varcharFunc);

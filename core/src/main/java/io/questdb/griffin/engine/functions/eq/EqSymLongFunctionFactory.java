@@ -71,8 +71,11 @@ public class EqSymLongFunctionFactory implements FunctionFactory {
         // we get this because of overload. We may end up handling NULL type instead of symbol
         if (ColumnType.isNull(fn0.getType())) {
             if (longFn.isConstant()) {
-                return longFn.getLong(null) == Numbers.LONG_NULL ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+                final boolean isNull = longFn.getLong(null) == Numbers.LONG_NULL;
+                Misc.freeObjList(args);
+                return isNull ? BooleanConstant.TRUE : BooleanConstant.FALSE;
             }
+            Misc.free(fn0);
             return new EqLongNullFunction(longFn);
         }
 
@@ -80,6 +83,7 @@ public class EqSymLongFunctionFactory implements FunctionFactory {
         if (longFn.isConstant()) {
             final long val = longFn.getLong(null);
             final String constValue = val != Numbers.LONG_NULL ? Misc.getThreadLocalSink().put(val).toString() : null;
+            Misc.free(longFn);
             if (symFn.getStaticSymbolTable() != null) {
                 return new ConstValueStaticSymbolTableFunction(symFn, constValue);
             } else {

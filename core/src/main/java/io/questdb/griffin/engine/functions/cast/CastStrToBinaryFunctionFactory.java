@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.NullBinConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CastStrToBinaryFunctionFactory implements FunctionFactory {
@@ -50,6 +51,7 @@ public class CastStrToBinaryFunctionFactory implements FunctionFactory {
         if (!args.getQuick(0).isNullConstant()) {
             throw SqlException.$(argPositions.getQuick(1), "unsupported cast");
         }
+        Misc.freeObjList(args);
         return new NullBinConstant();
     }
 }

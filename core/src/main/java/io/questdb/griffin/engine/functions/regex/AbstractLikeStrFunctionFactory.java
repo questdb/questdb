@@ -125,10 +125,12 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
                         // LIKE '%' case
                         final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
                         notNullFunc.setNegated();
+                        Misc.free(pattern);
                         return notNullFunc;
                     } else if (likeSeq.charAt(0) == '%') {
                         // LIKE/ILIKE '%abc' case
                         final String patternStr = likeSeq.subSequence(1, len).toString();
+                        Misc.free(pattern);
                         if (isCaseInsensitive()) {
                             return new ConstIEndsWithStrFunction(value, patternStr);
                         } else {
@@ -137,6 +139,7 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
                     } else if (likeSeq.charAt(len - 1) == '%') {
                         // LIKE/ILIKE 'abc%' case
                         final String patternStr = likeSeq.subSequence(0, len - 1).toString();
+                        Misc.free(pattern);
                         if (isCaseInsensitive()) {
                             return new ConstIStartsWithStrFunction(value, patternStr);
                         } else {
@@ -148,10 +151,12 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
                         // LIKE '%%' case
                         final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
                         notNullFunc.setNegated();
+                        Misc.free(pattern);
                         return notNullFunc;
                     } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
                         // LIKE/ILIKE '%abc%' case
                         final String patternStr = likeSeq.subSequence(1, len - 1).toString();
+                        Misc.free(pattern);
                         if (isCaseInsensitive()) {
                             return new ConstIContainsStrFunction(value, patternStr);
                         } else {
@@ -168,10 +173,12 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
                 flags |= Pattern.CASE_INSENSITIVE;
                 p = p.toLowerCase();
             }
-            return new ConstLikeStrFunction(
+            final Function result = new ConstLikeStrFunction(
                     value,
                     Pattern.compile(p, flags).matcher("")
             );
+            Misc.free(pattern);
+            return result;
         }
 
         // bind variable

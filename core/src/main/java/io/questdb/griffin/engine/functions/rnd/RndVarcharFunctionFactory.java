@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Utf8Sequence;
@@ -75,8 +76,10 @@ public class RndVarcharFunctionFactory implements FunctionFactory {
         }
 
         if (lo < hi && lo > 0) {
+            Misc.freeObjList(args);
             return new RndVarcharFunction(lo, hi, nullRate + 1);
         } else if (lo == hi) {
+            Misc.freeObjList(args);
             return new RndFixedVarcharFunction(lo, nullRate + 1);
         }
 

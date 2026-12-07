@@ -76,7 +76,9 @@ public class LeftStrFunctionFactory implements FunctionFactory {
             return StrConstant.NULL;
         }
         if (countFunc.isConstant()) {
-            return new ConstCountFunc(strFunc, countFunc.getInt(null));
+            final int count = countFunc.getInt(null);
+            Misc.free(countFunc);
+            return new ConstCountFunc(strFunc, count);
         }
         return new Func(strFunc, countFunc);
     }

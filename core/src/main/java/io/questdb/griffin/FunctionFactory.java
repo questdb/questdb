@@ -384,7 +384,19 @@ public interface FunctionFactory {
     }
 
     /**
-     * Creates a new instance of the function.
+     * Creates a new instance of the function. In the process of doing so, it must
+     * carefully manage the lifecycle of the functions supplied in the {@code args}
+     * list. These are the rules:
+     * <ol>
+     *   <li>Every function is closed exactly once.
+     *   <li>When a function's {@link Function#close()} runs, it transitively closes
+     *     all the functions it has retained.
+     *   <li>If this method returns {@code null} or throws an exception, the caller closes
+     *     all the functions in the {@code args} list.
+     *   <li>If this method returns a function, the caller eventually closes that function
+     *     and nothing else.
+     *   <li>This method may modify the {@code args} list.
+     * </ol>
      *
      * @param position            the position in the SQL statement
      * @param args                the list of function arguments

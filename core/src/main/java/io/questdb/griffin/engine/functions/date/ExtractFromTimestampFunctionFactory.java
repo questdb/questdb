@@ -42,6 +42,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class ExtractFromTimestampFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
@@ -75,6 +76,18 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory, Mon
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
+        final Function result = newExtractFunction(args, argPositions);
+        // the returned function implements its part and does not keep the part argument
+        Misc.free(args.getQuick(0));
+        return result;
+    }
+
+    @Override
+    public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
+        return getTimestampArgumentIndex(call, arguments) >= 0;
+    }
+
+    private static Function newExtractFunction(ObjList<Function> args, IntList argPositions) throws SqlException {
         final CharSequence part = args.getQuick(0).getStrA(null);
         if (part == null) {
             throw SqlException.$(argPositions.getQuick(0), "part cannot be NULL");
@@ -159,11 +172,6 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory, Mon
         }
 
         throw SqlException.position(argPositions.getQuick(0)).put("unsupported part '").put(part).put('\'');
-    }
-
-    @Override
-    public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
-        return getTimestampArgumentIndex(call, arguments) >= 0;
     }
 
     static final class CenturyFunction extends IntExtractFunction {

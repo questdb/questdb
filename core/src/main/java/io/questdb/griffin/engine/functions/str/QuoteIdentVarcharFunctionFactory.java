@@ -69,11 +69,13 @@ public class QuoteIdentVarcharFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             Utf8Sequence val = arg.getVarcharA(null);
             if (val == null) {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             } else {
                 Utf8StringSink quotedVal = QuoteIdentVarcharFunctionFactory
                         .QuoteIdentVarcharFunction
                         .quote(Misc.getThreadLocalUtf8Sink(), val);
+                Misc.freeObjList(args);
                 return new VarcharConstant(quotedVal);
             }
         }

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class ApproxCountDistinctLongGroupByFunctionFactory implements CountDistinctAggregate {
@@ -67,6 +68,8 @@ public class ApproxCountDistinctLongGroupByFunctionFactory implements CountDisti
             throw SqlException.$(position, "precision must be between 4 and 18");
         }
 
-        return new ApproxCountDistinctLongGroupByFunction(exprFunc, precision);
+        final Function result = new ApproxCountDistinctLongGroupByFunction(exprFunc, precision);
+        Misc.free(precisionFunc);
+        return result;
     }
 }
