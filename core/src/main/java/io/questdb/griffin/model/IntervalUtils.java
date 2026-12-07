@@ -3371,6 +3371,12 @@ public final class IntervalUtils {
                                 maxIntervalsAfterMerge, mergeThreshold,
                                 position, staticIntervals, parseSink, tmp, false, isStaticCapChecked, isDurationValidated, compileMergeRange, listSuffix
                         );
+                        if (exchangeSchedule == null) {
+                            irList.setQuick(
+                                    CompiledTickExpression.IR_HEADER_INDEX,
+                                    irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX) | CompiledTickExpression.HDR_HAS_STATIC_ELEMENT_BIT
+                            );
+                        }
                         if (checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, isStaticCapChecked, compileMergeRange)) {
                             throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
                                     .put(maxIntervalsAfterMerge).put(')');
@@ -4477,7 +4483,8 @@ public final class IntervalUtils {
         }
 
         // Phase 5: Finalize header and counts
-        final long header = CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask)
+        final long header = irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX)
+                | CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask)
                 | (isParseFirst ? CompiledTickExpression.HDR_PARSE_FIRST_BIT : 0L);
         irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header);
         irList.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, elemCount);
@@ -5697,6 +5704,7 @@ public final class IntervalUtils {
                     CharSequence elementSeq = seq;
                     int resolvedElementStart = elementStart;
                     int resolvedElementEnd = elementEnd;
+                    boolean isResolvedFullDay = true;
 
                     if (seq.charAt(elementStart) == '$') {
                         if ((checks & TICK_CHECK_NO_DATE_VARIABLES) != 0
@@ -5857,6 +5865,10 @@ public final class IntervalUtils {
                         } else {
                             // $now, or a shift below a day - format with full datetime, timezone suffix still applies
                             appendDateTime(timestampDriver, resolvedTimestamp, dateVarSink);
+                            isResolvedFullDay = DateExpressionEvaluator.isFullDayInRange(
+                                    timestampDriver,
+                                    DateExpressionEvaluator.safeStartOfDay(timestampDriver, resolvedTimestamp, 0)
+                            );
                         }
 
                         // Append any suffix (timezone/day filter) from the original element
@@ -5970,9 +5982,10 @@ public final class IntervalUtils {
                                         mergeRange
                                 );
                                 suffixTimeUsed = true;
-                            } else if (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty()) {
+                            } else if (isResolvedFullDay && (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty())) {
                                 // A day element exists in the list and is expected to consume the time
-                                // suffix; record this date in case every day element turns out empty.
+                                // suffix; record this full-day-safe date in case every day element turns
+                                // out empty.
                                 if (timeSuffixDateSink == null) {
                                     timeSuffixDateSink = tlExpansionSinks.get().next();
                                 }
@@ -6277,9 +6290,13 @@ public final class IntervalUtils {
                         && !hasEmptyCalendarDayRange
                         && findDurationSemicolon(seq, globalDurationSemicolon + 1, lim) < 0;
                 if (hasSingleDayDuration) {
-                    // Validate date + time/head + single ';duration' together so overlapping durations
-                    // (e.g. T[00..23]:[00..59]:00;1h) merge as on an active day, while bad units and
-                    // disjoint >cap slots fail identically.
+                    // Validate the empty day range's fallback day + time/head + single ';duration'
+                    // together so overlapping durations (e.g. T[00..23]:[00..59]:00;1h) merge as on
+                    // an active day, while timestamp-range overflows match CompiledTickExpression
+                    // instead of checking an earlier point-in-time element's date.
+                    assert mergeRange.emptyRangeFallbackDay != Numbers.LONG_NULL;
+                    timeSuffixDateSink.clear();
+                    appendDate(timestampDriver, mergeRange.emptyRangeFallbackDay, timeSuffixDateSink);
                     validateTimeSuffix(
                             timestampDriver,
                             configuration,
@@ -6548,7 +6565,8 @@ public final class IntervalUtils {
                             mergeRange
                     );
                     suffixTimeHandled = true;
-                } else if (timeSuffixDateSink != null && timeSuffixDateSink.isEmpty()) {
+                } else if (timeSuffixDateSink != null && timeSuffixDateSink.isEmpty()
+                        && DateExpressionEvaluator.isFullDayInRange(timestampDriver, DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0))) {
                     appendDate(timestampDriver, startTimestamp, timeSuffixDateSink);
                 }
             }

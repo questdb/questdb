@@ -9903,6 +9903,189 @@ public class TickExprTest {
     }
 
     @Test
+    public void testEmptyDayLevelRangeMixedDurationOverflowParity() throws SqlException {
+        // Mixing point-in-time ranges, sub-day $now variables, or day-filtered static dates with
+        // an empty day-level range must validate single-duration overflow against the empty day
+        // range's fallback day (not an earlier point-in-time date) and agree between parseTickExpr()
+        // and CompiledTickExpression IR across both TIMESTAMP and TIMESTAMP_NS boundaries.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String overflowError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final long sun2026 = timestampDriver.parseFloorLiteral("2026-12-06T12:00:00.000000Z");
+        final long sat2026Apr = timestampDriver.parseFloorLiteral("2026-04-04T12:00:00.000000Z");
+        final long sat2026Dec = timestampDriver.parseFloorLiteral("2026-12-26T12:00:00.000000Z");
+        final long boundarySat = timestampDriver.parseFloorLiteral(
+                isNano ? "2026-04-11T00:00:00.000001Z" : "2026-01-10T02:00:00.000000Z"
+        );
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Case B (upper boundary): point-in-time range date + T + dur overflows, while $today
+        //    + T + dur fits. Both parser and compiled IR must succeed with the point-in-time range.
+        final String caseBUpperExpr = isNano
+                ? "[$now + 135d..$now + 136d, $today..$today + 0bd]T09:00:00;235y"
+                : "[$now + 40d..$now + 41d, $today..$today + 0bd]T09:00:00;292220y";
+        final String caseBUpperReversedExpr = isNano
+                ? "[$today..$today + 0bd, $now + 135d..$now + 136d]T09:00:00;235y"
+                : "[$today..$today + 0bd, $now + 40d..$now + 41d]T09:00:00;292220y";
+        final String caseBUpperExpected = isNano
+                ? "[{lo=2027-04-20T12:00:00.000000000Z, hi=2027-04-21T12:00:00.000000000Z}]"
+                : "[{lo=2027-01-15T12:00:00.000000Z, hi=2027-01-16T12:00:00.000000Z}]";
+        for (String expr : new String[]{caseBUpperExpr, caseBUpperReversedExpr}) {
+            assertParsedAtEveryCheckLevel(caseBUpperExpected, expr, sun2026);
+            assertCompiledEvaluatesTo(caseBUpperExpected, expr, sun2026, true);
+        }
+
+        // Active day before point-in-time range already consumes T... so timeSuffixDateSink stays null.
+        final String activeDayBeforePitExpr = isNano
+                ? "[2025-12-06, $now + 135d..$now + 136d]T09:00:00;1h"
+                : "[2025-12-06, $now + 40d..$now + 41d]T09:00:00;1h";
+        final String activeDayBeforePitExpected = isNano
+                ? "[{lo=2025-12-06T09:00:00.000000000Z, hi=2025-12-06T09:59:59.999999999Z},"
+                + "{lo=2027-04-20T12:00:00.000000000Z, hi=2027-04-21T12:00:00.000000000Z}]"
+                : "[{lo=2025-12-06T09:00:00.000000Z, hi=2025-12-06T09:59:59.999999Z},"
+                + "{lo=2027-01-15T12:00:00.000000Z, hi=2027-01-16T12:00:00.000000Z}]";
+        assertParsedAtEveryCheckLevel(activeDayBeforePitExpected, activeDayBeforePitExpr, sun2026);
+        assertCompiledEvaluatesTo(activeDayBeforePitExpected, activeDayBeforePitExpr, sun2026, true);
+
+        // Short-duration Case B on Saturday: point-in-time date near upper bound + ;2y overflows,
+        // while $today + ;2y fits.
+        final String caseBShortExpr = isNano
+                ? "[$now + 235y..$now + 235y, $today..$today + 0bd]T09:00:00;2y"
+                : "[$now + 292220y..$now + 292220y, $today..$today + 0bd]T09:00:00;2y";
+        final String caseBShortExpected = isNano
+                ? "[{lo=2261-04-04T12:00:00.000000000Z, hi=2261-04-04T12:00:00.000000000Z}]"
+                : "[{lo=294246-04-04T12:00:00.000000Z, hi=294246-04-04T12:00:00.000000Z}]";
+        assertParsedAtEveryCheckLevel(caseBShortExpected, caseBShortExpr, sat2026Apr);
+        assertCompiledEvaluatesTo(caseBShortExpected, caseBShortExpr, sat2026Apr, true);
+
+        // Case B at lower boundary (negative duration): point-in-time date underflows, $today fits.
+        final String caseBLowerExpr = isNano
+                ? "[$now - 100d..$now - 99d, $today..$today + 0bd]T09:00:00;-349y"
+                : "[$now - 20d..$now - 19d, $today..$today + 0bd]T09:00:00;-292334y";
+        final long caseBLowerNow = isNano ? sun2026 : sat2026Dec;
+        final String caseBLowerExpected = isNano
+                ? "[{lo=2026-08-28T12:00:00.000000000Z, hi=2026-08-29T12:00:00.000000000Z}]"
+                : "[{lo=2026-12-06T12:00:00.000000Z, hi=2026-12-07T12:00:00.000000Z}]";
+        assertParsedAtEveryCheckLevel(caseBLowerExpected, caseBLowerExpr, caseBLowerNow);
+        assertCompiledEvaluatesTo(caseBLowerExpected, caseBLowerExpr, caseBLowerNow, true);
+
+        // Case B with reversed day range below TICK_CHECK_RANGE_ORDER (compile-time validate() path).
+        final String caseBReversedDayExpr = isNano
+                ? "[$now + 135d..$now + 136d, $today..$now - 13h]T09:00:00;235y"
+                : "[$now + 40d..$now + 41d, $today..$now - 13h]T09:00:00;292220y";
+        assertParsed(caseBUpperExpected, caseBReversedDayExpr, sun2026, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, caseBReversedDayExpr, 0, caseBReversedDayExpr.length(), 7)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            compiled.validate(sun2026);
+        }
+
+        // 2. Case A (upper and lower boundaries, plus multi-slot time list): $today + T + dur
+        //    overflows while the point-in-time range date fits. Both parser and IR must fail.
+        final String caseAUpperExpr = isNano
+                ? "[$now - 1y..$now - 1y, $today..$today + 0bd]T09:00:00;236y"
+                : "[$now - 1y..$now - 1y, $today..$today + 0bd]T09:00:00;292221y";
+        final String caseALowerExpr = isNano
+                ? "[$now + 1y..$now + 1y, $today..$today + 0bd]T09:00:00;-350y"
+                : "[$now + 20d..$now + 20d, $today..$today + 0bd]T09:00:00;-292334y";
+        final String caseAMultiSlotExpr = isNano
+                ? "[$now - 1d..$now - 1d, $today..$today + 0bd]T[09:00:00,23:59:00];236y"
+                : "[$now - 1d..$now - 1d, $today..$today + 0bd]T[09:00:00,23:59:00];292221y";
+        for (String expr : new String[]{caseAUpperExpr, caseALowerExpr}) {
+            assertParseFailsAtEveryCheckLevel(expr, sun2026, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, expr, sun2026, overflowError);
+        }
+        assertParseFailsAtEveryCheckLevel(caseAMultiSlotExpr, boundarySat, overflowError);
+        assertCompiledIrValidateAndEvaluateFail(timestampDriver, caseAMultiSlotExpr, boundarySat, overflowError);
+
+        // 3. Partial upper boundary day (2262-04-11 for NANO / 294247-01-10 for MICRO) with no
+        //    duration: neither a point-in-time range nor a single sub-day $now expression may
+        //    record a partial boundary day into timeSuffixDateSink ahead of the empty day range.
+        final String boundaryShift = isNano ? "236y" : "292221y";
+        final String partialDayExpected = isNano
+                ? "[{lo=2262-04-11T00:00:00.000001000Z, hi=2262-04-11T00:00:00.000001000Z}]"
+                : "[{lo=294247-01-10T02:00:00.000000Z, hi=294247-01-10T02:00:00.000000Z}]";
+        final String partialDayRangeExpr = "[$now + " + boundaryShift + "..$now + " + boundaryShift + ", $today..$today + 0bd]T23:59:00";
+        assertParsedAtEveryCheckLevel(partialDayExpected, partialDayRangeExpr, boundarySat);
+        assertCompiledEvaluatesTo(partialDayExpected, partialDayRangeExpr, boundarySat, true);
+        if (isNano) {
+            final String partialDaySingleExpr = "[$now + 236y, $today..$today + 0bd]T23:59:00";
+            assertParsedAtEveryCheckLevel(partialDayExpected, partialDaySingleExpr, boundarySat);
+            assertCompiledEvaluatesTo(partialDayExpected, partialDaySingleExpr, boundarySat, true);
+
+            final String partialRangeThenNowExpr = "[$now + 236y..$now + 236y, $now, $today..$today + 0bd]T23:59:00";
+            final String partialRangeThenNowExpected =
+                    "[{lo=2026-04-11T00:00:00.000001000Z, hi=2026-04-11T00:00:00.000001000Z},"
+                            + "{lo=2262-04-11T00:00:00.000001000Z, hi=2262-04-11T00:00:00.000001000Z}]";
+            assertParsedAtEveryCheckLevel(partialRangeThenNowExpected, partialRangeThenNowExpr, boundarySat);
+            assertCompiledEvaluatesTo(partialRangeThenNowExpected, partialRangeThenNowExpr, boundarySat, true);
+        }
+
+        // 4. Active sub-day $now element + empty 0bd range:
+        //    - With T...;dur, $now ignores T..., so both parser and IR validate emptyRangeFallbackDay.
+        //    - Without T..., $now already applies ;dur, so both parser and IR succeed.
+        //    - With an active day-level $yesterday, $yesterday consumes T...;dur, so both succeed.
+        //    - Weekend T[00..23]:[00..59]:00;1h still merges slots under ;1h without hitting the cap.
+        final String activeNowOverflowReversed = isNano
+                ? "[$today..$today + 0bd, $now - 1y]T09:00:00;236y"
+                : "[$today..$today + 0bd, $now - 1y]T09:00:00;292221y";
+        assertParseFailsAtEveryCheckLevel(activeNowOverflowReversed, sun2026, overflowError);
+        assertCompiledIrValidateAndEvaluateFail(timestampDriver, activeNowOverflowReversed, sun2026, overflowError);
+
+        final String activeNowOverflowForward = isNano
+                ? "[$now, $today..$today + 0bd]T23:59:00;236y"
+                : "[$now, $today..$today + 0bd]T23:59:00;292221y";
+        final String twoActiveNowsOverflow = isNano
+                ? "[$now, $now + 1h, $today..$today + 0bd]T23:59:00;236y"
+                : "[$now, $now + 1h, $today..$today + 0bd]T23:59:00;292221y";
+        for (String expr : new String[]{activeNowOverflowForward, twoActiveNowsOverflow}) {
+            assertParseFailsAtEveryCheckLevel(expr, boundarySat, overflowError);
+            assertCompiledIrValidateAndEvaluateFail(timestampDriver, expr, boundarySat, overflowError);
+        }
+
+        final String activeNowNoTime = isNano
+                ? "[$today..$today + 0bd, $now - 1y];236y"
+                : "[$today..$today + 0bd, $now - 1y];292221y";
+        final String activeNowNoTimeExpected = isNano
+                ? "[{lo=2025-12-06T12:00:00.000000000Z, hi=2261-12-06T11:59:59.999999999Z}]"
+                : "[{lo=2025-12-06T12:00:00.000000Z, hi=294246-12-06T11:59:59.999999Z}]";
+        assertParsedAtEveryCheckLevel(activeNowNoTimeExpected, activeNowNoTime, sun2026);
+        assertCompiledEvaluatesTo(activeNowNoTimeExpected, activeNowNoTime, sun2026, true);
+
+        final String activeDayYesterday = isNano
+                ? "[$today..$today + 0bd, $yesterday]T23:59:00;236y"
+                : "[$today..$today + 0bd, $yesterday]T23:59:00;292221y";
+        final String activeDayYesterdayExpected = isNano
+                ? "[{lo=2026-04-10T23:59:00.000000000Z, hi=2262-04-10T23:58:59.999999999Z}]"
+                : "[{lo=2026-01-09T23:59:00.000000Z, hi=294247-01-09T23:58:59.999999Z}]";
+        assertParsedAtEveryCheckLevel(activeDayYesterdayExpected, activeDayYesterday, boundarySat);
+        assertCompiledEvaluatesTo(activeDayYesterdayExpected, activeDayYesterday, boundarySat, true);
+
+        final String weekendCapMerge = "[$now, $today..$today + 0bd]T[00..23]:[00..59]:00;1h";
+        final String weekendCapMergeExpected = forTimestampType(
+                "[{lo=2026-12-06T12:00:00.000000Z, hi=2026-12-06T12:59:59.999999Z}]"
+        );
+        assertParsedAtEveryCheckLevel(weekendCapMergeExpected, weekendCapMerge, sun2026);
+        assertCompiledEvaluatesTo(weekendCapMergeExpected, weekendCapMerge, sun2026, false);
+
+        // 5. Static element dropped by #dayFilter + empty 0bd range: the static element already
+        //    consumed T... and ;dur during compilation, so compiled IR must match parseTickExpr().
+        final String staticDropDur = isNano ? "236y" : "292221y";
+        for (String expr : new String[]{
+                "[2025-12-06, $today..$today + 0bd]T09:00:00#mon;" + staticDropDur,
+                "[2025-12-06, $today..$today + 0bd]#mon;" + staticDropDur,
+                "[2025-12-06T00:00:00, $today..$today + 0bd]#mon;" + staticDropDur
+        }) {
+            assertParsedAtEveryCheckLevel("[]", expr, sun2026);
+            assertCompiledEvaluatesTo("[]", expr, sun2026, true);
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testEmptyDayLevelRangeValidatesTimeAndDurationSuffixes() throws SqlException {
         // Zero-day weekend business-day ranges and reversed day-level ranges (below
         // TICK_CHECK_RANGE_ORDER) must still validate list-level time/head suffixes, duration

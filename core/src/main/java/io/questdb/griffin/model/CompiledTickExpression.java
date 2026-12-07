@@ -116,6 +116,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // computeProbeBounds() with the dynamic elements, duration, repeat, timezone, and day/calendar
     // metadata; JIT interval bounds treat it like ir == null.
     static final long HDR_PROBE_ONLY_BIT = 1L << 27;
+    // At least one non-calendar static element consumed the list time and duration suffixes during
+    // compilation, even if the list day filter dropped all its intervals.
+    static final long HDR_HAS_STATIC_ELEMENT_BIT = 1L << 26;
     // evaluate() parses the expression as its bind variable, with the dates of the list keeping their
     // own extent, and evaluates the IR, whose static dates are windows as long as the duration, only
     // where the evaluation is lenient and the parse fails
@@ -3233,7 +3236,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
                     return -1;
                 }
-                hasAppliedDuration = true;
+                if (timeOverrideCount == 0 || DateVariableExpr.isDayLevel(word)) {
+                    hasAppliedDuration = true;
+                }
                 if (!hasPerSlotZones || !DateVariableExpr.isDayLevel(word)) {
                     applyElementSteps(outIntervals, elementStart);
                 }
@@ -3262,6 +3267,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
         if (durationWordCount > 0 && !hasDurationWithExchange
                 && !hasAppliedDuration && emptyRangeFallbackDay != Numbers.LONG_NULL
+                && (ir.getQuick(IR_HEADER_INDEX) & HDR_HAS_STATIC_ELEMENT_BIT) == 0
                 && !validateEmptyDayRangeDuration(emptyRangeFallbackDay, maxExpandedLeaves, outIntervals, outStart)) {
             return -1;
         }

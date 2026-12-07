@@ -24,18 +24,19 @@ Each count takes a whole slot, so no count overflows its slot.
 
 ```
 bit 63                                                              bit 0
-         ┤PO ┤     ┤PF ┤     ┤DWE┤          ┤dayMask┤
+         ┤PO ┤HS ┤PF ┤     ┤DWE┤          ┤dayMask┤
  [63 .. 28] [27] [26] [25] [24] [23] [22 .. 7] [6 .. 0]
 ```
 
 | Bits    | Name                     | Description                              |
 |---------|--------------------------|------------------------------------------|
 | 27      | `probeOnly`              | `evaluate()` parses the list; the IR only supplies `computeProbeBounds()` |
+| 26      | `hasStaticElement`       | A non-calendar static element consumed the list time and duration suffixes at compile time |
 | 25      | `parseFirst`             | `evaluate()` parses the list first, see below |
 | 23      | `hasDurationWithExchange`| Duration applied after exchange schedule |
 | 6 – 0   | `dayFilterMask`         | Bitmask of allowed days (Mon=bit 0, Sun=bit 6) |
 
-Bits 63–28, 26, 24 and 22–7 are reserved (zero).
+Bits 63–28, 24 and 22–7 are reserved (zero).
 
 ## Expressions Parsed on Evaluation
 
