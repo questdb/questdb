@@ -138,6 +138,7 @@ public final class QueryFuzzDriver {
                 tables,
                 queryWorkerNamePrefix
         );
+        runner.setDiffMemo(config.isDiffMemoEnabled());
         // Snapshot the parallel-execution flags so the per-query serial
         // override can restore them. Snapshotting once outside the loop also
         // preserves any global override the user passed via system properties.
@@ -335,6 +336,7 @@ public final class QueryFuzzDriver {
                 .$();
         LOG.info().$("fuzz map page axis: ").$(runner.getMapPageAxisRuns()).$(" comparisons").$();
         LOG.info().$("fuzz stream axis: ").$(runner.getStreamAxisRuns()).$(" comparisons against the hash GROUP BY").$();
+        LOG.info().$("fuzz memoization axis: ").$(runner.getMemoAxisRuns()).$(" comparisons against memoization off").$();
         LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns()).$(" comparisons across ")
                 .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries")
                 .$();
@@ -428,6 +430,15 @@ public final class QueryFuzzDriver {
             Assert.assertTrue(
                     "no SAMPLE BY of " + sampleByGenerated + " used the stream GROUP BY; the stream on/off axis looks vacuous",
                     runner.getStreamAxisRuns() > 0
+            );
+        }
+        // A temporal join over a projection with a computed timestamp memoizes that timestamp, so the
+        // axis should run on a large enough sample of temporal joins.
+        final int temporalJoinGenerated = generatedByShape[QueryShape.TEMPORAL_JOIN.ordinal()];
+        if (config.isDiffMemoEnabled() && temporalJoinGenerated >= 4 * MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "no query of " + temporalJoinGenerated + " temporal joins memoized a function; the memoization on/off axis looks vacuous",
+                    runner.getMemoAxisRuns() > 0
             );
         }
         // Guard the reference axis against going vacuous. It compares only when a grouping sets

@@ -28,6 +28,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.IntType;
 import io.questdb.test.griffin.fuzz.types.LongType;
 
 /**
@@ -64,8 +65,14 @@ import io.questdb.test.griffin.fuzz.types.LongType;
  * by the master's designated timestamp (see {@link #rowIdJoinSide}). Its rows
  * already arrive in that order, so ORDER BY skips its sort unless a SPLICE JOIN
  * or a single-threaded HORIZON JOIN reads them by row id.
+ * <p>
+ * Another serves as the right-hand side of ASOF and LT JOIN, over direct tables
+ * only: a projection that computes its designated timestamp, which the optimiser
+ * memoizes (see {@link #temporalJoinSlave}).
  */
 public final class FuzzSource {
+    // Out of 100: how often temporalJoinSlave() reads a projection with a computed timestamp instead of the table.
+    private static final int MEMOIZED_TIMESTAMP_SLAVE_PCT = 25;
     // Out of 100: how often rowIdJoinSide() reads a WINDOW JOIN sub-query instead of the table.
     private static final int ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT = 20;
     private static final String[] SAMPLE_INTERVALS = {"15m", "1h", "1d"};
@@ -138,6 +145,38 @@ public final class FuzzSource {
     public static FuzzSource subquery(Rnd rnd, FuzzSource base) {
         InnerQuery inner = buildInnerQuery(rnd, base);
         return new FuzzSource("", "(" + inner.sql + ")", inner.table, false, inner.orderStable);
+    }
+
+    /**
+     * The right-hand side of ASOF and LT JOIN: the table itself or, one time in four, a projection of
+     * it that computes its designated timestamp:
+     * {@code ((SELECT dateadd('s', n, ts) AS rts, hour(rts) AS rh, <other columns> FROM table ORDER BY rts, rh) TIMESTAMP(rts))}.
+     * {@code rh} and ORDER BY both reference {@code rts}, and ORDER BY keeps {@code rh} from being
+     * pruned, so the optimiser memoizes the timestamp whatever the outer query selects. The join reads
+     * the slave's timestamp through both records of the projection cursor while they sit on different
+     * rows, so the memoized value of one record must not answer for the other.
+     */
+    public static FuzzSource temporalJoinSlave(Rnd rnd, FuzzTable table) {
+        final String tsName = table.getTsColumnName();
+        if (tsName == null || rnd.nextInt(100) >= MEMOIZED_TIMESTAMP_SLAVE_PCT) {
+            return direct(table);
+        }
+        final ObjList<FuzzColumn> baseCols = table.getColumns();
+        final ObjList<FuzzColumn> cols = new ObjList<>();
+        final StringSink sql = new StringSink();
+        sql.put("((SELECT dateadd('s', ").put(rnd.nextInt(3)).put(", ").put(tsName).put(") AS rts, hour(rts) AS rh");
+        for (int i = 0, n = baseCols.size(); i < n; i++) {
+            final FuzzColumn c = baseCols.getQuick(i);
+            if (c.getName().equals(tsName)) {
+                cols.add(new FuzzColumn("rts", c.getType()));
+                cols.add(new FuzzColumn("rh", IntType.INSTANCE));
+            } else {
+                sql.put(", ").put(c.getName());
+                cols.add(new FuzzColumn(c.getName(), c.getType()));
+            }
+        }
+        sql.put(" FROM ").put(table.getName()).put(" ORDER BY rts, rh) TIMESTAMP(rts))");
+        return new FuzzSource("", sql.toString(), new FuzzTable(table.getName(), cols, "rts"), false, true);
     }
 
     public String getFromSql() {
