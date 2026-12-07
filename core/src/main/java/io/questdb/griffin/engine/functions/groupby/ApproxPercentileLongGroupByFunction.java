@@ -46,6 +46,7 @@ public class ApproxPercentileLongGroupByFunction extends DoubleFunction implemen
     private final GroupByHistogram histogramB;
     private final Function percentileFunc;
     private double percentile;
+    private ApproxPercentileLongGroupByFunction primary;
     private int valueIndex;
 
     public ApproxPercentileLongGroupByFunction(Function exprFunc, Function percentileFunc, int precision, int funcPosition) {
@@ -99,7 +100,10 @@ public class ApproxPercentileLongGroupByFunction extends DoubleFunction implemen
         if (histogram.getTotalCount() == 0) {
             return Double.NaN;
         }
-        return histogram.getValueAtPercentile(percentile * 100);
+        // Read primary.percentile when shared: GroupByUtils initializes shared copies (e.g.
+        // JOIN LATERAL outer references) via initSharedFrom() without calling init().
+        final double p = primary != null ? primary.percentile : percentile;
+        return histogram.getValueAtPercentile(p * 100);
     }
 
     @Override
@@ -130,6 +134,12 @@ public class ApproxPercentileLongGroupByFunction extends DoubleFunction implemen
         if (Numbers.isNull(percentile) || percentile < 0 || percentile > 1) {
             throw SqlException.$(funcPosition, "percentile must be between 0.0 and 1.0");
         }
+    }
+
+    @Override
+    public void initSharedFrom(GroupByFunction primary) {
+        initValueIndex(primary.getValueIndex());
+        this.primary = (ApproxPercentileLongGroupByFunction) primary;
     }
 
     @Override

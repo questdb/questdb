@@ -24,8 +24,13 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -393,6 +398,127 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
     }
 
     @Test
+    public void testSharedReferenceThroughLateral() throws Exception {
+        // A GROUP BY on the outer side of a JOIN LATERAL is read through a shared projection copy
+        // that calls initSharedFrom() without init(). Both non-packed (precision <= 2) and packed
+        // (precision > 2) scalar functions must return the requested percentile.
+        // All values stay below 200 so GroupByHistogram(precision=2) keeps unit magnitude 1.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE items (k SYMBOL, lval LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE rates (min_val DOUBLE, rate DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO items VALUES
+                    ('A', 10, '2024-01-01T00:00:00Z'), ('A', 20, '2024-01-01T01:00:00Z'), ('A', 30, '2024-01-01T02:00:00Z'),
+                    ('B', 80, '2024-01-01T03:00:00Z'), ('B', 100, '2024-01-01T04:00:00Z'), ('B', 120, '2024-01-01T05:00:00Z')
+                    """);
+            execute("""
+                    INSERT INTO rates VALUES
+                    (15.0, 0.1, '2024-01-01T00:00:00Z'),
+                    (90.0, 0.2, '2024-01-01T00:00:01Z'),
+                    (110.0, 0.3, '2024-01-01T00:00:02Z')
+                    """);
+            for (String parallelGroupBy : new String[]{"true", "false"}) {
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, parallelGroupBy);
+                for (int precision : new int[]{2, 3}) {
+                    assertQuery("SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(lval, 0.5, " + precision + ") p FROM items GROUP BY k) o "
+                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    k\tp\trate
+                                    A\t20.0\t0.1
+                                    B\t100.0\t0.1
+                                    B\t100.0\t0.2
+                                    """);
+                    assertQuery("SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_median(lval, " + precision + ") p FROM items GROUP BY k) o "
+                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    k\tp\trate
+                                    A\t20.0\t0.1
+                                    B\t100.0\t0.1
+                                    B\t100.0\t0.2
+                                    """);
+                    assertQuery("SELECT o.p, sub.rate FROM (SELECT approx_percentile(lval, 0.5, " + precision + ") p FROM items) o "
+                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY sub.rate")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    p\trate
+                                    30.0\t0.1
+                                    """);
+                    assertQuery("SELECT o.k, o.p, sub.x FROM (SELECT k, approx_percentile(lval, 0.9, " + precision + ") p FROM items GROUP BY k) o "
+                            + "JOIN LATERAL (SELECT o.p AS x FROM rates LIMIT 1) sub ORDER BY o.k")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    k\tp\tx
+                                    A\t30.0\t30.0
+                                    B\t120.0\t120.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSharedReferenceThroughLateralWithBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE items (k SYMBOL, lval LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE rates (min_val DOUBLE, rate DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO items VALUES
+                    ('A', 10, '2024-01-01T00:00:00Z'), ('A', 20, '2024-01-01T01:00:00Z'), ('A', 30, '2024-01-01T02:00:00Z'),
+                    ('B', 80, '2024-01-01T03:00:00Z'), ('B', 100, '2024-01-01T04:00:00Z'), ('B', 120, '2024-01-01T05:00:00Z')
+                    """);
+            execute("""
+                    INSERT INTO rates VALUES
+                    (15.0, 0.1, '2024-01-01T00:00:00Z'),
+                    (90.0, 0.2, '2024-01-01T00:00:01Z'),
+                    (110.0, 0.3, '2024-01-01T00:00:02Z')
+                    """);
+            for (String parallelGroupBy : new String[]{"true", "false"}) {
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, parallelGroupBy);
+                for (int precision : new int[]{2, 3}) {
+                    bindVariableService.setDouble(0, 0.5);
+                    final String sql = "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(lval, $1, " + precision + ") p FROM items GROUP BY k) o "
+                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate";
+                    try (RecordCursorFactory factory = select(sql)) {
+                        assertQueryResult(factory, """
+                                k\tp\trate
+                                A\t20.0\t0.1
+                                B\t100.0\t0.1
+                                B\t100.0\t0.2
+                                """);
+                        bindVariableService.setDouble(0, 0.0);
+                        assertQueryResult(factory, """
+                                k\tp\trate
+                                B\t80.0\t0.1
+                                """);
+                        bindVariableService.setDouble(0, 0.9);
+                        assertQueryResult(factory, """
+                                k\tp\trate
+                                A\t30.0\t0.1
+                                B\t120.0\t0.1
+                                B\t120.0\t0.2
+                                B\t120.0\t0.3
+                                """);
+                        for (double invalid : new double[]{1.5, -0.1, Double.NaN}) {
+                            bindVariableService.setDouble(0, invalid);
+                            try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                                Assert.fail("Expected SqlException for percentile=" + invalid);
+                            } catch (SqlException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "percentile must be between 0.0 and 1.0");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testThrowsOnNegativeValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table test (x long)");
@@ -430,5 +556,15 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
             } catch (CairoException ignore) {
             }
         });
+    }
+
+    private void assertQueryResult(RecordCursorFactory factory, String expected) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            println(factory.getMetadata(), cursor);
+            TestUtils.assertEquals(expected, sink);
+            cursor.toTop();
+            println(factory.getMetadata(), cursor);
+            TestUtils.assertEquals(expected, sink);
+        }
     }
 }
