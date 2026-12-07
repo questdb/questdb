@@ -131,6 +131,16 @@ public interface IndexReader extends Closeable {
         return null;
     }
 
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int key,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return getSourceRowCursor(key, requiredCoverColumns, timestampLo, timestampHi);
+    }
+
     /**
      * Opens one source-backed cursor that merges the first {@code keyCount} keys.
      * The cursor assigns one ordinal after it merges all key streams.
@@ -144,6 +154,17 @@ public interface IndexReader extends Closeable {
             long timestampHi
     ) {
         return null;
+    }
+
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int[] keys,
+            int keyCount,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return getSourceRowCursor(keys, keyCount, requiredCoverColumns, timestampLo, timestampHi);
     }
 
     /**
