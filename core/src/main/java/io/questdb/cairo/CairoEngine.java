@@ -3652,7 +3652,9 @@ public class CairoEngine implements Closeable, WriterSource {
      * Locks the table's writer pool entry, closing a pooled writer, so that no writer opens until
      * {@link #unlockTableWriter(TableToken)}. See {@link WriterPool#lock(TableToken, String)}.
      *
-     * @return null when locked, otherwise the reason the writer is busy
+     * @return null when locked, otherwise the reason it could not lock: the reason of the thread that owns the
+     * entry, or {@link WriterPool#OWNERSHIP_REASON_MISSING} when the table lock file cannot be locked
+     * @throws io.questdb.cairo.pool.ex.PoolClosedException when the pool has closed
      */
     public String lockTableWriter(TableToken tableToken, String lockReason) {
         return writerPool.lock(tableToken, lockReason);

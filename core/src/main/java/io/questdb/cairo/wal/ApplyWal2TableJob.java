@@ -363,7 +363,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     ) {
         if (engine.lockReadersAndMetadata(tableToken)) {
             TableWriter writerToClose = null;
-            boolean writerLocked = false;
+            boolean isWriterLocked = false;
             try {
                 final CairoConfiguration configuration = engine.getConfiguration();
                 if (writer == null && TableUtils.exists(configuration.getFilesFacade(), tempPath, configuration.getDbRoot(), tableToken.getDirName()) == TABLE_EXISTS) {
@@ -375,12 +375,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             // Table is being written to, we cannot destroy it at the moment
                             return;
                         } catch (CairoException ex) {
-                            // Ignore it, table can be half deleted.
+                            // The pool closed, or the reaper evicted the writer and a new one failed to open:
+                            // remove the files without a writer.
                         }
                     } else if (engine.lockTableWriter(tableToken, WAL_2_TABLE_WRITE_REASON) == null) {
-                        writerLocked = true;
+                        isWriterLocked = true;
                     } else {
-                        // Table is being written to, we cannot destroy it at the moment
+                        // Another thread owns the writer pool entry, or another process holds the table lock:
+                        // a later purge removes the files.
                         return;
                     }
                 }
@@ -398,7 +400,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 }
             } finally {
                 Misc.free(writerToClose);
-                if (writerLocked) {
+                if (isWriterLocked) {
                     engine.unlockTableWriter(tableToken);
                 }
                 engine.unlockReadersAndMetadata(tableToken);

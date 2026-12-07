@@ -287,6 +287,9 @@ public class QueryRunner {
     private final StringSink rowsE = new StringSink();
     private final StringSink rowsF = new StringSink();
     private final StringSink rowsG = new StringSink();
+    // Scratch sink for the serial WINDOW JOIN run that places a decimal overflow
+    // inside or past a LIMIT, see isCleanWithSerialWindowJoin().
+    private final StringSink rowsSerial = new StringSink();
     // Scratch sink for the toTop() re-iteration pass; compared against the
     // first pass to confirm the cursor reproduces its result set on rewind.
     private final StringSink rowsToTop = new StringSink();
@@ -813,12 +816,15 @@ public class QueryRunner {
      *       expression. The differential oracle tolerates the same
      *       access-path-dependent error (see {@link #isIndexFilteredAsymmetry} /
      *       {@link #isParquetFilteredAsymmetry});</li>
-     *   <li>a decimal aggregation overflow ({@link #isDecimalAggregationOverflow})
-     *       when {@code isLimitOverAsyncWindowJoin}: the plan streams a LIMIT over
-     *       an async WINDOW JOIN (see {@link #factoryHasLimitOverAsyncWindowJoin}),
+     *   <li>a decimal aggregation overflow that a worker raises while it reduces
+     *       a frame ({@link #isReduceTimeDecimalOverflow}), when
+     *       {@code isLimitOverAsyncWindowJoin}: the plan streams a LIMIT over an
+     *       async WINDOW JOIN (see {@link #factoryHasLimitOverAsyncWindowJoin}),
      *       whose workers compute every master row's aggregates as they reduce
      *       its frame. Each output row has its own aggregate, so an overflow
-     *       belongs to one row past the cutoff, just like a cast error.</li>
+     *       belongs to one row past the cutoff, just like a cast error. An
+     *       overflow the cursor raises when it reads a row comes from a row the
+     *       LIMIT returns, so it never qualifies.</li>
      * </ul>
      * The cursor self-checks tolerate these, and only these, as a re-pass throw
      * after a clean first pass.
@@ -833,7 +839,7 @@ public class QueryRunner {
      * reduction-order noise.
      */
     static boolean isPerRowRuntimeError(Throwable t, boolean isLimitOverAsyncWindowJoin) {
-        return t instanceof ImplicitCastException || (isLimitOverAsyncWindowJoin && isDecimalAggregationOverflow(t));
+        return t instanceof ImplicitCastException || (isLimitOverAsyncWindowJoin && isReduceTimeDecimalOverflow(t));
     }
 
     /**
@@ -957,6 +963,17 @@ public class QueryRunner {
                 || (o.exceptionMessage.contains("right side column") && o.exceptionMessage.contains("is of unsupported type"));
     }
 
+    /**
+     * A decimal aggregation overflow other than "an overflow occurred", which the
+     * aggregate's getter raises only when the cursor reads the row. The rest come
+     * from the accumulator a worker fills while it reduces a frame, which may hold
+     * rows past a LIMIT.
+     */
+    private static boolean isReduceTimeDecimalOverflow(Throwable t) {
+        return isDecimalAggregationOverflow(t)
+                && !Chars.contains(((CairoException) t).getFlyweightMessage(), "an overflow occurred");
+    }
+
     private static boolean isUnsatisfiableShortCircuitAsymmetry(Outcome erroring, Outcome succeeding) {
         if (succeeding.failure != null || succeeding.rowsRead != 0) {
             return false;
@@ -965,13 +982,13 @@ public class QueryRunner {
     }
 
     /**
-     * Erroring side overflowed a per-row WINDOW JOIN aggregate under a LIMIT, the
-     * other side returned its rows. The overflow belongs to a row past the cutoff
-     * that only the erroring side's workers reduced; see
-     * {@link #isPerRowRuntimeError}.
+     * Erroring side overflowed a per-row WINDOW JOIN aggregate past its LIMIT, the
+     * other side returned its rows. Only the erroring side's workers reduced the
+     * overflowing row's frame; see {@link #isPerRowRuntimeError} and
+     * {@link #isCleanWithSerialWindowJoin}.
      */
     private static boolean isWindowJoinLimitOverflowAsymmetry(Outcome erroring, Outcome succeeding) {
-        return succeeding.failure == null && erroring.isLimitOverAsyncWindowJoin && isDecimalAggregationOverflow(erroring.failure);
+        return succeeding.failure == null && erroring.isOverflowPastLimit;
     }
 
     /**
@@ -1767,9 +1784,9 @@ public class QueryRunner {
             return Result.skipped("parquet-filtered " + exceptionClass);
         }
         // One side overflowed a per-row decimal aggregate of an async WINDOW JOIN
-        // under a LIMIT, the other returned its rows. The overflowing row lies past
-        // the cutoff, and only that side's workers reduced its frame before the
-        // LIMIT stopped the sequence; see isPerRowRuntimeError.
+        // in a row past its LIMIT, the other returned its rows. Only that side's
+        // workers reduced the row's frame before the LIMIT stopped the sequence;
+        // see isPerRowRuntimeError.
         if (isWindowJoinLimitOverflowAsymmetry(a, b) || isWindowJoinLimitOverflowAsymmetry(b, a)) {
             return Result.skipped("window join limit overflow " + exceptionClass);
         }
@@ -1800,6 +1817,21 @@ public class QueryRunner {
         // Anything else: divergence (one succeeded, one threw a non-skip
         // error; or both threw different exception classes).
         return Result.failed(sql, divergence(diffName, a, b, rowsA, rowsB, labelA, labelB));
+    }
+
+    /**
+     * Runs {@code sql} again with the parallel WINDOW JOIN off. The serial WINDOW JOIN computes only the rows the
+     * LIMIT reads, so a clean run places an overflow of the parallel run past the LIMIT, and a throw places it in a row
+     * the query returns, where every side must raise it.
+     */
+    private boolean isCleanWithSerialWindowJoin(String sql, boolean usesParquet, boolean deterministic) {
+        final boolean wasParallelWindowJoinEnabled = executionContext.isParallelWindowJoinEnabled();
+        executionContext.setParallelWindowJoinEnabled(false);
+        try {
+            return runOnce(sql, rowsSerial, usesParquet, deterministic).failure == null;
+        } finally {
+            executionContext.setParallelWindowJoinEnabled(wasParallelWindowJoinEnabled);
+        }
     }
 
     private String rewriteForShadow(String sql) {
@@ -2007,7 +2039,7 @@ public class QueryRunner {
 
     private Outcome runOnce(String sql, StringSink rows, boolean usesParquet, boolean deterministic) {
         rows.clear();
-        // Set before the cursor opens, so that an error the run throws carries it to reconcilePair.
+        // Set before the cursor opens, so that the catch below can place an overflow the run throws.
         boolean isLimitOverAsyncWindowJoin = false;
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
@@ -2059,7 +2091,7 @@ public class QueryRunner {
                 buildChoiceRuns++;
             }
             return Outcome.ok(rowsRead, planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
-                    Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, isLimitOverAsyncWindowJoin, fpColumnMask);
+                    Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, fpColumnMask);
         } catch (CursorCheckException e) {
             throw e;
         } catch (SqlException e) {
@@ -2075,7 +2107,10 @@ public class QueryRunner {
             // Errors (OOME, StackOverflow, AssertionError, VirtualMachineError) deliberately
             // propagate: catching them would let the fuzzer keep iterating in a degraded JVM.
             String msg = t.getMessage();
-            return Outcome.error(t, msg == null ? "" : msg, usesParquet, isLimitOverAsyncWindowJoin);
+            // The factory has closed, so the serial run can compile its own; its plan has no async WINDOW JOIN.
+            final boolean isOverflowPastLimit = isLimitOverAsyncWindowJoin && isReduceTimeDecimalOverflow(t)
+                    && isCleanWithSerialWindowJoin(sql, usesParquet, deterministic);
+            return Outcome.error(t, msg == null ? "" : msg, usesParquet, isOverflowPastLimit);
         }
     }
 
@@ -2407,9 +2442,9 @@ public class QueryRunner {
      * FLOAT/DOUBLE mask of the projection THIS run produced (empty when the run
      * threw, and for the fault-oracle runs, which never reconcile). It rides on
      * the outcome rather than on the runner so a reconcile always intersects the
-     * masks of the two runs it is actually comparing. {@code isLimitOverAsyncWindowJoin}
-     * is {@link #factoryHasLimitOverAsyncWindowJoin} of the run's plan, false for
-     * the fault-oracle runs and for a run that failed to compile.
+     * masks of the two runs it is actually comparing. {@code isOverflowPastLimit}
+     * is true when the run threw a decimal overflow from a WINDOW JOIN row past its
+     * LIMIT, see {@link #isCleanWithSerialWindowJoin}.
      */
     private record Outcome(
             int rowsRead,
@@ -2420,7 +2455,7 @@ public class QueryRunner {
             boolean usesParquet,
             boolean hasFusedHashJoin,
             boolean hasStreamGroupBy,
-            boolean isLimitOverAsyncWindowJoin,
+            boolean isOverflowPastLimit,
             boolean[] fpColumnMask,
             Throwable failure,
             String exceptionClass,
@@ -2431,17 +2466,16 @@ public class QueryRunner {
             return error(t, message, usesParquet, false);
         }
 
-        static Outcome error(Throwable t, String message, boolean usesParquet, boolean isLimitOverAsyncWindowJoin) {
-            return new Outcome(0, false, false, false, false, usesParquet, false, false, isLimitOverAsyncWindowJoin, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+        static Outcome error(Throwable t, String message, boolean usesParquet, boolean isOverflowPastLimit) {
+            return new Outcome(0, false, false, false, false, usesParquet, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
             return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
-        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasStreamGroupBy,
-                          boolean isLimitOverAsyncWindowJoin, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasStreamGroupBy, isLimitOverAsyncWindowJoin, fpColumnMask, null, null, null);
+        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasStreamGroupBy, false, fpColumnMask, null, null, null);
         }
     }
 

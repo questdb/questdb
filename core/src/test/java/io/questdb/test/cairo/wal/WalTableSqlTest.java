@@ -70,6 +70,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.Overrides;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -78,6 +79,7 @@ import org.junit.Test;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Comparator;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -854,12 +856,12 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     @Test
     public void testDropFailedWhileDataFileLocked() throws Exception {
-        testDropFailedWhileDataFileLocked("x.d");
+        testDropRetriedWhenFileLocked("x.d", false);
     }
 
     @Test
     public void testDropFailedWhileSymbolFileLocked() throws Exception {
-        testDropFailedWhileDataFileLocked("sym.c");
+        testDropRetriedWhenFileLocked("sym.c", true);
     }
 
     @Test
@@ -1003,7 +1005,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     @Test
     public void testDropRetriedWhenColumnVersionFileLocked() throws Exception {
-        testDropRetriedWhenFileLocked(TableUtils.COLUMN_VERSION_FILE_NAME);
+        testDropRetriedWhenFileLocked(TableUtils.COLUMN_VERSION_FILE_NAME, true);
     }
 
     @Test
@@ -1036,7 +1038,62 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     @Test
     public void testDropRetriedWhenTxnFileLocked() throws Exception {
-        testDropRetriedWhenFileLocked(TableUtils.TXN_FILE_NAME);
+        testDropRetriedWhenFileLocked(TableUtils.TXN_FILE_NAME, true);
+    }
+
+    @Test
+    public void testDropRetriedWhenWriterEntryBusy() throws Exception {
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " (x long, sym symbol, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("insert into " + tableName + " values (1, 'a', '2022-02-24T00:00:00.000000Z')");
+            drainWalQueue();
+            TableToken tableToken = engine.verifyTableName(tableName);
+            execute("drop table " + tableName);
+
+            // Another thread owns the writer pool entry with no writer in it, as an apply job does while it
+            // opens the writer. The purge must back off quietly: a busy WAL table writer is business as usual.
+            final CountDownLatch locked = new CountDownLatch(1);
+            final CountDownLatch purged = new CountDownLatch(1);
+            final AtomicReference<Throwable> holderError = new AtomicReference<>();
+            final Thread holder = new Thread(() -> {
+                try {
+                    Assert.assertNull(engine.lockTableWriter(tableToken, "test"));
+                    locked.countDown();
+                    purged.await();
+                    engine.unlockTableWriter(tableToken);
+                } catch (Throwable th) {
+                    holderError.set(th);
+                } finally {
+                    locked.countDown();
+                    Path.clearThreadLocals();
+                }
+            });
+            holder.start();
+            try {
+                locked.await();
+                Assert.assertNull(holderError.get());
+                final LogCapture capture = new LogCapture();
+                capture.start();
+                try {
+                    drainWalQueue();
+                } finally {
+                    capture.stop();
+                }
+                capture.assertLogged("I i.q.c.p.WriterPool could not lock, busy [table=");
+                capture.assertNotLogged("E i.q.c.p.WriterPool could not lock, busy");
+                checkTableFilesExist(tableToken, "2022-02-24", "x.d", true);
+            } finally {
+                purged.countDown();
+                holder.join();
+            }
+            Assert.assertNull(holderError.get());
+
+            drainWalQueue();
+            checkTableFilesExist(tableToken, "2022-02-24", "x.d", false);
+            checkWalFilesRemoved(tableToken);
+            assertQuery(tableName).fails(0, "does not exist");
+        });
     }
 
     @Test
@@ -2829,55 +2886,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
         });
     }
 
-    private void testDropFailedWhileDataFileLocked(final String fileName) throws Exception {
-        AtomicBoolean latch = new AtomicBoolean();
-        FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public boolean removeQuiet(LPSZ name) {
-                if (Utf8s.endsWithAscii(name, fileName) && latch.get()) {
-                    return false;
-                }
-                return super.removeQuiet(name);
-            }
-        };
-        assertMemoryLeak(ff, () -> {
-            String tableName = testName.getMethodName();
-            execute("create table " + tableName + " as (" +
-                    "select x, " +
-                    " rnd_symbol('AB', 'BC', 'CD') sym, " +
-                    " rnd_symbol('DE', null, 'EF', 'FG') sym2, " +
-                    " timestamp_sequence('2022-02-24', 1000000L) ts " +
-                    " from long_sequence(1)" +
-                    ") timestamp(ts) partition by DAY WAL"
-            );
-
-            drainWalQueue();
-
-            TableToken sysTableName1 = engine.verifyTableName(tableName);
-            execute("drop table " + tableName);
-
-            latch.set(true);
-            drainWalQueue();
-
-            latch.set(false);
-            if (Os.type == Os.WINDOWS) {
-                // Release WAL writers
-                engine.releaseInactive();
-            }
-
-            drainWalQueue();
-
-            checkTableFilesExist(sysTableName1, "2022-02-24", "x.d", false);
-            checkWalFilesRemoved(sysTableName1);
-
-            assertQuery(tableName).fails(0, "does not exist");
-        });
-    }
-
-    // The first purge of the dropped table deletes some of its files and fails on fileName, as Windows does on a
-    // file still open. Its retries must not open a writer over the half-deleted table: _txn still counts the rows
-    // of the deleted VARCHAR column files.
-    private void testDropRetriedWhenFileLocked(final String fileName) throws Exception {
+    // The first purge of the dropped table fails on fileName, as Windows does on a file still open, and its retries
+    // remove the rest. They must not open a writer over the half-deleted table: _txn still counts the rows of the
+    // deleted VARCHAR column files. isTableDirFile: fileName sits in the table directory, whose sweep goes on past it
+    // and deletes the partitions.
+    private void testDropRetriedWhenFileLocked(final String fileName, boolean isTableDirFile) throws Exception {
         // a merge-append table keeps the last partition's columns closed, so a writer open would not map them
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         AtomicBoolean latch = new AtomicBoolean();
@@ -2894,6 +2907,8 @@ public class WalTableSqlTest extends AbstractCairoTest {
             String tableName = testName.getMethodName();
             execute("create table " + tableName + " as (" +
                     "select x, " +
+                    " rnd_symbol('AB', 'BC', 'CD') sym, " +
+                    " rnd_symbol('DE', null, 'EF', 'FG') sym2, " +
                     " rnd_varchar(1, 40, 1) v, " +
                     " timestamp_sequence('2022-02-24', 1000000L) ts " +
                     " from long_sequence(6)" +
@@ -2906,14 +2921,21 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             latch.set(true);
             drainWalQueue();
-            Path path = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken).concat(fileName);
-            Assert.assertTrue(Utf8s.toString(path), Files.exists(path.$()));
-            path.of(configuration.getDbRoot()).concat(tableToken).concat("2022-02-24").concat("v.d");
-            Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
+            if (isTableDirFile) {
+                Path path = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken).concat(fileName);
+                Assert.assertTrue(Utf8s.toString(path), Files.exists(path.$()));
+                path.of(configuration.getDbRoot()).concat(tableToken).concat("2022-02-24").concat("v.d");
+                Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
+            }
 
             latch.set(false);
+            if (Os.type == Os.WINDOWS) {
+                // Release WAL writers
+                engine.releaseInactive();
+            }
             drainWalQueue();
 
+            checkTableFilesExist(tableToken, "2022-02-24", "x.d", false);
             checkTableFilesExist(tableToken, "2022-02-24", "v.d", false);
             checkWalFilesRemoved(tableToken);
             assertQuery(tableName).fails(0, "does not exist");

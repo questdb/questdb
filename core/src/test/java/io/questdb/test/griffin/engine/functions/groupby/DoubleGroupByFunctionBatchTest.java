@@ -368,7 +368,7 @@ public class DoubleGroupByFunctionBatchTest extends AbstractGroupByFunctionBatch
         final double split = kSumOverFrames(1, 1, 1, 1, 2, 2, 3, 3, 3, 3);
         Assert.assertEquals(exact, oneWorker, 0.0);
         Assert.assertEquals(exact, split, Math.ulp(exact) * 5);
-        Assert.assertNotEquals(exact, split, 0.0);
+        Assert.assertNotEquals("the split merge no longer drifts: tighten the ksum tolerance in SumDecimalGroupByFunctionFactoryTest", exact, split, 0.0);
     }
 
     @Test
