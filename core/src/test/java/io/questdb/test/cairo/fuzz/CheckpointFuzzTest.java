@@ -1463,7 +1463,9 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
     // restore brings back record no rows of the column in that partition.
     private void assertCoveringIndexReadsAbsentColumnAsNull(boolean isWal, CoveringIndexBuild build) throws Exception {
         Assume.assumeFalse(Os.isWindows());
-        // A backdated commit cuts 2024-01-01 around its rows and appends them to the files of that partition in place.
+        // A backdated commit past the last row of 2024-01-01 appends its rows to the files of that partition in place.
+        // One that lands among the rows would store the tops of the BOOLEAN and BYTE columns the partition does not
+        // hold, as the plain O3 merge stores them, and write a new version of the partition.
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, 1);
         assertMemoryLeak(() -> {
@@ -1471,8 +1473,8 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     + "(v_ipv4, v_long, v_double, v_bool, v_byte, v_sym, v_varchar, v_string)";
             final String backdatedInsert = """
                     INSERT INTO x (s, ts, v_ipv4, v_long, v_double, v_bool, v_byte, v_sym, v_varchar, v_string) VALUES
-                    ('a', '2024-01-01T09:00', '1.1.1.1', 1, 1.5, true, 1, 'k1', 'x1', 's1'),
-                    ('a', '2024-01-01T09:30', '2.2.2.2', 2, 2.5, true, 2, 'k2', 'x2', 's2')
+                    ('a', '2024-01-01T23:00', '1.1.1.1', 1, 1.5, true, 1, 'k1', 'x1', 's1'),
+                    ('a', '2024-01-01T23:30', '2.2.2.2', 2, 2.5, true, 2, 'k2', 'x2', 's2')
                     """;
             final String rowsBeforeBackdatedInsert = """
                     ts\tv_ipv4\tv_long\tv_double\tv_bool\tv_byte\tv_sym\tv_varchar\tv_string
@@ -1497,8 +1499,6 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     2024-01-01T04:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
                     2024-01-01T06:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
                     2024-01-01T08:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
-                    2024-01-01T09:00:00.000000Z\t1.1.1.1\t1\t1.5\ttrue\t1\tk1\tx1\ts1
-                    2024-01-01T09:30:00.000000Z\t2.2.2.2\t2\t2.5\ttrue\t2\tk2\tx2\ts2
                     2024-01-01T10:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
                     2024-01-01T12:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
                     2024-01-01T14:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
@@ -1506,6 +1506,8 @@ public class CheckpointFuzzTest extends AbstractFuzzTest {
                     2024-01-01T18:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
                     2024-01-01T20:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
                     2024-01-01T22:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
+                    2024-01-01T23:00:00.000000Z\t1.1.1.1\t1\t1.5\ttrue\t1\tk1\tx1\ts1
+                    2024-01-01T23:30:00.000000Z\t2.2.2.2\t2\t2.5\ttrue\t2\tk2\tx2\ts2
                     2024-01-03T00:00:00.000000Z\t\tnull\tnull\tfalse\t0\t\t\t
                     """;
 

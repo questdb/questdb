@@ -49,10 +49,11 @@ import java.util.List;
  * and native ALTER COLUMN TYPE to a type with a NULL reads the top rows as NULL and every stored value, 0 and false
  * included, as itself. A parquet file holds the top rows as definition-level-0 rows, wherever they sit: CONVERT TO
  * PARQUET of a split or a composite partition writes the folders, or the pieces, of a row group one after another,
- * each with its own top. The parquet table {@code pt} takes the conversion, its native twin {@code tw} the same SQL
- * without it, and the two must hold the same rows after the ALTER, which reads the parquet day lazily, and after
- * CONVERT TO NATIVE, which writes it back to native, a reopen, a compaction rebuild of the parquet file and a late
- * row that rewrites a row group.
+ * each with its own top. The late row that makes the composite day stores the top of b of a type with no NULL, as the
+ * plain O3 merge stores a top that a commit merges into. The parquet table {@code pt} takes the conversion, its native
+ * twin {@code tw} the same SQL without it, and the two must hold the same rows after the ALTER, which reads the parquet
+ * day lazily, and after CONVERT TO NATIVE, which writes it back to native, a reopen, a compaction rebuild of the
+ * parquet file and a late row that rewrites a row group.
  * <p>
  * The tables are WAL tables: only they hold composite partitions, and a non-WAL table squashes a split day when it
  * moves on to the next day and cannot convert its last day, so it never converts a split day. Partition 2024-01-01
@@ -111,21 +112,25 @@ public class ParquetColumnTopConversionTest extends AbstractCairoTest {
             createTwins(" DEDUP UPSERT KEYS(ts, v)", "SELECT x, '2024-01-01'::TIMESTAMP + (x / 2) * 100_000L FROM long_sequence(1_000)");
             twins("ALTER TABLE %s ADD COLUMN b " + sourceType);
             twins("INSERT INTO %s (v, ts) VALUES (99, '2024-01-02')");
-            // merge-append writes the late row as a piece of its own, which the conversion puts between v 1 and v 2
+            // merge-append writes the late row as a piece of its own, which the conversion puts between v 1 and v 2.
+            // As the plain O3 merge, it stores the top of b of a type with no NULL, and keeps that of CHAR, whose
+            // stored (char) 0 reads as NULL like a top row.
             twins("INSERT INTO %s (v, ts, b) VALUES (1_000_000, '2024-01-01T00:00:00.050000Z', " + storedValue() + ")");
             convertToParquet();
-            // row group 0: v 1, the late row and v 2..99, which the top of the base piece covers
-            assertRowGroup(0, 100, 99);
+            final boolean isTopKept = hasNull(sourceType);
+            // row group 0: v 1, the late row and v 2..99, which the top of the base piece covers when kept
+            assertRowGroup(0, 100, isTopKept ? 99 : 0);
 
-            // the top of the base piece covers its 1000 rows
+            // the top of the base piece, when kept, covers its 1000 rows
+            final int topRows = isTopKept ? 1_000 : 0;
             twins("ALTER TABLE %s ALTER COLUMN b TYPE " + targetType);
-            assertTwins(1_000);
+            assertTwins(topRows);
             rebuildParquet();
-            assertTwins(1_000);
+            assertTwins(topRows);
             // a late row into row group 0 rewrites it
             twins("INSERT INTO %s (v, ts, b) VALUES (1_000_002, '2024-01-01T00:00:00.150000Z', " + lateTargetValue() + ")");
-            assertTwins(1_000);
-            assertConvertToNativeAndReopen(1_000);
+            assertTwins(topRows);
+            assertConvertToNativeAndReopen(topRows);
         });
     }
 
