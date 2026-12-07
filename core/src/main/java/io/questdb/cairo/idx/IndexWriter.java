@@ -36,6 +36,7 @@ import io.questdb.std.ObjectStackPool;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.tasks.PostingSealPurgeTask;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.function.BooleanSupplier;
@@ -413,34 +414,41 @@ public interface IndexWriter extends Closeable, Mutable {
      * Default is no-op: BitmapIndexWriter still uses fd-based of() in the
      * O3 path. POSTING overrides to stash these for the path-based open
      * that follows in {@link #openFromO3Context}.
+     *
+     * @param hasNoFiles true when the caller has just removed every file of the column instance from the directory:
+     *                   a new index then needs no directory listing to start past what was there
      */
-    default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn) {
-        setO3PathContext(path, name, columnNameTxn, upcomingTxn, Long.MIN_VALUE, -1L, false);
+    default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn, boolean hasNoFiles) {
+        setO3PathContext(path, name, columnNameTxn, upcomingTxn, hasNoFiles, false);
     }
 
     /**
-     * Installs full partition and mode context that the next {@link #openFromO3Context} call consumes.
-     * When {@code isExistingPartition} is true, the writer preserves any pre-existing key file instead
-     * of wiping it and resetting its seal transaction counter when opening at {@code isInit == true}.
+     * Installs path and mode context that the next {@link #openFromO3Context} call consumes.
+     *
+     * @param hasNoFiles          true when the caller has just removed every file of the column instance from the
+     *                            directory: a new index then needs no directory listing to start past what was there
+     * @param isExistingPartition true when opening an existing live partition: preserves any pre-existing initialised
+     *                            key file instead of unlinking it when opening with {@code isInit == true}
      */
     default void setO3PathContext(
             Path path,
             CharSequence name,
             long columnNameTxn,
             long upcomingTxn,
-            long partitionTimestamp,
-            long partitionNameTxn,
+            boolean hasNoFiles,
             boolean isExistingPartition
     ) {
     }
 
     /**
-     * Records the partition timestamp and name-txn on the writer so a deferred
-     * seal-purge task can reconstruct the value-file directory after the writer
-     * is freed. The path-based of(...) overloads used by the parquet rebuild do
-     * not carry these. No-op for writers without a seal-purge outbox (e.g. BITMAP).
+     * Addresses the seal purges the writer records to the value-file directory of the partition at
+     * {@code partitionTimestamp} and {@code partitionNameTxn}, which the path-based of(...) overloads do not carry,
+     * and has every commit hand them to {@code purgeSink}: the owner may free the writer before the table commit lands,
+     * and {@link #close()} drops an outbox it still holds. A null sink leaves them for the owner to publish. The
+     * context outlives of() and close(), so an owner sets it whenever it points the writer at a directory. No-op for
+     * writers without a seal-purge outbox (e.g. BITMAP).
      */
-    default void setPartitionContext(long partitionTimestamp, long partitionNameTxn) {
+    default void setPartitionContext(long partitionTimestamp, long partitionNameTxn, @Nullable PostingSealPurgeSink purgeSink) {
     }
 
     /**

@@ -24,7 +24,7 @@
 
 package io.questdb.cairo.frm;
 
-import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.std.LongList;
 import org.jetbrains.annotations.Nullable;
 
@@ -73,12 +73,6 @@ public interface Frame extends Closeable {
      */
     default void setDeferPostingIndexing(boolean deferPostingIndexing) {
     }
-
-    /**
-     * Returns the kept-open {@link IndexWriter} for {@code columnIndex}, or {@code null} when the column is not
-     * kept open or carries no index writer.
-     */
-    @Nullable IndexWriter getKeptIndexWriter(int columnIndex);
 
     /**
      * How many of this frame's rows are LIVE - rows something still points at - as opposed to
@@ -188,10 +182,11 @@ public interface Frame extends Closeable {
     void setOffset(long offset);
 
     /**
-     * Records the partition name transaction on this frame so posting index writers opened through it carry full
-     * partition context for deferred seal-purge tasks. Scoped to the open that set it.
+     * Has the POSTING index writers of this writable frame's columns hand the seal purges they record to {@code sink},
+     * addressed to the partition directory of name txn {@code partitionNameTxn}, the one the frame writes. Without a
+     * sink, closing a writer drops them. Scoped to the open that set it: {@link #close()} drops it.
      */
-    void setPartitionNameTxn(long partitionNameTxn);
+    void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionNameTxn);
 
     void setRowCount(long rowCount);
 

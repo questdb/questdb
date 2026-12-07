@@ -42,7 +42,7 @@ import io.questdb.cairo.frm.FrameAlgebra;
 import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.frm.FrameColumnPool;
 import io.questdb.cairo.frm.FrameColumnTypePool;
-import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.log.Log;
@@ -115,7 +115,6 @@ public class FrameImpl implements Frame {
     private ColumnVersionReader crv;
     private RecycleBin<FrameImpl> frameRecycleBin;
     private int frameType;
-    private boolean hasPartitionNameTxn = false;
     // See setKeepColumnsOpen: the columns openColumn hands out stay here, open, until close().
     private boolean isKeepingColumnsOpen = false;
     // Whether an append or merge under CommitMode.SYNC ran since the last sync(): without one there is nothing to
@@ -125,9 +124,10 @@ public class FrameImpl implements Frame {
     private final MessageBus messageBus;
     private RecordMetadata metadata;
     private long offset = 0;
-    private long partitionNameTxn = -1L;
     private Path partitionPath = new Path();
     private long partitionTimestamp;
+    private long postingSealPurgeNameTxn = -1;
+    private PostingSealPurgeSink postingSealPurgeSink;
     private long rowCount;
     private long timestampIndexAddr;
     // The logical row window shift() points this frame at, [windowLo, windowHi). Long.MAX_VALUE: no window.
@@ -198,8 +198,8 @@ public class FrameImpl implements Frame {
         // open gets it as a frame that indexes every column, whatever the previous one asked for.
         this.deferCoveredIndexing = false;
         this.deferPostingIndexing = false;
-        this.hasPartitionNameTxn = false;
-        this.partitionNameTxn = -1L;
+        this.postingSealPurgeSink = null;
+        this.postingSealPurgeNameTxn = -1;
         if (frameRecycleBin != null && !frameRecycleBin.isClosed()) {
             frameRecycleBin.put(this);
         } else {
@@ -296,15 +296,6 @@ public class FrameImpl implements Frame {
         this.create = true;
         this.frameType = COLUMN_CONTIGUOUS_FILE;
         this.timestampIndexAddr = 0;
-    }
-
-    @Override
-    public @Nullable IndexWriter getKeptIndexWriter(int columnIndex) {
-        if (columnIndex < keptColumns.size()
-                && keptColumns.getQuick(columnIndex) instanceof ContiguousFileIndexedFrameColumn indexedColumn) {
-            return indexedColumn.getIndexWriter();
-        }
-        return null;
     }
 
     @Override
@@ -616,9 +607,9 @@ public class FrameImpl implements Frame {
     }
 
     @Override
-    public void setPartitionNameTxn(long partitionNameTxn) {
-        this.hasPartitionNameTxn = true;
-        this.partitionNameTxn = partitionNameTxn;
+    public void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionNameTxn) {
+        this.postingSealPurgeSink = sink;
+        this.postingSealPurgeNameTxn = partitionNameTxn;
     }
 
     @Override
@@ -744,6 +735,7 @@ public class FrameImpl implements Frame {
         try {
             final FrameColumn targetColumn = targetColumns.getQuick(columnIndex);
             targetColumn.setUpcomingTableTxn(upcomingTableTxn);
+            targetColumn.setPostingSealPurgeSink(postingSealPurgeSink, partitionTimestamp, postingSealPurgeNameTxn);
             // rowCount is this frame's own tail; getLiveRowCount() is how much of it rows still point at.
             FrameAlgebra.appendColumn(targetColumn, rowCount, getLiveRowCount(), source1Columns.getQuick(columnIndex), sourceLo, sourceHi, commitMode);
         } catch (Throwable th) {
@@ -770,6 +762,7 @@ public class FrameImpl implements Frame {
         try {
             final FrameColumn targetColumn = targetColumns.getQuick(columnIndex);
             targetColumn.setUpcomingTableTxn(upcomingTableTxn);
+            targetColumn.setPostingSealPurgeSink(postingSealPurgeSink, partitionTimestamp, postingSealPurgeNameTxn);
             targetColumn.merge(
                     rowCount,
                     source1Columns.getQuick(columnIndex),
@@ -1014,7 +1007,7 @@ public class FrameImpl implements Frame {
         FrameColumnTypePool columnTypePool = columnPool.getPool(columnType);
         boolean createNew = columnTop >= rowCount || create;
         columnTop = Math.min(columnTop, rowCount);
-        final FrameColumn column = columnTypePool.create(
+        return columnTypePool.create(
                 partitionPath,
                 metadata.getColumnName(columnIndex),
                 columnTxn,
@@ -1026,10 +1019,6 @@ public class FrameImpl implements Frame {
                 createNew,
                 canWrite
         );
-        if (hasPartitionNameTxn && column instanceof ContiguousFileIndexedFrameColumn indexedColumn) {
-            indexedColumn.setPartitionContext(partitionTimestamp, partitionNameTxn);
-        }
-        return column;
     }
 
     private FrameColumn getMemoryFrameColumn(int columnIndex) {

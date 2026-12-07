@@ -40,8 +40,6 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
-import io.questdb.cairo.frm.Frame;
-import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.frm.file.ContiguousFileIndexedFrameColumn;
 import io.questdb.cairo.idx.BitmapIndexWriter;
 import io.questdb.cairo.idx.IndexFactory;
@@ -93,7 +91,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -514,7 +511,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             try (Path dir = partitionPath(token, day24, partNameTxn);
                  PostingIndexWriter writer = new PostingIndexWriter(configuration, IndexType.POSTING)) {
                 writer.of(dir, "sym_post", colNameTxn, true);
-                writer.setPartitionContext(day24, partNameTxn);
+                writer.setPartitionContext(day24, partNameTxn, null);
                 writer.setNextTxnAtSeal(txnBefore);
                 writer.add(TableUtils.toIndexKey(0), eBefore);
                 writer.setMaxValue(eBefore);
@@ -568,7 +565,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 final int dLen = tmpDir.size();
                 try (PostingIndexWriter seed = new PostingIndexWriter(configuration, IndexType.POSTING)) {
                     seed.of(tmpDir.trimTo(dLen), "s", TableUtils.COLUMN_NAME_TXN_NONE, true);
-                    seed.setPartitionContext(day24, -1L);
+                    seed.setPartitionContext(day24, -1L, null);
                     seed.setNextTxnAtSeal(1L);
                     seed.add(TableUtils.toIndexKey(1), 5L);
                     seed.setMaxValue(5L);
@@ -578,7 +575,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
 
                 try (ContiguousFileIndexedFrameColumn col = new ContiguousFileIndexedFrameColumn(configuration)) {
                     col.ofRW(tmpDir.trimTo(dLen), "s", TableUtils.COLUMN_NAME_TXN_NONE, ColumnType.SYMBOL, 16, IndexType.POSTING, 5L, 0, true);
-                    col.setPartitionContext(day24, -1L);
+                    col.setPostingSealPurgeSink(null, day24, -1L);
                     col.setUpcomingTableTxn(2L);
                     // Stale rowId 5 >= columnTop 5 with sourceColumnTop > 0 -> takes pw.discardForRebuild().
                     col.appendNulls(5L, 2L, CommitMode.NOSYNC);
@@ -587,23 +584,20 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                     col.appendNulls(7L, 1L, CommitMode.NOSYNC);
                     // Zero-length appendNulls at columnTop -> skips discardForRebuild().
                     col.appendNulls(5L, 0L, CommitMode.NOSYNC);
-                    assertNotNull(col.getIndexWriter());
                 }
 
                 // Fresh POSTING column at columnTop with no stale rows -> hasIndexedRowsAtOrAbove == false.
                 try (ContiguousFileIndexedFrameColumn col = new ContiguousFileIndexedFrameColumn(configuration)) {
                     col.ofRW(tmpDir.trimTo(dLen), "s_fresh", TableUtils.COLUMN_NAME_TXN_NONE, ColumnType.SYMBOL, 16, IndexType.POSTING, 5L, 0, true);
-                    col.setPartitionContext(day24, -1L);
+                    col.setPostingSealPurgeSink(null, day24, -1L);
                     col.setUpcomingTableTxn(1L);
                     col.appendNulls(5L, 2L, CommitMode.NOSYNC);
-                    assertNotNull(col.getIndexWriter());
                 }
 
                 // BITMAP column at columnTop -> instanceof PostingIndexWriter == false.
                 try (ContiguousFileIndexedFrameColumn col = new ContiguousFileIndexedFrameColumn(configuration)) {
                     col.ofRW(tmpDir.trimTo(dLen), "s_bmp", TableUtils.COLUMN_NAME_TXN_NONE, ColumnType.SYMBOL, 16, IndexType.BITMAP, 5L, 0, true);
                     col.appendNulls(5L, 2L, CommitMode.NOSYNC);
-                    assertNotNull(col.getIndexWriter());
                 }
 
                 final long sealAfter = PostingIndexUtils.readSealTxnFromKeyFile(
@@ -611,18 +605,6 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                         PostingIndexUtils.keyFileName(tmpDir.trimTo(dLen), "s", TableUtils.COLUMN_NAME_TXN_NONE)
                 );
                 assertTrue("appendNulls at columnTop must rotate sealTxn past 1, got " + sealAfter, sealAfter >= 2);
-            }
-
-            // Exercise FrameImpl.getKeptIndexWriter when columnIndex >= keptColumns.size() or column is not indexed.
-            try (TableWriter writer = engine.getWriter(token, "test");
-                 Path dir = partitionPath(token, day24, partNameTxn);
-                 Frame frame = engine.getFrameFactory().openRW(dir, day24, writer.getMetadata(), writer.getColumnVersionWriter(), eBefore)) {
-                assertNull(frame.getKeptIndexWriter(0));
-                frame.setKeepColumnsOpen(true);
-                final FrameColumn vCol = frame.openColumn(1);
-                frame.releaseColumn(vCol);
-                assertNull(frame.getKeptIndexWriter(1));
-                assertNull(frame.getKeptIndexWriter(99));
             }
         });
     }
@@ -1108,18 +1090,19 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 TableUtils.createDirsOrFail(ff, dir, configuration.getMkDirMode());
                 final int dLen = dir.size();
 
-                // 1. 4-arg IndexWriter.setO3PathContext delegates to 7-arg with partitionTimestamp = Long.MIN_VALUE.
+                // 1. 5-arg IndexWriter.setO3PathContext delegates to 6-arg with isExistingPartition = false.
                 try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
-                    writer.setO3PathContext(dir.trimTo(dLen), "sym4", TableUtils.COLUMN_NAME_TXN_NONE, 1L);
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym4", TableUtils.COLUMN_NAME_TXN_NONE, 1L, false);
                     writer.openFromO3Context(true);
                     writer.add(TableUtils.toIndexKey(0), 0L);
                     writer.setMaxValue(0L);
                     writer.commit();
                 }
 
-                // 2. 7-arg with isExistingPartition=true on a virgin column (no .pk yet) creates fresh .pk.
+                // 2. 6-arg with isExistingPartition=true on a virgin column (no .pk yet) creates fresh .pk.
                 try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
-                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 2L, dayTs, -1L, true);
+                    writer.setPartitionContext(dayTs, -1L, null);
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 2L, false, true);
                     writer.openFromO3Context(true);
                     writer.add(TableUtils.toIndexKey(1), 5L);
                     writer.setMaxValue(5L);
@@ -1127,18 +1110,20 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                     writer.seal();
                 }
 
-                // 3. 7-arg with isExistingPartition=true and isInit=false reopens existing .pk directly.
+                // 3. 6-arg with isExistingPartition=true and isInit=false reopens existing .pk directly.
                 try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
-                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 3L, dayTs, -1L, true);
+                    writer.setPartitionContext(dayTs, -1L, null);
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 3L, false, true);
                     writer.openFromO3Context(false);
                     writer.add(TableUtils.toIndexKey(1), 6L);
                     writer.setMaxValue(6L);
                     writer.commit();
                 }
 
-                // 4. 7-arg with isExistingPartition=true and isInit=true on an existing .pk preserves sealTxn=1.
+                // 4. 6-arg with isExistingPartition=true and isInit=true on an existing .pk preserves sealTxn=1.
                 try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
-                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 4L, dayTs, -1L, true);
+                    writer.setPartitionContext(dayTs, -1L, null);
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 4L, false, true);
                     writer.openFromO3Context(true);
                     writer.add(TableUtils.toIndexKey(1), 7L);
                     writer.setMaxValue(7L);
@@ -1158,12 +1143,38 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                     assertCursorRows(reader, TableUtils.toIndexKey(1), 7L, 5L, 6L, 7L);
                 }
 
-                // 5. Negative control: isExistingPartition=false with isInit=true unlinks and resets sealTxn to 0.
+                // 5. Negative control: isExistingPartition=false, hasNoFiles=false with isInit=true unlinks
+                //    the chain and starts a new chain past the replaced sealTxn (sealTxn=2), dropping prior rows.
                 try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
-                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 5L, dayTs, -1L, false);
+                    writer.setPartitionContext(dayTs, -1L, null);
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 5L, false, false);
                     writer.openFromO3Context(true);
                     writer.add(TableUtils.toIndexKey(1), 8L);
                     writer.setMaxValue(8L);
+                    writer.commit();
+                }
+
+                assertEquals(
+                        2L,
+                        PostingIndexUtils.readSealTxnFromKeyFile(
+                                ff,
+                                PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE)
+                        )
+                );
+                try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                        configuration, dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, -1L, 0L
+                )) {
+                    assertCursorRows(reader, TableUtils.toIndexKey(1), 8L, 8L);
+                }
+
+                // 6. Negative control: isExistingPartition=false, hasNoFiles=true with isInit=true skips the
+                //    directory scan and starts the new chain at sealTxn=0.
+                try (IndexWriter writer = IndexFactory.createWriter(IndexType.POSTING, configuration)) {
+                    writer.setPartitionContext(dayTs, -1L, null);
+                    writer.setO3PathContext(dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, 6L, true, false);
+                    writer.openFromO3Context(true);
+                    writer.add(TableUtils.toIndexKey(1), 9L);
+                    writer.setMaxValue(9L);
                     writer.commit();
                 }
 
@@ -1177,7 +1188,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
                         configuration, dir.trimTo(dLen), "sym_virgin", TableUtils.COLUMN_NAME_TXN_NONE, -1L, 0L
                 )) {
-                    assertCursorRows(reader, TableUtils.toIndexKey(1), 8L, 8L);
+                    assertCursorRows(reader, TableUtils.toIndexKey(1), 9L, 9L);
                 }
             }
         });
@@ -3430,7 +3441,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                     }
                     engine.releaseInactive();
 
-                    // deferParquetPostingSealPurges must not publish the poisoned writer's [0, MAX) orphan.
+                    // scheduleStagedOrphanPurge skips queueing an orphan purge when mremap closes keyMem.
                     if (useReaderPin) {
                         assertQuery("SELECT count() FROM \"sys.posting_seal_purge_log\" WHERE seal_txn = " + nextSeal)
                                 .noLeakCheck()
@@ -3578,7 +3589,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
     ) {
         try (PostingIndexWriter writer = new PostingIndexWriter(configuration, IndexType.POSTING)) {
             writer.of(dir, colName, colNameTxn, isInit);
-            writer.setPartitionContext(partTs, partNameTxn);
+            writer.setPartitionContext(partTs, partNameTxn, null);
             writer.setNextTxnAtSeal(txnAtSeal);
             writer.add(TableUtils.toIndexKey(symKey), rowId);
             writer.setMaxValue(rowId);

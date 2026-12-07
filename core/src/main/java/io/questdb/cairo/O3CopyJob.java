@@ -938,13 +938,7 @@ public class O3CopyJob extends AbstractQueueConsumerJob<O3CopyTask> {
                 indexWriter.commit();
             } finally {
                 if (closed) {
-                    try {
-                        if (IndexType.isPosting(indexWriter.getIndexType())) {
-                            tableWriter.deferParquetPostingSealPurges(indexWriter, tableWriter.getTxn());
-                        }
-                    } finally {
-                        Misc.free(indexWriter);
-                    }
+                    Misc.free(indexWriter);
                 }
             }
         } catch (Throwable e) {
