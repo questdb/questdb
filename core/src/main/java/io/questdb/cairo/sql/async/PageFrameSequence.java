@@ -712,7 +712,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
         }
         final PageFrameReduceTask resultTask = getResultTask(taskIndex);
-        if (resultTask.hasError()) {
+        if (resultTask.hasImmediateError()) {
             final RuntimeException error = resultTask.buildError();
             cancelOnReducerError(error);
             throw error;
@@ -1522,7 +1522,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             if (reducedCheckHook != null) {
                 reducedCheckHook.accept(taskIndex);
             }
-            if (!isActive()) {
+            final boolean isActive = isActive();
+            if (!isActive) {
                 if (errorState.hasError()) {
                     throw errorState.buildException();
                 }
@@ -1536,7 +1537,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
             if (isReduced) {
                 final PageFrameReduceTask resultTask = getResultTask(taskIndex);
-                if (resultTask.hasError()) {
+                // Only active sequences throw immediate per-frame errors here: deferred fan-out errors
+                // carry valid prefix rows for the collector to inspect first, and a STATE_OK-cancelled
+                // drain discards in-flight frames past the LIMIT without failing the query.
+                if (isActive && resultTask.hasImmediateError()) {
                     final RuntimeException error = resultTask.buildError();
                     cancelOnReducerError(error);
                     throw error;

@@ -35,6 +35,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
 import io.questdb.griffin.SqlException;
@@ -48,6 +49,7 @@ import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -65,6 +67,7 @@ import org.junit.Test;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -518,6 +521,69 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                     assertRows(context, partialSql + " LIMIT -10", expectedPartial);
                 }
                 assertFails(context, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowPartialFrameConcurrentWave() throws Exception {
+        // Partition 2024-01-03 (task 0) has an empty array so Wave 1 yields 0 rows and keeps
+        // remainingRowLimit=10. Wave 2 dispatches Day 2 (task 1, 6 valid rows) and Day 1 (task 2,
+        // 6 valid newer rows followed by 2 failing older rows) concurrently. Deterministic hooks
+        // force task 2 to record its deferred error before task 1 is collected, so when the active
+        // sequence advances to task 2, nextReduced() must deliver task 2's valid prefix rows
+        // instead of throwing the deferred error immediately.
+        final String partialSql = "SELECT t.id, u.v FROM tp t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+        final String expectedPartial = """
+                id\tv
+                7\t14.0
+                8\t16.0
+                9\t18.0
+                10\t20.0
+                11\t22.0
+                12\t24.0
+                13\t26.0
+                14\t28.0
+                15\t30.0
+                16\t32.0
+                """;
+        withPool(context -> {
+            createErrorPartialFrameTable();
+            execute("INSERT INTO tp VALUES (100, 20, ARRAY[]::DOUBLE[], ARRAY[]::DOUBLE[], '2024-01-03T00:01:00.000000Z')");
+            final AtomicBoolean isWaitingForTask2Error = new AtomicBoolean();
+            final AtomicBoolean isTask2ErrorRecorded = new AtomicBoolean();
+            PageFrameSequence.setPerFrameErrorHookForTesting(taskIndex -> {
+                if (taskIndex == 2) {
+                    isTask2ErrorRecorded.set(true);
+                }
+            });
+            PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                if (taskIndex == 1 && isWaitingForTask2Error.get()) {
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (!isTask2ErrorRecorded.get()) {
+                        if (System.nanoTime() > deadline) {
+                            throw new AssertionError("task 2 did not record deferred error before task 1 collection");
+                        }
+                        Os.pause();
+                    }
+                }
+            });
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    context.setJitMode(jitMode);
+                    isTask2ErrorRecorded.set(false);
+                    isWaitingForTask2Error.set(true);
+                    try {
+                        assertRows(context, partialSql + " LIMIT -10", expectedPartial);
+                    } finally {
+                        isWaitingForTask2Error.set(false);
+                    }
+                    Assert.assertTrue("expected task 2 deferred error to be recorded during Wave 2", isTask2ErrorRecorded.get());
+                    assertFails(context, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                }
+            } finally {
+                PageFrameSequence.setReducedCheckHookForTesting(null);
+                PageFrameSequence.setPerFrameErrorHookForTesting(null);
             }
         });
     }
