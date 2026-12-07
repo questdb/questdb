@@ -39,7 +39,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
-import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -122,7 +121,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             this.valueArg = valueArg;
             this.cursorArg = cursorArg;
             this.func = func;
-            CursorFunction.markShareable(cursorArg);
+            cursorArg.markShareableWithWorkers();
         }
 
         @Override
@@ -237,7 +236,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             this.valueArg = valueArg;
             this.cursorArg = cursorArg;
             this.func = func;
-            CursorFunction.markShareable(cursorArg);
+            cursorArg.markShareableWithWorkers();
         }
 
         @Override

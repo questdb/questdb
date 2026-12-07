@@ -451,6 +451,15 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         return getType() == ColumnType.UNDEFINED;
     }
 
+    /**
+     * Marks this function as safe for per-worker clones to share without recompiling its
+     * underlying resource (for example, a sub-query cursor factory). Consumers call this only when
+     * the owner instance evaluates the function during {@code init()} and donates the evaluated
+     * result to worker clones through {@link #offerStateTo(Function)}.
+     */
+    default void markShareableWithWorkers() {
+    }
+
     default void offerStateTo(Function that) {
     }
 

@@ -37,7 +37,6 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
@@ -89,7 +88,7 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         public TouchTableFunc(Function arg) {
             this.arg = arg;
-            CursorFunction.markShareable(arg);
+            arg.markShareableWithWorkers();
         }
 
         @Override

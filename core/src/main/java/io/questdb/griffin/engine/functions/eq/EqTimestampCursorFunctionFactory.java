@@ -38,7 +38,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.std.IntList;
@@ -144,7 +143,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
             this.rightFunc = rightFunc;
             this.rightPos = rightPos;
             this.driver = driver;
-            CursorFunction.markShareable(rightFunc);
+            rightFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -227,7 +226,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
             this.rightFunc = rightFunc;
             this.rightPos = rightPos;
             this.driver = driver;
-            CursorFunction.markShareable(rightFunc);
+            rightFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -305,7 +304,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
             this.rightFunc = rightFunc;
             this.rightPos = rightPos;
             this.driver = driver;
-            CursorFunction.markShareable(rightFunc);
+            rightFunc.markShareableWithWorkers();
         }
 
         @Override

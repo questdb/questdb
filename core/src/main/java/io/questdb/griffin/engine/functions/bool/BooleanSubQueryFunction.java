@@ -35,7 +35,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
-import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import org.jetbrains.annotations.Nullable;
@@ -68,7 +67,7 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
         this.factory = factory;
         this.cursorFunc = cursorFunc;
         this.position = position;
-        CursorFunction.markShareable(cursorFunc);
+        cursorFunc.markShareableWithWorkers();
     }
 
     /**

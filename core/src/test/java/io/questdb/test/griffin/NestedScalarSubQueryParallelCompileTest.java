@@ -43,6 +43,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.json.JsonExtractFunction;
@@ -774,6 +775,26 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     20
             );
         });
+    }
+
+    @Test
+    public void testMarkShareableWithWorkers() {
+        // Default no-op on non-cursor functions
+        final Function scalar = IntConstant.ZERO;
+        scalar.markShareableWithWorkers();
+        Assert.assertEquals(0, scalar.getInt(null));
+
+        // CursorFunction without a query model (e.g. table function) is never shareable
+        final CursorFunction withoutModel = new CursorFunction(null);
+        Assert.assertFalse(withoutModel.isShareableWithWorkers());
+        withoutModel.markShareableWithWorkers();
+        Assert.assertFalse(withoutModel.isShareableWithWorkers());
+
+        // CursorFunction with a query model becomes shareable once marked
+        final CursorFunction withModel = new CursorFunction(null, QueryModel.FACTORY.newInstance());
+        Assert.assertFalse(withModel.isShareableWithWorkers());
+        withModel.markShareableWithWorkers();
+        Assert.assertTrue(withModel.isShareableWithWorkers());
     }
 
     @Test

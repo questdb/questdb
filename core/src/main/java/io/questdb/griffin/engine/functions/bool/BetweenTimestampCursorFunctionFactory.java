@@ -38,7 +38,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
-import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.std.IntList;
@@ -273,7 +272,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.hiColumnType = hiColumnType;
             this.loValueType = loValueType;
             this.hiPos = hiPos;
-            CursorFunction.markShareable(hiFunc);
+            hiFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -371,7 +370,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.loColumnType = loColumnType;
             this.hiValueType = hiValueType;
             this.loPos = loPos;
-            CursorFunction.markShareable(loFunc);
+            loFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -484,7 +483,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.scalarValueType = scalarValueType;
             this.cursorIsHi = cursorIsHi;
             this.scalarFunc = cursorIsHi ? loFunc : hiFunc;
-            CursorFunction.markShareable(cursorIsHi ? hiFunc : loFunc);
+            (cursorIsHi ? hiFunc : loFunc).markShareableWithWorkers();
         }
 
         @Override
@@ -603,8 +602,8 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.hiColumnType = hiColumnType;
             this.loPos = loPos;
             this.hiPos = hiPos;
-            CursorFunction.markShareable(loFunc);
-            CursorFunction.markShareable(hiFunc);
+            loFunc.markShareableWithWorkers();
+            hiFunc.markShareableWithWorkers();
         }
 
         @Override

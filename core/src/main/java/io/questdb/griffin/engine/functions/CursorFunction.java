@@ -72,18 +72,6 @@ public class CursorFunction implements Function {
         return new CursorFunction(factory, queryModel, false);
     }
 
-    /**
-     * Marks a {@link CursorFunction} as safe for per-worker clones to borrow without recompiling
-     * its sub-query. Consumers call this only when they execute the factory solely on the owner
-     * instance during {@code init()} and donate the evaluated result to worker clones through
-     * {@link Function#offerStateTo(Function)}.
-     */
-    public static void markShareable(Function function) {
-        if (function instanceof CursorFunction cursorFunction) {
-            cursorFunction.isShareableWithWorkers = true;
-        }
-    }
-
     @Override
     public void close() {
         if (ownsFactory) {
@@ -317,6 +305,11 @@ public class CursorFunction implements Function {
     @Override
     public final int getVarcharSize(Record rec) {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void markShareableWithWorkers() {
+        isShareableWithWorkers = true;
     }
 
     @Override
