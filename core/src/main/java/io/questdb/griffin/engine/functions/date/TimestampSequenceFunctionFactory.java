@@ -64,8 +64,10 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final long start = MicrosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), arg.getType());
             if (start == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
                 return MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
             }
+            Misc.free(arg);
             return new TimestampSequenceFunctionFactory.TimestampSequenceFunction(NAME, start, args.getQuick(1), timestampType);
         } else {
             return new TimestampSequenceFunctionFactory.TimestampSequenceVariableFunction(NAME, args.getQuick(0), args.getQuick(1), timestampType);

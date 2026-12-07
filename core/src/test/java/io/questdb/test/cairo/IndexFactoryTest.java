@@ -150,7 +150,7 @@ public class IndexFactoryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testIsReaderOfType() throws Exception {
+    public void testIsReaderOf() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, b SYMBOL INDEX TYPE BITMAP, p SYMBOL INDEX TYPE POSTING) " +
                     "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -169,24 +169,24 @@ public class IndexFactoryTest extends AbstractCairoTest {
                 };
                 final IndexReader nullReader = new IndexFwdNullReader(0, 0);
                 for (IndexReader bitmap : bitmapReaders) {
-                    Assert.assertTrue(IndexFactory.isReaderOfType(IndexType.BITMAP, bitmap));
-                    Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.POSTING, bitmap));
-                    Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.POSTING_DELTA, bitmap));
-                    Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.POSTING_EF, bitmap));
-                    Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.NONE, bitmap));
-                    Assert.assertFalse(IndexFactory.isReaderOfType((byte) 99, bitmap));
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.BITMAP, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING_DELTA, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING_EF, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.NONE, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf((byte) 99, bitmap));
                 }
                 for (IndexReader posting : postingReaders) {
-                    Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.BITMAP, posting));
-                    Assert.assertTrue(IndexFactory.isReaderOfType(IndexType.POSTING, posting));
-                    Assert.assertTrue(IndexFactory.isReaderOfType(IndexType.POSTING_DELTA, posting));
-                    Assert.assertTrue(IndexFactory.isReaderOfType(IndexType.POSTING_EF, posting));
-                    Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.NONE, posting));
-                    Assert.assertFalse(IndexFactory.isReaderOfType((byte) 99, posting));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.BITMAP, posting));
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.POSTING, posting));
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.POSTING_DELTA, posting));
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.POSTING_EF, posting));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.NONE, posting));
+                    Assert.assertFalse(IndexFactory.isReaderOf((byte) 99, posting));
                 }
                 // a stand-in for a column the partition lacks is neither kind
-                Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.BITMAP, nullReader));
-                Assert.assertFalse(IndexFactory.isReaderOfType(IndexType.POSTING, nullReader));
+                Assert.assertFalse(IndexFactory.isReaderOf(IndexType.BITMAP, nullReader));
+                Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING, nullReader));
             }
         });
     }

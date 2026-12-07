@@ -452,26 +452,13 @@ public class TableReader implements Closeable, SymbolTableSource {
         final long partitionTimestamp = txFile.getPartitionTimestampByIndex(partitionIndex);
         final long columnNameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, metadata.getWriterIndex(columnIndex));
         final long partitionTxn = txFile.getPartitionNameTxn(partitionIndex);
-        IndexReader indexReader = getIndexReaderIfExists(partitionIndex, columnIndex, direction);
-        if (indexReader != null && isStandInNullReader(indexReader) != (columns.getQuick(index) instanceof NullMemoryCMR)) {
-            // The partition gained the column since this reader was cached (an O3 insert
-            // rewrites a partition that predated it), or lost it again. The two reader
-            // kinds are not interchangeable and of() cannot turn one into the other: a
-            // stand-in null reader would keep answering the NULL key with EVERY row of a
-            // partition that now holds real values, and a real reader would open an index
-            // file the writer never created. Drop it and build the right one.
-            // Only the gaining direction has a known producer -- an in-place O3 grow keeps
-            // the partition open across the reload. Every operation that takes the column
-            // away from a partition (DETACH plus ATTACH of a directory without it, a
-            // partition rewrite) changes the partition name txn, and the reload closes the
-            // partition, which drops this cache with it. The losing half is kept for
-            // symmetry: it costs one comparison and the wrong reader here is silent.
-            final int indexSlot = direction == IndexReader.DIR_BACKWARD ? index : index + 1;
-            Misc.free(indexes.getAndSetQuick(indexSlot, null));
-            indexReader = null;
-        }
+        final IndexReader indexReader = getReusableIndexReader(
+                indexes,
+                direction == IndexReader.DIR_BACKWARD ? index : index + 1,
+                columnIndex,
+                columns.getQuick(index) instanceof NullMemoryCMR
+        );
         if (indexReader != null) {
-            assert isReaderOfIndexType(indexReader, metadata.getColumnIndexType(columnIndex)) : indexReader;
             // Single choke point for refreshing the scoreboard pin on cached
             // readers. TableReader.txn advances through several paths
             // (goActive / reload / ...); setting it here covers all of them.
@@ -503,13 +490,6 @@ public class TableReader implements Closeable, SymbolTableSource {
             return indexReader;
         }
         return createIndexReaderAt(index, columnBase, columnIndex, columnNameTxn, direction, partitionTxn);
-    }
-
-    public IndexReader getIndexReaderIfExists(int partitionIndex, int columnIndex, int direction) {
-        final int columnBase = getColumnBase(partitionIndex);
-        final int index = getPrimaryColumnIndex(columnBase, columnIndex);
-        final int indexIndex = direction == IndexReader.DIR_BACKWARD ? index : index + 1;
-        return indexes.getQuick(indexIndex);
     }
 
     public long getLogicalPartitionRowCount(int partitionIndex, long baseRows) {
@@ -1084,12 +1064,6 @@ public class TableReader implements Closeable, SymbolTableSource {
         return true;
     }
 
-    // whether a reader cached in a column's slot can serve the column: a stand-in null reader serves either kind of
-    // index, see getIndexReader()
-    private static boolean isReaderOfIndexType(IndexReader reader, byte indexType) {
-        return isStandInNullReader(reader) || IndexFactory.isReaderOfType(indexType, reader);
-    }
-
     private boolean acquireTxn() {
         if (!txnAcquired) {
             try {
@@ -1299,9 +1273,6 @@ public class TableReader implements Closeable, SymbolTableSource {
         partitionCount--;
     }
 
-    // Closes the index readers of an open partition's column without vacating their slots so reloadColumnFiles()
-    // can reopen the same instances on in-place appends. Closing a partition or dropping a column uses
-    // freeIndexReaders() instead so closed partitions hold no index readers across schema changes.
     private void closeIndexReader(int base, int columnIndex) {
         int index = getPrimaryColumnIndex(base, columnIndex);
         Misc.free(indexes.getQuick(index));
@@ -1315,7 +1286,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         Misc.free(parquetPartitions.getQuick(partitionIndex));
         int columnBase = getColumnBase(partitionIndex);
         for (int i = 0; i < columnCount; i++) {
-            freeIndexReaders(columnBase, i);
+            closeIndexReader(columnBase, i);
         }
     }
 
@@ -1346,7 +1317,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
         Misc.free(columns.get(index));
         Misc.free(columns.get(index + 1));
-        freeIndexReaders(base, columnIndex);
+        closeIndexReader(base, columnIndex);
     }
 
     private void closePartitionColumns(int columnBase) {
@@ -1551,6 +1522,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                 closePartitionColumns(fromBase);
                 openPartitionInfo.setQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_SIZE, -1);
                 Misc.freeObjListIfCloseable(toColumns);
+                // copyColumns() moved these readers out of the indexes list, so nothing else frees them
+                Misc.freeObjList(toIndexReaders, th);
                 throw th;
             } finally {
                 path.trimTo(rootLen);
@@ -1636,20 +1609,6 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     private void freeIndexCache() {
         Misc.freeObjList(indexes);
-    }
-
-    /**
-     * Frees the index readers of a column and empties their slots, so closed partitions retain no index readers
-     * across schema changes and the next index lookup creates them afresh for the column's current index type.
-     */
-    private void freeIndexReaders(int base, int columnIndex) {
-        final int index = getPrimaryColumnIndex(base, columnIndex);
-        if (indexes.getQuick(index) != null) {
-            Misc.free(indexes.getAndSetQuick(index, null));
-        }
-        if (indexes.getQuick(index + 1) != null) {
-            Misc.free(indexes.getAndSetQuick(index + 1, null));
-        }
     }
 
     private void freeParquetPartitions() {
@@ -1763,6 +1722,27 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     private long getPartitionTimestamp(int partitionIndex) {
         return openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE);
+    }
+
+    /**
+     * Returns the index reader cached in {@code slot} if the column that holds the slot now can reuse it. Otherwise
+     * frees the reader, empties the slot and returns null, and the caller builds the right reader.
+     * <p>
+     * A cached reader can outlive its column: {@link #closeIndexReader} closes the readers of a closed partition or
+     * column and keeps the objects, and a metadata reload moves the slots of open partitions only. A column dropped,
+     * or an index type or column type changed, while a partition is closed leaves the slot with a reader built for
+     * another column or index type. of() rebinds a closed reader to any column, but cannot change its kind: BITMAP
+     * and POSTING readers open different files, and a stand-in null reader would answer the NULL key with every row
+     * of a partition that now holds real values. So the reader must be the kind {@link #createIndexReaderAt} would
+     * build now. A slot serves one direction for good, so only the kind can be wrong.
+     */
+    private IndexReader getReusableIndexReader(ObjList<IndexReader> indexReaders, int slot, int columnIndex, boolean isColumnAbsent) {
+        final IndexReader reader = indexReaders.getQuick(slot);
+        if (reader == null || (isColumnAbsent ? isStandInNullReader(reader) : IndexFactory.isReaderOf(metadata.getColumnIndexType(columnIndex), reader))) {
+            return reader;
+        }
+        Misc.free(indexReaders.getAndSetQuick(slot, null));
+        return null;
     }
 
     /**
@@ -2559,7 +2539,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         // to find out what memory to map of the data file.
                         auxMem = openOrCreateColumnMemory(path, columns, secondaryIndex, auxMem, auxSize);
                         long dataSize = columnTypeDriver.getDataVectorSizeAt(auxMem.addressOf(0), columnRowCount - 1);
-                        if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= (1L << 40)) {
+                        if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= TableUtils.MAX_VAR_COLUMN_DATA_SIZE) {
                             LOG.critical().$("Invalid var len column size [column=").$safe(name)
                                     .$(", size=").$(dataSize)
                                     .$(", path=").$(path)
@@ -2594,9 +2574,9 @@ public class TableReader implements Closeable, SymbolTableSource {
                 // which the catalog removes once their base retires. A metadata reload runs before the partitions
                 // are reconciled, so find the partition by its timestamp.
                 if (metadata.isColumnIndexed(columnIndex) && !hasDelta(partitionTimestamp)) {
-                    IndexReader indexReader = indexReaders.getQuick(primaryIndex);
-                    if (indexReader != null) {
-                        assert isReaderOfIndexType(indexReader, metadata.getColumnIndexType(columnIndex)) : indexReader;
+                    final IndexReader indexReader = getReusableIndexReader(indexReaders, primaryIndex, columnIndex, false);
+                    // A closed reader is only kept for reuse: getIndexReader() opens it when a query needs the index.
+                    if (indexReader != null && indexReader.isOpen()) {
                         indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
                     }
                 } else {
@@ -2859,10 +2839,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                             } else if (copyFrom > -1) {
                                 copyColumns(base, copyFrom, columns, columnTops, indexes, base, i);
                             } else if (copyFrom != Integer.MIN_VALUE) {
-                                // New instance. The slot's index readers belong to the column that held it before,
-                                // which may have had another index type: reloadColumnAt() would reopen them for this
-                                // column with the wrong kind of reader.
-                                freeIndexReaders(base, i);
+                                // new instance
                                 reloadColumnAt(
                                         partitionIndex,
                                         path,

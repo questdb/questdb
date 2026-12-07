@@ -90,7 +90,7 @@ public class GroupByUtf8SinkBenchmark {
             if (Utf8s.compare(sink, row) < 0) {
                 sink.clear();
                 sink.put(row);
-                sinkPtrs[i] = sink.ptr();
+                sinkPtrs[i] = sink.headerPtr();
             }
             acc += sink.size();
         }
@@ -131,7 +131,7 @@ public class GroupByUtf8SinkBenchmark {
             values[i] = new Utf8StringSink();
             rnd.nextUtf8AsciiStr(size, values[i]);
             sink.of(0).put(values[i]);
-            sinkPtrs[i] = sink.ptr();
+            sinkPtrs[i] = sink.headerPtr();
             holder.of(0).clearAndSet(values[i]);
             holderPtrs[i] = holder.colouredPtr();
         }

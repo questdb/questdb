@@ -41,13 +41,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * Fails, once armed, a single read of a live view's own files: the next open of its table's
  * {@code _txn}, which a reader of the table the pool cannot serve makes, or the next open of its
  * checkpoint timeline's superblock, {@code _timeline}, which every read of the timeline makes.
- * Either fault is transient: the open after it goes ahead.
+ * Either fault is transient: the open after it goes ahead. The reads of the view's table can also
+ * fail until the caller stops them.
  */
 class LiveViewTableReadFault extends TestFilesFacadeImpl {
     private final AtomicInteger failedTimelineOpens = new AtomicInteger();
     private final AtomicInteger failedTxnOpens = new AtomicInteger();
     private final AtomicReference<String> timelineDirName = new AtomicReference<>();
     private final AtomicReference<String> txnDirName = new AtomicReference<>();
+    private volatile boolean isTxnFailureLasting;
 
     private static boolean isFileOf(LPSZ name, String dirName, String fileName) {
         return Utf8s.containsAscii(name, Files.SEPARATOR + dirName + Files.SEPARATOR)
@@ -57,7 +59,9 @@ class LiveViewTableReadFault extends TestFilesFacadeImpl {
     @Override
     public long openRO(LPSZ name) {
         final String dirName = txnDirName.get();
-        if (dirName != null && isFileOf(name, dirName, TableUtils.TXN_FILE_NAME) && txnDirName.compareAndSet(dirName, null)) {
+        if (dirName != null
+                && isFileOf(name, dirName, TableUtils.TXN_FILE_NAME)
+                && (isTxnFailureLasting || txnDirName.compareAndSet(dirName, null))) {
             failedTxnOpens.incrementAndGet();
             return -1;
         }
@@ -74,6 +78,13 @@ class LiveViewTableReadFault extends TestFilesFacadeImpl {
             return -1;
         }
         return super.openRW(name, opts);
+    }
+
+    // Fails every read of the view's table, as failTheNextViewTableRead fails the next one, until
+    // stopFailingViewTableReads.
+    void failEveryViewTableRead(CairoEngine engine, LiveViewInstance instance) {
+        isTxnFailureLasting = true;
+        failTheNextViewTableRead(engine, instance);
     }
 
     // Fails the next open of the view's _timeline.
@@ -96,5 +107,10 @@ class LiveViewTableReadFault extends TestFilesFacadeImpl {
 
     int getFailedTxnOpens() {
         return failedTxnOpens.get();
+    }
+
+    void stopFailingViewTableReads() {
+        isTxnFailureLasting = false;
+        txnDirName.set(null);
     }
 }

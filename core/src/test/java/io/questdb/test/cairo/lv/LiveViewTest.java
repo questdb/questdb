@@ -64,6 +64,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -95,6 +96,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class LiveViewTest extends AbstractLiveViewTest {
     private static final String APPLY_RETRY_LINE = "live view has committed but unapplied WAL, retrying apply [view=lv";
+    private static final String APPLY_STATE_FAULT_LINE = "could not read live view apply state [view=lv";
     // Past FLUSH EVERY and past the 60 s flush-retry duration budget.
     private static final long PAUSE_PASS_MICROS = 61_000_000L;
     private static final String PAUSE_RN = "count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn";
@@ -404,6 +406,68 @@ public class LiveViewTest extends AbstractLiveViewTest {
         }
         execute("DROP LIVE VIEW lv");
         execute("DROP TABLE base");
+    }
+
+    // A quiet view whose table's tracker is cold - a WAL notification overflow reset it, and a held writer keeps
+    // an apply from initialising it - reads the table's apply state off disk on every pass, and that read keeps
+    // failing. The failure goes to the log at ERROR once, and the apply retry the scan's failed read stands for
+    // gets no further than its own read of the apply state, which fails too. A minute later the failure goes to
+    // the log again, with the count of the failures in between. Once the read succeeds again, the view is as it
+    // was, charged nothing. With isRestarted the view restarted before the passes, so each pass's restart
+    // recovery reads the apply state too, and defers the restore.
+    private void assertUnreadableApplyStateLogsOnceAMinute(boolean isRestarted, int firstPassReads, int passReads) throws Exception {
+        final LogCapture capture = new LogCapture();
+        final LiveViewTableReadFault fault = new LiveViewTableReadFault();
+        assertMemoryLeak(fault, () -> {
+            setCurrentMicros(0);
+            createPauseView(PAUSE_SHAPE_LEAD, "TIMESTAMP");
+            capture.start();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                insertPauseRow("2026-04-01T00:00:00.000000Z", 1, 0);
+                drainWalQueue();
+                drivePastFlushEvery(job);
+                if (isRestarted) {
+                    engine.getLiveViewRegistry().clear();
+                    engine.buildViewGraphs();
+                }
+                final LiveViewInstance instance = lvInstance();
+                final TableToken lvToken = instance.getLiveViewToken();
+                try (TableWriter ignored = engine.getWriterUnsafe(lvToken, TableUtils.WAL_2_TABLE_WRITE_REASON)) {
+                    engine.notifyWalTxnRepublisher(lvToken);
+                    Assert.assertFalse(lvTracker().isInitialised());
+                    fault.failEveryViewTableRead(engine, instance);
+                    final int passes = 10;
+                    for (int pass = 0; pass < passes; pass++) {
+                        setCurrentMicros(currentMicros + 10_000);
+                        job.run();
+                    }
+                    final int failedReads = firstPassReads + (passes - 1) * passReads;
+                    Assert.assertEquals(failedReads, fault.getFailedTxnOpens());
+                    capture.drain();
+                    Assert.assertEquals(1, capture.countOccurrences(APPLY_STATE_FAULT_LINE));
+                    capture.assertNotLogged(APPLY_RETRY_LINE);
+                    Assert.assertEquals(isRestarted, !instance.isCheckpointRestoreAttempted());
+
+                    setCurrentMicros(currentMicros + Micros.MINUTE_MICROS);
+                    job.run();
+                    Assert.assertEquals(failedReads + firstPassReads, fault.getFailedTxnOpens());
+                    capture.drain();
+                    Assert.assertEquals(2, capture.countOccurrences(APPLY_STATE_FAULT_LINE));
+                    capture.assertLogged(APPLY_STATE_FAULT_LINE + ", unloggedFailures=" + (failedReads - 1) + ',');
+                    capture.assertNotLogged(APPLY_RETRY_LINE);
+                    fault.stopFailingViewTableReads();
+                }
+                driveRefreshToQuiescence(job);
+                Assert.assertTrue(instance.isCheckpointRestoreAttempted());
+                Assert.assertEquals(0, instance.getRefreshFaultCount());
+                Assert.assertFalse(instance.isInvalid());
+                Assert.assertEquals(lvTracker().getSeqTxn(), lvTracker().getWriterTxn());
+                assertPauseReads("after the reads succeed again", "base");
+            } finally {
+                capture.stop();
+            }
+            execute("DROP LIVE VIEW lv");
+        });
     }
 
     // Creates base (ts, x, wave) and the pause fixture's view over it. Rows tagged wave = 0 are the ones
@@ -1149,6 +1213,13 @@ public class LiveViewTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testApplyRetryOverAnUnreadableApplyStateLogsOnceAMinute() throws Exception {
+        // The scan reads the apply state for its retry on every pass: the first pass twice, the second time in
+        // the retry, and each pass after it once.
+        assertUnreadableApplyStateLogsOnceAMinute(false, 2, 1);
+    }
+
+    @Test
     public void testConfigListedLiveViewPausesUntilUnlisted() throws Exception {
         // A live view listed in cairo.wal.apply.suspended.tables pauses as one an operator suspended does, in
         // both write-denial modes. The list never sets the suspended state, so wal_tables() reports the view
@@ -1563,6 +1634,12 @@ public class LiveViewTest extends AbstractLiveViewTest {
             }
             execute("DROP LIVE VIEW lv");
         });
+    }
+
+    @Test
+    public void testRestartRecoveryOverAnUnreadableApplyStateLogsOnceAMinute() throws Exception {
+        // The restart recovery reads the apply state on every pass too, after the scan, and defers the restore.
+        assertUnreadableApplyStateLogsOnceAMinute(true, 3, 2);
     }
 
     @Test

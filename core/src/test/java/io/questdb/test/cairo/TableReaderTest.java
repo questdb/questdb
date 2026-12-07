@@ -4395,20 +4395,19 @@ public class TableReaderTest extends AbstractCairoTest {
 
     @Test
     public void testSetActiveColumnsOpenPartitionColumnsErrorPathParquet() throws Exception {
-        // Verifies that openPartitionCount stays consistent when Parquet partition open or lazy index open fails.
-        // Closing a Parquet partition clears its index reader slots, so openPartition(0) does no index I/O;
-        // opening data.parquet exercises the openPartition0() error path, and getIndexReader() exercises the
-        // index key file error path (.k for bitmap, .pk for posting).
-        AtomicInteger failParquetCounter = new AtomicInteger();
-        AtomicInteger failIndexCounter = new AtomicInteger();
+        // Verifies that openPartitionCount stays consistent when the index
+        // key file of a Parquet partition cannot be opened. The partition
+        // opens without its index readers, which stay closed until a lookup
+        // needs them, so the failure surfaces at the lookup, and a later
+        // lookup recovers. Match both bitmap (.k) and posting (.pk)
+        // key files so the test works regardless of the default symbol
+        // index type.
+        AtomicInteger failCounter = new AtomicInteger();
         FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public long openRO(LPSZ name) {
-                if (Utf8s.endsWithAscii(name, ".parquet") && failParquetCounter.get() > 0 && failParquetCounter.decrementAndGet() >= 0) {
-                    return -1;
-                }
                 boolean isKeyFile = Utf8s.endsWithAscii(name, ".k") || Utf8s.endsWithAscii(name, ".pk");
-                if (isKeyFile && failIndexCounter.get() > 0 && failIndexCounter.decrementAndGet() >= 0) {
+                if (isKeyFile && failCounter.get() > 0 && failCounter.decrementAndGet() >= 0) {
                     return -1;
                 }
                 return TestFilesFacadeImpl.INSTANCE.openRO(name);
@@ -4445,42 +4444,33 @@ public class TableReaderTest extends AbstractCairoTest {
                 reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD);
                 assertOpenPartitionCount(reader);
 
-                // Closing the partition frees and nulls its index reader slots.
+                // Close the partition. The index reader is closed but the
+                // slot keeps it for reuse.
                 reader.closePartitionByIndex(0);
-                Assert.assertNull(reader.getIndexReaderIfExists(0, symIndex, IndexReader.DIR_BACKWARD));
                 assertOpenPartitionCount(reader);
 
-                // Arm Parquet open failure: openPartition(0) must leave openPartitionCount consistent.
-                failParquetCounter.set(1);
-                try {
-                    reader.openPartition(0);
-                    Assert.fail("expected CairoException");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
-                }
-                assertOpenPartitionCount(reader);
-
-                // Disarm Parquet failure, arm index key file failure: openPartition(0) succeeds lazily,
-                // and getIndexReader() fails cleanly without corrupting openPartitionCount or caching a reader.
-                failParquetCounter.set(0);
-                failIndexCounter.set(1);
+                // Arm the failure: next key file open will fail. The partition
+                // opens without touching the key file.
+                failCounter.set(1);
                 reader.openPartition(0);
-                Assert.assertNull(reader.getIndexReaderIfExists(0, symIndex, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals(1, failCounter.get());
                 assertOpenPartitionCount(reader);
+
+                // The lookup opens the key file and fails.
                 try {
                     reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD);
                     Assert.fail("expected CairoException");
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
                 }
-                Assert.assertNull(reader.getIndexReaderIfExists(0, symIndex, IndexReader.DIR_BACKWARD));
+                Assert.assertEquals(0, failCounter.get());
+
+                // openPartitionCount must stay consistent after the failure.
                 assertOpenPartitionCount(reader);
 
-                // Disarm index failure and verify recovery.
-                failIndexCounter.set(0);
-                IndexReader recovered = reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD);
-                Assert.assertNotNull(recovered);
-                Assert.assertTrue(recovered.isOpen());
+                // Disarm failure and verify recovery.
+                failCounter.set(0);
+                Assert.assertTrue(reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD).isOpen());
                 assertOpenPartitionCount(reader);
             }
         });

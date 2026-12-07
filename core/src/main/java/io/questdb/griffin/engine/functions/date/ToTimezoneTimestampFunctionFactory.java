@@ -39,7 +39,6 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -99,7 +98,6 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
                             timestampType
                     );
                 } catch (NumericException e) {
-                    Misc.free(timestampFunc);
                     throw SqlException.$(timezonePos, "invalid timezone: ").put(tz);
                 }
             } else {

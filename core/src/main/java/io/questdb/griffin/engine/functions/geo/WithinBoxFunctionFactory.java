@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -82,9 +83,14 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
             // Check for NaN or inverted box - if invalid, always return false
             if (Numbers.isNull(minX) || Numbers.isNull(minY) || Numbers.isNull(maxX) || Numbers.isNull(maxY)
                     || minX > maxX || minY > maxY) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
 
+            Misc.free(minXFunc);
+            Misc.free(minYFunc);
+            Misc.free(maxXFunc);
+            Misc.free(maxYFunc);
             return new ConstBoxGeoWithinBoxFunction(xFunc, yFunc, minX, minY, maxX, maxY);
         }
 

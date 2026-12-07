@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -101,6 +102,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
 
             // Check for NaN or negative radius - these return false without error
             if (Numbers.isNull(centerLat) || Numbers.isNull(centerLon) || Numbers.isNull(radius) || radius < 0) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
 
@@ -121,6 +123,9 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
             final double metersPerDegLon = METERS_PER_DEG_LAT * cosLat;
             final double radiusSq = radius * radius;
 
+            Misc.free(centerLatFunc);
+            Misc.free(centerLonFunc);
+            Misc.free(radiusFunc);
             return new ConstCenterGeoWithinRadiusLatLonFunction(
                     latFunc, lonFunc, centerLat, centerLon, metersPerDegLon, radius, radiusSq,
                     latPos, lonPos

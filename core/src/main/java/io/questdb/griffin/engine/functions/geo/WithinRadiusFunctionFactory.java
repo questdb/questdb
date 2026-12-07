@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -88,10 +89,14 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
 
             // Check for NaN or negative radius - if invalid, always return false
             if (Numbers.isNull(centerX) || Numbers.isNull(centerY) || Numbers.isNull(radius) || radius < 0) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
 
             final double radiusSq = radius * radius;
+            Misc.free(centerXFunc);
+            Misc.free(centerYFunc);
+            Misc.free(radiusFunc);
             return new ConstRadiusGeoWithinRadiusFunction(xFunc, yFunc, centerX, centerY, radius, radiusSq);
         }
 

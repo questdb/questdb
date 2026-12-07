@@ -30,7 +30,9 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
@@ -54,11 +56,12 @@ public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
         if (args.getQuick(0).isNullConstant()) {
             throw SqlException.$(argPositions.getQuick(0), "tableName cannot be NULL");
         }
-        final CharSequence tableName = args.getQuick(0).getStrA(null);
+        final CharSequence tableName = Chars.toString(args.getQuick(0).getStrA(null));
         final Function seqTxnArg = args.getQuick(1);
         if (!seqTxnArg.isConstant() && !seqTxnArg.isRuntimeConstant()) {
             throw SqlException.$(argPositions.getQuick(1), "seq_txn argument must be a constant or runtime constant");
         }
+        Misc.free(args.getQuick(0));
         return new WaitWalFunction.WithSeqTxn(tableName, seqTxnArg);
     }
 }

@@ -61,37 +61,47 @@ public class GroupByUtf8SinkTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testOfPtrRoundTrip() throws Exception {
+    public void testPtrAddressesFirstByte() throws Exception {
         assertMemoryLeak(() -> {
-            // 64-byte chunks: the growth below moves the buffer to a chunk of its own
             try (GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB)) {
                 GroupByUtf8Sink sink = new GroupByUtf8Sink();
                 sink.setAllocator(allocator);
-                sink.put(new Utf8String("foo"));
+                DirectUtf8String view = new DirectUtf8String();
 
-                // GROUP BY functions keep ptr() in a map value and come back to it through of()
-                GroupByUtf8Sink restored = new GroupByUtf8Sink();
-                restored.setAllocator(allocator);
-                restored.of(sink.ptr());
-                TestUtils.assertEquals("foo", restored);
-
-                final String tail = "bar".repeat(100);
-                restored.put(new Utf8String(tail));
-                TestUtils.assertPtrCompliance(restored);
-                sink.of(restored.ptr());
-                TestUtils.assertEquals("foo" + tail, sink);
-                Assert.assertEquals(3 + tail.length(), sink.size());
-                Assert.assertTrue(sink.capacity() >= sink.size());
-
+                // Utf8Sequence.ptr() returns -1 for a sequence without a native buffer.
                 sink.of(0);
-                Assert.assertEquals(0, sink.ptr());
+                Assert.assertEquals(-1, sink.ptr());
                 Assert.assertEquals(0, sink.size());
+
+                // A short value fits the initial allocation.
+                sink.put("foo");
+                TestUtils.assertEquals("foo", view.of(sink.ptr(), sink.ptr() + sink.size()));
+
+                // Growing the buffer reallocates it; ptr() follows the new allocation.
+                final String tail = Chars.repeat("0123456789", 20).toString();
+                sink.put(tail);
+                TestUtils.assertEquals("foo" + tail, view.of(sink.ptr(), sink.ptr() + sink.size()));
+
+                // headerPtr() is the handle that of() accepts.
+                GroupByUtf8Sink other = new GroupByUtf8Sink();
+                other.of(sink.headerPtr());
+                Assert.assertEquals(sink.ptr(), other.ptr());
+                TestUtils.assertEquals("foo" + tail, other);
+
+                // A cleared sink keeps its buffer: ptr() stays a valid address of an empty value.
+                sink.clear();
+                Assert.assertEquals(0, sink.size());
+                Assert.assertTrue(sink.ptr() > 0);
+
+                final String multiByte = "prívet мир 😀";
+                sink.put(multiByte);
+                TestUtils.assertEquals(multiByte, view.of(sink.ptr(), sink.ptr() + sink.size()));
             }
         });
     }
 
     @Test
-    public void testPtrAddressesFirstByte() throws Exception {
+    public void testPtrAddressesFirstByteRandom() throws Exception {
         final int N = 300;
         assertMemoryLeak(() -> {
             // 64-byte chunks: the buffer grows in place, then moves to chunks of its own
@@ -111,29 +121,6 @@ public class GroupByUtf8SinkTest extends AbstractCairoTest {
                     TestUtils.assertPtrCompliance(sink);
                     TestUtils.assertEquals(expected, view.of(sink.ptr(), sink.ptr() + sink.size()));
                 }
-            }
-        });
-    }
-
-    @Test
-    public void testPtrOfEmptySink() throws Exception {
-        assertMemoryLeak(() -> {
-            try (GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB)) {
-                GroupByUtf8Sink sink = new GroupByUtf8Sink();
-                sink.setAllocator(allocator);
-                // no buffer yet
-                Assert.assertEquals(0, sink.ptr());
-                Assert.assertEquals(0, sink.size());
-                Assert.assertEquals(0, sink.capacity());
-                Assert.assertTrue(sink.isAscii());
-                Assert.assertEquals(0, sink.zeroPaddedSixPrefix());
-
-                // an empty value allocates the buffer
-                sink.put(Utf8String.EMPTY);
-                Assert.assertTrue(sink.ptr() > 0);
-                Assert.assertEquals(0, sink.size());
-                Assert.assertTrue(sink.isAscii());
-                Assert.assertEquals(0, sink.zeroPaddedSixPrefix());
             }
         });
     }

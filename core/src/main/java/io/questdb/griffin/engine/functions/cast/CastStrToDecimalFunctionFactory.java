@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -85,7 +86,14 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
         Function value = args.getQuick(0);
         int argPosition = argPositions.getQuick(0);
         int targetType = args.getQuick(1).getType();
-        return newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+        if (value.isConstant()) {
+            final Function result = newConstantInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+            Misc.freeObjList(args);
+            return result;
+        }
+        final Function result = newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static ConstantFunction newConstantInstance(Decimal256 decimal, int position, int targetType, Function value) {

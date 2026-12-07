@@ -85,11 +85,10 @@ public final class IndexFactory {
     }
 
     /**
-     * Whether {@link #createReader} makes the reader's kind for this index type. {@link IndexReader#of} reopens a
-     * reader on another column's files of its own kind only: it cannot turn a bitmap reader into a posting reader,
-     * or back.
+     * Whether {@code reader} is the kind of reader that {@link #createReader} builds for {@code indexType}. All
+     * POSTING encodings share one kind. No reader is the reader of a column without an index.
      */
-    public static boolean isReaderOfType(byte indexType, IndexReader reader) {
+    public static boolean isReaderOf(byte indexType, IndexReader reader) {
         return switch (indexType) {
             case IndexType.BITMAP -> reader instanceof AbstractBitmapIndexReader;
             case IndexType.POSTING, IndexType.POSTING_DELTA, IndexType.POSTING_EF ->
