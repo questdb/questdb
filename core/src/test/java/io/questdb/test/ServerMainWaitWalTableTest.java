@@ -24,12 +24,15 @@
 
 package io.questdb.test;
 
+import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.client.cutlass.http.client.Fragment;
 import io.questdb.client.cutlass.http.client.HttpClient;
+import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.http.client.HttpClientFactory;
 import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.log.Log;
@@ -44,12 +47,15 @@ import org.junit.Before;
 import org.junit.Test;
 import org.postgresql.util.PSQLException;
 
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -378,6 +384,31 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testServerCloseErrorsOnFoldedWaitWalTable() throws Exception {
+        // RuntimeConstFunction folds composite wait_wal_table subtrees and evaluates them in
+        // init(). WaitWalFunction.abortedException() carries STATE_BROKEN_CONNECTION so
+        // RuntimeConstFunction.isDeferrableRuntimeError() propagates shutdown aborts instead of
+        // swallowing them into empty HTTP 200 / PGWire results or morphing non-empty scans into
+        // "cancelled by user".
+        assertServerCloseAbortsFoldedWait(
+                "SELECT CASE WHEN x = 1 THEN NOT wait_wal_table('foo') ELSE false END FROM s_empty",
+                true
+        );
+        assertServerCloseAbortsFoldedWait(
+                "SELECT CASE WHEN x = 1 THEN NOT wait_wal_table('foo') ELSE false END FROM s_nonempty",
+                true
+        );
+        assertServerCloseAbortsFoldedWait(
+                "SELECT v > 0 AND NOT wait_wal_table('foo', 1) FROM foo",
+                true
+        );
+        assertServerCloseAbortsFoldedWait(
+                "SELECT * FROM foo WHERE NOT wait_wal_table('foo') AND v > 0",
+                false
+        );
+    }
+
+    @Test
     public void testWaitWalTableErrorsOnDroppedTable() throws Exception {
         assertMemoryLeak(() -> {
             // WAL apply disabled, very long query timeout: the only way the wait can
@@ -458,6 +489,96 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                 );
             }
         });
+    }
+
+    @Test
+    public void testWaitWalTableErrorsOnSuspendedTableWhenFolded() throws Exception {
+        // WaitWalFunction.throwIfTerminated() raises CairoException.tableSuspended(tableName)
+        // (errno TABLE_SUSPENDED, not NON_CRITICAL), so RuntimeConstFunction propagates the
+        // suspension error on an empty scan instead of returning HTTP 200 / empty PGWire rows.
+        final String sql = "SELECT CASE WHEN x = 1 THEN NOT wait_wal_table('foo') ELSE false END FROM s_empty";
+        for (boolean useHttp : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                resetDbDirectory();
+                try (final ServerMain serverMain = ServerMain.create(root, new HashMap<>() {{
+                    put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+                    put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "120s");
+                }})) {
+                    serverMain.start();
+                    setupFoldedWaitTables();
+
+                    final CountDownLatch clientDone = new CountDownLatch(1);
+                    final AtomicReference<Throwable> pgError = new AtomicReference<>();
+                    final AtomicReference<String> httpStatus = new AtomicReference<>();
+                    final AtomicReference<String> httpBody = new AtomicReference<>();
+                    final AtomicReference<Throwable> unexpectedFailure = new AtomicReference<>();
+                    final Thread waiter = new Thread(() -> {
+                        try {
+                            if (useHttp) {
+                                try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance()) {
+                                    HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT);
+                                    request.GET().url("/exec").query("query", sql);
+                                    try (HttpClient.ResponseHeaders headers = request.send()) {
+                                        headers.await();
+                                        httpStatus.set(headers.getStatusCode().toString());
+                                        StringSink sink = new StringSink();
+                                        drainResponse(headers.getResponse(), sink);
+                                        httpBody.set(sink.toString());
+                                    }
+                                }
+                            } else {
+                                try (
+                                        Connection conn = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                                        Statement stmt = conn.createStatement();
+                                        ResultSet rs = stmt.executeQuery(sql)
+                                ) {
+                                    while (rs.next()) {
+                                        // drain
+                                    }
+                                }
+                            }
+                        } catch (PSQLException e) {
+                            pgError.set(e);
+                        } catch (Throwable th) {
+                            unexpectedFailure.set(th);
+                        } finally {
+                            clientDone.countDown();
+                        }
+                    }, "wait-wal-table-suspended-folded-" + (useHttp ? "http" : "pg"));
+                    waiter.setDaemon(true);
+                    waiter.start();
+
+                    awaitWaiterRegistered(serverMain);
+                    final TableToken fooToken = serverMain.getEngine().verifyTableName("foo");
+                    serverMain.getEngine().getTableSequencerAPI().suspendTable(fooToken, ErrorTag.NONE, "test suspend");
+
+                    Assert.assertTrue("waiting client did not finish after suspend", clientDone.await(10, TimeUnit.SECONDS));
+                    waiter.join(5_000);
+                    Assert.assertFalse("waiter thread did not terminate", waiter.isAlive());
+                    if (unexpectedFailure.get() != null) {
+                        throw new AssertionError("unexpected waiter failure", unexpectedFailure.get());
+                    }
+
+                    if (useHttp) {
+                        Assert.assertEquals("400", httpStatus.get());
+                        TestUtils.assertContains(httpBody.get(), "table is suspended [tableName=foo]");
+                    } else {
+                        Assert.assertNotNull("expected PSQLException on suspended table", pgError.get());
+                        TestUtils.assertContains(pgError.get().getMessage(), "table is suspended [tableName=foo]");
+                    }
+
+                    // Server and connections stay healthy after the failure.
+                    try (
+                            Connection conn = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                            Statement stmt = conn.createStatement();
+                            ResultSet rs = stmt.executeQuery("SELECT 1")
+                    ) {
+                        Assert.assertTrue(rs.next());
+                        Assert.assertEquals(1, rs.getInt(1));
+                    }
+                }
+            });
+        }
     }
 
     @Test
@@ -970,6 +1091,101 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
         });
     }
 
+    private static void assertServerCloseAbortsFoldedWait(String sql, boolean parallelFilterEnabled) throws Exception {
+        for (boolean useHttp : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                resetDbDirectory();
+                final Map<String, String> env = new HashMap<>();
+                env.put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+                env.put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "120s");
+                if (!parallelFilterEnabled) {
+                    env.put(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_ENABLED.getEnvVarName(), "false");
+                }
+                final ServerMain serverMain = ServerMain.create(root, env);
+                boolean isServerClosed = false;
+                try {
+                    serverMain.start();
+                    setupFoldedWaitTables();
+
+                    final CountDownLatch clientDone = new CountDownLatch(1);
+                    final AtomicReference<Throwable> pgError = new AtomicReference<>();
+                    final AtomicReference<String> httpStatus = new AtomicReference<>();
+                    final AtomicReference<String> httpBody = new AtomicReference<>();
+                    final AtomicReference<Throwable> httpTransportError = new AtomicReference<>();
+                    final AtomicBoolean pgSucceeded = new AtomicBoolean();
+                    final Thread waiter = new Thread(() -> {
+                        try {
+                            if (useHttp) {
+                                try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance()) {
+                                    HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT);
+                                    request.GET().url("/exec").query("query", sql);
+                                    try (HttpClient.ResponseHeaders headers = request.send()) {
+                                        headers.await();
+                                        httpStatus.set(headers.getStatusCode().toString());
+                                        StringSink sink = new StringSink();
+                                        drainResponse(headers.getResponse(), sink);
+                                        httpBody.set(sink.toString());
+                                    }
+                                }
+                            } else {
+                                try (
+                                        Connection conn = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                                        Statement stmt = conn.createStatement();
+                                        ResultSet rs = stmt.executeQuery(sql)
+                                ) {
+                                    while (rs.next()) {
+                                        // drain
+                                    }
+                                    pgSucceeded.set(true);
+                                }
+                            }
+                        } catch (HttpClientException e) {
+                            httpTransportError.set(e);
+                        } catch (Throwable th) {
+                            pgError.set(th);
+                        } finally {
+                            clientDone.countDown();
+                        }
+                    }, "wait-wal-table-folded-shutdown-" + (useHttp ? "http" : "pg"));
+                    waiter.setDaemon(true);
+                    waiter.start();
+
+                    awaitWaiterRegistered(serverMain);
+
+                    final long closeStartMs = System.currentTimeMillis();
+                    serverMain.close();
+                    isServerClosed = true;
+                    final long closeMs = System.currentTimeMillis() - closeStartMs;
+                    Assert.assertTrue(
+                            "server close blocked on a parked wait_wal_table: took " + closeMs + " ms",
+                            closeMs < 30_000
+                    );
+                    Assert.assertTrue("waiting client did not observe shutdown", clientDone.await(10, TimeUnit.SECONDS));
+                    waiter.join(5_000);
+                    Assert.assertFalse("waiter thread did not terminate", waiter.isAlive());
+
+                    if (useHttp) {
+                        if (httpTransportError.get() == null) {
+                            Assert.assertNull("unexpected HTTP client error", pgError.get());
+                            Assert.assertEquals("expected HTTP 400 on shutdown for " + sql + ", body=" + httpBody.get(), "400", httpStatus.get());
+                            TestUtils.assertContains(httpBody.get(), "wait_wal_table aborted, connection closing [tableName=foo]");
+                        }
+                    } else {
+                        Assert.assertFalse("PGWire query succeeded on shutdown for " + sql, pgSucceeded.get());
+                        Assert.assertNotNull("expected PGWire error on shutdown for " + sql, pgError.get());
+                        if (pgError.get() instanceof PSQLException psql && psql.getServerErrorMessage() != null) {
+                            TestUtils.assertContains(psql.getMessage(), "wait_wal_table aborted, connection closing [tableName=foo]");
+                        }
+                    }
+                } finally {
+                    if (!isServerClosed) {
+                        serverMain.close();
+                    }
+                }
+            });
+        }
+    }
+
     /**
      * Blocks until the {@code wait_wal_table} body has registered a waiter on the named
      * table's tracker. Replaces fixed {@code Os.sleep()} synchronization: on a slow CI
@@ -1004,6 +1220,12 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
         while ((fragment = response.recv()) != null) {
             Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), sink);
         }
+    }
+
+    private static void resetDbDirectory() throws Exception {
+        final java.nio.file.Path dbDir = Paths.get(root.toString(), PropServerConfiguration.DB_DIRECTORY);
+        TestUtils.removeTestPath(dbDir.toString());
+        Files.createDirectories(dbDir);
     }
 
     private static void runCancelledWaitFuzz(Rnd tr, AtomicInteger counter) throws Exception {
@@ -1286,5 +1508,18 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
         );
         Assert.assertEquals("multi-waiter suspend produced helper failures", 0, helperFailures.get());
         counter.incrementAndGet();
+    }
+
+    private static void setupFoldedWaitTables() throws Exception {
+        try (
+                Connection setupConn = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                Statement stmt = setupConn.createStatement()
+        ) {
+            stmt.execute("CREATE TABLE foo (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            stmt.execute("INSERT INTO foo VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            stmt.execute("CREATE TABLE s_empty (x INT)");
+            stmt.execute("CREATE TABLE s_nonempty (x INT)");
+            stmt.execute("INSERT INTO s_nonempty VALUES (1)");
+        }
     }
 }

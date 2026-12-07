@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.qwp;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
@@ -456,6 +457,14 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                 QwpEgressUpgradeProcessor.mapErrorStatus(CairoException.queryCancelled(), true));
         Assert.assertEquals(STATUS_LIMIT_EXCEEDED,
                 QwpEgressUpgradeProcessor.mapErrorStatus(CairoException.queryDisconnected(-1), true));
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(
+                CairoException.nonCritical()
+                        .put("wait_wal_table aborted, connection closing [tableName=t]")
+                        .setInterruptionReason(SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION),
+                true
+        ));
+        Assert.assertEquals(STATUS_INTERNAL_ERROR,
+                QwpEgressUpgradeProcessor.mapErrorStatus(CairoException.tableSuspended("t"), true));
         Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(
                 CairoException.nonCritical().put("oom").setOutOfMemory(true), true));
         Assert.assertEquals(STATUS_SECURITY_ERROR, QwpEgressUpgradeProcessor.mapErrorStatus(

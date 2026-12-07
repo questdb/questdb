@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionParser;
@@ -1661,12 +1662,21 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(
                 CairoException.tableDropped(new TableToken("t", "t", null, 1, false, false, false))
         ));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(
+                CairoException.tableSuspended(new TableToken("t", "t", null, 1, false, false, false))
+        ));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.tableSuspended("t")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.tableDoesNotExist("t")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.partitionManipulationRecoverable().put("p")));
 
         // Non-deferrable CairoException flags on NON_CRITICAL errno
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.nonCritical().setOutOfMemory(true).put("oom")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.queryTimedOut()));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(
+                CairoException.nonCritical()
+                        .put("wait_wal_table aborted, connection closing [tableName=t]")
+                        .setInterruptionReason(SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION)
+        ));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.nonCritical().setCancellation(true).put("cancelled")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.authorization().put("denied")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.readOnlyAccess()));

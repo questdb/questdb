@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.PlanSink;
@@ -159,7 +160,8 @@ public class WaitWalFunction extends BooleanFunction implements Function {
         return CairoException.nonCritical()
                 .put("wait_wal_table aborted, connection closing [tableName=")
                 .put(tableName)
-                .put(']');
+                .put(']')
+                .setInterruptionReason(SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION);
     }
 
     private void throwIfCancelled(
@@ -178,7 +180,7 @@ public class WaitWalFunction extends BooleanFunction implements Function {
 
     private void throwIfTerminated() {
         if (seqTxnTracker.isSuspended()) {
-            throw CairoException.nonCritical().put("table is suspended [tableName=").put(tableName).put("]");
+            throw CairoException.tableSuspended(tableName);
         }
         if (seqTxnTracker.isDropped()) {
             throw CairoException.tableDoesNotExist(tableToken.getTableName());
