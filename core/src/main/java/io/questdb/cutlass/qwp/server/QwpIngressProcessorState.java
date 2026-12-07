@@ -178,6 +178,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // seqTxns map onto the wire. Kept for the connection's lifetime -- the client keeps its per-name
     // watermarks just as long -- and populated only when durable ack is enabled.
     private final CharSequenceObjHashMap<TableIncarnation> tableIncarnations = new CharSequenceObjHashMap<>();
+    private final StringSink unreplicableTableName = new StringSink();
     private long bufferAddress;
     private int bufferPosition;
     private int bufferSize;
@@ -310,6 +311,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // committed. Enforced in setHighestProcessedSequence as a last resort; the
     // upgrade processor's ack path must not attempt the advance to begin with.
     private boolean uncommittedDeferredRows;
+    private boolean unreplicableErrorSent;
+    private long unreplicableSequence = -1;
     // Commit batch: consecutive plain frames of one receive pass, of any tables, whose
     // rows are appended to their tables' writers and committed together, one WAL txn
     // per table (commitBatchEntries). A commit is a sequencer txn, a txn-log record, an
@@ -555,7 +558,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             final long pendingSeqTxn = pendingDurableSeqTxns.get(tableName);
             final long coveredSeqTxn = resolveCoveredSeqTxn(registry, isReplicatedPrimary, tableName, incarnation, pendingSeqTxn);
             if (coveredSeqTxn < pendingSeqTxn) {
-                isDurableProgressSnapshotFullyUploaded = false;
+                if (!isReplicatedPrimary
+                        || !isAllReplicableWorkUploaded(registry, tableName, incarnation, pendingSeqTxn, true)) {
+                    isDurableProgressSnapshotFullyUploaded = false;
+                }
             }
             if (coveredSeqTxn > lastDurableSeqTxns.get(tableName)) {
                 durableProgressSnapshot.put(tableName, coveredSeqTxn);
@@ -1257,7 +1263,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             }
             final long pendingSeqTxn = pendingDurableSeqTxns.get(tableName);
             if (resolveCoveredSeqTxn(registry, isReplicatedTier, tableName, incarnation, pendingSeqTxn) < pendingSeqTxn) {
-                return false;
+                if (!isReplicatedTier
+                        || !isAllReplicableWorkUploaded(registry, tableName, incarnation, pendingSeqTxn, false)) {
+                    return false;
+                }
             }
         }
         return true;
@@ -1622,6 +1631,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         localDurableProgressSnapshot.clear();
         isDurableProgressSnapshotFullyUploaded = false;
         isSendingLocalDurableAck = false;
+        unreplicableTableName.clear();
+        unreplicableSequence = -1;
+        unreplicableErrorSent = false;
         releaseIncarnations();
         // A pooled context must not keep the staging memory.
         freeStagedFrame();
@@ -2240,6 +2252,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 return onCommitBatchFailed(entry);
             }
             try {
+                throwIfReplicatedAckRefused(entry.tud.getTableToken());
                 tudCache.commitBatch(entry.tud, committedTxnConsumer);
             } catch (Throwable th) {
                 tudCache.setDistressed();
@@ -2727,6 +2740,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     final TableIncarnation retired = acquireIncarnation()
                             .of(tableName, incarnation.dirName, incarnation.seqTxnOffset);
                     retired.highestWireSeqTxn = pendingDurableSeqTxns.valueAt(pendingIndex);
+                    retired.lastCommittedSequence = incarnation.lastCommittedSequence;
                     retiredIncarnations.add(retired);
                 }
                 // Place the new directory's values above every value reported for the name so far.
@@ -2735,7 +2749,82 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         final long wireSeqTxn = seqTxn + incarnation.seqTxnOffset;
         incarnation.highestWireSeqTxn = Math.max(incarnation.highestWireSeqTxn, wireSeqTxn);
+        final long currentSeq = Math.max(0L, messageSequence - 1L);
+        if (currentSeq > incarnation.lastCommittedSequence) {
+            incarnation.lastCommittedSequence = currentSeq;
+        }
         return wireSeqTxn;
+    }
+
+    public CharSequence buildUnreplicableDurableErrorMessage() {
+        rejectMsg.clear();
+        rejectMsg.put("cannot acknowledge a write as replicated to a table that replicates nowhere [table=")
+                .put(unreplicableTableName)
+                .put(']');
+        return rejectMsg;
+    }
+
+    public long getUnreplicableSequence() {
+        return unreplicableSequence;
+    }
+
+    public boolean hasUnreplicablePendingWork() {
+        return unreplicableSequence >= 0;
+    }
+
+    public boolean isUnreplicableErrorSent() {
+        return unreplicableErrorSent;
+    }
+
+    public void markUnreplicableErrorSent() {
+        unreplicableErrorSent = true;
+    }
+
+    private boolean isAllReplicableWorkUploaded(
+            DurableAckRegistry registry,
+            CharSequence tableName,
+            TableIncarnation current,
+            long pendingSeqTxn,
+            boolean recordUnreplicable
+    ) {
+        for (int i = 0, n = retiredIncarnations.size(); i < n; i++) {
+            final TableIncarnation retired = retiredIncarnations.getQuick(i);
+            if (Chars.equals(retired.tableName, tableName)) {
+                final long frontier = readFrontier(registry, true, retired.dirName);
+                final long pendingRaw = retired.highestWireSeqTxn - retired.seqTxnOffset;
+                if (frontier == DurableAckRegistry.TABLE_GONE || frontier >= pendingRaw) {
+                    continue;
+                }
+                final long ceiling = registry.getReplicatedDurableCeiling(retired.dirName);
+                if (pendingRaw <= ceiling || (ceiling >= 0 && frontier < ceiling)) {
+                    return false;
+                }
+                if (recordUnreplicable) {
+                    recordUnreplicableWork(tableName, retired.lastCommittedSequence);
+                }
+            }
+        }
+        final long frontier = readFrontier(registry, true, current.dirName);
+        final long pendingRaw = pendingSeqTxn - current.seqTxnOffset;
+        if (frontier == DurableAckRegistry.TABLE_GONE || frontier >= pendingRaw) {
+            return true;
+        }
+        final long ceiling = registry.getReplicatedDurableCeiling(current.dirName);
+        if (pendingRaw <= ceiling || (ceiling >= 0 && frontier < ceiling)) {
+            return false;
+        }
+        if (recordUnreplicable) {
+            recordUnreplicableWork(tableName, current.lastCommittedSequence);
+        }
+        return true;
+    }
+
+    private void recordUnreplicableWork(CharSequence tableName, long committedSequence) {
+        if (!unreplicableErrorSent && unreplicableSequence < 0) {
+            unreplicableTableName.clear();
+            unreplicableTableName.put(tableName);
+            unreplicableSequence = committedSequence >= 0 ? committedSequence : Math.max(0L, highestProcessedSequence);
+        }
     }
 
     public enum Status {
@@ -2786,6 +2875,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     private static final class TableIncarnation {
         String dirName;
         long highestWireSeqTxn;
+        long lastCommittedSequence;
         long seqTxnOffset;
         // Set only on retired incarnations, which live outside the per-name map.
         CharSequence tableName;
@@ -2799,6 +2889,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             this.dirName = dirName;
             this.seqTxnOffset = seqTxnOffset;
             this.highestWireSeqTxn = -1;
+            this.lastCommittedSequence = -1;
             return this;
         }
     }

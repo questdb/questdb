@@ -52,6 +52,13 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
     private long tableVersion;
 
     /**
+     * Rolls back side effects acquired by {@link #beforeApply()} when execution fails before the
+     * operation commits. Runs outside table writer and role-switch locks. Does nothing by default.
+     */
+    public void abortApply() {
+    }
+
+    /**
      * Authorizes the operation against the current security context.
      * Cached operations must be re-authorized on every execution.
      */

@@ -154,6 +154,43 @@ public class BlockFileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOfClosesFileOnZeroVersion() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    Path zeroVersionPath = getDefinitionFilePath();
+                    Path validPath = new Path().of(root).concat("valid_def_file")
+            ) {
+                FilesFacade ff = configuration.getFilesFacade();
+                try (MemoryCMARW mem = Vm.getCMARWInstance()) {
+                    mem.of(ff, zeroVersionPath.$(), ff.getPageSize(), ff.getPageSize(), 0);
+                    mem.putInt(0, 0);
+                }
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(validPath.$());
+                    commitMsgA1(writer.append(), 1);
+                    writer.commit();
+                }
+
+                try (BlockFileReader reader = new BlockFileReader(configuration)) {
+                    final long mmapBefore = io.questdb.std.Unsafe.getMemUsedByTag(MemoryTag.MMAP_DEFAULT);
+                    try {
+                        reader.of(zeroVersionPath.$());
+                        Assert.fail("Expected exception on zero-version block file");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "expected at least 1 commited data block");
+                    }
+                    // Even before closing the reusable reader, failed of() must have closed and unmapped the file.
+                    Assert.assertEquals(mmapBefore, io.questdb.std.Unsafe.getMemUsedByTag(MemoryTag.MMAP_DEFAULT));
+
+                    // Reusing the same reader on a valid file works cleanly.
+                    reader.of(validPath.$());
+                    Assert.assertTrue(reader.getCursor().hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testReadNonExistingDefinitionFile() throws Exception {
         assertMemoryLeak(() -> {
             try (Path path = getDefinitionFilePath()) {

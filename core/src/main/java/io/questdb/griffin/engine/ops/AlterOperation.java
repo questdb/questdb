@@ -252,10 +252,25 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             case SET_MAT_VIEW_REFRESH_TIMER, SET_MAT_VIEW_REFRESH ->
                     securityContext.authorizeAlterMatViewSetRefreshType(tableToken);
             case FORCE_REINDEX -> securityContext.authorizeTableReindex(tableToken, getAuthColumnNames());
-            default -> {
-                // DO_NOTHING, RENAME_TABLE (handled by engine directly)
+            case EXTENSION -> authorizeExtension(securityContext);
+            case DO_NOTHING, RENAME_TABLE -> {
+                // RENAME_TABLE is authorized by the engine directly.
             }
+            default -> throw CairoException.critical(0)
+                    .put("invalid alter table command [code=").put(command)
+                    .put(", table=").put(tableToken.getTableName()).put(']');
         }
+    }
+
+    /**
+     * Authorizes an {@link #EXTENSION} alter command against the current security context.
+     * Subclasses that produce extension commands must override this method; the base
+     * implementation fails closed.
+     */
+    protected void authorizeExtension(SecurityContext securityContext) {
+        throw CairoException.critical(0)
+                .put("invalid alter table command [code=").put(command)
+                .put(", table=").put(getTableToken().getTableName()).put(']');
     }
 
     @Override

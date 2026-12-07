@@ -51,6 +51,20 @@ public interface DurableAckRegistry {
     long TABLE_GONE = Long.MIN_VALUE;
 
     /**
+     * Returns the highest seqTxn of {@code tableDirName} that can ever reach
+     * {@link DurabilityTier#REPLICATED} durability, or {@link Long#MAX_VALUE} while the table
+     * replicates to at least one active destination, or {@code -1} when no transaction of the
+     * table will ever be replicated. A table detached from every destination at transaction
+     * {@code E} returns {@code E} so pre-detach commits {@code <= E} wait for upload while
+     * post-detach commits {@code > E} are detected as permanently un-replicable.
+     *
+     * @param tableDirName the directory name of the table (matches {@code TableToken.getDirName()})
+     */
+    default long getReplicatedDurableCeiling(CharSequence tableDirName) {
+        return isReplicatedNowhere(tableDirName) ? -1L : Long.MAX_VALUE;
+    }
+
+    /**
      * Returns the highest seqTxn durably replicated (uploaded to the configured object store) for
      * the given table, or -1 if nothing has been replicated yet, the table is unknown to the
      * registry, or durable-ack tracking is not enabled on this server. This is the

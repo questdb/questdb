@@ -900,6 +900,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 }
                 if (state.isDurableAckEnabled()) {
                     trySendDurableAck(context, state);
+                    trySendUnreplicableDurableError(context, state);
                 }
             }
             case QwpIngressProcessorState.SEND_STATE_RESUME_DURABLE_ACK -> {
@@ -907,6 +908,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 state.onResumeDurableAckComplete();
                 LOG.debug().$("Resumed durable ACK sent successfully [fd=").$(context.getFd()).I$();
                 trySendDurableAck(context, state);
+                trySendUnreplicableDurableError(context, state);
             }
             case QwpIngressProcessorState.SEND_STATE_RESUME_ERROR -> {
                 context.resumeResponseSend();
@@ -2242,6 +2244,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // that, the parked ACK bytes would sit unsent in the response sink
         // until the next unrelated write.
         flushPendingAck(context, state);
+        trySendUnreplicableDurableError(context, state);
 
         // A deferred role-change close completes here: the client's durable-ack
         // keepalive PING is the recv-driven poll that observes upload completion
@@ -2802,6 +2805,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             // table with outstanding work, so a partial-frame-only re-entry
             // must not repeat that scan without a meaningful frame event.
             flushPendingAck(context, state, hasProcessedFrame && !hasPolledDurableProgress);
+            trySendUnreplicableDurableError(context, state);
         } catch (ServerDisconnectException e) {
             if (state.isCommitBatchPending()) {
                 // Disconnecting without a CLOSE (a malformed frame): no ack can
@@ -3106,6 +3110,21 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
      * @throws PeerIsSlowToReadException if the client's receive buffer is full (transitions to SEND_STATE_RESUME_ACK)
      * @throws PeerDisconnectedException if the client disconnected
      */
+    private void trySendUnreplicableDurableError(HttpConnectionContext context, QwpIngressProcessorState state)
+            throws PeerDisconnectedException, PeerIsSlowToReadException {
+        if (!state.hasUnreplicablePendingWork()
+                || state.isUnreplicableErrorSent()
+                || !state.isSendReady()
+                || state.hasSentClose()
+                || state.isRoleChangeCloseDeferred()) {
+            return;
+        }
+        final long seq = state.getUnreplicableSequence();
+        state.markSequenceUnresolved(seq);
+        state.markUnreplicableErrorSent();
+        sendErrorResponse(context, state, seq, STATUS_SCHEMA_MISMATCH, state.buildUnreplicableDurableErrorMessage());
+    }
+
     private void trySendAck(HttpConnectionContext context, QwpIngressProcessorState state)
             throws PeerDisconnectedException, PeerIsSlowToReadException {
         assert state.isSendReady() : "trySendAck called in wrong state";

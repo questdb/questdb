@@ -25,9 +25,12 @@
 package io.questdb.test.griffin.engine.ops;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
@@ -36,6 +39,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
+import io.questdb.griffin.engine.ops.OperationDispatcher;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -45,6 +49,8 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * {@link AlterOperation#EXTENSION}: a non-structural command that only a subclass built by an extension of
@@ -171,6 +177,120 @@ public class AlterOperationExtensionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testDispatcherAuthorizesBeforeBeforeApplyAndAbortsOnFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("x");
+            final AtomicInteger beforeApplyCount = new AtomicInteger();
+            final AtomicInteger abortApplyCount = new AtomicInteger();
+
+            final OperationDispatcher<AlterOperation> dispatcher = new OperationDispatcher<>(engine, "test") {
+                @Override
+                protected long apply(AlterOperation operation, TableWriterAPI writer) {
+                    return writer.apply(operation, true);
+                }
+            };
+
+            // 1. Authorization failure prevents beforeApply() from running at all.
+            final AlterOperation denied = new AlterOperation(new LongList(), new ObjList<>()) {
+                @Override
+                public void abortApply() {
+                    abortApplyCount.incrementAndGet();
+                }
+
+                @Override
+                public void beforeApply() {
+                    beforeApplyCount.incrementAndGet();
+                }
+
+                @Override
+                protected void authorizeExtension(SecurityContext securityContext) {
+                    throw CairoException.authorization().put("denied");
+                }
+            }.of(io.questdb.tasks.TableWriterTask.CMD_ALTER_TABLE, AlterOperation.EXTENSION, tableToken, tableToken.getTableId(), 0);
+            try {
+                dispatcher.execute(denied, sqlExecutionContext, null, true);
+                Assert.fail();
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isAuthorizationError());
+            }
+            Assert.assertEquals(0, beforeApplyCount.get());
+            Assert.assertEquals(0, abortApplyCount.get());
+
+            // 2. Failure after beforeApply() invokes abortApply() cleanly.
+            final AlterOperation failingApply = new AlterOperation(new LongList(), new ObjList<>()) {
+                @Override
+                public void abortApply() {
+                    abortApplyCount.incrementAndGet();
+                }
+
+                @Override
+                public long appendExtensionEvent(WalWriter writer) {
+                    throw CairoException.nonCritical().put("apply failed");
+                }
+
+                @Override
+                public void beforeApply() {
+                    beforeApplyCount.incrementAndGet();
+                }
+
+                @Override
+                protected void authorizeExtension(SecurityContext securityContext) {
+                }
+            }.of(io.questdb.tasks.TableWriterTask.CMD_ALTER_TABLE, AlterOperation.EXTENSION, tableToken, tableToken.getTableId(), 0);
+            try {
+                dispatcher.execute(failingApply, sqlExecutionContext, null, true);
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "apply failed");
+            }
+            Assert.assertEquals(1, beforeApplyCount.get());
+            Assert.assertEquals(1, abortApplyCount.get());
+
+            // 3. Un-overridden EXTENSION fails closed in authorize().
+            final AlterOperation baseExtension = new AlterOperationBuilder()
+                    .ofExtension(0, tableToken, tableToken.getTableId())
+                    .build();
+            baseExtension.withSecurityContext(AllowAllSecurityContext.INSTANCE);
+            try {
+                baseExtension.authorize();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertEquals("invalid alter table command [code=31, table=x]", e.getFlyweightMessage());
+            } finally {
+                Misc.free(baseExtension);
+            }
+
+            // 4. Successful execution does not invoke abortApply().
+            final AlterOperation succeeding = new AlterOperation(new LongList(), new ObjList<>()) {
+                @Override
+                public void abortApply() {
+                    abortApplyCount.incrementAndGet();
+                }
+
+                @Override
+                public long appendExtensionEvent(WalWriter writer) {
+                    return writer.appendCustomEvent(EXTENSION_EVENT_TYPE, mem -> mem.putLong(42));
+                }
+
+                @Override
+                public void beforeApply() {
+                    beforeApplyCount.incrementAndGet();
+                }
+
+                @Override
+                protected void authorizeExtension(SecurityContext securityContext) {
+                }
+            }.of(io.questdb.tasks.TableWriterTask.CMD_ALTER_TABLE, AlterOperation.EXTENSION, tableToken, tableToken.getTableId(), 0);
+            try (OperationFuture future = dispatcher.execute(succeeding, sqlExecutionContext, null, true)) {
+                Assert.assertEquals(1, future.getAffectedRowsCount());
+            }
+            Assert.assertEquals(2, beforeApplyCount.get());
+            Assert.assertEquals(1, abortApplyCount.get());
+        });
+    }
+
     private static class ExtensionBuilder extends AlterOperationBuilder {
         @Override
         protected AlterOperation createAlterOperation(LongList extraInfo, ObjList<CharSequence> extraStrInfo) {
@@ -178,6 +298,10 @@ public class AlterOperationExtensionTest extends AbstractCairoTest {
                 @Override
                 public long appendExtensionEvent(WalWriter writer) {
                     return writer.appendCustomEvent(EXTENSION_EVENT_TYPE, mem -> mem.putLong(42));
+                }
+
+                @Override
+                protected void authorizeExtension(SecurityContext securityContext) {
                 }
             };
         }

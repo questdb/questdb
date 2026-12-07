@@ -127,6 +127,115 @@ public class QwpIngressDeferredCloseDurableAckTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testUnreplicablePostDetachCommitEmitsDurableAckThenSchemaMismatchAndDoesNotStallDemote() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicLong durableWatermark = new AtomicLong(-1L);
+            final AtomicLong replicatedCeiling = new AtomicLong(Long.MAX_VALUE);
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+
+            execute("create table tab_detach (v long, ts timestamp) timestamp(ts) partition by day wal");
+
+            try (CairoEngine testEngine = new CairoEngine(new DefaultTestCairoConfiguration(root)) {
+                private final DurableAckRegistry testRegistry = new DurableAckRegistry() {
+                    @Override
+                    public long getLocalDurableSeqTxn(CharSequence tableDirName) {
+                        return -1L;
+                    }
+
+                    @Override
+                    public long getReplicatedDurableCeiling(CharSequence tableDirName) {
+                        return replicatedCeiling.get();
+                    }
+
+                    @Override
+                    public long getReplicatedDurableSeqTxn(CharSequence tableDirName) {
+                        return durableWatermark.get();
+                    }
+
+                    @Override
+                    public boolean isEnabled() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isTierSetAvailable(int tiers) {
+                        return !DurabilityTier.hasLocal(tiers);
+                    }
+
+                    @Override
+                    public void onTableDropped(TableToken tableToken) {
+                    }
+                };
+
+                @Override
+                public @NotNull DurableAckRegistry getDurableAckRegistry() {
+                    return testRegistry;
+                }
+
+                @Override
+                public boolean isReadOnlyMode() {
+                    return readOnly.get();
+                }
+            }) {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(testEngine, httpConfig);
+
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_detach", 10L, 1_000_000L));
+                byte[] frame1 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_detach", 20L, 2_000_000L));
+                byte[] ping1 = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                byte[] ping2 = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                byte[] wire = concat(frame0, frame1, ping1, ping2);
+
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                NativeSocketBuffers buffers = new NativeSocketBuffers();
+                BlockingRecordingRawSocket rawSocket = buffers.socket;
+                try (TestableContext context = new TestableContext(httpConfig, nf, rawSocket, buffers.recvBuffer, RECV_BUFFER_SIZE)) {
+                    QwpIngressProcessorState state = setupState(httpConfig, context, testEngine);
+
+                    // Commit frame0 (seqTxn 1) and frame1 (seqTxn 2) before detach applies.
+                    nf.release(frame0.length);
+                    processor.resumeRecv(context);
+                    nf.release(frame1.length);
+                    processor.resumeRecv(context);
+
+                    // Table detaches at ceiling E = 1 while upload watermark is still 0 (< E):
+                    // PING must NOT emit SCHEMA_MISMATCH yet because pre-detach seqTxn 1 has not uploaded.
+                    replicatedCeiling.set(1L);
+                    durableWatermark.set(0L);
+                    nf.release(ping1.length);
+                    processor.resumeRecv(context);
+                    Assert.assertFalse(state.isUnreplicableErrorSent());
+
+                    // Upload finishes up to ceiling E = 1: next PING emits STATUS_DURABLE_ACK(1) first,
+                    // then terminal STATUS_SCHEMA_MISMATCH for post-detach seqTxn 2 (> E).
+                    durableWatermark.set(1L);
+                    nf.release(ping2.length);
+                    processor.resumeRecv(context);
+
+                    int durableIdx = indexOfDurableAckFrame(rawSocket.sentFrames);
+                    Assert.assertTrue("expected STATUS_DURABLE_ACK for pre-detach txn <= E", durableIdx >= 0);
+                    int errorIdx = -1;
+                    for (int i = durableIdx + 1, n = rawSocket.sentFrames.size(); i < n; i++) {
+                        byte[] f = rawSocket.sentFrames.getQuick(i);
+                        if (f.length >= 3
+                                && (f[0] & 0x0F) == WebSocketOpcode.BINARY
+                                && f[2] == QwpConstants.STATUS_SCHEMA_MISMATCH) {
+                            errorIdx = i;
+                            break;
+                        }
+                    }
+                    Assert.assertTrue("expected STATUS_SCHEMA_MISMATCH after STATUS_DURABLE_ACK", errorIdx > durableIdx);
+                    Assert.assertTrue(state.isUnreplicableErrorSent());
+                    // Coverage check reports true once all replicable work <= E uploaded, so demote does not stall.
+                    Assert.assertTrue(state.isDurableWorkFullyCovered(testEngine.getDurableAckRegistry()));
+                } finally {
+                    buffers.close();
+                }
+            }
+        });
+    }
+
     /**
      * The finding's headline scenario, including the "already parked" variant:
      * a slow client's cumulative ACK blocks BEFORE the demote, so the

@@ -146,17 +146,22 @@ public class BlockFileReader implements Closeable {
         if (file == null) {
             file = new MemoryCMRImpl();
         }
-        file.of(ff, path, pageSize, ff.length(path), MemoryTag.MMAP_DEFAULT);
-        final long version = getVersionVolatile();
-        if (version == 0) {
-            throw CairoException.critical(0)
-                    .put("cannot read block file, expected at least 1 commited data block [path=")
-                    .put(path)
-                    .put(']');
-        }
+        file.of(ff, path, pageSize, fileLen, MemoryTag.MMAP_DEFAULT);
+        try {
+            final long version = getVersionVolatile();
+            if (version == 0) {
+                throw CairoException.critical(0)
+                        .put("cannot read block file, expected at least 1 commited data block [path=")
+                        .put(path)
+                        .put(']');
+            }
 
-        if (memory == null) {
-            memory = new MemoryCARWImpl(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+            if (memory == null) {
+                memory = new MemoryCARWImpl(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+            }
+        } catch (Throwable th) {
+            close();
+            throw th;
         }
     }
 
