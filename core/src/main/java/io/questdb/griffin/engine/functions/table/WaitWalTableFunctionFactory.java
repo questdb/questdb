@@ -31,6 +31,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class WaitWalTableFunctionFactory implements FunctionFactory {
@@ -50,6 +51,7 @@ public class WaitWalTableFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(0), "tableName cannot be NULL");
         }
         final CharSequence tableName = args.getQuick(0).getStrA(null);
+        Misc.freeObjList(args);
         return new WaitWalFunction(tableName, null);
     }
 }

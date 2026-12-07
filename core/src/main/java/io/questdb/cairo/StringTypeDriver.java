@@ -164,7 +164,7 @@ public class StringTypeDriver implements ColumnTypeDriver {
         long auxFileOffset = getAuxVectorOffset(row + 1);
         long dataOffset = row > -1 ? ff.readNonNegativeLong(auxFd, auxFileOffset) : 0;
 
-        if (dataOffset < 0 || dataOffset > 1L << 40 || (row > -1 && dataOffset == 0)) {
+        if (dataOffset < 0 || dataOffset > TableUtils.MAX_VAR_COLUMN_DATA_SIZE || (row > -1 && dataOffset == 0)) {
             throw CairoException.critical(ff.errno())
                     .put("Invalid variable file length offset read from offset file [auxFd=").put(auxFd)
                     .put(", offset=").put(auxFileOffset)
@@ -333,6 +333,34 @@ public class StringTypeDriver implements ColumnTypeDriver {
         dstDataMem.jumpTo(offset);
         dstAuxMem.jumpTo(sortedTimestampsRowCount << LEGACY_VAR_SIZE_AUX_SHL);
         dstAuxMem.putLong(offset);
+    }
+
+    @Override
+    public void rewindAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
+        final long auxOffset = getAuxVectorSize(pos);
+        final long dataOffset;
+        if (auxMem.getAppendOffset() > auxOffset) {
+            // aux[pos], which the row before put, is where the row starts in the data vector (the read is
+            // setAppendAuxMemAppendPosition()'s). Putting it back, rather than jumping to (pos + 1) << SHL, leaves
+            // the aux memory at the row start without mapping the next page when the entry ends a page.
+            auxMem.jumpTo(pos << LEGACY_VAR_SIZE_AUX_SHL);
+            dataOffset = pos > 0 ? Unsafe.getLong(auxMem.getAppendAddress()) : 0;
+            auxMem.putLong(dataOffset);
+        } else if (pos > 0) {
+            // The row wrote no aux entry, but a put that failed can still have written data. Read aux[pos] without
+            // jumping into auxMem: it can sit unmapped after a partition-switch cancel or at a page end.
+            assert auxMem.getAppendOffset() == auxOffset;
+            final long entryAddr = auxMem.map(pos << LEGACY_VAR_SIZE_AUX_SHL, Long.BYTES);
+            dataOffset = entryAddr != 0
+                    ? Unsafe.getLong(entryAddr)
+                    : getDataVectorSizeAtFromFd(auxMem.getFilesFacade(), auxMem.getFd(), pos - 1);
+        } else {
+            assert auxMem.getAppendOffset() == auxOffset;
+            dataOffset = 0;
+        }
+        if (dataMem.getAppendOffset() != dataOffset) {
+            dataMem.jumpTo(dataOffset);
+        }
     }
 
     @Override

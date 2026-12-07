@@ -658,8 +658,11 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
                 ? SuspensionScope.getSupplementalCancellationSignalGeneration()
                 : CancellationBinding.NO_GENERATION;
+        final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                ? SuspensionScope.getCancellationSource()
+                : null;
         if (isFiberSuspendable) {
-            enterReducerCancellationScope();
+            enterReducerCancellationScope(true);
         }
         try {
             if (isActive()) {
@@ -693,6 +696,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                         previousSupplementalCancellationSignal,
                         previousSupplementalCancellationSignalGeneration
                 );
+                SuspensionScope.enterCancellationSource(previousCancellationSource);
             } else {
                 SuspensionScope.restoreMode(suspensionScope, previousMode);
             }

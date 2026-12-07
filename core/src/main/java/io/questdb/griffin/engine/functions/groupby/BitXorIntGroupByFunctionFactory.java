@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -57,8 +58,10 @@ public class BitXorIntGroupByFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             int val = arg.getInt(null);
             if (val == Numbers.INT_NULL) {
+                Misc.freeObjList(args);
                 return IntConstant.NULL;
             }
+            Misc.freeObjList(args);
             return new IntConstant(val);
         }
         return new BitXorIntGroupByFunction(arg);

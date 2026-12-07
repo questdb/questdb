@@ -38,7 +38,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -57,24 +56,19 @@ public class LevelTwoPriceArrayFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        try {
-            for (int i = 1; i < 3; i++) {
-                final int dims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(i).getType());
-                if (dims > 0 && dims != 1) {
-                    throw SqlException.$(argPositions.getQuick(i), "not a one-dimensional array");
-                }
+        for (int i = 1; i < 3; i++) {
+            final int dims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(i).getType());
+            if (dims > 0 && dims != 1) {
+                throw SqlException.$(argPositions.getQuick(i), "not a one-dimensional array");
             }
-            return new LevelTwoPriceArrayFunction(
-                    args.getQuick(0),
-                    args.getQuick(1),
-                    argPositions.getQuick(1),
-                    args.getQuick(2),
-                    argPositions.getQuick(2)
-            );
-        } catch (Throwable e) {
-            Misc.freeObjList(args);
-            throw e;
         }
+        return new LevelTwoPriceArrayFunction(
+                args.getQuick(0),
+                args.getQuick(1),
+                argPositions.getQuick(1),
+                args.getQuick(2),
+                argPositions.getQuick(2)
+        );
     }
 
     private static class LevelTwoPriceArrayFunction extends DoubleFunction implements TernaryFunction {

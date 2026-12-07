@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -101,6 +102,9 @@ public class InDoubleFunctionFactory implements FunctionFactory {
             // bind variable will not be constant
             DoubleList values = new DoubleList(args.size() - 1);
             parseToDouble(args, argPositions, values);
+            for (int i = 1, n = args.size(); i < n; i++) {
+                Misc.free(args.getQuick(i));
+            }
             return new InDoubleConstFunction(args.getQuick(0), values);
         }
 
