@@ -621,7 +621,6 @@ public class FunctionComplexityTest extends AbstractCairoTest {
         // (isExpensiveDirectScanFilter, validateAnchorPurity, offerStateTo, foldBoundaryArgs) see it.
         final Set<String> allowlist = Set.of(
                 "io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction",
-                "io.questdb.griffin.engine.functions.activity.CancelQueryFunctionFactory$Func",
                 "io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable",
                 "io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction",
                 "io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction",
@@ -629,18 +628,6 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchDualPicker",
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchPicker",
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchSinglePicker",
-                "io.questdb.griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction",
-                "io.questdb.griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceVariableFunction",
-                "io.questdb.griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction",
-                "io.questdb.griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$GeoDistanceFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractBooleanFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractDateFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractFloatFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractIntFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractLongFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractShortFunction",
-                "io.questdb.griffin.engine.functions.json.JsonExtractTimestampFunction",
                 "io.questdb.griffin.engine.functions.str.ConcatFunctionFactory$ConstConcatFunction",
                 "io.questdb.griffin.engine.functions.table.WaitWalFunction"
         );

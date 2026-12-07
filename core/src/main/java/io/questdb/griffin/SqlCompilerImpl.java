@@ -187,6 +187,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // execution and every session, so the cleanup job may reclaim under it. Any other operator or
     // function leaves the policy FILTER_ONLY: that costs disk, while the read filter keeps results correct.
     private static final LowerCaseCharSequenceHashSet EXPIRY_ROW_ONLY_FUNCTIONS = new LowerCaseCharSequenceHashSet();
+    private static final int MAX_RETAINED_EXPRESSION_NODES = 16_384;
     private static final Log LOG = LogFactory.getLog(SqlCompilerImpl.class);
     // Raised from two places: once on the parsed model, where it has to win over the more general
     // cross-table rejection, and once on the optimised one, for the joins the optimiser itself
@@ -225,6 +226,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // by compileMatViewQuery(); see captureMatViewWildcards().
     private final IntList matViewWildcards = new IntList();
     private final int maxRecompileAttempts;
+    private final int maxRetainedExpressionNodes;
     private final MemoryMARW mem = Vm.getCMARWInstance();
     private final MessageBus messageBus;
     // the columns the other reads of a view scan, see collectOtherReadDependencies()
@@ -270,6 +272,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             this.engine = engine;
             this.configuration = engine.getConfiguration();
             this.maxRecompileAttempts = configuration.getMaxSqlRecompileAttempts();
+            this.maxRetainedExpressionNodes = Math.max(MAX_RETAINED_EXPRESSION_NODES, configuration.getSqlExpressionPoolCapacity());
             this.queryBuilder = new QueryBuilder(this);
             this.ff = configuration.getFilesFacade();
             this.messageBus = engine.getMessageBus();
@@ -990,6 +993,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getSqlNodePoolCapacityForTesting() {
+        return sqlNodePool.getCapacity();
+    }
+
+    @TestOnly
     public long getSwapJoinOrderCallsForTesting() {
         return optimiser.getSwapJoinOrderCallsForTesting();
     }
@@ -1053,6 +1061,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         // stays refused here exactly as it is for any other bare expression.
         parser.setAnchorAllowed(false);
         return parser.expr(lexer, (IQueryModel) null, this);
+    }
+
+    @TestOnly
+    public void setMaxSubQueryCompilesForTesting(int limit) {
+        codeGenerator.setMaxSubQueryCompilesForTesting(limit);
     }
 
     @TestOnly
@@ -3324,7 +3337,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         // view and the next next() silently nulls the field. Running here covers every retry site,
         // which all funnel through this method.
         freeUntransferredTableNameFunctions();
-        sqlNodePool.clear();
+        if (sqlNodePool.getCapacity() > maxRetainedExpressionNodes) {
+            sqlNodePool.resetCapacity();
+        } else {
+            sqlNodePool.clear();
+        }
         characterStore.clear();
         queryColumnPool.clear();
         queryModelPool.clear();

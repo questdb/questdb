@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionSuspension;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
@@ -51,7 +52,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 class WaitWalFunction extends BooleanFunction implements Function {
-    private final Function seqTxnArg;
+    protected final Function seqTxnArg;
     private final CharSequence tableName;
     private SqlExecutionContext executionContext;
     private long seqTxn;
@@ -272,4 +273,35 @@ class WaitWalFunction extends BooleanFunction implements Function {
         return true;
     }
 
+    static final class WithSeqTxn extends WaitWalFunction implements UnaryFunction {
+
+        WithSeqTxn(CharSequence tableName, Function seqTxnArg) {
+            super(tableName, seqTxnArg);
+        }
+
+        @Override
+        public Function getArg() {
+            return seqTxnArg;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isEquivalentTo(Function other) {
+            return this == other;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+    }
 }

@@ -33,6 +33,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 
@@ -66,6 +67,7 @@ public abstract class AbstractScalarCursorFunction extends NegatableBooleanFunct
         this.leftFunc = leftFunc;
         this.rightFunc = rightFunc;
         this.rightPos = rightPos;
+        CursorFunction.markShareable(rightFunc);
     }
 
     @Override

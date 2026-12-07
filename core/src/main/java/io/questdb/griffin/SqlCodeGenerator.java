@@ -82,6 +82,7 @@ import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
@@ -451,6 +452,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.io.Closeable;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 
 import static io.questdb.cairo.ColumnType.*;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
@@ -471,6 +473,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final VectorAggregateFunctionConstructor COUNT_CONSTRUCTOR = (keyKind, _, _, _) -> new CountVectorAggregateFunction(keyKind);
     private static final FullFatJoinGenerator CREATE_FULL_FAT_AS_OF_JOIN = SqlCodeGenerator::createFullFatAsOfJoin;
     private static final FullFatJoinGenerator CREATE_FULL_FAT_LT_JOIN = SqlCodeGenerator::createFullFatLtJoin;
+    // Upper bound on nested sub-query generations within a single top-level compile.
+    private static final int DEFAULT_MAX_SUBQUERY_COMPILES = 4_096;
     private static final Log LOG = LogFactory.getLog(SqlCodeGenerator.class);
     // Upper bound on WhereClauseParser instances kept cached between top-level compilations. A deeply
     // nested scalar-subquery query grows the pool to its recursion depth on demand; without a cap one
@@ -568,6 +572,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // getSharedPrimary(). A reader of such a model builds a copy of its own, see generateQuery0().
     private final ObjHashSet<QueryModel> freedSharedModels = new ObjHashSet<>();
     private final FunctionParser functionParser;
+    private final ObjStack<Function> functionWalkStack = new ObjStack<>();
     private final IntList groupByFunctionPositions = new IntList();
     private final IntHashSet intHashSet = new IntHashSet();
     private final ObjectPool<IntList> intListPool = new ObjectPool<>(IntList::new, 4);
@@ -636,6 +641,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
     // Each recursively active generate() invocation owns separate parser scratch state.
     private final ObjList<WhereClauseParser> whereClauseParsers = new ObjList<>();
+    // Per active worker-cloning depth: maps each live owner sub-query model to its already-compiled
+    // factory so worker clones borrow it instead of recompiling nested sub-queries.
+    private final ObjList<IdentityHashMap<IQueryModel, RecordCursorFactory>> workerBorrowMaps = new ObjList<>();
     private final WindowJoinAggColumnVectorizedCheck windowJoinAggColumnVectorizedCheck = new WindowJoinAggColumnVectorizedCheck();
     private final WindowJoinColCheckVisitor windowJoinColCheckVisitor = new WindowJoinColCheckVisitor();
     // a bitset of string/symbol columns forced to be serialised as varchar
@@ -653,6 +661,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final BitSet writeTimestampAsNanosB = new BitSet();
     private boolean enableJitNullChecks = true;
     private boolean fullFatJoins = false;
+    private int generateCallCount;
+    private int maxSubQueryCompiles = DEFAULT_MAX_SUBQUERY_COMPILES;
     // Only this RHS leaf must retain a time-frame-capable scan beneath its residual filter.
     private IQueryModel horizonJoinSlaveModel;
     // Set while the input of LATEST ON generates, so joins and set operations copy their stream inputs at the source.
@@ -671,6 +681,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private int symbolPatternSubQueryDepth;
     private boolean symbolPatternSubQuerySpeculated;
     private int whereClauseParserDepth;
+    private int workerBorrowDepth;
     @Nullable
     private UnionSymbolProjectionTestHook unionSymbolProjectionTestHook;
 
@@ -863,6 +874,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (scanFilterComplexityStack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
             scanFilterComplexityStack.resetCapacity();
         }
+        functionWalkStack.clear();
+        for (int i = 0, n = workerBorrowMaps.size(); i < n; i++) {
+            workerBorrowMaps.getQuick(i).clear();
+        }
+        if (workerBorrowMaps.size() > MAX_RETAINED_WHERE_CLAUSE_PARSERS) {
+            workerBorrowMaps.remove(MAX_RETAINED_WHERE_CLAUSE_PARSERS, workerBorrowMaps.size() - 1);
+        }
+        workerBorrowDepth = 0;
         clearSharedFactories();
         generationState.clear();
     }
@@ -887,6 +906,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // Bound the test hook by this generator's lifetime: clear() runs on every compile, so it
         // cannot own the reset, but a hook must never outlive the compiler that installed it.
         unionSymbolProjectionTestHook = null;
+        maxSubQueryCompiles = DEFAULT_MAX_SUBQUERY_COMPILES;
         Misc.free(jitIRMem);
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -1046,8 +1066,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     public RecordCursorFactory generate(@Transient IQueryModel model, @Transient SqlExecutionContext executionContext) throws SqlException {
         final boolean isOutermost = whereClauseParserDepth == 0;
         if (isOutermost) {
+            generateCallCount = 0;
             seenScanFilterCopyIds.clear();
             prunedScanFilterCopyIds.clear();
+        } else {
+            if (++generateCallCount > maxSubQueryCompiles) {
+                throw SqlException.$(model.getModelPosition(), "sub-query compilation limit exceeded [limit=").put(maxSubQueryCompiles).put(']');
+            }
+            if ((generateCallCount & 7) == 0) {
+                executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottled();
+            }
         }
         try {
             return generateAttempt(model, executionContext);
@@ -1055,6 +1083,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (isOutermost) {
                 // The cache borrows factories from the returned tree. A retry can reuse model
                 // identities, so neither borrowed factories nor snapshots may survive an attempt.
+                assert workerBorrowDepth == 0;
+                generateCallCount = 0;
                 generationState.clear();
                 clearSharedFactories();
                 seenScanFilterCopyIds.clear();
@@ -1204,6 +1234,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     @TestOnly
     public int getWhereClauseParserPoolSizeForTesting() {
         return whereClauseParsers.size();
+    }
+
+    @TestOnly
+    public void setMaxSubQueryCompilesForTesting(int limit) {
+        this.maxSubQueryCompiles = limit;
     }
 
     @TestOnly
@@ -4441,6 +4476,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // only when its flag occurs; with no shared workers both views stay empty.
         final ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions = groupByFunctionCount > 0 ? new ObjList<>(workerCount) : null;
         final ObjList<ObjList<Function>> perWorkerKeyFunctions = keyFunctionCount > 0 ? new ObjList<>(workerCount) : null;
+        IdentityHashMap<IQueryModel, RecordCursorFactory> borrowed = null;
+        for (int j = 0, n = retainedIndexes.size(); j < n; j++) {
+            final Function ownerFunction = innerProjectionFunctions.getQuick(retainedIndexes.getQuick(j));
+            if (!ownerFunction.isThreadSafe()) {
+                borrowed = collectShareableCursorFunctions(ownerFunction, borrowed);
+            }
+        }
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowed != null
+                ? functionParser.setBorrowedSubQueryFactories(borrowed)
+                : null;
+        if (borrowed != null) {
+            workerBorrowDepth++;
+        }
         try {
             for (int i = 0; i < workerCount; i++) {
                 PerWorkerFunctionList<GroupByFunction> workerGroupByFunctions = null;
@@ -4457,9 +4505,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final int columnIndex = retainedIndexes.getQuick(j);
                     final Function ownerFunction = innerProjectionFunctions.getQuick(columnIndex);
                     final boolean isOwned = !ownerFunction.isThreadSafe();
-                    final Function function = isOwned
-                            ? functionParser.parseFunction(queryColumns.getQuick(columnIndex).getAst(), metadata, executionContext)
-                            : ownerFunction;
+                    final Function function;
+                    if (isOwned) {
+                        final ExpressionNode ast = queryColumns.getQuick(columnIndex).getAst();
+                        restoreWhereClause(ast, borrowed);
+                        function = functionParser.parseFunction(ast, metadata, executionContext);
+                    } else {
+                        function = ownerFunction;
+                    }
                     if (function instanceof GroupingFunction groupingFunction && isOwned) {
                         IntList keyPositions = queryColumns.getQuick(columnIndex).getGroupingArgKeyPositions();
                         for (int a = 0, an = keyPositions.size(); a < an; a++) {
@@ -4498,6 +4551,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
             throw th;
+        } finally {
+            if (borrowed != null) {
+                functionParser.setBorrowedSubQueryFactories(prevBorrowed);
+                borrowed.clear();
+                workerBorrowDepth--;
+            }
         }
         return new WorkerFunctionLists(perWorkerGroupByFunctions, perWorkerKeyFunctions);
     }
@@ -4514,15 +4573,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final ExpressionNode residualExpression = filter.getResidualExpression();
         assert providerExpression != null;
         final ObjList<Function> workerFilters = new ObjList<>();
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> borrowed = collectShareableCursorFunctions(filter, null);
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowed != null
+                ? functionParser.setBorrowedSubQueryFactories(borrowed)
+                : null;
+        if (borrowed != null) {
+            workerBorrowDepth++;
+        }
         Function workerProvider = null;
         Function workerResidual = null;
         try {
             for (int i = 0; i < sharedQueryWorkerCount; i++) {
-                restoreWhereClause(providerExpression);
+                restoreWhereClause(providerExpression, borrowed);
                 workerProvider = functionParser.parseFunction(providerExpression, metadata, executionContext);
                 assert workerProvider instanceof SymbolKeySetProvider;
                 if (residualExpression != null) {
-                    restoreWhereClause(residualExpression);
+                    restoreWhereClause(residualExpression, borrowed);
                     workerResidual = compileBooleanFilter(residualExpression, metadata, executionContext);
                 }
                 workerFilters.extendAndSet(
@@ -4544,6 +4610,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(workerResidual, th);
             Misc.freeObjList(workerFilters, th);
             throw th;
+        } finally {
+            if (borrowed != null) {
+                functionParser.setBorrowedSubQueryFactories(prevBorrowed);
+                borrowed.clear();
+                workerBorrowDepth--;
+            }
         }
         return workerFilters;
     }
@@ -4590,17 +4662,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 );
             }
             assert filterExpr != null;
-            ObjList<Function> workerFilters = new ObjList<>();
+            final ObjList<Function> workerFilters = new ObjList<>();
+            final IdentityHashMap<IQueryModel, RecordCursorFactory> borrowed = collectShareableCursorFunctions(filter, null);
+            final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowed != null
+                    ? functionParser.setBorrowedSubQueryFactories(borrowed)
+                    : null;
+            if (borrowed != null) {
+                workerBorrowDepth++;
+            }
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
-                    restoreWhereClause(filterExpr); // restore original filters in node query models
+                    restoreWhereClause(filterExpr, borrowed); // restore original filters in unborrowed node query models
                     Function workerFilter = compileBooleanFilter(filterExpr, metadata, executionContext);
                     workerFilters.extendAndSet(i, workerFilter);
                     assert filter.getClass() == workerFilter.getClass();
                 }
             } catch (Throwable th) {
-                Misc.freeObjList(workerFilters);
+                Misc.freeObjList(workerFilters, th);
                 throw th;
+            } finally {
+                if (borrowed != null) {
+                    functionParser.setBorrowedSubQueryFactories(prevBorrowed);
+                    borrowed.clear();
+                    workerBorrowDepth--;
+                }
             }
             return workerFilters;
         } finally {
@@ -14886,27 +14971,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             && GroupByUtils.isParallelismSupported(groupByFunctions)
             ) {
                 boolean supportsParallelism = factory.supportsPageFrameCursor();
-                CompiledFilter compiledFilter = null;
-                MemoryCARW bindVarMemory = null;
-                ObjList<Function> bindVarFunctions = null;
+                RecordCursorFactory filterFactory = null;
+                RecordCursorFactory filterBase = null;
                 Function filter = null;
                 ExpressionNode filterExpr = null;
-                IntHashSet filterUsedColumnIndexes = null;
                 // Try to steal the filter from the nested factory, if possible.
                 // We aim for simple cases such as select key, avg(value) from t where value > 0
                 if (!supportsParallelism && factory.supportsFilterStealing()) {
-                    RecordCursorFactory filterFactory = factory;
-                    factory = factory.getBaseFactory();
-                    assert factory.supportsPageFrameCursor();
-                    compiledFilter = filterFactory.getCompiledFilter();
-                    bindVarMemory = filterFactory.getBindVarMemory();
-                    bindVarFunctions = filterFactory.getBindVarFunctions();
+                    filterFactory = factory;
+                    filterBase = filterFactory.getBaseFactory();
+                    assert filterBase.supportsPageFrameCursor();
                     filter = filterFactory.getFilter();
-                    supportsParallelism = true;
                     filterExpr = filterFactory.getStealFilterExpr();
-                    filterUsedColumnIndexes = new IntHashSet();
-                    collectColumnIndexes(sqlNodeStack, factory.getMetadata(), filterExpr, filterUsedColumnIndexes);
-                    filterFactory.halfClose();
+                    supportsParallelism = true;
                 }
 
                 if (supportsParallelism) {
@@ -14916,18 +14993,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes().addAll(keyTypes);
                     ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes().addAll(valueTypes);
                     ListColumnFilter listColumnFilterCopy = listColumnFilterA.copy();
+                    final RecordMetadata filterMetadata = filterBase != null ? filterBase.getMetadata() : factory.getMetadata();
 
                     if (keyTypesCopy.getColumnCount() == 0) {
                         assert keyFunctions.size() == 0;
                         assert outerProjectionFunctions.size() == groupByFunctions.size();
 
-                        // These calls may throw, so ownership transfer must happen after them
+                        // These calls may throw; keep filterFactory intact until they succeed so the
+                        // outer catch frees the filter factory and every handle it holds on failure.
                         perWorkerGroupByFunctions = compileWorkerGroupByFunctionsConditionally(
                                 executionContext,
                                 model.getColumns(),
                                 innerProjectionFunctions,
                                 executionContext.getSharedQueryWorkerCount(),
-                                factory.getMetadata(),
+                                filterMetadata,
                                 projectionFunctionFlags
                         );
                         perWorkerFilters = compileWorkerFiltersConditionally(
@@ -14935,8 +15014,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 filter,
                                 executionContext.getSharedQueryWorkerCount(),
                                 filterExpr,
-                                factory.getMetadata()
+                                filterMetadata
                         );
+
+                        CompiledFilter compiledFilter = null;
+                        MemoryCARW bindVarMemory = null;
+                        ObjList<Function> bindVarFunctions = null;
+                        IntHashSet filterUsedColumnIndexes = null;
+                        if (filterFactory != null) {
+                            compiledFilter = filterFactory.getCompiledFilter();
+                            bindVarMemory = filterFactory.getBindVarMemory();
+                            bindVarFunctions = filterFactory.getBindVarFunctions();
+                            filterUsedColumnIndexes = new IntHashSet();
+                            collectColumnIndexes(sqlNodeStack, filterMetadata, filterExpr, filterUsedColumnIndexes);
+                            filterFactory.halfClose();
+                            factory = filterBase;
+                        }
 
                         // Transfer ownership to the factory constructor.
                         final ObjList<GroupByFunction> groupByFunctions0 = groupByFunctions;
@@ -14970,7 +15063,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         );
                     }
 
-                    // These calls may throw, so ownership transfer must happen after them.
+                    // These calls may throw; keep filterFactory intact until they succeed so the
+                    // outer catch frees the filter factory and every handle it holds on failure.
                     // perWorkerGroupByFunctions and perWorkerKeyFunctions are catch-visible
                     // owners: if a later step (worker-filter cloning) throws, the catch frees
                     // the compiled projection clones through them.
@@ -14991,8 +15085,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             filter,
                             executionContext.getSharedQueryWorkerCount(),
                             filterExpr,
-                            factory.getMetadata()
+                            filterMetadata
                     );
+
+                    final boolean isDescending = streamKey != null && setStreamGroupByTimestampIndex(
+                            model,
+                            outerProjectionMetadata,
+                            outerProjectionFunctions,
+                            valueTypesCopy.getColumnCount() + streamKeyIndex,
+                            true
+                    );
+
+                    CompiledFilter compiledFilter = null;
+                    MemoryCARW bindVarMemory = null;
+                    ObjList<Function> bindVarFunctions = null;
+                    IntHashSet filterUsedColumnIndexes = null;
+                    if (filterFactory != null) {
+                        compiledFilter = filterFactory.getCompiledFilter();
+                        bindVarMemory = filterFactory.getBindVarMemory();
+                        bindVarFunctions = filterFactory.getBindVarFunctions();
+                        filterUsedColumnIndexes = new IntHashSet();
+                        collectColumnIndexes(sqlNodeStack, filterMetadata, filterExpr, filterUsedColumnIndexes);
+                        filterFactory.halfClose();
+                        factory = filterBase;
+                    }
 
                     // Transfer ownership to the factory constructor. The factory adopts the
                     // per-worker projection clones through the disjoint group-by/key views.
@@ -15010,8 +15126,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     sharedOuterProjectionFunctions = null;
 
                     if (streamKey != null) {
-                        final boolean isDescending = setStreamGroupByTimestampIndex(model, outerProjectionMetadata, outerProjectionFunctions0,
-                                valueTypesCopy.getColumnCount() + streamKeyIndex, true);
                         return generateFill(
                                 model,
                                 new AsyncStreamGroupByRecordCursorFactory(
@@ -19431,8 +19545,101 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         scratch.tempExpressionNodeList.clear();
     }
 
+    private IdentityHashMap<IQueryModel, RecordCursorFactory> acquireWorkerBorrowMap() {
+        while (workerBorrowMaps.size() <= workerBorrowDepth) {
+            workerBorrowMaps.add(new IdentityHashMap<>());
+        }
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> map = workerBorrowMaps.getQuick(workerBorrowDepth);
+        map.clear();
+        return map;
+    }
+
+    private @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> collectShareableCursorFunctions(
+            @NotNull Function root,
+            @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> borrowed
+    ) {
+        assert root != null;
+        functionWalkStack.clear();
+        try {
+            Function current = root;
+            while (current != null) {
+                if (current instanceof CursorFunction cursorFunction) {
+                    if (cursorFunction.isShareableWithWorkers()) {
+                        if (borrowed == null) {
+                            borrowed = acquireWorkerBorrowMap();
+                        }
+                        borrowed.putIfAbsent(cursorFunction.getQueryModel(), cursorFunction.getRecordCursorFactory());
+                    }
+                } else if (current instanceof UnaryFunction unary) {
+                    pushIfWalkable(functionWalkStack, unary.getArg());
+                } else if (current instanceof BinaryFunction binary) {
+                    pushIfWalkable(functionWalkStack, binary.getRight());
+                    pushIfWalkable(functionWalkStack, binary.getLeft());
+                } else if (current instanceof TernaryFunction ternary) {
+                    pushIfWalkable(functionWalkStack, ternary.getRight());
+                    pushIfWalkable(functionWalkStack, ternary.getCenter());
+                    pushIfWalkable(functionWalkStack, ternary.getLeft());
+                } else if (current instanceof QuaternaryFunction quaternary) {
+                    pushIfWalkable(functionWalkStack, quaternary.getFunc3());
+                    pushIfWalkable(functionWalkStack, quaternary.getFunc2());
+                    pushIfWalkable(functionWalkStack, quaternary.getFunc1());
+                    pushIfWalkable(functionWalkStack, quaternary.getFunc0());
+                } else if (current instanceof MultiArgFunction multiArg) {
+                    final ObjList<Function> args = multiArg.args();
+                    assert args != null;
+                    for (int i = args.size() - 1; i >= 0; i--) {
+                        pushIfWalkable(functionWalkStack, args.getQuick(i));
+                    }
+                } else if (current instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter prepared) {
+                    pushIfWalkable(functionWalkStack, prepared.getResidualFilter());
+                    pushIfWalkable(functionWalkStack, prepared.getProviderFunction());
+                }
+                current = functionWalkStack.pop();
+            }
+        } finally {
+            functionWalkStack.clear();
+            if (functionWalkStack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+                functionWalkStack.resetCapacity();
+            }
+        }
+        return borrowed;
+    }
+
+    private static void pushIfWalkable(ObjStack<Function> stack, @Nullable Function function) {
+        if (function != null && !(function instanceof ConstantFunction) && !(function instanceof ColumnFunction)) {
+            stack.push(function);
+        }
+    }
+
     private void restoreWhereClause(ExpressionNode node) {
         processNodeQueryModels(node, RESTORE_WHERE_CLAUSE);
+    }
+
+    private void restoreWhereClause(
+            ExpressionNode node,
+            @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> borrowed
+    ) {
+        if (borrowed == null) {
+            restoreWhereClause(node);
+            return;
+        }
+        sqlNodeStack.clear();
+        while (node != null) {
+            if (node.queryModel != null && !borrowed.containsKey(node.queryModel)) {
+                IQueryModel.restoreWhereClause(expressionNodePool, node.queryModel);
+            }
+            if (node.lhs != null) {
+                sqlNodeStack.push(node.lhs);
+            }
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                sqlNodeStack.push(node.args.getQuick(i));
+            }
+            if (node.rhs != null) {
+                node = node.rhs;
+            } else {
+                node = !sqlNodeStack.isEmpty() ? sqlNodeStack.poll() : null;
+            }
+        }
     }
 
     private GenerationScratch saveScratch(int depth) {

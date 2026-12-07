@@ -34,8 +34,10 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -54,7 +56,7 @@ import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class JsonExtractFunction implements Function {
+public class JsonExtractFunction implements BinaryFunction {
     private static final int INITIAL_DEST_SINK_CAPACITY = 128;
     private static final boolean defaultBool = false;
     private final TimestampDriver driver;
@@ -297,6 +299,11 @@ public class JsonExtractFunction implements Function {
     }
 
     @Override
+    public Function getLeft() {
+        return json;
+    }
+
+    @Override
     public long getLong(Record rec) {
         final Utf8Sequence jsonSeq = json.getVarcharA(rec);
         if (jsonSeq == null || pointer == null) {
@@ -338,6 +345,11 @@ public class JsonExtractFunction implements Function {
     @Override
     public RecordCursorFactory getRecordCursorFactory() {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Function getRight() {
+        return path;
     }
 
     @Override
@@ -461,6 +473,27 @@ public class JsonExtractFunction implements Function {
     }
 
     @Override
+    public boolean isConstant() {
+        // 'pointer' is populated in init(), so never constant-fold before init() runs.
+        return false;
+    }
+
+    @Override
+    public boolean isEquivalentTo(Function other) {
+        if (other == this) {
+            return true;
+        }
+        if (other != null && getClass() == other.getClass()) {
+            final JsonExtractFunction that = (JsonExtractFunction) other;
+            return targetType == that.targetType
+                    && maxSize == that.maxSize
+                    && json.isEquivalentTo(that.json)
+                    && path.isEquivalentTo(that.path);
+        }
+        return false;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json'.
         // Derive the report from 'json' (not the init-populated 'pointer') so it is stable from compile
@@ -471,8 +504,18 @@ public class JsonExtractFunction implements Function {
     }
 
     @Override
+    public boolean isThreadSafe() {
+        return false;
+    }
+
+    @Override
     public boolean shouldMemoize() {
         return true;
+    }
+
+    @Override
+    public void toPlan(PlanSink sink) {
+        sink.val(getName()).val("()");
     }
 
     private long extractLongFromJsonNumber(long res) {

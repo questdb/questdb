@@ -35,6 +35,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import org.jetbrains.annotations.Nullable;
@@ -67,6 +68,7 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
         this.factory = factory;
         this.cursorFunc = cursorFunc;
         this.position = position;
+        CursorFunction.markShareable(cursorFunc);
     }
 
     /**
@@ -136,6 +138,13 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
         // cached, so the predicate is constant across every row of one execution - yet its
         // value is unknown at compile time (it may differ between executions), so it is a
         // runtime constant, not a compile-time constant.
+        return true;
+    }
+
+    @Override
+    public boolean isThreadSafe() {
+        // init() evaluates the sub-query once on the owner thread before workers start; per-row
+        // getBool() only reads the cached boolean field.
         return true;
     }
 

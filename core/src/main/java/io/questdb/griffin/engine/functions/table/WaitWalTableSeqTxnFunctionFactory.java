@@ -59,6 +59,6 @@ public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
         if (!seqTxnArg.isConstant() && !seqTxnArg.isRuntimeConstant()) {
             throw SqlException.$(argPositions.getQuick(1), "seq_txn argument must be a constant or runtime constant");
         }
-        return new WaitWalFunction(tableName, seqTxnArg);
+        return new WaitWalFunction.WithSeqTxn(tableName, seqTxnArg);
     }
 }

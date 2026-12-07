@@ -125,6 +125,7 @@ import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.ScalarSubQueryCompileCache;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.log.Log;
@@ -147,6 +148,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
+import java.util.IdentityHashMap;
 
 import static io.questdb.griffin.SqlKeywords.*;
 
@@ -169,6 +171,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private final IntStack positionStack = new IntStack();
     private final PostOrderTreeTraversalAlgo traverseAlgo = new PostOrderTreeTraversalAlgo();
     private final IntList undefinedVariables = new IntList();
+    // Scoped map of already-compiled owner sub-query factories that worker clones may borrow without
+    // recompiling their IQueryModel; nulled while recursively compiling an unborrowed sub-query.
+    private @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> borrowedSubQueryFactories;
     private boolean cursorFunctionInstantiated;
     // Where the view metadata subquery check records requirements instead of rejecting them, or null, see
     // deferViewMetadataChecks()
@@ -287,6 +292,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         this.functionStack.clear();
         this.lastFunctionFactorySignature = null;
         this.sqlExecutionContext = null;
+        this.borrowedSubQueryFactories = null;
         this.cursorFunctionInstantiated = false;
         this.hasRuntimeConst = false;
     }
@@ -309,6 +315,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
      */
     boolean hasThrowingConversion() {
         return hasThrowingConversion;
+    }
+
+    @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> setBorrowedSubQueryFactories(
+            @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> borrowedSubQueryFactories
+    ) {
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> prev = this.borrowedSubQueryFactories;
+        this.borrowedSubQueryFactories = borrowedSubQueryFactories;
+        return prev;
     }
 
     public Function createBindVariable(SqlExecutionContext sqlExecutionContext, int position, CharSequence name, int expressionType) throws SqlException {
@@ -1065,6 +1079,12 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             // pruning bound's single frozen value instead.
             return new ScalarSubQueryBoundRefFunction(scalarBoundHolder);
         }
+        if (borrowedSubQueryFactories != null) {
+            final RecordCursorFactory borrowed = borrowedSubQueryFactories.get(node.queryModel);
+            if (borrowed != null) {
+                return CursorFunction.borrowed(borrowed, node.queryModel);
+            }
+        }
         final ScalarSubQueryCompileCache compileCache = node.scalarBoundCompileCache;
         if (compileCache != null) {
             // This sub-query was already compiled as a speculative pruning bound that was then
@@ -1081,6 +1101,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         sqlExecutionContext.pushTimestampRequiredFlag(false);
         boolean hasPushedWindowContext = false;
         final SqlExecutionContext.TableFunctionView previousView = sqlExecutionContext.getTableFunctionView();
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowedSubQueryFactories;
+        borrowedSubQueryFactories = null;
         try {
             // The sub-query reads table-name functions through the view it is written in, if any, see
             // ExpressionNode.tableFunctionView, whichever model the compile that reaches it belongs to.
@@ -1091,7 +1113,10 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 sqlExecutionContext.pushWindowContext();
                 hasPushedWindowContext = true;
             }
-            final CursorFunction function = new CursorFunction(sqlCodeGenerator.generate(node.queryModel, sqlExecutionContext));
+            final CursorFunction function = new CursorFunction(
+                    sqlCodeGenerator.generate(node.queryModel, sqlExecutionContext),
+                    node.queryModel
+            );
             // Reject only sub-queries reading a source outside the database. Genuinely
             // non-deterministic functions (now(), sysdate(), rnd_*) inside the sub-query are already
             // rejected while the sub-query is generated, by the guard above, which names the offending
@@ -1112,6 +1137,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             }
             return function;
         } finally {
+            borrowedSubQueryFactories = prevBorrowed;
             sqlExecutionContext.setTableFunctionView(previousView);
             if (hasPushedWindowContext) {
                 sqlExecutionContext.popWindowContext();
