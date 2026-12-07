@@ -28,12 +28,12 @@ import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.WireWriter;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
@@ -99,27 +99,17 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
                 byte[] batch = QwpWireTestFixtures.readServerFrame(in);
                 QwpWireTestFixtures.assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH, QwpConstants.VERSION_3);
 
-                ByteArrayOutputStream expected = new ByteArrayOutputStream();
-                expected.write(QwpEgressMsgKind.RESULT_BATCH);
-                expected.writeBytes(littleEndian(1L)); // request_id
-                expected.write(0); // batch_seq
-                expected.write(0); // delta dictionary start
-                expected.write(0); // delta dictionary entries
-                expected.write(0); // table name length
-                expected.write(1); // row count
-                expected.write(3); // column count
-                writeColumnDef(expected, "n", QwpConstants.TYPE_NULL);
-                writeColumnDef(expected, "x", QwpConstants.TYPE_INT);
-                writeColumnDef(expected, "i", QwpConstants.TYPE_INTERVAL);
-                // n: nothing
-                // x: null flag, value
-                expected.write(0);
-                expected.writeBytes(Arrays.copyOf(littleEndian(7L), 4));
-                // i: null flag, unit, lo, hi
-                expected.write(0);
-                expected.write(QwpConstants.INTERVAL_UNIT_NANOS);
-                expected.writeBytes(littleEndian(1L));
-                expected.writeBytes(littleEndian(2L));
+                WireWriter expected = resultBatchPrelude()
+                        .tableHeader(1)
+                        .schema(
+                                new String[]{"n", "x", "i"},
+                                new byte[]{QwpConstants.TYPE_NULL, QwpConstants.TYPE_INT, QwpConstants.TYPE_INTERVAL}
+                        )
+                        // n: nothing
+                        // x: null flag, value
+                        .u8(0).u32(7)
+                        // i: null flag, unit, lo, hi
+                        .u8(0).u8(QwpConstants.INTERVAL_UNIT_NANOS).i64(1).i64(2);
                 Assert.assertArrayEquals(
                         expected.toByteArray(),
                         Arrays.copyOfRange(batch, QwpConstants.HEADER_SIZE, batch.length)
@@ -231,42 +221,27 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
             QwpWireTestFixtures.assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH, version);
 
             final boolean isVersion3 = version == QwpConstants.VERSION_3;
-            ByteArrayOutputStream expected = new ByteArrayOutputStream();
-            expected.write(QwpEgressMsgKind.RESULT_BATCH);
-            expected.writeBytes(littleEndian(1L)); // request_id
-            expected.write(0); // batch_seq
-            expected.write(0); // delta dictionary start
-            expected.write(0); // delta dictionary entries
-            expected.write(0); // table name length
-            expected.write(1); // row count
-            expected.write(4); // column count
-            writeColumnDef(expected, "s", isVersion3 ? QwpConstants.TYPE_STRING : QwpConstants.TYPE_VARCHAR);
-            writeColumnDef(expected, "v", QwpConstants.TYPE_VARCHAR);
-            writeColumnDef(expected, "d", QwpConstants.TYPE_DECIMAL64);
+            WireWriter expected = resultBatchPrelude()
+                    .tableHeader(1)
+                    .varint(4) // column count
+                    .columnDef("s", isVersion3 ? QwpConstants.TYPE_STRING : QwpConstants.TYPE_VARCHAR)
+                    .columnDef("v", QwpConstants.TYPE_VARCHAR)
+                    .columnDef("d", QwpConstants.TYPE_DECIMAL64);
             if (isVersion3) {
-                expected.write(10); // precision
+                expected.u8(10); // precision
             }
-            writeColumnDef(expected, "a", QwpConstants.TYPE_DOUBLE_ARRAY);
+            expected.columnDef("a", QwpConstants.TYPE_DOUBLE_ARRAY);
             if (isVersion3) {
-                expected.write(2); // dimensions
+                expected.u8(2); // dimensions
             }
             // s and v: null flag, offsets, bytes
             for (String value : new String[]{"ab", "cd"}) {
-                expected.write(0);
-                expected.writeBytes(Arrays.copyOf(littleEndian(0L), 4));
-                expected.writeBytes(Arrays.copyOf(littleEndian(2L), 4));
-                expected.writeBytes(value.getBytes(StandardCharsets.UTF_8));
+                expected.u8(0).u32(0).u32(2).utf8(value);
             }
             // d: null flag, scale, value
-            expected.write(0);
-            expected.write(2);
-            expected.writeBytes(littleEndian(1_234L));
+            expected.u8(0).u8(2).i64(1_234);
             // a: null flag, dimension count, dimension lengths, value
-            expected.write(0);
-            expected.write(2);
-            expected.writeBytes(Arrays.copyOf(littleEndian(1L), 4));
-            expected.writeBytes(Arrays.copyOf(littleEndian(1L), 4));
-            expected.writeBytes(littleEndian(Double.doubleToRawLongBits(1.5)));
+            expected.u8(0).u8(2).u32(1).u32(1).i64(Double.doubleToRawLongBits(1.5));
             Assert.assertArrayEquals(
                     expected.toByteArray(),
                     Arrays.copyOfRange(batch, QwpConstants.HEADER_SIZE, batch.length)
@@ -304,8 +279,17 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
         }
     }
 
-    private static byte[] littleEndian(long value) {
-        return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
+    /**
+     * The RESULT_BATCH body of request 1 up to its table block: msg_kind,
+     * request_id, batch_seq 0 and an empty delta dictionary.
+     */
+    private static WireWriter resultBatchPrelude() {
+        return new WireWriter()
+                .u8(QwpEgressMsgKind.RESULT_BATCH)
+                .i64(1) // request_id
+                .varint(0) // batch_seq
+                .varint(0) // delta dictionary start
+                .varint(0); // delta dictionary entries
     }
 
     private static void sendQuery(OutputStream out, long requestId, String sql) throws Exception {
@@ -314,12 +298,5 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
                 QwpWireTestFixtures.buildQueryRequest(requestId, sql)
         ));
         out.flush();
-    }
-
-    private static void writeColumnDef(ByteArrayOutputStream out, String name, byte wireType) {
-        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
-        out.write(nameBytes.length);
-        out.writeBytes(nameBytes);
-        out.write(wireType);
     }
 }
