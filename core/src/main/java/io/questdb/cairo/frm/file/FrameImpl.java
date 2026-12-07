@@ -34,6 +34,7 @@ import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterMetadata;
 import io.questdb.cairo.IndexType;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.cairo.frm.ColumnTopSink;
 import io.questdb.cairo.frm.DeletedFrameColumn;
@@ -82,6 +83,8 @@ public class FrameImpl implements Frame {
     private final TableWriter.ColumnTaskHandler cthSyncColumnRef = this::cthSyncColumn;
     private final SOUnboundedCountDownLatch doneLatch = new SOUnboundedCountDownLatch();
     private final AtomicInteger errorCount = new AtomicInteger();
+    // See materializeColumnTop: the columns whose appended top rows are written as values, until close().
+    private final IntHashSet materializedTopColumns = new IntHashSet();
     private boolean canWrite = false;
     private ReadOnlyObjList<? extends MemoryCR> columnsMemory;
     private ColumnTopSink columnTopSink;
@@ -195,6 +198,7 @@ public class FrameImpl implements Frame {
         // open gets it as a frame that indexes every column, whatever the previous one asked for.
         this.deferCoveredIndexing = false;
         this.deferPostingIndexing = false;
+        materializedTopColumns.clear();
         if (frameRecycleBin != null && !frameRecycleBin.isClosed()) {
             frameRecycleBin.put(this);
         } else {
@@ -316,6 +320,11 @@ public class FrameImpl implements Frame {
     @Override
     public long getWindowLo() {
         return windowLo;
+    }
+
+    @Override
+    public void materializeColumnTop(int columnIndex) {
+        materializedTopColumns.add(columnIndex);
     }
 
     @Override
@@ -725,7 +734,16 @@ public class FrameImpl implements Frame {
             final FrameColumn targetColumn = targetColumns.getQuick(columnIndex);
             targetColumn.setUpcomingTableTxn(upcomingTableTxn);
             // rowCount is this frame's own tail; getLiveRowCount() is how much of it rows still point at.
-            FrameAlgebra.appendColumn(targetColumn, rowCount, getLiveRowCount(), source1Columns.getQuick(columnIndex), sourceLo, sourceHi, commitMode);
+            FrameAlgebra.appendColumn(
+                    targetColumn,
+                    rowCount,
+                    getLiveRowCount(),
+                    materializedTopColumns.contains(columnIndex),
+                    source1Columns.getQuick(columnIndex),
+                    sourceLo,
+                    sourceHi,
+                    commitMode
+            );
         } catch (Throwable th) {
             onError(columnIndex, th);
         }
