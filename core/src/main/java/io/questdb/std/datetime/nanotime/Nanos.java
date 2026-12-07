@@ -625,7 +625,7 @@ public final class Nanos {
         if (nanos > -1) {
             d = nanos / DAY_NANOS;
         } else {
-            d = (nanos - (DAY_NANOS - 1)) / DAY_NANOS;
+            d = Math.floorDiv(nanos, DAY_NANOS);
             if (d < -3) {
                 return 7 + (int) ((d + 4) % 7);
             }

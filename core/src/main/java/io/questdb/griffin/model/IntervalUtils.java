@@ -2684,6 +2684,59 @@ public final class IntervalUtils {
         }
     }
 
+    private static void applyFixedOffsetToUtcSlow(
+            long offset,
+            LongList intervals,
+            int startIndex,
+            boolean dropEmpty,
+            @Nullable MergeRange dropTarget
+    ) {
+        final int size = intervals.size();
+        int writeIndex = startIndex;
+        for (int i = startIndex; i < size; i += 2) {
+            final long lo = intervals.getQuick(i);
+            final long hi = intervals.getQuick(i + 1);
+            if (lo > hi) {
+                if (!dropEmpty && (offset > 0 ? hi >= Long.MIN_VALUE + 1 + offset : lo <= Long.MAX_VALUE + offset)) {
+                    intervals.setQuick(writeIndex++, lo - offset);
+                    intervals.setQuick(writeIndex++, hi - offset);
+                } else if (dropTarget != null) {
+                    dropTarget.addDropped(lo, lo);
+                }
+                continue;
+            }
+            final long start;
+            final long end;
+            if (offset > 0) {
+                final long minValidLocal = Long.MIN_VALUE + 1 + offset;
+                if (hi < minValidLocal) {
+                    if (dropTarget != null) {
+                        dropTarget.addDropped(lo, hi);
+                    }
+                    continue;
+                }
+                start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : (lo < minValidLocal ? Long.MIN_VALUE + 1 : lo - offset);
+                end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : hi - offset;
+            } else if (offset < 0) {
+                final long maxValidLocal = Long.MAX_VALUE + offset;
+                if (lo > maxValidLocal) {
+                    if (dropTarget != null) {
+                        dropTarget.addDropped(lo, hi);
+                    }
+                    continue;
+                }
+                start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : lo - offset;
+                end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : (hi > maxValidLocal ? Long.MAX_VALUE : hi - offset);
+            } else {
+                start = lo;
+                end = hi;
+            }
+            intervals.setQuick(writeIndex++, start);
+            intervals.setQuick(writeIndex++, end);
+        }
+        intervals.setPos(writeIndex);
+    }
+
     /**
      * Runs the steps of an element that an incremental merge runs before it unions the intervals,
      * see {@link #mergeIncrementally}, on the intervals from {@code steps.lo} on, and then the steps
@@ -10748,55 +10801,22 @@ public final class IntervalUtils {
     static void applyFixedOffsetToUtc(long offset, LongList intervals, int startIndex, boolean dropEmpty, @Nullable MergeRange dropTarget) {
         assert offset != Long.MIN_VALUE;
         final int size = intervals.size();
-        if (size <= startIndex) {
+        if (size <= startIndex || (offset == 0 && !dropEmpty)) {
             return;
         }
-        if (offset == 0 && !dropEmpty) {
-            return;
-        }
-        int writeIndex = startIndex;
+        // Keep the common overflow-free loop small so C2 inlines it into per-day TICK range loops.
+        final long safeLo = offset > 0 ? Long.MIN_VALUE + 1L + offset : Long.MIN_VALUE + 1L;
+        final long safeHi = offset < 0 ? Long.MAX_VALUE + offset : Long.MAX_VALUE - 1L;
         for (int i = startIndex; i < size; i += 2) {
             final long lo = intervals.getQuick(i);
             final long hi = intervals.getQuick(i + 1);
-            if (lo > hi) {
-                if (!dropEmpty && (offset > 0 ? hi >= Long.MIN_VALUE + 1 + offset : lo <= Long.MAX_VALUE + offset)) {
-                    intervals.setQuick(writeIndex++, lo - offset);
-                    intervals.setQuick(writeIndex++, hi - offset);
-                } else if (dropTarget != null) {
-                    dropTarget.addDropped(lo, lo);
-                }
-                continue;
+            if (lo > hi || lo < safeLo || hi > safeHi) {
+                applyFixedOffsetToUtcSlow(offset, intervals, i, dropEmpty, dropTarget);
+                return;
             }
-            final long start;
-            final long end;
-            if (offset > 0) {
-                final long minValidLocal = Long.MIN_VALUE + 1 + offset;
-                if (hi < minValidLocal) {
-                    if (dropTarget != null) {
-                        dropTarget.addDropped(lo, hi);
-                    }
-                    continue;
-                }
-                start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : (lo < minValidLocal ? Long.MIN_VALUE + 1 : lo - offset);
-                end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : hi - offset;
-            } else if (offset < 0) {
-                final long maxValidLocal = Long.MAX_VALUE + offset;
-                if (lo > maxValidLocal) {
-                    if (dropTarget != null) {
-                        dropTarget.addDropped(lo, hi);
-                    }
-                    continue;
-                }
-                start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : lo - offset;
-                end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : (hi > maxValidLocal ? Long.MAX_VALUE : hi - offset);
-            } else {
-                start = lo;
-                end = hi;
-            }
-            intervals.setQuick(writeIndex++, start);
-            intervals.setQuick(writeIndex++, end);
+            intervals.setQuick(i, lo - offset);
+            intervals.setQuick(i + 1, hi - offset);
         }
-        intervals.setPos(writeIndex);
     }
 
     static void localIntervalsToUtc(TimeZoneRules tzRules, LongList intervals, int startIndex, @Nullable long[] nextDstCache) {
@@ -11650,36 +11670,7 @@ public final class IntervalUtils {
                 hasUncheckedDrops = true;
                 return;
             }
-            LongList dropped = droppedIntervals;
-            if (dropped == null) {
-                dropped = new LongList();
-                droppedIntervals = dropped;
-            }
-            final int size = dropped.size();
-            if (size == droppedMergedLim) {
-                if (size == 0) {
-                    dropped.add(lo, effectiveHi);
-                    droppedMergedLim = 2;
-                    hasUncheckedDrops = true;
-                    return;
-                }
-                if (lo >= dropped.getQuick(size - 2)) {
-                    final long prevHi = dropped.getQuick(size - 1);
-                    // The two-clause check avoids prevHi + 1 wrapping around at Long.MAX_VALUE.
-                    if (lo <= prevHi || lo == prevHi + 1) {
-                        if (effectiveHi > prevHi) {
-                            dropped.setQuick(size - 1, effectiveHi);
-                        }
-                        return;
-                    }
-                    dropped.add(lo, effectiveHi);
-                    droppedMergedLim = size + 2;
-                    hasUncheckedDrops = true;
-                    return;
-                }
-            }
-            dropped.add(lo, effectiveHi);
-            hasUncheckedDrops = true;
+            addNonMonotoneDropped(lo, effectiveHi);
         }
 
         // Records disjointCount >= 1 strictly ascending, pairwise non-touching dropped intervals
@@ -11726,41 +11717,7 @@ public final class IntervalUtils {
                 hasUncheckedDrops = false;
                 return -1;
             }
-            assert hasUncheckedDrops && droppedIntervals != null && droppedIntervals.size() > 0;
-            final int size = droppedIntervals.size();
-            final long limit;
-            if (knownLimit >= 0) {
-                limit = knownLimit;
-                lastKnownIntervalLimit = knownLimit;
-            } else if (lastKnownIntervalLimit >= 0) {
-                limit = lastKnownIntervalLimit;
-            } else {
-                final int mergeThreshold = cachedMergeThreshold(configuration);
-                if (!forceCheck && size / 2 < mergeThreshold) {
-                    return -1;
-                }
-                limit = effectiveIntervalLimit(configuration, checks);
-                assert limit >= 0;
-                lastKnownIntervalLimit = limit;
-            }
-            final long maxDropped = DROPPED_INTERVAL_LIMIT_MULTIPLIER * limit;
-            if (size == droppedMergedLim) {
-                if (size / 2 > maxDropped) {
-                    return limit;
-                }
-                hasUncheckedDrops = false;
-                return -1;
-            }
-            final int mergeThreshold = cachedMergeThreshold(configuration);
-            if (size >= nextRangeMergeSize(0, droppedMergedLim, mergeThreshold, maxDropped, true)) {
-                unionAppendedIntervals(droppedIntervals, 0, droppedMergedLim);
-                droppedMergedLim = droppedIntervals.size();
-                if (droppedIntervals.size() / 2 > maxDropped) {
-                    return limit;
-                }
-            }
-            hasUncheckedDrops = false;
-            return -1;
+            return checkNonMonotoneDroppedLimit(configuration, checks, knownLimit, forceCheck);
         }
 
         int droppedIntervalsCapacity() {
@@ -12001,6 +11958,42 @@ public final class IntervalUtils {
             }
         }
 
+        private void addNonMonotoneDropped(long lo, long effectiveHi) {
+            LongList dropped = droppedIntervals;
+            if (dropped == null) {
+                dropped = new LongList();
+                droppedIntervals = dropped;
+            }
+            final int size = dropped.size();
+            if (size == droppedMergedLim) {
+                if (size == 0) {
+                    dropped.add(lo, effectiveHi);
+                    droppedMergedLim = 2;
+                    hasUncheckedDrops = true;
+                    return;
+                }
+                if (lo >= dropped.getQuick(size - 2)) {
+                    final long prevHi = dropped.getQuick(size - 1);
+                    // The two-clause check avoids prevHi + 1 wrapping around at Long.MAX_VALUE.
+                    if (lo <= prevHi || lo == prevHi + 1) {
+                        if (effectiveHi > prevHi) {
+                            dropped.setQuick(size - 1, effectiveHi);
+                        }
+                        return;
+                    }
+                    dropped.add(lo, effectiveHi);
+                    droppedMergedLim = size + 2;
+                    hasUncheckedDrops = true;
+                    return;
+                }
+                // Rewind droppedMergedLim by one interval so daily-reversed multi-slot drops stay
+                // inside the unsorted suffix and merge in place without growing tlUnionScratch.
+                droppedMergedLim = size - 2;
+            }
+            dropped.add(lo, effectiveHi);
+            hasUncheckedDrops = true;
+        }
+
         private int cachedMergeThreshold(CairoConfiguration cfg) {
             int threshold = cachedMergeThreshold;
             if (threshold == 0) {
@@ -12008,6 +12001,49 @@ public final class IntervalUtils {
                 cachedMergeThreshold = threshold;
             }
             return threshold;
+        }
+
+        private long checkNonMonotoneDroppedLimit(
+                CairoConfiguration configuration,
+                int checks,
+                long knownLimit,
+                boolean forceCheck
+        ) {
+            assert hasUncheckedDrops && droppedIntervals != null && droppedIntervals.size() > 0;
+            final int size = droppedIntervals.size();
+            final long limit;
+            if (knownLimit >= 0) {
+                limit = knownLimit;
+                lastKnownIntervalLimit = knownLimit;
+            } else if (lastKnownIntervalLimit >= 0) {
+                limit = lastKnownIntervalLimit;
+            } else {
+                final int mergeThreshold = cachedMergeThreshold(configuration);
+                if (!forceCheck && size / 2 < mergeThreshold) {
+                    return -1;
+                }
+                limit = effectiveIntervalLimit(configuration, checks);
+                assert limit >= 0;
+                lastKnownIntervalLimit = limit;
+            }
+            final long maxDropped = DROPPED_INTERVAL_LIMIT_MULTIPLIER * limit;
+            if (size == droppedMergedLim) {
+                if (size / 2 > maxDropped) {
+                    return limit;
+                }
+                hasUncheckedDrops = false;
+                return -1;
+            }
+            final int mergeThreshold = cachedMergeThreshold(configuration);
+            if (size >= nextRangeMergeSize(0, droppedMergedLim, mergeThreshold, maxDropped, true)) {
+                unionAppendedIntervals(droppedIntervals, 0, droppedMergedLim);
+                droppedMergedLim = droppedIntervals.size();
+                if (droppedIntervals.size() / 2 > maxDropped) {
+                    return limit;
+                }
+            }
+            hasUncheckedDrops = false;
+            return -1;
         }
     }
 

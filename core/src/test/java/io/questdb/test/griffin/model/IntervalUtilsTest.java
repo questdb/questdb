@@ -929,6 +929,50 @@ public class IntervalUtilsTest {
         expected.clear();
         expected.add(Long.MIN_VALUE + 1, Long.MIN_VALUE + hour);
         TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        // Pure fast path (all intervals inside [safeLo, safeHi]) for positive, negative, and zero fixed offset.
+        intervals.clear();
+        intervals.add(day, day + hour - 1);
+        intervals.add(day + 2 * hour, day + 3 * hour - 1);
+        IntervalUtils.localIntervalsToUtc(plusTwo, intervals, 0);
+        expected.clear();
+        expected.add(day - 2 * hour, day - hour - 1);
+        expected.add(day, day + hour - 1);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        final TimeZoneRules zeroTz = new FixedTimeZoneRule(0L);
+        intervals.clear();
+        intervals.add(day, day + hour - 1);
+        intervals.add(day + 2 * hour, day + hour); // empty dropped on slow-path transition after fast-path prefix
+        intervals.add(day + 3 * hour, day + 4 * hour - 1);
+        IntervalUtils.localIntervalsToUtc(zeroTz, intervals, 0);
+        expected.clear();
+        expected.add(day, day + hour - 1);
+        expected.add(day + 3 * hour, day + 4 * hour - 1);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        // Extreme offsets Long.MAX_VALUE and Long.MIN_VALUE + 1 (-Long.MAX_VALUE) without safeLo/safeHi overflow.
+        final TimeZoneRules maxPosTz = new FixedTimeZoneRule(Long.MAX_VALUE);
+        intervals.clear();
+        intervals.add(0L, Long.MAX_VALUE - 1L); // fast path: exact lower bound safeLo == 0
+        intervals.add(-10L, -1L); // fully below safeLo == 0 -> dropped on slow path
+        intervals.add(-5L, 5L); // clamps start to Long.MIN_VALUE + 1
+        IntervalUtils.localIntervalsToUtc(maxPosTz, intervals, 0);
+        expected.clear();
+        expected.add(Long.MIN_VALUE + 1L, -1L);
+        expected.add(Long.MIN_VALUE + 1L, 5L - Long.MAX_VALUE);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        final TimeZoneRules maxNegTz = new FixedTimeZoneRule(Long.MIN_VALUE + 1L);
+        intervals.clear();
+        intervals.add(Long.MIN_VALUE + 1L, 0L); // fast path: exact upper bound safeHi == 0
+        intervals.add(1L, 10L); // fully above safeHi == 0 -> dropped on slow path
+        intervals.add(-5L, 5L); // clamps end to Long.MAX_VALUE
+        IntervalUtils.localIntervalsToUtc(maxNegTz, intervals, 0);
+        expected.clear();
+        expected.add(0L, Long.MAX_VALUE);
+        expected.add(Long.MAX_VALUE - 5L, Long.MAX_VALUE);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
     }
 
     @Test

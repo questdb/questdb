@@ -643,7 +643,7 @@ public final class Micros {
         if (micros > -1) {
             d = micros / DAY_MICROS;
         } else {
-            d = (micros - (DAY_MICROS - 1)) / DAY_MICROS;
+            d = Math.floorDiv(micros, DAY_MICROS);
             if (d < -3) {
                 return 7 + (int) ((d + 4) % 7);
             }
