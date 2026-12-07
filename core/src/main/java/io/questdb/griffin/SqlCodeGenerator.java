@@ -3555,11 +3555,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // key column, see AbstractSymbolWrapOverCursor. The master key therefore decides
                 // whether the table is static: a slave table column joined to a cast(... AS SYMBOL)
                 // master key has no static symbol table to hand to SymbolColumn.
-                final boolean isExposedStatic = ColumnType.tagOf(exposedType) == ColumnType.SYMBOL
+                final boolean isExposedSymbol = ColumnType.tagOf(exposedType) == ColumnType.SYMBOL;
+                final boolean isExposedStatic = isExposedSymbol
                         && masterMetadata.isSymbolTableStatic(masterKeyColIdx);
-                if (exposedType != m.getColumnType() || isExposedStatic != m.isSymbolTableStatic()) {
-                    metadata.add(slaveAlias, new TableColumnMetadata(
-                            m.getColumnName(), exposedType, IndexType.NONE, 0, isExposedStatic, m.getMetadata()));
+                if (exposedType != m.getColumnType() || (isExposedSymbol && isExposedStatic != m.isSymbolTableStatic())) {
+                    final TableColumnMetadata exposedMeta = new TableColumnMetadata(
+                            m.getColumnName(), exposedType, IndexType.NONE, 0, isExposedStatic, m.getMetadata());
+                    if (exposedType == m.getColumnType()) {
+                        exposedMeta.setParquetEncodingConfig(m.getParquetEncodingConfig());
+                    }
+                    metadata.add(slaveAlias, exposedMeta);
                 } else {
                     metadata.add(slaveAlias, m);
                 }

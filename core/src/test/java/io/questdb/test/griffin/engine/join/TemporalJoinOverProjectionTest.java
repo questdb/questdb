@@ -25,7 +25,12 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -319,6 +324,98 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullFatAsOfJoinPreservesSlaveKeyParquetConfig() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k INT, vc VARCHAR, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, 'a', 'A', '2026-12-01T01:00:00.000000Z'),
+                    (2, 'b', 'B', '2026-12-01T02:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE kt (k INT PARQUET(RLE_DICTIONARY), vc VARCHAR PARQUET(RLE_DICTIONARY), sym SYMBOL PARQUET(RLE_DICTIONARY), v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO kt VALUES
+                    (1, 'a', 'A', 10, '2026-12-01T00:00:00.000000Z'),
+                    (2, 'b', 'B', 20, '2026-12-01T01:00:00.000000Z')
+                    """);
+
+            final int rleConfig = TableUtils.packParquetConfig(ParquetEncoding.ENCODING_RLE_DICTIONARY, 0, 0, false);
+
+            // non-SYMBOL slave keys keep their PARQUET(...) setting under default config
+            final String[][] keyCases = {
+                    {"k", "ts\tk\tc\n2026-12-01T01:00:00.000000Z\t1\t1\n2026-12-01T02:00:00.000000Z\t2\t1\n"},
+                    {"vc", "ts\tvc\tc\n2026-12-01T01:00:00.000000Z\ta\t1\n2026-12-01T02:00:00.000000Z\tb\t1\n"},
+            };
+            for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
+                for (String[] keyCase : keyCases) {
+                    final String sql = "SELECT m.ts, b." + keyCase[0] + ", b.c FROM m " + join
+                            + " (SELECT ts, " + keyCase[0] + ", count() c FROM kt SAMPLE BY 1h) b ON (" + keyCase[0] + ")";
+                    assertSlaveKeyMetadata(sql, rleConfig);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanNotContaining("Light", "Fast")
+                            .returns(keyCase[1]);
+                }
+            }
+
+            // static SYMBOL on both sides
+            final String staticSymQuery = "SELECT m.ts, b.sym, b.c FROM m ASOF JOIN (SELECT ts, sym, count() c FROM kt SAMPLE BY 1h) b ON (sym)";
+            assertSlaveKeyMetadata(staticSymQuery, rleConfig, true);
+            assertQuery(staticSymQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining("Light", "Fast")
+                    .returns("""
+                            ts\tsym\tc
+                            2026-12-01T01:00:00.000000Z\tA\t1
+                            2026-12-01T02:00:00.000000Z\tB\t1
+                            """);
+
+            // static SYMBOL slave against non-static cast(... AS SYMBOL) master
+            final String dynamicSymQuery = """
+                    WITH flipped AS ((SELECT ts mts, cast(CASE WHEN sym = 'A' THEN 'B' ELSE 'A' END AS symbol) k FROM m) TIMESTAMP(mts))
+                    SELECT flipped.mts, b.sym, b.c FROM flipped ASOF JOIN (SELECT ts, sym, count() c FROM kt SAMPLE BY 1h) b ON (k = sym)
+                    """;
+            assertSlaveKeyMetadata(dynamicSymQuery, rleConfig, false);
+            assertQuery(dynamicSymQuery)
+                    .noLeakCheck()
+                    .timestamp("mts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining("Light", "Fast")
+                    .returns("""
+                            mts\tsym\tc
+                            2026-12-01T01:00:00.000000Z\tB\t1
+                            2026-12-01T02:00:00.000000Z\tA\t1
+                            """);
+
+            // cross-type STRING master exposes slave SYMBOL as STRING and drops its SYMBOL encoding config
+            final String crossTypeQuery = """
+                    WITH stringly AS ((SELECT ts mts, sym::string k FROM m) TIMESTAMP(mts))
+                    SELECT stringly.mts, b.sym, b.v FROM stringly ASOF JOIN (SELECT kt.ts, kt.sym, kt.v FROM kt LT JOIN m m2) b ON (k = sym)
+                    """;
+            assertSlaveKeyMetadata(crossTypeQuery, 0);
+            assertQuery(crossTypeQuery)
+                    .noLeakCheck()
+                    .timestamp("mts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .columnType(1, ColumnType.STRING)
+                    .withPlanNotContaining("AsOf Join Light", "AsOf Join Fast")
+                    .returns("""
+                            mts\tsym\tv
+                            2026-12-01T01:00:00.000000Z\tA\t10
+                            2026-12-01T02:00:00.000000Z\tB\t20
+                            """);
+        });
+    }
+
+    @Test
     public void testJoinsSlaveProjectingEveryMemoizedType() throws Exception {
         allowFunctionMemoization();
         assertMemoryLeak(() -> {
@@ -455,6 +552,21 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                             2026-12-01T00:00:04.000000Z\t2026-12-01T00:00:04.750000Z\t-750000
                             """);
         });
+    }
+
+    private static void assertSlaveKeyMetadata(String sql, int expectedParquetConfig) throws Exception {
+        try (RecordCursorFactory factory = select(sql)) {
+            Assert.assertEquals(expectedParquetConfig, factory.getMetadata().getColumnMetadata(1).getParquetEncodingConfig());
+        }
+    }
+
+    private static void assertSlaveKeyMetadata(String sql, int expectedParquetConfig, boolean isStaticSymbol) throws Exception {
+        try (RecordCursorFactory factory = select(sql)) {
+            final RecordMetadata meta = factory.getMetadata();
+            Assert.assertEquals(ColumnType.SYMBOL, meta.getColumnType(1));
+            Assert.assertEquals(isStaticSymbol, meta.isSymbolTableStatic(1));
+            Assert.assertEquals(expectedParquetConfig, meta.getColumnMetadata(1).getParquetEncodingConfig());
+        }
     }
 
     private static void createTables() throws Exception {

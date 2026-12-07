@@ -1900,6 +1900,9 @@ public class CopyExportTest extends AbstractCairoTest {
             // the master columns of WINDOW JOIN and the keys of HORIZON JOIN
             assertCursorExportEncodesKeys("SELECT t.ts, t.v, first(p.w) fw FROM kt t WINDOW JOIN kt p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", "window_join", 1);
             assertCursorExportEncodesKeys("SELECT h.offset, t.v, count() c FROM kt t HORIZON JOIN kt p LIST (0s, 1s) AS h", "horizon_join", 1);
+            // the slave key of full-fat ASOF JOIN and LT JOIN
+            assertCursorExportEncodesKeys("SELECT m.ts, b.v, b.c FROM kt m ASOF JOIN (SELECT ts, v, count() c FROM kt SAMPLE BY 1d) b ON (v)", "asof_join", 1);
+            assertCursorExportEncodesKeys("SELECT m.ts, b.v, b.c FROM kt m LT JOIN (SELECT ts, v, count() c FROM kt SAMPLE BY 1d) b ON (v)", "lt_join", 1);
         });
     }
 
