@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.groupby.MinDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.NSumDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.SumDoubleGroupByFunction;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
+import io.questdb.std.Misc;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -355,6 +356,19 @@ public class DoubleGroupByFunctionBatchTest extends AbstractGroupByFunctionBatch
 
             Assert.assertTrue(Double.isNaN(function.getDouble(value)));
         }
+    }
+
+    // Replays the ksum of SumDecimalGroupByFunctionFactoryTest.testSumDecimal64SomeOverflown. A parallel GROUP BY
+    // splits the frames between the workers by thread timing, and the merged sum can miss the last bit.
+    @Test
+    public void testKSumDoubleMergeFrameSplitWithinBound() {
+        final double exact = 1.9000000000494998E19;
+        // slot 0 is the query owner, slots 1-4 the workers
+        final double oneWorker = kSumOverFrames(1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
+        final double split = kSumOverFrames(1, 1, 1, 1, 2, 2, 3, 3, 3, 3);
+        Assert.assertEquals(exact, oneWorker, 0.0);
+        Assert.assertEquals(exact, split, Math.ulp(exact) * 5);
+        Assert.assertNotEquals(exact, split, 0.0);
     }
 
     @Test
@@ -951,6 +965,49 @@ public class DoubleGroupByFunctionBatchTest extends AbstractGroupByFunctionBatch
         SumDoubleGroupByFunction function = new SumDoubleGroupByFunction(DoubleColumn.newInstance(COLUMN_INDEX));
         try (SimpleMapValue value = prepare(function)) {
             Assert.assertTrue(Double.isNaN(function.getDouble(value)));
+        }
+    }
+
+    // Frame f of 1M rows goes to slot slotOfFrame[f]. Slots 1-4 are then merged into slot 0 as
+    // AsyncGroupByNotKeyedRecordCursor.buildValue() merges the workers' values into the owner's.
+    private double kSumOverFrames(int... slotOfFrame) {
+        final long frameRows = 1_000_000;
+        final double[] row = new double[1];
+        final Record record = new Record() {
+            @Override
+            public double getDouble(int col) {
+                return row[0];
+            }
+        };
+        final KSumDoubleGroupByFunction function = new KSumDoubleGroupByFunction(DoubleColumn.newInstance(COLUMN_INDEX));
+        final SimpleMapValue[] slots = new SimpleMapValue[5];
+        try {
+            for (int s = 0; s < slots.length; s++) {
+                slots[s] = prepare(function);
+                slots[s].setNew(true);
+            }
+            for (int f = 0; f < slotOfFrame.length; f++) {
+                final SimpleMapValue value = slots[slotOfFrame[f]];
+                for (long x = f * frameRows + 1, hi = (f + 1) * frameRows; x <= hi; x++) {
+                    // that test's v: 999999999999999999 when x % 500_001 = 0, 99 when x is even, else NULL
+                    row[0] = x % 500_001 == 0 ? (double) 999_999_999_999_999_999L : x % 2 == 0 ? 99.0 : Double.NaN;
+                    if (value.isNew()) {
+                        function.computeFirst(value, record, x);
+                        value.setNew(false);
+                    } else {
+                        function.computeNext(value, record, x);
+                    }
+                }
+            }
+            for (int s = 1; s < slots.length; s++) {
+                // merge() into an empty value copies, as buildValue() does for a new owner value
+                function.merge(slots[0], slots[s]);
+            }
+            return function.getDouble(slots[0]);
+        } finally {
+            for (SimpleMapValue slot : slots) {
+                Misc.free(slot);
+            }
         }
     }
 
