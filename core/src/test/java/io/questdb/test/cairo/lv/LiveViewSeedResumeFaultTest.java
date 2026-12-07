@@ -336,12 +336,16 @@ public class LiveViewSeedResumeFaultTest extends AbstractLiveViewTest {
                 final TableToken lvToken = instance.getLiveViewToken();
                 final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(lvToken);
                 try (TableWriter ignore = holdWriterIfTrackerCold(lvToken, isTrackerCold)) {
+                    // Pins the clock, so the back-off the faulting turn arms still holds on the next turn
+                    // however long the host stalls between them.
+                    advanceClockToNextRefreshPass();
+                    final long faultUs = currentMicros;
                     hooks(job).setSimulatePeerTurnBeforeRefreshLatch(() -> fault.failTheNextViewTableRead(engine, instance));
                     job.run();
                     Assert.assertEquals(1, fault.getFailedTxnOpens());
                     Assert.assertEquals("the failed read is a refresh fault", 1, instance.getRefreshFaultCount());
                     Assert.assertEquals("the failed read is charged", 1, instance.getFlushRetryCount());
-                    Assert.assertNotEquals("the retry is paced", Numbers.LONG_NULL, instance.getRefreshRetryNotBeforeUs());
+                    Assert.assertEquals("the retry is paced", faultUs + REFRESH_RETRY_BACKOFF_BASE_MICROS, instance.getRefreshRetryNotBeforeUs());
                     Assert.assertFalse("the resume runs again", instance.isSeedResumeAttempted());
                     Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
                     // A cold tracker stayed cold, so the resume read the apply state off disk.
