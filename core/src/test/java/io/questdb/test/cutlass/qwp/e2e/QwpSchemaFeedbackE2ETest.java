@@ -529,6 +529,10 @@ public class QwpSchemaFeedbackE2ETest extends AbstractQwpWebSocketTest {
 
                 encoder.setDeferCommit(true);
                 sendSchema(client, encoder, table);
+                // The server acks no deferred frame, and a DROP that ran before it handled the
+                // frame would let the frame re-create the table. It answers a DESCRIBE in frame
+                // order, so the reply shows the frame's rows sit in the writer before the DROP.
+                describeKnown(client, 90, "feedback_drop_deferred");
                 execute("drop table feedback_drop_deferred");
                 sendCommit(client, encoder);
 
