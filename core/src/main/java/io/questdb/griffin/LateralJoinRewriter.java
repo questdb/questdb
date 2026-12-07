@@ -42,6 +42,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.ArrayDeque;
 
@@ -88,6 +89,8 @@ class LateralJoinRewriter implements Mutable {
     private static final int CORRELATED_JOIN_ON = CORRELATED_LIMIT << 1;
     private static final String COUNT_CARRIER_PREFIX = "__qdb_count_carrier__";
     private static final String COUNT_DRIVER_PREFIX = "__qdb_count_driver__";
+    // Column count threshold above which clearEquatedColumns() shrinks the union-find scratch buffers
+    private static final int EQUATED_COLUMNS_INITIAL_CAPACITY = 16;
     // Name prefix of the placeholder that stands for a column that Pass 3 lifts out of a LATERAL
     // body until rewriteSelectClause() names the column, see liftBindingToken()
     private static final String LIFT_BINDING_PREFIX = "__qdb_lateral_bind__";
@@ -117,8 +120,9 @@ class LateralJoinRewriter implements Mutable {
     private final ObjList<IQueryModel> carrierChain;
     private final CharacterStore characterStore;
     private final ObjList<ExpressionNode> correlatedPreds = new ObjList<>();
-    // the columns that isEquatedInLayer() finds equal to the first one
-    private final LowerCaseCharSequenceHashSet equatedColumns = new LowerCaseCharSequenceHashSet();
+    // Union-find parent/size array for buildLayerEqualityClasses(): a non-negative entry holds
+    // a parent id, and a negative entry holds the negated component size of a root.
+    private final IntList equatedColumnParents = new IntList(EQUATED_COLUMNS_INITIAL_CAPACITY);
     private final ObjectPool<ExpressionNode> expressionNodePool;
     private final FunctionParser functionParser;
     private final ObjList<ExpressionNode> groupingCols;
@@ -126,8 +130,6 @@ class LateralJoinRewriter implements Mutable {
     private final ObjList<ExpressionNode> innerJoinNonCorrelated = new ObjList<>();
     // the conjuncts of the criteria of a join whose outer-ref join Pass 3 removes, see liftJoinCriteria()
     private final ObjList<ExpressionNode> joinCriteriaConjuncts = new ObjList<>();
-    // the equalities of two columns that hold in every row of a layer, see isEquatedInLayer()
-    private final ObjList<ExpressionNode> layerColumnEqualities = new ObjList<>();
     // outer-ref column -> the column that WHERE equates it with in a layer above the data source
     // layer, see tryEliminateOuterRefInBranch()
     private final LowerCaseCharSequenceObjHashMap<CharSequence> layerEqualities = new LowerCaseCharSequenceObjHashMap<>();
@@ -206,6 +208,10 @@ class LateralJoinRewriter implements Mutable {
     // presence marker for branchTag (1::INT when present, null if no later FULL join needs it)
     private ExpressionNode branchMarker;
     private int carrierId;
+    // Maps each distinct column token in buildLayerEqualityClasses() to its dense union-find id.
+    private LowerCaseCharSequenceIntHashMap equatedColumnIds =
+            new LowerCaseCharSequenceIntHashMap(EQUATED_COLUMNS_INITIAL_CAPACITY);
+    private long equatedColumnScans;
     private boolean hasAggregateLeaf;
     private boolean hasCorrelation;
     private boolean hasSkippedCountTemplate;
@@ -285,13 +291,12 @@ class LateralJoinRewriter implements Mutable {
         carrierChain.clear();
         carrierId = 0;
         correlatedPreds.clear();
-        equatedColumns.clear();
+        clearEquatedColumns();
         innerJoinCorrelated.clear();
         innerJoinNonCorrelated.clear();
         joinCriteriaConjuncts.clear();
         nonCorrelatedPreds.clear();
         nullRejectionConjuncts.clear();
-        layerColumnEqualities.clear();
         layerEqualities.clear();
         layerAllColumnTypes.clear();
         layerNullRowColumnTypes.clear();
@@ -389,6 +394,21 @@ class LateralJoinRewriter implements Mutable {
         }
     }
 
+    @TestOnly
+    int getEquatedColumnCapacityForTesting() {
+        return equatedColumnIds.getKeyCount() + equatedColumnParents.capacity();
+    }
+
+    @TestOnly
+    int getEquatedColumnReferenceCountForTesting() {
+        return equatedColumnIds.size();
+    }
+
+    @TestOnly
+    long getEquatedColumnScansForTesting() {
+        return equatedColumnScans;
+    }
+
     // Classifies what a LIMIT does to a body that produces exactly one row
     // (a bare scalar count). The single row sits at position 1, and QuestDB's
     // LIMIT lo,hi selects the half-open row range (lo, hi].
@@ -413,19 +433,6 @@ class LateralJoinRewriter implements Mutable {
             return ROW_UNPROVABLE;
         }
         return (lo <= 0 && hi >= 1) ? ROW_KEPT : ROW_DROPPED;
-    }
-
-    // Adds the conjuncts of the condition that equate two columns to sink
-    private static void collectColumnEqualities(ExpressionNode node, ObjList<ExpressionNode> sink) {
-        if (node == null) {
-            return;
-        }
-        if (SqlKeywords.isAndKeyword(node.token)) {
-            collectColumnEqualities(node.lhs, sink);
-            collectColumnEqualities(node.rhs, sink);
-        } else if (Chars.equals(node.token, "=") && isSimpleColumnRef(node.lhs) && isSimpleColumnRef(node.rhs)) {
-            sink.add(node);
-        }
     }
 
     private static boolean compare(int op, long l, long r) {
@@ -559,16 +566,29 @@ class LateralJoinRewriter implements Mutable {
     // Returns the type of the column that the literal names when it is a column of the first table of the layer
     // or of a table of an INNER or CROSS join of it, see getTableColumnType(), and -1 otherwise
     private static int getInnerTableColumnType(IQueryModel layer, ExpressionNode node) {
-        final int columnType = getTableColumnType(layer, node, 0, layer.getJoinModels().size() - 1);
-        if (columnType < 0) {
+        // Pass 2 already rewrote every outer reference before Pass 3 runs
+        assert node != null && node.type == ExpressionNode.LITERAL && node.lateralDepth == 0;
+        final CharSequence token = node.token;
+        final int dot = Chars.indexOfLastUnquoted(token, '.');
+        if (dot < 1) {
             return -1;
         }
-        final int index = layer.getModelAliasIndex(node.token, 0, Chars.indexOfLastUnquoted(node.token, '.'));
-        if (index == 0) {
-            return columnType;
+        final int index = layer.getModelAliasIndex(token, 0, dot);
+        if (index < 0) {
+            return -1;
         }
-        final int joinType = layer.getJoinModels().getQuick(index).getJoinType();
-        return joinType == IQueryModel.JOIN_INNER || joinType == IQueryModel.JOIN_CROSS ? columnType : -1;
+        final IQueryModel table = layer.getJoinModels().getQuick(index);
+        if (index > 0) {
+            final int joinType = table.getJoinType();
+            if (joinType != IQueryModel.JOIN_INNER && joinType != IQueryModel.JOIN_CROSS) {
+                return -1;
+            }
+        }
+        if (table.getTableNameExpr() == null) {
+            return -1;
+        }
+        final QueryColumn column = table.getAliasToColumnMap().get(token, dot + 1, token.length());
+        return column != null ? column.getColumnType() : -1;
     }
 
     // Returns the type of the column that the literal names when it is a column of a table of the layer at an
@@ -1623,6 +1643,40 @@ class LateralJoinRewriter implements Mutable {
         return outputColumnCount;
     }
 
+    // Builds union-find equivalence classes over columns of the data source layer that hold the same
+    // value in every row of the layer, so that an equality of column a with an outer column holds
+    // exactly when that of column b does: a chain of equalities leads from a to b, each a conjunct of
+    // the WHERE clause of the layer or of the ON clause of an INNER join, over columns of one type,
+    // which = compares without a conversion. Each of the columns belongs to the first table of the
+    // layer or to an INNER or CROSS join, so no join NULL-extends some of them and not the others: a
+    // LEFT, ASOF or LT join NULL-extends only its own table, a RIGHT, FULL or SPLICE join all the
+    // tables before it, whose columns = then matches as NULL to NULL, and UNNEST none. The conditions
+    // of the outer-ref join do not count, as they are the ones that the chain makes redundant.
+    private boolean buildLayerEqualityClasses(IQueryModel layer, CharSequence outerRefAlias) {
+        final ObjList<IQueryModel> joinModels = layer.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            switch (joinModels.getQuick(i).getJoinType()) {
+                case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS, IQueryModel.JOIN_UNNEST,
+                     IQueryModel.JOIN_LEFT_OUTER, IQueryModel.JOIN_ASOF, IQueryModel.JOIN_LT,
+                     IQueryModel.JOIN_RIGHT_OUTER, IQueryModel.JOIN_FULL_OUTER, IQueryModel.JOIN_SPLICE:
+                    break;
+                default:
+                    return false;
+            }
+        }
+        assert equatedColumnIds.size() == 0 && equatedColumnParents.size() == 0;
+        unionColumnEqualities(layer, layer.getWhereClause());
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(i);
+            if (joinModel.getJoinType() == IQueryModel.JOIN_INNER
+                    && (joinModel.getAlias() == null
+                    || !Chars.equalsIgnoreCase(joinModel.getAlias().token, outerRefAlias))) {
+                unionColumnEqualities(layer, joinModel.getJoinCriteria());
+            }
+        }
+        return equatedColumnParents.size() > 0;
+    }
+
     private void buildOuterColsFromCorrelatedColumns(
             IQueryModel lateralJoinModel,
             IQueryModel outerModel,
@@ -1966,6 +2020,19 @@ class LateralJoinRewriter implements Mutable {
         return ROW_KEPT;
     }
 
+    private void clearEquatedColumns() {
+        if (equatedColumnIds.getKeyCount() > EQUATED_COLUMNS_INITIAL_CAPACITY * 2) {
+            equatedColumnIds = new LowerCaseCharSequenceIntHashMap(EQUATED_COLUMNS_INITIAL_CAPACITY);
+        } else if (equatedColumnIds.size() > 0) {
+            equatedColumnIds.clear();
+        }
+        if (equatedColumnParents.capacity() > EQUATED_COLUMNS_INITIAL_CAPACITY) {
+            equatedColumnParents.restoreInitialCapacity();
+        } else {
+            equatedColumnParents.clear();
+        }
+    }
+
     private CharSequence cloneColumnName(CharSequence cloneAlias, CharSequence outerKey) {
         final CharacterStoreEntry cse = characterStore.newEntry();
         cse.put(cloneAlias).put('_').put(outerColSuffix(outerKey));
@@ -2207,18 +2274,43 @@ class LateralJoinRewriter implements Mutable {
             ObjList<ExpressionNode> result
     ) {
         splitAndPredicates(criteria, result);
-        for (int i = result.size() - 1; i >= 0; i--) {
+        // 0 = not built yet, 1 = built with equalities, -1 = no usable equalities or unsupported join type
+        int equalityState = 0;
+        int writeIdx = 0;
+        final int n = result.size();
+        for (int i = 0; i < n; i++) {
             final ExpressionNode conjunct = result.getQuick(i);
             final ExpressionNode outerRef = findMappedOuterRefOperand(conjunct, outerRefAlias);
+            boolean isRedundant = false;
             if (outerRef != null) {
                 final ExpressionNode equivalent = outerRef == conjunct.lhs ? conjunct.rhs : conjunct.lhs;
                 final CharSequence mapped = outerToInnerAlias.get(outerRef.token);
-                if (mapped != null
-                        && (Chars.equalsIgnoreCase(mapped, equivalent.token)
-                        || isEquatedInLayer(dataSourceLayer, outerRefAlias, equivalent.token, mapped))) {
-                    result.remove(i);
+                // scanWhereForOuterRefEqualities() already mapped every outerRef in criteria
+                assert mapped != null;
+                if (Chars.equalsIgnoreCase(mapped, equivalent.token)) {
+                    isRedundant = true;
+                } else {
+                    if (equalityState == 0) {
+                        equalityState = buildLayerEqualityClasses(dataSourceLayer, outerRefAlias) ? 1 : -1;
+                    }
+                    if (equalityState > 0 && isEquatedInLayer(equivalent.token, mapped)) {
+                        isRedundant = true;
+                    }
                 }
             }
+            if (!isRedundant) {
+                if (writeIdx != i) {
+                    result.setQuick(writeIdx, conjunct);
+                }
+                writeIdx++;
+            }
+        }
+        for (int i = writeIdx; i < n; i++) {
+            result.setQuick(i, null);
+        }
+        result.setPos(writeIdx);
+        if (equalityState > 0) {
+            clearEquatedColumns();
         }
     }
 
@@ -3575,6 +3667,20 @@ class LateralJoinRewriter implements Mutable {
         return null;
     }
 
+    private int findEquatedColumnRoot(int id) {
+        int root = id;
+        int parent = equatedColumnParents.getQuick(root);
+        while (parent >= 0) {
+            final int gp = equatedColumnParents.getQuick(parent);
+            if (gp >= 0) {
+                equatedColumnParents.setQuick(root, gp);
+            }
+            root = parent;
+            parent = gp;
+        }
+        return root;
+    }
+
     private int findGroupByFuncPosition(ExpressionNode node) {
         sqlNodeStack.clear();
         ExpressionNode current = node;
@@ -4313,65 +4419,13 @@ class LateralJoinRewriter implements Mutable {
         return false;
     }
 
-    // True when the columns a and b of tables of the data source layer hold the same value in every row of
-    // the layer, so that an equality of a with an outer column holds exactly when that of b does: a chain of
-    // equalities leads from a to b, each a conjunct of the WHERE clause of the layer or of the ON clause of an
-    // INNER join, over columns of one type, which = compares without a conversion. Each of the columns belongs
-    // to the first table of the layer or to an INNER or CROSS join, so no join NULL-extends some of them and
-    // not the others: a LEFT, ASOF or LT join NULL-extends only its own table, a RIGHT, FULL or SPLICE join all
-    // the tables before it, whose columns = then matches as NULL to NULL, and UNNEST none. The conditions of
-    // the outer-ref join do not count, as they are the ones that the chain makes redundant.
-    private boolean isEquatedInLayer(IQueryModel layer, CharSequence outerRefAlias, CharSequence a, CharSequence b) {
-        final ObjList<IQueryModel> joinModels = layer.getJoinModels();
-        layerColumnEqualities.clear();
-        collectColumnEqualities(layer.getWhereClause(), layerColumnEqualities);
-        for (int i = 1, n = joinModels.size(); i < n; i++) {
-            final IQueryModel joinModel = joinModels.getQuick(i);
-            switch (joinModel.getJoinType()) {
-                case IQueryModel.JOIN_INNER:
-                    if (joinModel.getAlias() == null
-                            || !Chars.equalsIgnoreCase(joinModel.getAlias().token, outerRefAlias)) {
-                        collectColumnEqualities(joinModel.getJoinCriteria(), layerColumnEqualities);
-                    }
-                    break;
-                case IQueryModel.JOIN_CROSS, IQueryModel.JOIN_UNNEST, IQueryModel.JOIN_LEFT_OUTER,
-                     IQueryModel.JOIN_ASOF, IQueryModel.JOIN_LT, IQueryModel.JOIN_RIGHT_OUTER,
-                     IQueryModel.JOIN_FULL_OUTER, IQueryModel.JOIN_SPLICE:
-                    break;
-                default:
-                    return false;
-            }
+    private boolean isEquatedInLayer(CharSequence a, CharSequence b) {
+        final int idA = equatedColumnIds.get(a);
+        if (idA < 0) {
+            return false;
         }
-        equatedColumns.clear();
-        equatedColumns.add(a);
-        int columnType = -1;
-        for (boolean isGrowing = true; isGrowing; ) {
-            isGrowing = false;
-            for (int i = 0, n = layerColumnEqualities.size(); i < n; i++) {
-                final ExpressionNode equality = layerColumnEqualities.getQuick(i);
-                final boolean isFromLhs = equatedColumns.contains(equality.lhs.token);
-                if (isFromLhs == equatedColumns.contains(equality.rhs.token)) {
-                    continue;
-                }
-                if (columnType < 0) {
-                    // the first equality reached reads a, whose type the others must have
-                    columnType = getInnerTableColumnType(layer, isFromLhs ? equality.lhs : equality.rhs);
-                    if (columnType < 0) {
-                        return false;
-                    }
-                }
-                final ExpressionNode to = isFromLhs ? equality.rhs : equality.lhs;
-                if (getInnerTableColumnType(layer, to) != columnType) {
-                    continue;
-                }
-                if (Chars.equalsIgnoreCase(to.token, b)) {
-                    return true;
-                }
-                equatedColumns.add(to.token);
-                isGrowing = true;
-            }
-        }
-        return false;
+        final int idB = equatedColumnIds.get(b);
+        return idB >= 0 && findEquatedColumnRoot(idA) == findEquatedColumnRoot(idB);
     }
 
     private boolean isLiftableOuterRefColumn(QueryColumn col, CharSequence outerRefAlias) {
@@ -4484,6 +4538,17 @@ class LateralJoinRewriter implements Mutable {
                 layerAllColumnTypes.of(layer),
                 sqlExecutionContext
         );
+    }
+
+    private int getOrAddEquatedColumnId(CharSequence token) {
+        final int keyIndex = equatedColumnIds.keyIndex(token);
+        if (keyIndex < 0) {
+            return equatedColumnIds.valueAt(keyIndex);
+        }
+        final int id = equatedColumnParents.size();
+        equatedColumnIds.putImmutableAt(keyIndex, token, id);
+        equatedColumnParents.add(-1);
+        return id;
     }
 
     private int getOuterColumnType(ExpressionNode node) {
@@ -7854,6 +7919,52 @@ class LateralJoinRewriter implements Mutable {
                 }
             }
         }
+    }
+
+    private void unionColumnEqualities(IQueryModel layer, ExpressionNode node) {
+        if (node == null) {
+            return;
+        }
+        sqlNodeStack.clear();
+        while (node != null) {
+            if (node.type == ExpressionNode.OPERATION && SqlKeywords.isAndKeyword(node.token)) {
+                assert node.lhs != null && node.rhs != null;
+                sqlNodeStack.push(node.rhs);
+                node = node.lhs;
+            } else {
+                if (Chars.equals(node.token, "=")
+                        && isSimpleColumnRef(node.lhs)
+                        && isSimpleColumnRef(node.rhs)
+                        && !Chars.equalsIgnoreCase(node.lhs.token, node.rhs.token)) {
+                    equatedColumnScans++;
+                    final int lhsType = getInnerTableColumnType(layer, node.lhs);
+                    if (lhsType >= 0 && getInnerTableColumnType(layer, node.rhs) == lhsType) {
+                        unionEquatedColumns(
+                                getOrAddEquatedColumnId(node.lhs.token),
+                                getOrAddEquatedColumnId(node.rhs.token)
+                        );
+                    }
+                }
+                node = sqlNodeStack.poll();
+            }
+        }
+    }
+
+    private void unionEquatedColumns(int a, int b) {
+        int ra = findEquatedColumnRoot(a);
+        int rb = findEquatedColumnRoot(b);
+        if (ra == rb) {
+            return;
+        }
+        final int sizeA = equatedColumnParents.getQuick(ra);
+        final int sizeB = equatedColumnParents.getQuick(rb);
+        if (sizeA > sizeB) {
+            final int tmp = ra;
+            ra = rb;
+            rb = tmp;
+        }
+        equatedColumnParents.setQuick(ra, sizeA + sizeB);
+        equatedColumnParents.setQuick(rb, ra);
     }
 
     // Two intervals only union back into one when they overlap or abut; a gap

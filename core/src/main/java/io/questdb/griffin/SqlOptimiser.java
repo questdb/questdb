@@ -1108,6 +1108,16 @@ public class SqlOptimiser implements Mutable {
     }
 
     @TestOnly
+    public int getLateralEquatedColumnCapacityForTesting() {
+        return lateralJoinRewriter.getEquatedColumnCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getLateralEquatedColumnScansForTesting() {
+        return lateralJoinRewriter.getEquatedColumnScansForTesting();
+    }
+
+    @TestOnly
     public long getNullProbeAstVisitsForTesting() {
         return nullProbeAstVisits;
     }
@@ -1179,6 +1189,7 @@ public class SqlOptimiser implements Mutable {
                 + parentJoinModelsColumnTypes.getReferenceCount() + tableNullRowColumnTypes.getReferenceCount()
                 + countNonNull(probeConstNodes) + probeWalkNodes.size()
                 + nullProbeColumnIndexes.size()
+                + lateralJoinRewriter.getEquatedColumnReferenceCountForTesting()
                 + (lastStableConstNode != null ? 1 : 0);
     }
 

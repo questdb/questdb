@@ -105,6 +105,19 @@ public class LowerCaseCharSequenceIntHashMap extends AbstractLowerCaseCharSequen
         return false;
     }
 
+    /**
+     * Stores a key-value pair at the given slot without copying {@code key} into a new {@link String}.
+     * The caller must guarantee that {@code key} remains immutable while stored in the map.
+     */
+    public boolean putImmutableAt(int index, CharSequence key, int value) {
+        if (index < 0) {
+            values[-index - 1] = value;
+            return false;
+        }
+        putAt0(index, key, value);
+        return true;
+    }
+
     public int removeEntry(CharSequence key) {
         int index = keyIndex(key);
         int value = valueAt(index);

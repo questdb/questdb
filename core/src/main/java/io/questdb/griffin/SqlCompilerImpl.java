@@ -920,6 +920,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getLateralEquatedColumnCapacityForTesting() {
+        return optimiser.getLateralEquatedColumnCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getLateralEquatedColumnScansForTesting() {
+        return optimiser.getLateralEquatedColumnScansForTesting();
+    }
+
+    @TestOnly
     public long getNullProbeAstVisitsForTesting() {
         return optimiser.getNullProbeAstVisitsForTesting();
     }
