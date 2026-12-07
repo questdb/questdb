@@ -1002,6 +1002,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDropRetriedWhenColumnVersionFileLocked() throws Exception {
+        testDropRetriedWhenFileLocked(TableUtils.COLUMN_VERSION_FILE_NAME);
+    }
+
+    @Test
     public void testDropRetriedWhenReaderOpen() throws Exception {
         assertMemoryLeak(ff, () -> {
             String tableName = testName.getMethodName();
@@ -1027,6 +1032,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
             checkTableFilesExist(sysTableName1, "2022-02-24", "x.d", false);
             checkWalFilesRemoved(sysTableName1);
         });
+    }
+
+    @Test
+    public void testDropRetriedWhenTxnFileLocked() throws Exception {
+        testDropRetriedWhenFileLocked(TableUtils.TXN_FILE_NAME);
     }
 
     @Test
@@ -2860,6 +2870,52 @@ public class WalTableSqlTest extends AbstractCairoTest {
             checkTableFilesExist(sysTableName1, "2022-02-24", "x.d", false);
             checkWalFilesRemoved(sysTableName1);
 
+            assertQuery(tableName).fails(0, "does not exist");
+        });
+    }
+
+    // The first purge of the dropped table deletes some of its files and fails on fileName, as Windows does on a
+    // file still open. Its retries must not open a writer over the half-deleted table: _txn still counts the rows
+    // of the deleted VARCHAR column files.
+    private void testDropRetriedWhenFileLocked(final String fileName) throws Exception {
+        // a merge-append table keeps the last partition's columns closed, so a writer open would not map them
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        AtomicBoolean latch = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, fileName) && latch.get()) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " as (" +
+                    "select x, " +
+                    " rnd_varchar(1, 40, 1) v, " +
+                    " timestamp_sequence('2022-02-24', 1000000L) ts " +
+                    " from long_sequence(6)" +
+                    ") timestamp(ts) partition by DAY WAL"
+            );
+            drainWalQueue();
+
+            TableToken tableToken = engine.verifyTableName(tableName);
+            execute("drop table " + tableName);
+
+            latch.set(true);
+            drainWalQueue();
+            Path path = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken).concat(fileName);
+            Assert.assertTrue(Utf8s.toString(path), Files.exists(path.$()));
+            path.of(configuration.getDbRoot()).concat(tableToken).concat("2022-02-24").concat("v.d");
+            Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
+
+            latch.set(false);
+            drainWalQueue();
+
+            checkTableFilesExist(tableToken, "2022-02-24", "v.d", false);
+            checkWalFilesRemoved(tableToken);
             assertQuery(tableName).fails(0, "does not exist");
         });
     }

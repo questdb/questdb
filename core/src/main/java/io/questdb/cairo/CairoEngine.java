@@ -3648,6 +3648,16 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableNameRegistry.lockTableName(tableNameStr, dirName, tableId, isView, isMatView, isLiveView, isWal);
     }
 
+    /**
+     * Locks the table's writer pool entry, closing a pooled writer, so that no writer opens until
+     * {@link #unlockTableWriter(TableToken)}. See {@link WriterPool#lock(TableToken, String)}.
+     *
+     * @return null when locked, otherwise the reason the writer is busy
+     */
+    public String lockTableWriter(TableToken tableToken, String lockReason) {
+        return writerPool.lock(tableToken, lockReason);
+    }
+
     public boolean lockWalWriters(TableToken tableToken) {
         return walWriterPool.lock(tableToken);
     }
@@ -4297,6 +4307,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void unlockTableName(TableToken tableToken) {
         tableNameRegistry.unlockTableName(tableToken);
+    }
+
+    public void unlockTableWriter(TableToken tableToken) {
+        writerPool.unlock(tableToken);
     }
 
     public void unlockWalPurgeJob() {
