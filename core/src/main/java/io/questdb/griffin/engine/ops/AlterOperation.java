@@ -468,16 +468,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     public void startAsync() {
     }
 
-    /**
-     * Applies an {@link #EXTENSION} command, which only a subclass that an extension of the engine
-     * builds can carry. Runs where the other commands run: on every node that applies the table's WAL,
-     * at the command's transaction.
-     */
-    protected void applyExtension(MetadataService svc) {
-        throw CairoException.critical(0).put("invalid alter table command [code=").put(command)
-                .put(", table=").put(svc.getTableToken().getTableName()).put(']');
-    }
-
     private void applyAddColumn(MetadataService svc) {
         int lParam = 0;
         for (int i = 0, n = activeExtraStrInfo.size(); i < n; i++) {
@@ -1037,6 +1027,16 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     private void squashPartitions(MetadataService svc) {
         svc.squashPartitions();
+    }
+
+    /**
+     * Applies an {@link #EXTENSION} command, which only a subclass that an extension of the engine
+     * builds can carry. Runs where the other commands run: on every node that applies the table's WAL,
+     * at the command's transaction.
+     */
+    protected void applyExtension(MetadataService svc) {
+        throw CairoException.critical(0).put("invalid alter table command [code=").put(command)
+                .put(", table=").put(svc.getTableToken().getTableName()).put(']');
     }
 
     private interface CharSequenceList extends Mutable {

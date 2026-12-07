@@ -78,6 +78,8 @@ public class TablesFunctionFactory implements FunctionFactory {
     // Remote tables (48-49) - appended after replicate_to
     private static final int REMOTE_SOURCE_COLUMN = 48;
     private static final int REMOTE_TABLE_COLUMN = 49;
+    // Replication destinations (47) - appended, keep at the end
+    private static final int REPLICATE_TO_COLUMN = 47;
     // Replica metrics (39-44) - replica_* prefix
     private static final int REPLICA_BATCH_COUNT_COLUMN = 39;
     private static final int REPLICA_BATCH_SIZE_MAX_COLUMN = 43;
@@ -85,8 +87,6 @@ public class TablesFunctionFactory implements FunctionFactory {
     private static final int REPLICA_BATCH_SIZE_P90_COLUMN = 41;
     private static final int REPLICA_BATCH_SIZE_P99_COLUMN = 42;
     private static final int REPLICA_MORE_PENDING_COLUMN = 44;
-    // Replication destinations (47) - appended, keep at the end
-    private static final int REPLICATE_TO_COLUMN = 47;
     private static final int TABLE_LAST_WRITE_TIMESTAMP_COLUMN = 17;
     private static final int TABLE_MAX_TIMESTAMP_COLUMN = 16;
     private static final int TABLE_MEMORY_PRESSURE_COLUMN = 19;

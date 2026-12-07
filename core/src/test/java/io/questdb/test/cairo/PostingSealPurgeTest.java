@@ -583,37 +583,6 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPurgeWaitsForTableDirReplace() throws Exception {
-        assertMemoryLeak(() -> {
-            if (configuration.disableColumnPurgeJob()) {
-                return;
-            }
-            TableToken tok = createPostingTable("ps_purge_dir_replace");
-            FilesFacade ff = configuration.getFilesFacade();
-
-            try (Path partitionPath = partitionPathFor(tok);
-                 PostingSealPurgeJob job = new PostingSealPurgeJob(engine)) {
-                String col = "c_dir_replace";
-                long sealTxn = writeAndSeal(partitionPath, col);
-                LPSZ pv = PostingIndexUtils.valueFileName(partitionPath, col, COLUMN_NAME_TXN_NONE, sealTxn);
-
-                publishPurgeTask(tok, col, sealTxn, 1L);
-                final Lock replaceLock = engine.getTableDirReplaceLock().writeLock();
-                assertTrue(replaceLock.tryLock());
-                try {
-                    runPurgeJob(job, 3);
-                    assertTrue(".pv must stay while a table's directory is replaced", ff.exists(pv));
-                } finally {
-                    replaceLock.unlock();
-                }
-
-                runPurgeJob(job);
-                assertFalse(".pv must be purged once the replacement is done", ff.exists(pv));
-            }
-        });
-    }
-
-    @Test
     public void testPublishPendingPurgesDropsLiveHeadEntry() throws Exception {
         // publishPendingPurges' head-guard must drop an outbox entry whose
         // sealTxn equals the current chain head (the live generation) rather than
@@ -792,6 +761,37 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
     public void testPurgeLogsReuseRaceWhenLiveHeadCoverFileOfNameTxnZeroDeletedByOrphanUnlink() throws Exception {
         // posting column name txn 0 names its .pc files with the token 0 that txn NONE also writes
         assertPurgeLogsCoverReuseRace("c_cover_detector_z", "ps_reuse_race_cover_z", 0);
+    }
+
+    @Test
+    public void testPurgeWaitsForTableDirReplace() throws Exception {
+        assertMemoryLeak(() -> {
+            if (configuration.disableColumnPurgeJob()) {
+                return;
+            }
+            TableToken tok = createPostingTable("ps_purge_dir_replace");
+            FilesFacade ff = configuration.getFilesFacade();
+
+            try (Path partitionPath = partitionPathFor(tok);
+                 PostingSealPurgeJob job = new PostingSealPurgeJob(engine)) {
+                String col = "c_dir_replace";
+                long sealTxn = writeAndSeal(partitionPath, col);
+                LPSZ pv = PostingIndexUtils.valueFileName(partitionPath, col, COLUMN_NAME_TXN_NONE, sealTxn);
+
+                publishPurgeTask(tok, col, sealTxn, 1L);
+                final Lock replaceLock = engine.getTableDirReplaceLock().writeLock();
+                assertTrue(replaceLock.tryLock());
+                try {
+                    runPurgeJob(job, 3);
+                    assertTrue(".pv must stay while a table's directory is replaced", ff.exists(pv));
+                } finally {
+                    replaceLock.unlock();
+                }
+
+                runPurgeJob(job);
+                assertFalse(".pv must be purged once the replacement is done", ff.exists(pv));
+            }
+        });
     }
 
     private void assertPurgeLogsCoverReuseRace(String col, String tableName, long postingColumnNameTxn) throws Exception {
@@ -1415,31 +1415,6 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
             queue.get(cursor).of(
                     tok, colName, postingColumnNameTxn, sealTxn,
                     0L, -1L, PartitionBy.NONE, ColumnType.TIMESTAMP_MICRO,
-                    0L, toTableTxn
-            );
-        } finally {
-            pubSeq.done(cursor);
-        }
-    }
-
-    private static void publishDayPartitionPurgeTask(
-            TableToken tok,
-            String colName,
-            long sealTxn,
-            long partitionNameTxn,
-            long toTableTxn
-    ) {
-        MessageBus bus = engine.getMessageBus();
-        MPSequence pubSeq = bus.getPostingSealPurgePubSeq();
-        long cursor;
-        while ((cursor = pubSeq.next()) == -2) {
-            Os.pause();
-        }
-        assertTrue("purge queue must accept the task", cursor >= 0);
-        try {
-            bus.getPostingSealPurgeQueue().get(cursor).of(
-                    tok, colName, COLUMN_NAME_TXN_NONE, sealTxn,
-                    0L, partitionNameTxn, PartitionBy.DAY, ColumnType.TIMESTAMP_MICRO,
                     0L, toTableTxn
             );
         } finally {
@@ -2494,6 +2469,31 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
                 assertTrue(runtimeFf.exists(PostingIndexUtils.valueFileName(partitionPath.trimTo(pLen), "x1", COLUMN_NAME_TXN_NONE, sealTxn)));
             }
         });
+    }
+
+    private static void publishDayPartitionPurgeTask(
+            TableToken tok,
+            String colName,
+            long sealTxn,
+            long partitionNameTxn,
+            long toTableTxn
+    ) {
+        MessageBus bus = engine.getMessageBus();
+        MPSequence pubSeq = bus.getPostingSealPurgePubSeq();
+        long cursor;
+        while ((cursor = pubSeq.next()) == -2) {
+            Os.pause();
+        }
+        assertTrue("purge queue must accept the task", cursor >= 0);
+        try {
+            bus.getPostingSealPurgeQueue().get(cursor).of(
+                    tok, colName, COLUMN_NAME_TXN_NONE, sealTxn,
+                    0L, partitionNameTxn, PartitionBy.DAY, ColumnType.TIMESTAMP_MICRO,
+                    0L, toTableTxn
+            );
+        } finally {
+            pubSeq.done(cursor);
+        }
     }
 
     private void assertLogBackoffUnderPersistentFault(boolean isPinnedEntryQueued) throws Exception {

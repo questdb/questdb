@@ -106,6 +106,32 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAfterTableRegistryLoadRunsOncePerCompleteInit() throws Exception {
+        assertMemoryLeak(() -> {
+            final CairoConfiguration config = new DefaultCairoConfiguration(temp.newFolder().getAbsolutePath());
+            try (CairoEngine engine = new CairoEngine(config)) {
+                engine.execute("CREATE TABLE x(a INT)");
+            }
+
+            final AtomicInteger calls = new AtomicInteger();
+            final AtomicReference<TableToken> tokenSeenByHook = new AtomicReference<>();
+            try (CairoEngine engine = new CairoEngine(config) {
+                @Override
+                protected void afterTableRegistryLoad() {
+                    calls.incrementAndGet();
+                    tokenSeenByHook.set(getTableTokenIfExists("x"));
+                }
+            }) {
+                Assert.assertEquals(1, calls.get());
+                // the hook runs after the registry loads the tables on disk
+                Assert.assertEquals(engine.verifyTableName("x"), tokenSeenByHook.get());
+                engine.execute("CREATE TABLE y(a INT)");
+                Assert.assertEquals(1, calls.get());
+            }
+        });
+    }
+
+    @Test
     public void testDataSyncFailurePoisonsEngineAndFirstFailureWins() throws Exception {
         // The engine stops on a failed flush only in a mode that promises durability.
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
@@ -167,32 +193,6 @@ public class CairoEngineTest extends AbstractCairoTest {
                 CairoException.dataSyncFailureOfFd(ff, -1, 5, "fdatasync", "injected");
                 Assert.assertTrue(engineA.isDurabilityFailed());
                 Assert.assertTrue(engineB.isDurabilityFailed());
-            }
-        });
-    }
-
-    @Test
-    public void testAfterTableRegistryLoadRunsOncePerCompleteInit() throws Exception {
-        assertMemoryLeak(() -> {
-            final CairoConfiguration config = new DefaultCairoConfiguration(temp.newFolder().getAbsolutePath());
-            try (CairoEngine engine = new CairoEngine(config)) {
-                engine.execute("CREATE TABLE x(a INT)");
-            }
-
-            final AtomicInteger calls = new AtomicInteger();
-            final AtomicReference<TableToken> tokenSeenByHook = new AtomicReference<>();
-            try (CairoEngine engine = new CairoEngine(config) {
-                @Override
-                protected void afterTableRegistryLoad() {
-                    calls.incrementAndGet();
-                    tokenSeenByHook.set(getTableTokenIfExists("x"));
-                }
-            }) {
-                Assert.assertEquals(1, calls.get());
-                // the hook runs after the registry loads the tables on disk
-                Assert.assertEquals(engine.verifyTableName("x"), tokenSeenByHook.get());
-                engine.execute("CREATE TABLE y(a INT)");
-                Assert.assertEquals(1, calls.get());
             }
         });
     }

@@ -553,14 +553,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private int indexCount;
     private boolean isInCtorRecovery;
     private boolean isO3ColumnTopsUpdated;
-    // The table follows another database's transaction log: the TTL and the renames that log carries are
-    // that database's, see TableDefinitionExtension.isTransactionLogForeign().
-    private boolean isTransactionLogForeign;
     // False until the constructor's try block completes. The constructor's failure path calls doClose() with the
     // columns, symbol maps and indexers only partly populated, so every optional close-time action that walks
     // them checks this first.
     private boolean fullyConstructed;
     private boolean isParquetIndexPurgePending;
+    // The table follows another database's transaction log: the TTL and the renames that log carries are
+    // that database's, see TableDefinitionExtension.isTransactionLogForeign().
+    private boolean isTransactionLogForeign;
     private int lastErrno;
     private boolean lastOpenPartitionIsReadOnly;
     private long lastOpenPartitionTs = Long.MIN_VALUE;

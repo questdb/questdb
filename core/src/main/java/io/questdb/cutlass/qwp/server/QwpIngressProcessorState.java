@@ -2390,20 +2390,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
     }
 
-    // A connection granted the replicated tier waits for each commit to replicate. A table that
-    // replicates nowhere never does, so the rows are refused before they are appended, as a
-    // write to a non-WAL table is: the replay of the same frame meets the same refusal, which
-    // SCHEMA_MISMATCH tells the client to halt on.
-    private void throwIfReplicatedAckRefused(TableToken tableToken) {
-        if (DurabilityTier.hasReplicated(durableAckTiers)
-                && engine.getDurableAckRegistry().isReplicatedNowhere(tableToken.getDirName())) {
-            throw CairoException.schemaMismatch()
-                    .put("cannot acknowledge a write as replicated to a table that replicates nowhere [table=")
-                    .put(tableToken.getTableName())
-                    .put(']');
-        }
-    }
-
     private boolean isLiveWriteAllowed() {
         // Re-check the LIVE write-refusal state on every message. A QWP ingress connection
         // caches its SecurityContext (and a per-table WAL writer) at handshake time, so a
@@ -2708,6 +2694,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 coveredSeqTxn,
                 toCoveredSeqTxn(readFrontier(registry, isReplicatedTier, current.dirName), current.seqTxnOffset, pendingSeqTxn)
         );
+    }
+
+    // A connection granted the replicated tier waits for each commit to replicate. A table that
+    // replicates nowhere never does, so the rows are refused before they are appended, as a
+    // write to a non-WAL table is: the replay of the same frame meets the same refusal, which
+    // SCHEMA_MISMATCH tells the client to halt on.
+    private void throwIfReplicatedAckRefused(TableToken tableToken) {
+        if (DurabilityTier.hasReplicated(durableAckTiers)
+                && engine.getDurableAckRegistry().isReplicatedNowhere(tableToken.getDirName())) {
+            throw CairoException.schemaMismatch()
+                    .put("cannot acknowledge a write as replicated to a table that replicates nowhere [table=")
+                    .put(tableToken.getTableName())
+                    .put(']');
+        }
     }
 
     // Maps a committed seqTxn of tableDirName to its wire seqTxn under tableName; see recordCommittedTable.

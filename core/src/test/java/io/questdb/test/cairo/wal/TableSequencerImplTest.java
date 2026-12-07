@@ -298,6 +298,17 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOpenIgnoresUncommittedMetadataSidecarTailV1() throws Exception {
+        testOpenIgnoresUncommittedMetadataSidecarTail();
+    }
+
+    @Test
+    public void testOpenIgnoresUncommittedMetadataSidecarTailV2() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+        testOpenIgnoresUncommittedMetadataSidecarTail();
+    }
+
+    @Test
     public void testOpenMetadataChangeLogOfDirectoryCopy() throws Exception {
         // A copy of the metadata change files, outside any sequencer directory, reads up to the structure version
         // the caller gives: changes past it are left out, as a copy may hold uncommitted ones.
@@ -325,17 +336,6 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                 Assert.assertEquals("", renamesUpTo(ff, copy, 0));
             }
         });
-    }
-
-    @Test
-    public void testOpenIgnoresUncommittedMetadataSidecarTailV1() throws Exception {
-        testOpenIgnoresUncommittedMetadataSidecarTail();
-    }
-
-    @Test
-    public void testOpenIgnoresUncommittedMetadataSidecarTailV2() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
-        testOpenIgnoresUncommittedMetadataSidecarTail();
     }
 
     @Test

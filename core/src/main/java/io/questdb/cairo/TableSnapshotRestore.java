@@ -2201,31 +2201,6 @@ public class TableSnapshotRestore implements QuietCloseable {
         }
     }
 
-    // Leaves the destination with exactly the source's definition files of the extension: a restore over a
-    // later copy of the table can find one there that the source lacks, which would outlive the restore.
-    private void restoreDefinitionFiles(Path srcPath, int srcLen, Path dstPath, int dstLen, AtomicInteger counter) {
-        try {
-            for (int i = 0, n = definitionFileNames.size(); i < n; i++) {
-                final String fileName = definitionFileNames.getQuick(i);
-                srcPath.trimTo(srcLen).concat(fileName);
-                dstPath.trimTo(dstLen).concat(fileName);
-                ff.removeQuiet(dstPath.$());
-                if (ff.exists(srcPath.$())) {
-                    if (ff.copy(srcPath.$(), dstPath.$()) < 0) {
-                        throw CairoException.critical(ff.errno())
-                                .put("Recovery failed. Could not copy ").put(fileName)
-                                .put(" file [src=").put(srcPath).put(", dst=").put(dstPath).put(']');
-                    }
-                    counter.incrementAndGet();
-                    LOG.info().$("recovered ").$(fileName).$(" file [src=").$(srcPath).$(", dst=").$(dstPath).I$();
-                }
-            }
-        } finally {
-            srcPath.trimTo(srcLen);
-            dstPath.trimTo(dstLen);
-        }
-    }
-
     /**
      * Clears derived live-view checkpoint state during restore. OSS snapshots
      * deliberately exclude {@code _checkpoints}: copying a versioned timeline
@@ -2256,6 +2231,31 @@ public class TableSnapshotRestore implements QuietCloseable {
             }
         } finally {
             dstPath.trimTo(dstPathLen);
+        }
+    }
+
+    // Leaves the destination with exactly the source's definition files of the extension: a restore over a
+    // later copy of the table can find one there that the source lacks, which would outlive the restore.
+    private void restoreDefinitionFiles(Path srcPath, int srcLen, Path dstPath, int dstLen, AtomicInteger counter) {
+        try {
+            for (int i = 0, n = definitionFileNames.size(); i < n; i++) {
+                final String fileName = definitionFileNames.getQuick(i);
+                srcPath.trimTo(srcLen).concat(fileName);
+                dstPath.trimTo(dstLen).concat(fileName);
+                ff.removeQuiet(dstPath.$());
+                if (ff.exists(srcPath.$())) {
+                    if (ff.copy(srcPath.$(), dstPath.$()) < 0) {
+                        throw CairoException.critical(ff.errno())
+                                .put("Recovery failed. Could not copy ").put(fileName)
+                                .put(" file [src=").put(srcPath).put(", dst=").put(dstPath).put(']');
+                    }
+                    counter.incrementAndGet();
+                    LOG.info().$("recovered ").$(fileName).$(" file [src=").$(srcPath).$(", dst=").$(dstPath).I$();
+                }
+            }
+        } finally {
+            srcPath.trimTo(srcLen);
+            dstPath.trimTo(dstLen);
         }
     }
 
