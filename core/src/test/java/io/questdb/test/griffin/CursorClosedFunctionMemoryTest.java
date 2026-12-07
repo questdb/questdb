@@ -830,6 +830,20 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedLoopLeftJoinFilterInitFails() throws Exception {
+        // the WHERE clause filters the left side to the row 'xyz', which matches 'abc' and 'zabcz'
+        // through the pattern and 'xyz' through the key
+        assertJoinFilterInitFails(
+                "SELECT a.%1$s, b.%1$s FROM %2$s a LEFT JOIN %2$s b ON a.%1$s = b.%1$s OR b.v ~ $1 WHERE a.%1$s = 'xyz' AND %3$s",
+                "Nested Loop Left Join\n      filter: (a.%1$s=b.%1$s or b.v ~ $0::string)",
+                "abc",
+                "xyz\tabc\nxyz\txyz\nxyz\tzabcz\n",
+                "concat('[', a.v, ']') <> '[]'",
+                "a.si = a.sc"
+        );
+    }
+
+    @Test
     public void testNestedLoopRightJoin() throws Exception {
         assertWithTable(
                 "SELECT a.s, b.s FROM t a RIGHT JOIN t b ON json_extract(a.v, '$.p') = json_extract(b.v, '$.p') ORDER BY a.s, b.s",
@@ -843,6 +857,20 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         zabcz\tzabcz
                         """,
                 q -> q.withPlanContaining("Nested Loop Right Join")
+        );
+    }
+
+    @Test
+    public void testNestedLoopRightJoinFilterInitFails() throws Exception {
+        // the subquery filters the left side to the row 'xyz', whose v '{"p":"xyz"}' matches the
+        // pattern 'xyz', so it joins every right row, NULL included
+        assertJoinFilterInitFails(
+                "SELECT a.%1$s, b.%1$s FROM (%2$s WHERE %1$s = 'xyz' AND %3$s) a RIGHT JOIN %2$s b ON a.%1$s = b.%1$s OR a.v ~ $1",
+                "Nested Loop Right Join\n      filter: (a.%1$s=b.%1$s or a.v ~ $0::string)",
+                "xyz",
+                "xyz\tabc\nxyz\txyz\nxyz\tzabcz\nxyz\t\n",
+                // a filter over sc would add a projection that drops sc above the scan
+                "concat('[', v, ']') <> '[]'"
         );
     }
 
@@ -1222,6 +1250,18 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         }
     }
 
+    // The bad pattern fails the join filter's init() after the join has taken over both child cursors.
+    private static void assertPatternFails(RecordCursorFactory factory, String query) throws Exception {
+        bindVariableService.setStr(0, "[");
+        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+            Assert.fail("the pattern must not compile");
+        } catch (SqlException e) {
+            // the position points at the rejected pattern character, counted after an opening quote
+            Assert.assertEquals(query.indexOf("$1") + 1, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed character class");
+        }
+    }
+
     private static void createIndexedTable() throws Exception {
         execute("CREATE TABLE ti (si SYMBOL INDEX, sc SYMBOL INDEX TYPE POSTING INCLUDE (v), v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("""
@@ -1260,6 +1300,50 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable();
             properties.apply(assertQuery(query).noLeakCheck()).assertBinds(new ObjList<>(cases));
+        });
+    }
+
+    // A join filter fails to initialize after the join has taken over both child cursors, and the
+    // filtered left side reads its rows through a cursor whose close() releases its filter: an index
+    // scan over ti with each of the given filters, or the serial filter over t with the first one.
+    // concat() keeps its arguments in a list that its close() empties, and a comparison of two
+    // symbol columns allocates its lookup cache again, so neither may get cursorClosed() once the
+    // scan's factory has freed it. The factory still runs after the failure, and a factory that
+    // closes right after the failure frees everything. The plan pins the scan right under the join,
+    // as a projection in between would close the scan's cursor only once.
+    private void assertJoinFilterInitFails(
+            String queryTemplate,
+            String joinPlanTemplate,
+            String validPattern,
+            String expectedRows,
+            String... filters
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            createIndexedTable();
+            // key column, table, filter of the left side, plan of the left side
+            final ObjList<String[]> cases = new ObjList<>();
+            for (String filter : filters) {
+                cases.add(new String[]{"si", "ti", filter, "PageFrame\n            Index forward scan on: si"});
+            }
+            cases.add(new String[]{"s", "t", filters[0], isParallel ? "Async Filter" : "Filter filter: "});
+            for (int i = 0, n = cases.size(); i < n; i++) {
+                final String[] c = cases.getQuick(i);
+                final String query = String.format(queryTemplate, c[0], c[1], c[2]);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, validPattern);
+                assertQuery(query).noLeakCheck().assertsPlanContaining(
+                        String.format(joinPlanTemplate, c[0]) + "\n        " + c[3]
+                );
+                try (RecordCursorFactory factory = select(query)) {
+                    assertPatternFails(factory, query);
+                    bindVariableService.setStr(0, validPattern);
+                    assertFactoryRows(factory, c[0] + '\t' + c[0] + "1\n" + expectedRows);
+                }
+                try (RecordCursorFactory factory = select(query)) {
+                    assertPatternFails(factory, query);
+                }
+            }
         });
     }
 
