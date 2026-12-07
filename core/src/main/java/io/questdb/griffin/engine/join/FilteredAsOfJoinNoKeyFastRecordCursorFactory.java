@@ -157,7 +157,6 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
     }
 
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
-        private SqlExecutionCircuitBreaker circuitBreaker;
         private Record filterRecord;
         private long highestKnownSlaveRowIdWithNoMatch = 0;
         private int unfilteredCursorFrameIndex = -1;
@@ -289,8 +288,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
         }
 
         public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, Record filterRecord, SqlExecutionCircuitBreaker circuitBreaker) {
-            super.of(masterCursor, slaveCursor);
-            this.circuitBreaker = circuitBreaker;
+            super.of(masterCursor, slaveCursor, circuitBreaker);
             this.filterRecord = filterRecord;
         }
 

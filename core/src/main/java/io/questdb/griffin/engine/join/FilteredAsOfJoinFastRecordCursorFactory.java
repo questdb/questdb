@@ -197,7 +197,6 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
         private final SingleRecordSink masterSinkTarget;
         private final SingleRecordSink slaveSinkTarget;
-        private SqlExecutionCircuitBreaker circuitBreaker;
         private Record filterRecord;
         // Record used for master key serialization. Set once in of() to either
         // masterRecord or SymbolTranslatingRecord wrapping it, so that getInt()
@@ -337,8 +336,7 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
             if (symbolTranslatingRecord != null) {
                 symbolTranslatingRecord.initSources(masterCursor, slaveCursor);
             }
-            super.of(masterCursor, slaveCursor);
-            this.circuitBreaker = circuitBreaker;
+            super.of(masterCursor, slaveCursor, circuitBreaker);
             this.filterRecord = filterRecord;
             this.masterKeyRecord = masterRecord;
             if (symbolTranslatingRecord != null) {
