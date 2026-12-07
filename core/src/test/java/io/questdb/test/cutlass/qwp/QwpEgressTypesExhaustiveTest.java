@@ -1412,6 +1412,35 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
+    public void testIntervalUnionOfMixedUnits() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // A set operation over microsecond and nanosecond intervals sends nanoseconds:
+                // the microsecond bounds arrive converted, in either branch order, and a raw
+                // lo:hi range meets a timestamp interval as text.
+                final String microsInterval = "interval('2024-01-01T00:00:00.000001Z'::TIMESTAMP, '2024-01-02T00:00:00.000002Z'::TIMESTAMP) i";
+                final String nanosInterval = "interval('2024-01-01T00:00:00.000000003Z'::TIMESTAMP_NS, '2024-01-02T00:00:00.000000004Z'::TIMESTAMP_NS) i";
+                final String convertedRow = "[" + nanos("2024-01-01T00:00:00.000001Z") + ", " + nanos("2024-01-02T00:00:00.000002Z") + "]";
+                final String nanosRow = "[" + nanos("2024-01-01T00:00:00.000000003Z") + ", " + nanos("2024-01-02T00:00:00.000000004Z") + "]";
+                Assert.assertEquals(
+                        List.of("INTERVAL NANOS", convertedRow, nanosRow),
+                        collectCells("SELECT " + microsInterval + " UNION ALL SELECT " + nanosInterval, null)
+                );
+                Assert.assertEquals(
+                        List.of("INTERVAL NANOS", nanosRow, convertedRow),
+                        collectCells("SELECT " + nanosInterval + " UNION ALL SELECT " + microsInterval, null)
+                );
+                final String rawAndMicros = "SELECT 1:3 i UNION ALL SELECT " + microsInterval;
+                Assert.assertEquals(List.of("i:STRING"), collectSchemas(rawAndMicros));
+                Assert.assertEquals(
+                        List.of("('1', '3')", "('2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z')"),
+                        collectStrings(rawAndMicros)
+                );
+            }
+        });
+    }
+
+    @Test
     public void testLong() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
@@ -1603,7 +1632,7 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
-    public void testNullColumnsThroughViews() throws Exception {
+    public void testNullColumnsThroughColumnAndRowViews() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain ignored = startEgressServer()) {
                 final int[] rows = {0};

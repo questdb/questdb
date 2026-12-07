@@ -37,7 +37,11 @@ import org.jetbrains.annotations.NotNull;
 import static io.questdb.griffin.engine.functions.columns.ColumnUtils.STATIC_COLUMN_COUNT;
 
 public class IntervalColumn extends IntervalFunction implements FunctionExtension {
-    private static final ObjList<IntervalColumn> COLUMNS = new ObjList<>(STATIC_COLUMN_COUNT);
+    // One immutable instance per column index and interval type: a shared instance whose type
+    // changed with each caller would give one query, or one branch of a UNION, the type of another.
+    private static final ObjList<IntervalColumn> MICRO_COLUMNS = new ObjList<>(STATIC_COLUMN_COUNT);
+    private static final ObjList<IntervalColumn> NANO_COLUMNS = new ObjList<>(STATIC_COLUMN_COUNT);
+    private static final ObjList<IntervalColumn> RAW_COLUMNS = new ObjList<>(STATIC_COLUMN_COUNT);
     private final int columnIndex;
 
     private IntervalColumn(int columnIndex, int columnType) {
@@ -47,9 +51,14 @@ public class IntervalColumn extends IntervalFunction implements FunctionExtensio
 
     public static IntervalColumn newInstance(int columnIndex, int columnType) {
         if (columnIndex < STATIC_COLUMN_COUNT) {
-            IntervalColumn column = COLUMNS.getQuick(columnIndex);
-            column.setType(columnType);
-            return column;
+            return switch (columnType) {
+                case ColumnType.INTERVAL_RAW -> RAW_COLUMNS.getQuick(columnIndex);
+                case ColumnType.INTERVAL_TIMESTAMP_MICRO -> MICRO_COLUMNS.getQuick(columnIndex);
+                default -> {
+                    assert columnType == ColumnType.INTERVAL_TIMESTAMP_NANO : "not an interval type: " + columnType;
+                    yield NANO_COLUMNS.getQuick(columnIndex);
+                }
+            };
         }
         return new IntervalColumn(columnIndex, columnType);
     }
@@ -95,9 +104,13 @@ public class IntervalColumn extends IntervalFunction implements FunctionExtensio
     }
 
     static {
-        COLUMNS.setPos(STATIC_COLUMN_COUNT);
+        MICRO_COLUMNS.setPos(STATIC_COLUMN_COUNT);
+        NANO_COLUMNS.setPos(STATIC_COLUMN_COUNT);
+        RAW_COLUMNS.setPos(STATIC_COLUMN_COUNT);
         for (int i = 0; i < STATIC_COLUMN_COUNT; i++) {
-            COLUMNS.setQuick(i, new IntervalColumn(i, ColumnType.INTERVAL_RAW));
+            MICRO_COLUMNS.setQuick(i, new IntervalColumn(i, ColumnType.INTERVAL_TIMESTAMP_MICRO));
+            NANO_COLUMNS.setQuick(i, new IntervalColumn(i, ColumnType.INTERVAL_TIMESTAMP_NANO));
+            RAW_COLUMNS.setQuick(i, new IntervalColumn(i, ColumnType.INTERVAL_RAW));
         }
     }
 }
