@@ -83,6 +83,7 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.cairo.TestTableReaderRecordCursor;
 import io.questdb.test.cairo.fuzz.AbstractFuzzTest;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
@@ -448,6 +449,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // draws what it drew before the episode existed.
     private static final long TWO_COMMIT_DEPARTURE_SALT0 = 0xA4093822299F31D0L;
     private static final long TWO_COMMIT_DEPARTURE_SALT1 = 0x082EFA98EC4E6C89L;
+    // Salt the draws of a frontier-root episode apart from the run's sequence, for the same reason:
+    // see dropTheFrontierRootsDay.
+    private static final long FRONTIER_ROOT_EPISODE_SALT0 = 0x2B7E151628AED2A6L;
+    private static final long FRONTIER_ROOT_EPISODE_SALT1 = 0xABF7158809CF4F3CL;
+    // The rows a frontier-root episode commits below the anchor segment of its root: see
+    // dropTheFrontierRootsDay.
+    private static final int FRONTIER_ROOT_SPACER_ROWS = 10;
+    // The seed pair of testFuzzRemovalFreezeAndContinueAnchoredResumesFromAFrontierRootItsHeadMissReVersioned.
+    private static final long FRONTIER_ROOT_SEED0 = 7831968193523564696L;
+    private static final long FRONTIER_ROOT_SEED1 = -1567703251848630942L;
     // Salt the draw of the late row a departure keeps for the owed-root arm apart from the run's
     // sequence, for the same reason: see departNewestRows.
     private static final long DEPARTED_OWED_ROOT_SALT0 = 0x6C62272E07BB0142L;
@@ -744,6 +755,22 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private int twoCommitDepartureHeadMisses;
     private int twoCommitDepartureDerivations;
     private int twoCommitDepartureDeclinedChainDerivations;
+    // A phase-two pass of runAnchoredRemovalFuzz is read against what beforeFrontierRootPass
+    // recorded ahead of it: the view, its checkpoint ladder and the counters the pass may move.
+    // See observeFrontierRootPass.
+    private final LongList frontierRootPassLadder = new LongList();
+    private long frontierRootPassHeadMisses;
+    private LiveViewInstance frontierRootPassInstance;
+    private long frontierRootPassResumes;
+    private long frontierRootPassVersioned;
+    // The root a head miss of the current anchored removal run re-versioned below its correction,
+    // or LONG_NULL.
+    private long reVersionedBelowCorrectionTs = Numbers.LONG_NULL;
+    // Phase-two resumes of a batch's anchored removal runs from such a root, and the frontier-root
+    // episodes whose head miss re-versioned the root at T and whose late row resumed from it: see
+    // observeFrontierRootPass and dropTheFrontierRootsDay.
+    private int frontierRootResumes;
+    private int frontierRootEpisodes;
     // Set while testFuzzDepartedOwedRootEpisodes or a pinned-seed test of it runs: every run
     // filters its view, and a departure that leaves a row above the root its repair anchors on,
     // with no root above that row, fails the repair's closing seal, which owes the row a root: the
@@ -1775,17 +1802,29 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // per run. Phase two arrives out of order, so repairs run with removed rows below them.
         // See runAnchoredRemovalFuzz for what the oracle can and cannot claim then. Each run ends
         // on a period above the base's removed rows whose newest rows two pure-delete REPLACE_RANGE
-        // bands remove: see departAPeriodInTwoCommits.
-        final Rnd rnd = TestUtils.generateRandom(LOG);
-        assertMemoryLeak(() -> {
-            for (int i = 0; i < 4; i++) {
-                runAnchoredRemovalFuzz(rnd, rnd.nextInt(ANCHORED_VARIANT_COUNT), 120 + rnd.nextInt(160),
-                        rnd.nextBoolean() ? REMOVAL_TRUNCATE : REMOVAL_DROP_PARTITION,
-                        rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), false);
-            }
-        });
+        // bands remove, see departAPeriodInTwoCommits, and then on a day DROP PARTITION takes from
+        // under the view's newest root, see dropTheFrontierRootsDay.
+        runAnchoredRemovalFreezeAndContinueBatch(TestUtils.generateRandom(LOG));
         assertReachedTwoCommitDepartures();
         Assert.assertTrue("no second band derived the state at the view's new frontier", twoCommitDepartureDerivations > 0);
+        assertReachedFrontierRootEpisodes();
+    }
+
+    @Test
+    public void testFuzzRemovalFreezeAndContinueAnchoredResumesFromAFrontierRootItsHeadMissReVersioned() throws Exception {
+        // A pinned seed pair whose testFuzzRemovalFreezeAndContinueAnchored batch, in its second run,
+        // seals a root at the view's newest row T, folds two ties at T and drops T's day. A phase-two
+        // commit wholly above T, unsorted within itself, takes the head miss, which replaces the
+        // view's output from T, below its correction, and two corrections later a late row resumes
+        // from the root at T. That head miss used to re-version only the roots at or above its
+        // correction, so the resume stood on a root counting the rows the base had lost, failed its
+        // row-count proof and retired the timeline. A generator change that stops producing the
+        // shape fails here.
+        runAnchoredRemovalFreezeAndContinueBatch(TestUtils.generateRandom(LOG, FRONTIER_ROOT_SEED0, FRONTIER_ROOT_SEED1));
+        Assert.assertTrue(
+                "no phase two resumed from a root a head miss re-versioned below its correction",
+                frontierRootResumes > 0
+        );
     }
 
     @Test
@@ -4337,6 +4376,52 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    /**
+     * Asserts no root of the view's checkpoint timeline, when it has one, counts more rows than the
+     * view's table holds at or below the root's timestamp. Such a root anchors a later resume on rows
+     * the view no longer holds, whose row-count proof fails and retires the timeline, and a restart
+     * that restores from it fails its count. A root may count fewer: one whose timestamp group a tie
+     * grew after its seal, which the anchor search rejects for that.
+     */
+    private void assertNoCheckpointRootCountsMoreRowsThanItsTableHolds() {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        if (instance == null || !hasCheckpointTimeline(instance)) {
+            return;
+        }
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        try (
+                TableReader reader = engine.getReader(instance.getLiveViewToken());
+                TestTableReaderRecordCursor cursor = new TestTableReaderRecordCursor().of(reader)
+        ) {
+            final int timestampIndex = reader.getMetadata().getTimestampIndex();
+            final Record record = cursor.getRecord();
+            long rowsAtOrBelow = 0;
+            boolean hasRow = cursor.hasNext();
+            for (int i = 0, n = ladder.size(); i < n; i += 2) {
+                final long rootTs = ladder.getQuick(i);
+                while (hasRow && record.getTimestamp(timestampIndex) <= rootTs) {
+                    rowsAtOrBelow++;
+                    hasRow = cursor.hasNext();
+                }
+                final long position = ladder.getQuick(i + 1);
+                if (position > rowsAtOrBelow) {
+                    Assert.fail("live view checkpoint root at " + Micros.toString(rootTs) + " counts " + position
+                            + " rows, but the view's table holds " + rowsAtOrBelow + " at or below it");
+                }
+            }
+        }
+    }
+
+    // The frontier-root episodes of a batch: see dropTheFrontierRootsDay.
+    private void assertReachedFrontierRootEpisodes() {
+        LOG.info().$("LV fuzz frontier-root episodes [episodes=").$(frontierRootEpisodes)
+                .$(", phaseTwoResumes=").$(frontierRootResumes).I$();
+        Assert.assertTrue(
+                "no run's head miss re-versioned a root below its correction for a late row to resume from",
+                frontierRootEpisodes > 0
+        );
+    }
+
     // The batches each test of the two-commit departure arm ran: see departAPeriodInTwoCommits.
     private void assertReachedTwoCommitDepartures() {
         LOG.info().$("LV fuzz two-commit departures [episodes=").$(twoCommitDepartureEpisodes)
@@ -4392,6 +4477,205 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         drainWalQueue();
     }
 
+    // Repairs job resumed from a sealed anchor: the two routes countHeadMissRepairs leaves out.
+    private static long countResumes(LiveViewRefreshJob job) {
+        return job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR)
+                + job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR);
+    }
+
+    // Appends one (ts, sym, i, x) row of a frontier-root episode, of the key SYMBOLS[symIdx].
+    private static void appendFrontierRootRow(Rnd episodeRnd, StringSink values, long ts, int symIdx) {
+        appendEpisodeRow(values, ts, symIdx, 1 + episodeRnd.nextInt(1000), (1 + episodeRnd.nextInt(1000)) / 8.0);
+    }
+
+    // Records, ahead of a phase-two pass of runAnchoredRemovalFuzz on job, what
+    // observeFrontierRootPass reads the pass against.
+    private void beforeFrontierRootPass(LiveViewRefreshJob job) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        frontierRootPassInstance = instance;
+        frontierRootPassLadder.clear();
+        if (instance == null) {
+            return;
+        }
+        if (hasCheckpointTimeline(instance)) {
+            frontierRootPassLadder.add(snapshotCheckpointLadder(instance));
+        }
+        frontierRootPassHeadMisses = countHeadMissRepairs(job);
+        frontierRootPassResumes = countResumes(job);
+        frontierRootPassVersioned = instance.getCheckpointRepairRootsVersioned();
+    }
+
+    private void commitFrontierRootRows(LiveViewRefreshJob job, CharSequence values) throws Exception {
+        execute("INSERT INTO base (ts, sym, i, x) VALUES " + values);
+        drainWalQueue();
+        driveRefreshToQuiescence(job);
+    }
+
+    /**
+     * Ends a run of runAnchoredRemovalFuzz on the shape a fuzz run met about once in a thousand:
+     * a head miss that replaces the view's output from its newest durable row T, below the head
+     * miss's own correction, after DROP PARTITION took T's day. On a fresh day, in one commit,
+     * rows of K1 and K2 below the anchor segment of T, and K1 at T, five past noon of the next day,
+     * whose seal puts the view's newest root at T; a tie at T of K2, which grows that root's group
+     * under no seal; DROP PARTITION of T's day, the view keeping its rows; K1 at T + 15m and K2 at
+     * T + 5m in one commit, unsorted within itself, whose head miss repairs from T, the anchor
+     * search having rejected the root there; and K1 at T + 10m, a late row whose repair resumes
+     * from the root at T. A resume from the root below T reads the rows below T's segment, so the
+     * head miss from that segment's start is the cheaper repair. Under a row cadence that seals the
+     * first commit and not the tie, a duration cadence no pass reaches, and a chain no count or key
+     * budget declines. Checks every root's position after the head miss, and counts the episodes
+     * whose head miss re-versioned the root at T and whose late row resumed from it.
+     *
+     * @return the floor of the episode's rows, or LONG_NULL when it committed none
+     */
+    private long dropTheFrontierRootsDay(Rnd episodeRnd, LiveViewRefreshJob job) throws Exception {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        if (instance == null
+                || instance.isInvalid()
+                || instance.isCheckpointRecoveryBlocked()
+                || instance.getStateReader().getSeedState() != LiveViewState.SEED_STATE_ACTIVE
+                || instance.getAnchorWindow() == null
+                || instance.getAnchorWindow().getCheckpointAnchorPlan() == null) {
+            return Numbers.LONG_NULL;
+        }
+        final LiveViewCheckpointAnchorPlan anchorPlan = instance.getAnchorWindow().getCheckpointAnchorPlan();
+        final long floorTs = Math.max(
+                Math.max(queryTimestamp("SELECT max(ts) FROM base"), instance.getLatestSeenTs()),
+                instance.getDefinition().getViewLowerBoundTimestamp()
+        );
+        if (floorTs == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        // A day of its own below T's, and T's day, which the drop takes, above every row of the run.
+        final long spacerDayTs = floorTs - floorTs % Micros.DAY_MICROS + Micros.DAY_MICROS;
+        final long rootDayTs = spacerDayTs + Micros.DAY_MICROS;
+        final long rootTs = rootDayTs + 12 * Micros.HOUR_MICROS + 5 * Micros.MINUTE_MICROS;
+        final long correctionTs = rootTs + 5 * Micros.MINUTE_MICROS;
+        final long lateTs = rootTs + 10 * Micros.MINUTE_MICROS;
+        final long frontierTs = rootTs + 15 * Micros.MINUTE_MICROS;
+        final long segmentStartTs = anchorPlan.getSegmentStart(rootTs);
+        final long segmentEndTs = anchorPlan.getSegmentEndExclusive(rootTs);
+        if (segmentStartTs == Long.MIN_VALUE
+                || segmentStartTs <= spacerDayTs + FRONTIER_ROOT_SPACER_ROWS * Micros.SECOND_MICROS
+                || (segmentEndTs != Numbers.LONG_NULL && segmentEndTs <= frontierTs)) {
+            // T's segment must start above the rows below it and hold every row above T.
+            return Numbers.LONG_NULL;
+        }
+        final StringSink rows = new StringSink();
+        for (int r = 1; r <= FRONTIER_ROOT_SPACER_ROWS; r++) {
+            appendFrontierRootRow(episodeRnd, rows, spacerDayTs + r * Micros.SECOND_MICROS, r % 2);
+        }
+        appendFrontierRootRow(episodeRnd, rows, rootTs, 0);
+        final long rowsCadence = engine.getConfiguration().getLiveViewCheckpointRows();
+        final long durationCadence = engine.getConfiguration().getLiveViewCheckpointMaxDurationMicros();
+        final long maxChainedBoundaries = engine.getConfiguration().getLiveViewCheckpointRepairMaxChainedBoundaries();
+        final long scanMaxKeys = engine.getConfiguration().getLiveViewCheckpointRepairScanMaxKeys();
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_SPACER_ROWS + 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_MAX_DURATION_MICROS, Micros.HOUR_MICROS);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 256);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1_000_000);
+        try {
+            commitFrontierRootRows(job, rows);
+            if (instance.getHeadCheckpointMaxTs() != rootTs) {
+                LOG.info().$("LV fuzz frontier-root episode sealed no root at T [rootTs=").$ts(rootTs).I$();
+                return spacerDayTs;
+            }
+            final long rootPosition = newestRootPosition(instance);
+            rows.clear();
+            appendFrontierRootRow(episodeRnd, rows, rootTs, 1);
+            commitFrontierRootRows(job, rows);
+            if (instance.getHeadCheckpointMaxTs() != rootTs || newestRootPosition(instance) != rootPosition) {
+                LOG.info().$("LV fuzz frontier-root episode sealed the tie [rootTs=").$ts(rootTs).I$();
+                return spacerDayTs;
+            }
+            execute("ALTER TABLE base DROP PARTITION LIST '" + Micros.toString(rootDayTs).substring(0, 10) + "'");
+            drainWalQueue();
+            driveRefreshToQuiescence(job);
+            final long headMissesBefore = countHeadMissRepairs(job);
+            final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+            rows.clear();
+            appendFrontierRootRow(episodeRnd, rows, frontierTs, 0);
+            appendFrontierRootRow(episodeRnd, rows, correctionTs, 1);
+            commitFrontierRootRows(job, rows);
+            assertNoCheckpointRootCountsMoreRowsThanItsTableHolds();
+            // No root sat at or above the correction, so every root the head miss re-versioned sits
+            // below it, and the root at T is the one the late row's resume anchors on.
+            final boolean isReVersionedBelowTheCorrection = countHeadMissRepairs(job) > headMissesBefore
+                    && instance.getCheckpointRepairRootsVersioned() > versionedBefore
+                    && newestRootBelow(instance, lateTs) == rootTs;
+            final long resumesBefore = countResumes(job);
+            rows.clear();
+            appendFrontierRootRow(episodeRnd, rows, lateTs, 0);
+            commitFrontierRootRows(job, rows);
+            final boolean isResumedFromTheRoot = countResumes(job) > resumesBefore;
+            LOG.info().$("LV fuzz frontier-root episode [rootTs=").$ts(rootTs)
+                    .$(", reVersionedBelowTheCorrection=").$(isReVersionedBelowTheCorrection)
+                    .$(", resumedFromTheRoot=").$(isResumedFromTheRoot).I$();
+            if (isReVersionedBelowTheCorrection && isResumedFromTheRoot) {
+                frontierRootEpisodes++;
+            }
+        } finally {
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, rowsCadence);
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_MAX_DURATION_MICROS, durationCadence);
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, maxChainedBoundaries);
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, scanMaxKeys);
+        }
+        return spacerDayTs;
+    }
+
+    // The timestamp of the newest root of the view's checkpoint timeline below ts, or LONG_NULL.
+    private long newestRootBelow(LiveViewInstance instance, long ts) {
+        if (!hasCheckpointTimeline(instance)) {
+            return Numbers.LONG_NULL;
+        }
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        long newestTs = Numbers.LONG_NULL;
+        for (int i = 0, n = ladder.size(); i < n && ladder.getQuick(i) < ts; i += 2) {
+            newestTs = ladder.getQuick(i);
+        }
+        return newestTs;
+    }
+
+    // The row position of the newest root of the view's checkpoint timeline.
+    private long newestRootPosition(LiveViewInstance instance) {
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        return ladder.getQuick(ladder.size() - 1);
+    }
+
+    /**
+     * Reads a phase-two pass of runAnchoredRemovalFuzz that refreshed, on {@code job}, rows from
+     * {@code passMinTs} up, against what {@link #beforeFrontierRootPass} recorded, for the shape a
+     * head miss used to leave behind: a head miss that re-versioned more roots than the ladder held at
+     * or above {@code passMinTs} re-versioned the newest one below it as well, and a later pass whose
+     * newest root below its rows is that root resumes from it. A pass that restarted the view reads
+     * nothing.
+     */
+    private void observeFrontierRootPass(LiveViewRefreshJob job, long passMinTs) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        if (instance == null || instance != frontierRootPassInstance) {
+            return;
+        }
+        long newestBelowTs = Numbers.LONG_NULL;
+        int rootsAtOrAbove = 0;
+        for (int i = 0, n = frontierRootPassLadder.size(); i < n; i += 2) {
+            final long rootTs = frontierRootPassLadder.getQuick(i);
+            if (rootTs < passMinTs) {
+                newestBelowTs = rootTs;
+            } else {
+                rootsAtOrAbove++;
+            }
+        }
+        if (countResumes(job) > frontierRootPassResumes) {
+            if (newestBelowTs != Numbers.LONG_NULL && newestBelowTs == reVersionedBelowCorrectionTs) {
+                frontierRootResumes++;
+            }
+        } else if (countHeadMissRepairs(job) > frontierRootPassHeadMisses
+                && instance.getCheckpointRepairRootsVersioned() - frontierRootPassVersioned > rootsAtOrAbove
+                && newestBelowTs != Numbers.LONG_NULL) {
+            reVersionedBelowCorrectionTs = newestBelowTs;
+        }
+    }
+
     // The sequence the owed-root arm draws the late row a departure keeps from, drawn from the
     // run's without advancing it.
     private static Rnd departedOwedRootRnd(Rnd rnd) {
@@ -4405,6 +4689,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
     private static Rnd twoCommitDepartureRnd(Rnd rnd) {
         return new Rnd(rnd.getSeed0() ^ TWO_COMMIT_DEPARTURE_SALT0, rnd.getSeed1() ^ TWO_COMMIT_DEPARTURE_SALT1);
+    }
+
+    // The sequence a frontier-root episode draws from, drawn from the run's without advancing it.
+    private static Rnd frontierRootEpisodeRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ FRONTIER_ROOT_EPISODE_SALT0, rnd.getSeed1() ^ FRONTIER_ROOT_EPISODE_SALT1);
     }
 
     // The four roots of a head-miss new-key episode's day, at its batches' newest rows, and below
@@ -10960,6 +11249,18 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         execute("DROP TABLE shadow");
     }
 
+    // The batch of testFuzzRemovalFreezeAndContinueAnchored: four runs of runAnchoredRemovalFuzz,
+    // each removing rows the view emitted by TRUNCATE or DROP PARTITION.
+    private void runAnchoredRemovalFreezeAndContinueBatch(Rnd rnd) throws Exception {
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < 4; i++) {
+                runAnchoredRemovalFuzz(rnd, rnd.nextInt(ANCHORED_VARIANT_COUNT), 120 + rnd.nextInt(160),
+                        rnd.nextBoolean() ? REMOVAL_TRUNCATE : REMOVAL_DROP_PARTITION,
+                        rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), false);
+            }
+        });
+    }
+
     // Base removal under an anchored view (see testFuzzRemovalFreezeAndContinueAnchored and
     // testFuzzBaseTtlAnchored). The shape of runRemovalFreezeContinueFuzz and runBaseTtlFuzz:
     // phase one is ingested out of order and quiesced, the removal drops rows the view has
@@ -10981,10 +11282,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // isLaggingTtlEpisode partitions its base by the hour under a daily anchor, and ends on
     // runLaggingTtlEpisode once that check passed.
     //
+    // A run that is not a TTL run ends on two episodes above all of its rows: the two-commit
+    // departure, whose surviving rows join the logical dataset, and the frontier-root episode, whose
+    // rows the comparison leaves out (see dropTheFrontierRootsDay).
+    //
     // Every run must end ACTIVE, except that a restart after the removal may stop the view as
     // rebuild_blocked when it finds no checkpoint to restore: the rebuild would drop rows the
     // view retains. No run may log a CRITICAL line from the live view package; a stale row a
-    // repair leaves behind in a segment it rewrote fails its row-count proof at that level.
+    // repair leaves behind in a segment it rewrote fails its row-count proof at that level. No
+    // root may count more rows than the view holds at or below it, after phase two and at the
+    // run's end; phase two's passes count the resumes from a root a head miss re-versioned below
+    // its correction (see observeFrontierRootPass).
     private void runAnchoredRemovalFuzz(
             Rnd rnd,
             int variant,
@@ -11069,8 +11377,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final IntList lateIntoRemovedKeys = new IntList();
         // The rows of the two-commit departure episode the bands left, kept for the shadow table.
         final StringSink twoCommitSurvivingRows = new StringSink();
+        // The floor of the frontier-root episode's rows, which the shadow table does not hold, or
+        // LONG_NULL when the run committed none.
+        long frontierRootEpisodeFloorTs = Numbers.LONG_NULL;
         int phaseTwoFrom = splitPoint;
         boolean isRestartedAfterRemoval = false;
+        reVersionedBelowCorrectionTs = Numbers.LONG_NULL;
         LiveViewRefreshJob job = null;
         final String runMarker = logAnchoredRemovalRunMarker();
         try {
@@ -11171,6 +11483,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 final int[] cb = commitBounds(rnd, phase2Order.length);
                 for (int c = 0; c + 1 < cb.length; c++) {
                     insertCommit(sink, phase2Order, cb[c], cb[c + 1], tsv, rows.symIdx, rows.iv, rows.xv, rows.xNull, null);
+                    // The lowest row the pass refreshes, which is the correction of a pass that repairs.
+                    long passMinTs = Long.MAX_VALUE;
+                    for (int r = cb[c]; r < cb[c + 1]; r++) {
+                        passMinTs = Math.min(passMinTs, tsv[phase2Order[r]]);
+                    }
                     if (isPhaseTwoO3 && dropLo != Numbers.LONG_NULL && rnd.nextInt(3) == 0) {
                         // A late row into a dropped day, on the key of a row that day held: a
                         // repair of its segment meets the stale rows the view keeps for that key.
@@ -11182,15 +11499,21 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             lateIntoRemovedKeys.add(rows.symIdx[k]);
                             insertCommit(sink, new int[]{0}, 0, 1, new long[]{lateTs}, new int[]{rows.symIdx[k]},
                                     new long[]{1}, new double[]{1.0}, new boolean[]{false}, null);
+                            passMinTs = Math.min(passMinTs, lateTs);
                         }
                     }
                     drainWalQueue();
                     final LiveViewRefreshJob before = job;
+                    beforeFrontierRootPass(job);
                     job = anchoredRemovalPass(rnd, job, pinPct, restart);
+                    if (job == before) {
+                        observeFrontierRootPass(job, passMinTs);
+                    }
                     isRestartedAfterRemoval |= job != before;
                 }
             }
             driveRefreshToQuiescence(job);
+            assertNoCheckpointRootCountsMoreRowsThanItsTableHolds();
             if (removal != REMOVAL_TTL) {
                 // A period above every removed row whose newest rows two pure-delete bands remove,
                 // the second resuming from a root above the view's new frontier. The rows that stay
@@ -11205,11 +11528,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         false,
                         twoCommitSurvivingRows
                 );
+                frontierRootEpisodeFloorTs = dropTheFrontierRootsDay(frontierRootEpisodeRnd(rnd), job);
             }
         } finally {
             Misc.free(job);
         }
 
+        assertNoCheckpointRootCountsMoreRowsThanItsTableHolds();
         assertNoLiveViewCriticalLineAfter(walApplySuspensionRule.getCapture(), runMarker);
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
         Assert.assertNotNull(instance);
@@ -11239,19 +11564,31 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             }
             drainWalQueue();
             final String shadowOracle = "SELECT " + oracleProjection + " FROM shadow";
+            // The frontier-root episode's rows sit above every other row of the run and drop a day
+            // of their own, so the shadow table holds none of them and the comparison stops below
+            // them, where they move no row.
+            final String belowEpisode = frontierRootEpisodeFloorTs == Numbers.LONG_NULL
+                    ? ""
+                    : " AND ts < " + frontierRootEpisodeFloorTs;
             if (maxRemovedTs == Numbers.LONG_NULL || !isPhaseTwoO3) {
                 // Nothing removed (a TTL run checks its eviction separately), or phase two in
                 // order: nothing repaired a segment that held removed rows.
-                TestUtils.assertSqlCursors(engine, sqlExecutionContext,
-                        "(" + shadowOracle + ") ORDER BY 1, 2", "(lv) ORDER BY 1, 2", LOG, true);
+                if (frontierRootEpisodeFloorTs == Numbers.LONG_NULL) {
+                    TestUtils.assertSqlCursors(engine, sqlExecutionContext,
+                            "(" + shadowOracle + ") ORDER BY 1, 2", "(lv) ORDER BY 1, 2", LOG, true);
+                } else {
+                    TestUtils.assertSqlCursors(engine, sqlExecutionContext,
+                            "(" + shadowOracle + ") WHERE ts < " + frontierRootEpisodeFloorTs + " ORDER BY 1, 2",
+                            "(SELECT * FROM lv WHERE ts < " + frontierRootEpisodeFloorTs + ") ORDER BY 1, 2", LOG, true);
+                }
             } else {
                 // The segments above every removed row equal the recompute.
                 final long maxRemovedBucket = queryTimestamp("SELECT max(" + anchor.bucket + ") FROM shadow WHERE ts <= " + maxRemovedTs);
                 final long cleanFromTs = queryTimestamp("SELECT min(ts) FROM shadow WHERE " + anchor.bucket + " > " + maxRemovedBucket + "::timestamp");
                 if (cleanFromTs != Numbers.LONG_NULL) {
                     TestUtils.assertSqlCursors(engine, sqlExecutionContext,
-                            "(" + shadowOracle + ") WHERE ts >= " + cleanFromTs + " ORDER BY 1, 2",
-                            "(SELECT * FROM lv WHERE ts >= " + cleanFromTs + ") ORDER BY 1, 2", LOG, true);
+                            "(" + shadowOracle + ") WHERE ts >= " + cleanFromTs + belowEpisode + " ORDER BY 1, 2",
+                            "(SELECT * FROM lv WHERE ts >= " + cleanFromTs + belowEpisode + ") ORDER BY 1, 2", LOG, true);
                 }
             }
             execute("DROP TABLE shadow");

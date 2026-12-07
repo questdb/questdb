@@ -1334,10 +1334,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     /**
      * Opens the repair capture one localized rebuild publishes its range splice
      * through, and fills the session's boundary schedule with the logical boundaries
-     * in {@code [C, H)} that rebuild has to re-version. {@code H} is the plan's
+     * in {@code [R, H)} that rebuild has to re-version. {@code H} is the plan's
      * convergence bound for a repair that proved one, and the top of the timestamp
      * range for one whose influence reaches the end of the base table - which
-     * collects every root above {@code C} rather than a bounded window of them.
+     * collects every root at or above {@code R} rather than a bounded window of them.
      * <p>
      * The capture pins the generation it reads that list from, so it must be opened
      * before anything else touches the timeline and held until publication. Nothing
@@ -1353,10 +1353,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * instead of guessing at the files it left behind.
      *
      * @param lowTsInclusive      the floor of the interval whose boundaries this repair
-     *                            re-versions. {@code C} for a localized rebuild - a root in
-     *                            {@code [R, C)} keeps its state and its output is re-emitted
-     *                            identically - and the anchor's own successor floor for a
-     *                            resume, which rewrites everything above the anchor
+     *                            re-versions. {@code R} for a localized rebuild, the floor of
+     *                            the output its replacement rewrites, and the anchor's own
+     *                            successor floor for a resume, which rewrites everything above
+     *                            the anchor
      * @param highTsExclusive     the ceiling of that interval, {@code Long.MAX_VALUE} when
      *                            the repair runs to the end of the base table
      * @param isChained           whether the boundaries are frozen and published as a chain;
@@ -4373,7 +4373,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * <p>
      * {@code retireTimeline} decides whether the timeline goes with it. A head miss
      * passes {@code false} on its first turn whatever route it takes. A splice
-     * re-versions the roots in {@code [C, H)} and keeps the prefix - and, when the
+     * re-versions the roots in {@code [R, H)} and keeps the prefix - and, when the
      * repair converged, the suffix above {@code H} - which is the whole point of the
      * timeline, so retiring them here would throw away exactly what the splice is
      * about to correct. The other two routes owe the timeline a durable change, and
@@ -4407,7 +4407,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * <p>
      * The precise form is the range splice
      * ({@link #publishCheckpointTimelineRepair}), which re-versions the roots in
-     * {@code [C, H)} and keeps the prefix - and, for a repair that converged, the
+     * {@code [R, H)} and keeps the prefix - and, for a repair that converged, the
      * suffix above {@code H} as well. A repair takes it when it localized <b>and</b>
      * its replay can describe every key the boundaries it crosses held: a converging
      * repair gets there on the plan's key-completeness or on a named key domain, and
@@ -4417,7 +4417,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * runtime frontier when the frontier has run past the newest root the splice
      * kept, so the generation's base coverage never outruns its roots. A repair
      * that replaces through positive infinity has no converged suffix to keep, but it
-     * still has every root to correct, so it splices over {@code [C, +inf)} instead of
+     * still has every root to correct, so it splices over {@code [R, +inf)} instead of
      * dropping the ladder. What is left here is the repair that can splice nothing: an
      * unlocalized rebuild retires, and a localized repair holding no capture - the view
      * has no valid generation to splice into, the interval crosses more roots than
@@ -8176,8 +8176,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // Nor may a converging repair put that state back while the newest root's timestamp
         // group has grown, because its splice would keep that root without the tie. Withholding
         // the frontier withholds the finite bound: a RANGE or anchor arm localizes behind EOF,
-        // which re-versions every root above the correction from the pinned snapshot, and a
-        // ROWS arm, which needs the finite bound, does not localize at all.
+        // which re-versions every root at or above R, the newest one included, from the pinned
+        // snapshot, and a ROWS arm, which needs the finite bound, does not localize at all.
         final boolean isSnapshotCapable = instance.isSnapshotCapability();
         final boolean isFrontierWithheldForGrownGroup = isSnapshotCapable && isHeadTimestampGroupGrown(instance);
         final long runtimeFrontierTs = isSnapshotCapable && !isFrontierWithheldForGrownGroup
@@ -8556,7 +8556,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // splice re-versions: that splice declines, and the truncate drops them.
             timelineAnchors.of(instance);
             if (isTimelineSpliceable && !timelineAnchors.isEveryTimestampGroupCovered(
-                    plan.getRetireLowTs(),
+                    emitLowTs,
                     timelineHighTsExclusive,
                     engine.getConfiguration().getLiveViewCheckpointRepairMaxChainedBoundaries()
             )) {
@@ -10312,16 +10312,23 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (resuming) {
                 timelineCapture = resumed.takeCapture();
             } else if (isTimelineSpliceable) {
-                // C, not R: a root in [R, C) keeps its state - nothing it holds changed -
-                // and its output is re-emitted identically, so the splice reuses it. Only
-                // [C, H) receives new payload versions - and for a repair reaching the end
-                // of the base table that is every root above C, which is what makes it a
-                // splice rather than a truncate.
+                // R, the floor of the replacement: every root at or above it describes output
+                // this repair re-emits, so each takes a new version from the replay, as the
+                // resume's capture and the truncate of a repair holding no capture take theirs
+                // from the same floor. A converging repair has R = C. Behind an end-of-frame
+                // bound R can be the view's newest durable row D, below C, and a root at D is
+                // one the anchor search rejected: rows the base lost there since its seal, or
+                // a tie its group gained, leave the replacement's output at D other than what
+                // the root counts, and kept as it was it would anchor a later resume on a row
+                // count the view no longer holds. For a repair reaching the end of the base
+                // table that is every root at or above R, which is what makes it a splice
+                // rather than a truncate.
+                assert emitLowTs <= plan.getRetireLowTs() : "a spliceable repair replaces output from above its correction";
                 timelineCapture = beginCheckpointTimelineRepair(
                         instance,
                         plan,
                         session,
-                        plan.getRetireLowTs(),
+                        emitLowTs,
                         timelineHighTsExclusive,
                         // Chained whenever the capture has no key domain, on either bound, and
                         // never from the predecessor. A chain seeded from the published root
@@ -10349,8 +10356,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         && (maxRepairedBoundaries <= 0 || session.getBoundaries().size() > maxRepairedBoundaries)) {
                     // Same bound the resume path applies, and it earns its keep here for a
                     // reason the resume path does not have: an EOF repair's interval is
-                    // [C, +inf), so it collects every root the cadence has sealed above the
-                    // correction rather than the handful inside a finite H. Re-versioning
+                    // [R, +inf), so it collects every root the cadence has sealed at or above
+                    // R rather than the handful inside a finite H. Re-versioning
                     // that many roots stops being worth what keeping the ladder buys - a
                     // repair this deep is bounded by the rows it replays long before it is
                     // bounded by its roots. Drop back to the truncate, which is what every
@@ -11022,7 +11029,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 }
                                 // Boundaries the replay's cursor never crossed.
                                 //
-                                // A whole-segment replay read every row of [C, H), so a
+                                // A whole-segment replay read every row of [R, H), so a
                                 // boundary it did not cross has no row between it and the last
                                 // row read: the state the replay ends on is that boundary's
                                 // state, and so is the position.
@@ -11691,8 +11698,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 timelineHighTsExclusive,
                                 // The delta corrects the cumulative position of every root the
                                 // splice left standing above H, and a repair that ran to the
-                                // end of the base table left none: every root above C is one
-                                // this capture re-versioned, each carrying the position its own
+                                // end of the base table left none: every root at or above R is
+                                // one this capture re-versioned, each carrying the position its own
                                 // freeze derived. So it owes no correction, exactly as the
                                 // resume path owes none over the same unbounded interval. The
                                 // arithmetic above still runs - it is what proves the
@@ -11706,7 +11713,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 // The runtime this repair promotes is the one its chain froze, so
                                 // the provisional stamp its targets carry names a real generation
                                 // now, whose newest root is the last boundary the chain froze: an
-                                // end-of-table repair re-versions every root above C. The keys
+                                // end-of-table repair re-versions every root at or above R. The keys
                                 // dirtied above that boundary stay, as after a resume's splice. A
                                 // capture that does not chain stamped nothing, so nothing moves.
                                 adoptSplicedCheckpointBaseline(instance, windowFactory, timelineSplice.getGeneration());
@@ -12526,7 +12533,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * The baseline names the newest root of the generation it was recorded against, and
      * the next seal is only allowed to build on that root incrementally while the runtime
      * still is that root's state entry for entry. A splice re-versions the roots inside
-     * {@code [C, H)} and leaves everything at or above {@code H} carrying the payload it
+     * {@code [R, H)} and leaves everything at or above {@code H} carrying the payload it
      * already had - which is the same convergence the repair leaned on to keep the primary
      * runtime at all - so the test is whether the newest root the spliced timeline holds
      * sits at or above {@code H}. A repair that published no splice has no generation to
