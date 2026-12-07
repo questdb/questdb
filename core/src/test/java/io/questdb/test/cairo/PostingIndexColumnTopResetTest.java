@@ -28,9 +28,11 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnIndexer;
+import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.O3ParquetCounters;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionGeometry;
 import io.questdb.cairo.PostingSealPurgeJob;
@@ -76,15 +78,20 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -2909,6 +2916,214 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testParquetO3FreshPartitionInlineSealPurgesSupersededValueFile() throws Exception {
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 1);
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_AUTO_INCLUDE_TIMESTAMP, "false");
+
+        assertMemoryLeak(() -> {
+            final boolean prevCounters = PostingIndexWriter.COVERING_COUNTERS_ENABLED;
+            PostingIndexWriter.COVERING_COUNTERS_ENABLED = true;
+            try (
+                    PostingSealPurgeJob sealPurgeJob = new PostingSealPurgeJob(engine);
+                    ColumnPurgeJob colPurgeJob = new ColumnPurgeJob(engine)
+            ) {
+                execute("CREATE TABLE t (ts TIMESTAMP, v INT, sym SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("ALTER TABLE t SET FORMAT PARQUET");
+                execute("INSERT INTO t VALUES ('2022-02-25T00:00:00.000000Z', 9999, 'B')");
+                drainWalQueue();
+
+                final TableToken token = engine.verifyTableName("t");
+                final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+                final long autoSealBefore = PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get();
+
+                // O3 insert into a brand-new historical partition hits writeFreshParquetPartition -> updateParquetIndexes.
+                execute("""
+                        INSERT INTO t
+                        SELECT timestamp_sequence('2022-02-24T00:00:00.000000Z', 1_000_000L) AS ts,
+                               x::INT AS v,
+                               'A'::SYMBOL AS sym
+                        FROM long_sequence(1_100)
+                        """);
+                drainWalQueue();
+
+                assertEquals(1L, PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get() - autoSealBefore);
+
+                final long partTxn = getPartitionNameTxn(token, day24);
+                final long colTxn = getColumnNameTxn(token, day24, "sym");
+                final long committedTxn = getTableTxn(token);
+                assertAllChainEntriesAtTxn(token, day24, partTxn, "sym", colTxn, committedTxn, 3);
+
+                advanceWalEpochForPurge("2022-02-25T00:00:01.000000Z");
+                drainParquetPurges(sealPurgeJob, colPurgeJob);
+
+                final long headSeal = readHeadSealTxn(token, day24, partTxn, "sym", colTxn);
+                assertEquals(2L, headSeal);
+                assertEquals(
+                        List.of(expectedPostingValueFileName("sym", colTxn, headSeal)),
+                        listPostingValueFiles(token, day24, partTxn, "sym")
+                );
+                assertQuery("SELECT count() FROM t WHERE sym = 'A'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n1100\n");
+            } finally {
+                PostingIndexWriter.COVERING_COUNTERS_ENABLED = prevCounters;
+            }
+        });
+    }
+
+    @Test
+    public void testParquetO3InPlaceInlineSealPurgesSupersededValueFile() throws Exception {
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 1);
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_AUTO_INCLUDE_TIMESTAMP, "false");
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_RATIO, "0.95");
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_MAX_BYTES, String.valueOf(64L << 20));
+
+        assertMemoryLeak(() -> {
+            final boolean prevCounters = PostingIndexWriter.COVERING_COUNTERS_ENABLED;
+            PostingIndexWriter.COVERING_COUNTERS_ENABLED = true;
+            try (
+                    PostingSealPurgeJob sealPurgeJob = new PostingSealPurgeJob(engine);
+                    ColumnPurgeJob colPurgeJob = new ColumnPurgeJob(engine)
+            ) {
+                execute("CREATE TABLE t (ts TIMESTAMP, v INT, sym SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO t
+                        SELECT timestamp_sequence('2022-02-24T00:00:00.000000Z', 1_000_000L) AS ts,
+                               x::INT AS v,
+                               'A'::SYMBOL AS sym
+                        FROM long_sequence(1_100)
+                        """);
+                execute("INSERT INTO t VALUES ('2022-02-25T00:00:00.000000Z', 9999, 'B')");
+                drainWalQueue();
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2022-02-24'");
+                drainWalQueue();
+
+                final TableToken token = engine.verifyTableName("t");
+                final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+                final long partTxnBefore = getPartitionNameTxn(token, day24);
+                final long colTxnBefore = getColumnNameTxn(token, day24, "sym");
+                final long inPlaceBefore = O3ParquetCounters.getInPlaceCount();
+                final long autoSealBefore = PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get();
+
+                execute("INSERT INTO t VALUES ('2022-02-24T00:00:00.500000Z', 10_001, 'A')");
+                drainWalQueue();
+
+                assertEquals(inPlaceBefore + 1, O3ParquetCounters.getInPlaceCount());
+                assertEquals(1L, PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get() - autoSealBefore);
+
+                final long partTxn = getPartitionNameTxn(token, day24);
+                final long colTxn = getColumnNameTxn(token, day24, "sym");
+                assertEquals(partTxnBefore, partTxn);
+                assertNotEquals(colTxnBefore, colTxn);
+                final long committedTxn = getTableTxn(token);
+                assertAllChainEntriesAtTxn(token, day24, partTxn, "sym", colTxn, committedTxn, 3);
+
+                advanceWalEpochForPurge("2022-02-25T00:00:01.000000Z");
+                drainParquetPurges(sealPurgeJob, colPurgeJob);
+
+                final long headSeal = readHeadSealTxn(token, day24, partTxn, "sym", colTxn);
+                assertEquals(2L, headSeal);
+                assertEquals(
+                        List.of(expectedPostingValueFileName("sym", colTxn, headSeal)),
+                        listPostingValueFiles(token, day24, partTxn, "sym")
+                );
+                assertQuery("SELECT count() FROM t WHERE sym = 'A'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n1101\n");
+            } finally {
+                PostingIndexWriter.COVERING_COUNTERS_ENABLED = prevCounters;
+            }
+        });
+    }
+
+    @Test
+    public void testParquetO3RewriteCoveringInlineSealPurgesSupersededValueFiles() throws Exception {
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 1);
+
+        assertMemoryLeak(() -> {
+            final boolean prevCounters = PostingIndexWriter.COVERING_COUNTERS_ENABLED;
+            PostingIndexWriter.COVERING_COUNTERS_ENABLED = true;
+            try (
+                    PostingSealPurgeJob sealPurgeJob = new PostingSealPurgeJob(engine);
+                    ColumnPurgeJob colPurgeJob = new ColumnPurgeJob(engine)
+            ) {
+                execute("CREATE TABLE t (ts TIMESTAMP, v INT, sym SYMBOL INDEX TYPE POSTING INCLUDE (v)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t
+                        SELECT timestamp_sequence('2022-02-24T00:00:00.000000Z', 1_000_000L) AS ts,
+                               x::INT AS v,
+                               'A'::SYMBOL AS sym
+                        FROM long_sequence(1_100)
+                        """);
+                execute("INSERT INTO t VALUES ('2022-02-25T00:00:00.000000Z', 9999, 'B')");
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2022-02-24'");
+
+                final TableToken token = engine.verifyTableName("t");
+                final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+                final long rewriteBefore = O3ParquetCounters.getRewriteCount();
+                final long autoSealBefore = PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get();
+
+                execute("INSERT INTO t VALUES ('2022-02-24T00:00:00.500000Z', 10_001, 'A')");
+
+                assertEquals(rewriteBefore + 1, O3ParquetCounters.getRewriteCount());
+                // Worker updateParquetIndexes and pre-commit resealParquetCoveringForPartition each cross MAX_GEN_COUNT.
+                assertTrue(PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get() - autoSealBefore >= 2L);
+
+                final long partTxn = getPartitionNameTxn(token, day24);
+                final long colTxn = getColumnNameTxn(token, day24, "sym");
+                final long committedTxn = getTableTxn(token);
+                assertAllChainEntriesAtTxn(token, day24, partTxn, "sym", colTxn, committedTxn, 3);
+
+                engine.releaseInactive();
+                drainParquetPurges(sealPurgeJob, colPurgeJob);
+
+                final long headSeal = readHeadSealTxn(token, day24, partTxn, "sym", colTxn);
+                assertEquals(
+                        List.of(expectedPostingValueFileName("sym", colTxn, headSeal)),
+                        listPostingValueFiles(token, day24, partTxn, "sym")
+                );
+                // 1_100 * 1_101 / 2 + 10_001 = 605_550 + 10_001 = 615_551
+                assertQuery("SELECT count(), sum(v) FROM t WHERE sym = 'A'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count\tsum
+                                1101\t615551
+                                """);
+            } finally {
+                PostingIndexWriter.COVERING_COUNTERS_ENABLED = prevCounters;
+            }
+        });
+    }
+
+    @Test
+    public void testParquetO3RewriteMultipleInlineSealsPurgeSupersededValueFiles() throws Exception {
+        assertParquetO3RewriteInlineSeal(false, 2_200, 2L);
+    }
+
+    @Test
+    public void testParquetO3RewriteSingleInlineSealPurgesSupersededValueFile() throws Exception {
+        assertParquetO3RewriteInlineSeal(false, 1_100, 1L);
+    }
+
+    @Test
+    public void testParquetO3WalRewriteSingleInlineSealPurgesSupersededValueFile() throws Exception {
+        assertParquetO3RewriteInlineSeal(true, 1_100, 1L);
+    }
+
+    private static String expectedPostingValueFileName(String colName, long colNameTxn, long sealTxn) {
+        return colNameTxn == TableUtils.COLUMN_NAME_TXN_NONE
+                ? colName + ".pv." + sealTxn
+                : colName + ".pv." + colNameTxn + "." + sealTxn;
+    }
+
     private static void assertCursorRows(IndexReader indexReader, int indexKey, long maxRowId, long... expectedRowIds) {
         final LongList actual = new LongList();
         try (RowCursor cursor = indexReader.getCursor(indexKey, 0, maxRowId)) {
@@ -4018,6 +4233,151 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             execute("DROP TABLE t");
             drainWalQueue();
         });
+    }
+
+    private void advanceWalEpochForPurge(String ts) throws Exception {
+        // Two idle writer closes advance the adaptive durable epoch past the preceding commit.
+        engine.releaseInactive();
+        execute("INSERT INTO t VALUES ('" + ts + "', 9998, 'B')");
+        drainWalQueue();
+        engine.releaseInactive();
+    }
+
+    private void assertAllChainEntriesAtTxn(
+            TableToken token,
+            long partitionTs,
+            long partitionNameTxn,
+            String colName,
+            long colNameTxn,
+            long expectedTxnAtSeal,
+            int expectedEntryCount
+    ) {
+        final PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        final LongList sealTxns = new LongList();
+        final LongList txnAtSeals = new LongList();
+        try (Path dir = partitionPath(token, partitionTs, partitionNameTxn)) {
+            readChainSnapshot(
+                    configuration.getFilesFacade(),
+                    PostingIndexUtils.keyFileName(dir, colName, colNameTxn),
+                    header,
+                    sealTxns,
+                    txnAtSeals
+            );
+        }
+        assertEquals(expectedEntryCount, sealTxns.size());
+        for (int i = 0, n = txnAtSeals.size(); i < n; i++) {
+            assertEquals("chain entry sealTxn=" + sealTxns.getQuick(i), expectedTxnAtSeal, txnAtSeals.getQuick(i));
+        }
+    }
+
+    private void assertParquetO3RewriteInlineSeal(boolean isWal, int baseRows, long expectedAutoSeals) throws Exception {
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 1);
+        setProperty(PropertyKey.CAIRO_POSTING_INDEX_AUTO_INCLUDE_TIMESTAMP, "false");
+
+        assertMemoryLeak(() -> {
+            final boolean prevCounters = PostingIndexWriter.COVERING_COUNTERS_ENABLED;
+            PostingIndexWriter.COVERING_COUNTERS_ENABLED = true;
+            try (
+                    PostingSealPurgeJob sealPurgeJob = new PostingSealPurgeJob(engine);
+                    ColumnPurgeJob colPurgeJob = new ColumnPurgeJob(engine)
+            ) {
+                execute("CREATE TABLE t (ts TIMESTAMP, v INT, sym SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY "
+                        + (isWal ? "WAL" : "BYPASS WAL"));
+                execute("INSERT INTO t "
+                        + "SELECT timestamp_sequence('2022-02-24T00:00:00.000000Z', 1_000_000L) AS ts, "
+                        + "x::INT AS v, 'A'::SYMBOL AS sym FROM long_sequence(" + baseRows + ")");
+                execute("INSERT INTO t VALUES ('2022-02-25T00:00:00.000000Z', 9999, 'B')");
+                if (isWal) {
+                    drainWalQueue();
+                }
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2022-02-24'");
+                if (isWal) {
+                    drainWalQueue();
+                }
+
+                final TableToken token = engine.verifyTableName("t");
+                final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+                final long rewriteBefore = O3ParquetCounters.getRewriteCount();
+                final long autoSealBefore = PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get();
+
+                execute("INSERT INTO t VALUES ('2022-02-24T00:00:00.500000Z', 10_001, 'A')");
+                if (isWal) {
+                    drainWalQueue();
+                }
+
+                assertEquals(rewriteBefore + 1, O3ParquetCounters.getRewriteCount());
+                assertEquals(expectedAutoSeals, PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get() - autoSealBefore);
+
+                final long partTxn = getPartitionNameTxn(token, day24);
+                final long colTxn = getColumnNameTxn(token, day24, "sym");
+                final long committedTxn = getTableTxn(token);
+                final int expectedEntries = (int) expectedAutoSeals + 2;
+                assertAllChainEntriesAtTxn(token, day24, partTxn, "sym", colTxn, committedTxn, expectedEntries);
+
+                if (isWal) {
+                    advanceWalEpochForPurge("2022-02-25T00:00:01.000000Z");
+                } else {
+                    engine.releaseInactive();
+                }
+                drainParquetPurges(sealPurgeJob, colPurgeJob);
+
+                final long headSeal = readHeadSealTxn(token, day24, partTxn, "sym", colTxn);
+                assertEquals(expectedAutoSeals + 1L, headSeal);
+                assertEquals(
+                        List.of(expectedPostingValueFileName("sym", colTxn, headSeal)),
+                        listPostingValueFiles(token, day24, partTxn, "sym")
+                );
+                assertQuery("SELECT count() FROM t WHERE sym = 'A'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + (baseRows + 1) + "\n");
+            } finally {
+                PostingIndexWriter.COVERING_COUNTERS_ENABLED = prevCounters;
+            }
+        });
+    }
+
+    private void drainParquetPurges(PostingSealPurgeJob sealPurgeJob, ColumnPurgeJob colPurgeJob) {
+        for (int i = 0; i < 6; i++) {
+            setCurrentMicros(currentMicros + 10_000_000L * purgeTick++);
+            int guard = 0;
+            while ((colPurgeJob.run() | sealPurgeJob.run()) && guard++ < 64) {
+                // drain queued and retried purge tasks
+            }
+        }
+    }
+
+    private long getTableTxn(TableToken token) {
+        try (TableReader reader = engine.getReader(token)) {
+            return reader.getTxn();
+        }
+    }
+
+    private List<String> listPostingValueFiles(TableToken token, long partitionTs, long partitionNameTxn, String colName) throws IOException {
+        final String prefix = colName + ".pv.";
+        try (Path dir = partitionPath(token, partitionTs, partitionNameTxn)) {
+            final List<String> names = new ArrayList<>();
+            try (Stream<java.nio.file.Path> stream = java.nio.file.Files.list(java.nio.file.Path.of(dir.toString()))) {
+                stream.forEach(entry -> {
+                    final String name = entry.getFileName().toString();
+                    if (name.startsWith(prefix)) {
+                        names.add(name);
+                    }
+                });
+            }
+            Collections.sort(names);
+            return names;
+        }
+    }
+
+    private long readHeadSealTxn(TableToken token, long partitionTs, long partitionNameTxn, String colName, long colNameTxn) {
+        try (Path dir = partitionPath(token, partitionTs, partitionNameTxn)) {
+            return PostingIndexUtils.readSealTxnFromKeyFile(
+                    configuration.getFilesFacade(),
+                    PostingIndexUtils.keyFileName(dir, colName, colNameTxn)
+            );
+        }
     }
 
     private void assertOpenOrInitRecoversAndIndexes(Path dir, int dLen, CharSequence name, long colTxn) {

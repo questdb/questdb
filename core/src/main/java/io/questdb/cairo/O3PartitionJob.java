@@ -7615,6 +7615,16 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         // name-txn (the new txn dir in rewrite mode, srcNameTxn in
                         // update-in-place mode).
                         indexWriter.setPartitionContext(partitionTimestamp, srcNameTxn);
+                        // Arm the upcoming table txn before the add() loop: once
+                        // add() crosses the spill budget and auto-seals at
+                        // MAX_GEN_COUNT, publishToChain() stamps that entry and
+                        // recordPostingSealPurge() copies its txnAtSeal. Without
+                        // this tag, inline seals fall back to txnAtSeal=0, so
+                        // drainPendingFuturePurges() skips their superseded .pv
+                        // files and recoveryDropAbandoned() cannot drop them.
+                        // Keep the 1-arg overload because this method runs on
+                        // parallel O3 worker threads. No-op on BitmapIndexWriter.
+                        indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L);
 
                         // The column is present in the parquet file (looked up above). The decoder
                         // reads the rows of a column top the file keeps as NULL, so the index covers
@@ -7655,14 +7665,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             indexWriter.setMaxValue(parquetMetadata.getIndexRowCount() - 1);
                         }
 
-                        // Tag the chain entry with the upcoming txn so that if
-                        // the surrounding O3 / parquet-rewrite path crashes
-                        // before txWriter.commit lands, recoveryDropAbandoned
-                        // on the next writer-open drops this entry. Without
-                        // the tag, slot[0].TXN_AT_SEAL defaults to 0 and the
-                        // entry would be undroppable, surfacing stale rows.
-                        // No-op on BitmapIndexWriter.
-                        indexWriter.setNextTxnAtSeal(tableWriter.getTxn() + 1L);
                         // Set the table's effective commit mode before either commit path below. These writers
                         // come from TableWriter's o3BasketPool and of() does not reset the mode, so without this
                         // the flush grade would depend on whether the pooled instance last passed through

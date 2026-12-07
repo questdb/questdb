@@ -5303,23 +5303,21 @@ public class PostingIndexWriter implements IndexWriter {
             // (TableWriter x2, IndexBuilder, TableSnapshotRestore),
             // ContiguousFileIndexedFrameColumn.ofRW, the direct of() calls in
             // TableSnapshotRestore and O3PartitionJob.updateParquetIndexes, and
-            // O3CopyJob's openFromO3Context. Three of those do NOT arm before
-            // the first call on that writer that can publish, and remain open:
+            // O3CopyJob's openFromO3Context. Two of those do NOT arm before
+            // the first call on that writer that can publish, and remain open
+            // (O3PartitionJob.updateParquetIndexes now arms getTxn()+1L before
+            // its add() loop):
             //   - TableWriter.changeSymbolCapacity, which is harmless: its
             //     skipForPosting guard is exactly "indexed AND posting", so only
             //     a legacy BITMAP index reaches the configureFollowerAndWriter
             //     branch there, and BitmapIndexWriter inherits IndexWriter's
             //     no-op setter.
-            //   - the parquet index rebuilds in O3PartitionJob
-            //     .updateParquetIndexes and TableSnapshotRestore
-            //     .rebuildParquetPartitionIndexes. Both run the whole
-            //     indexWriter.add() loop and call setNextTxnAtSeal only after
-            //     it, and add() is publish-capable once the loop crosses the
-            //     indexer spill budget (spillKey -> compactIfOverBudget ->
-            //     flushAllPending -> publishToChain), so those two can still tag
-            //     an entry 0. Behaviour there is unchanged from before this
-            //     work; the arming above narrows the fallback's reach rather
-            //     than eliminating it.
+            //   - TableSnapshotRestore.rebuildParquetPartitionIndexes, which
+            //     runs the whole indexWriter.add() loop and calls
+            //     setNextTxnAtSeal only after it. Because add() publishes once
+            //     it crosses the indexer spill budget (spillKey ->
+            //     compactIfOverBudget -> flushAllPending -> publishToChain),
+            //     that site can still tag an entry 0.
             // The remaining of() sites -- SymbolMapWriter's and SymbolMapUtil's
             // -- hold a BitmapIndexWriter, not this class. closeNoTruncate()
             // presets 0 explicitly, but nothing under core/src/main calls THIS
