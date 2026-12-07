@@ -988,6 +988,39 @@ public class SqlOptimiser implements Mutable {
         };
     }
 
+    // Whether every text type compares with the constant as text: a text literal, or a bind variable of a text type.
+    // A bind variable without a type takes the type that the first function FunctionParser parses it in gives it, and
+    // a comparison with a text column, which both the original predicate and its copy are, gives it STRING. A named
+    // bind variable without a value fails the compilation either way.
+    private static boolean isTextConstant(ExpressionNode constNode, @Nullable BindVariableService bindVariableService) {
+        if (constNode.type == CONSTANT) {
+            return Chars.isQuoted(constNode.token);
+        }
+        if (constNode.type != BIND_VARIABLE || bindVariableService == null) {
+            return false;
+        }
+        final CharSequence token = constNode.token;
+        final Function variable;
+        if (token.charAt(0) == ':') {
+            variable = bindVariableService.getFunction(token);
+        } else {
+            try {
+                final int index = Numbers.parseInt(token, 1, token.length());
+                if (index < 1) {
+                    return false;
+                }
+                variable = bindVariableService.getFunction(index - 1);
+            } catch (NumericException e) {
+                return false;
+            }
+        }
+        if (variable == null) {
+            return true;
+        }
+        final int type = variable.getType();
+        return ColumnType.isString(type) || ColumnType.isVarchar(type) || ColumnType.isChar(type);
+    }
+
     private static boolean hasTimeSeriesJoin(IQueryModel model) {
         final ObjList<IQueryModel> joinModels = model.getJoinModels();
         for (int i = 1, n = joinModels.size(); i < n; i++) {
@@ -2590,7 +2623,16 @@ public class SqlOptimiser implements Mutable {
                             isTransitiveFilterSafe = masterNullingJoinIndex(sourceIndex) < 0
                                     && !hasNonEquiNullingJoin;
                         }
-                        if (!isTransitiveFilterSafe) {
+                        if (!isTransitiveFilterSafe || !isTransitiveFilterTypeSafe(
+                                joinModels,
+                                sourceIndex,
+                                name,
+                                jc.slaveIndex,
+                                jc.aNames.getQuick(k),
+                                constNode,
+                                token,
+                                sqlExecutionContext
+                        )) {
                             continue;
                         }
                         OperatorExpression op = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
@@ -6574,6 +6616,15 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // The type of the column, columnName, of the join model at modelIndex, resolved through the models under it, or
+    // -1 when the optimiser has not resolved it. A join context names a column without the model alias, which
+    // LiteralCollector strips.
+    private int getJoinColumnType(ObjList<IQueryModel> joinModels, int modelIndex, CharSequence columnName) {
+        assert Chars.indexOfLastUnquoted(columnName, '.') < 0 : columnName;
+        final IQueryModel model = joinModels.getQuick(modelIndex);
+        return getQueryColumnType(model, model.getAliasToColumnMap().get(columnName));
+    }
+
     private Function getLoFunction(ExpressionNode limit, SqlExecutionContext executionContext) throws SqlException {
         final Function func = functionParser.parseFunction(limit, EmptyRecordMetadata.INSTANCE, executionContext);
         final int type = func.getType();
@@ -7634,12 +7685,7 @@ public class SqlOptimiser implements Mutable {
         if (!isFoldableConstantExpression(constNode, sqlExecutionContext)) {
             return false;
         }
-        final IQueryModel model = joinModels.getQuick(modelIndex);
-        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
-        final QueryColumn column = dot > -1
-                ? model.getAliasToColumnMap().get(columnName, dot + 1, columnName.length())
-                : model.getAliasToColumnMap().get(columnName);
-        final int columnType = getQueryColumnType(model, column);
+        final int columnType = getJoinColumnType(joinModels, modelIndex, columnName);
         if (columnType < 0) {
             return false;
         }
@@ -7771,6 +7817,51 @@ public class SqlOptimiser implements Mutable {
         // Also check against the timestamp offset alias (for virtual models without timestamp designation)
         CharSequence alias = model.getTimestampOffsetAlias();
         return alias != null && referencesColumn(node, alias);
+    }
+
+    /**
+     * Whether addTransitiveFilters() may copy {@code source = constNode} onto target, the column that a join key
+     * equates with source. The copy may only drop the target rows that the original predicate and the join key
+     * drop anyway, and must not fail on a row that the original never evaluates. Yet the two columns of a join key
+     * may have different types, which compare with one constant differently, and a text column converts itself to
+     * the type of most constants that are not text, failing on text that does not parse:
+     * <ul>
+     *     <li>A SYMBOL compares with the INT -42 as the text '-42', while a VARCHAR converts itself to an INT. So
+     *     {@code l.sym = -42} copied as {@code r.vk = -42} fails on r.vk = 'a', and {@code l.vk = -42} copied as
+     *     {@code r.sym = -42} drops r.sym = '-042', which joins with l.vk = '-042'.</li>
+     *     <li>Even between two VARCHAR columns, {@code l.vk = -42} copied as {@code r.vk = -42} fails on an r.vk
+     *     that no l.vk matches, and so does a SYMBOL that converts itself to the TIMESTAMP of
+     *     {@code '2024-01-01'::TIMESTAMP}.</li>
+     *     <li>A TIMESTAMP reads the number 1000 as microseconds, a TIMESTAMP_NS as nanoseconds.</li>
+     * </ul>
+     * A text column therefore takes the copy of a text constant only, which every text type compares as text, and
+     * a timestamp the copy of a constant only from a timestamp of its own precision. A join key pairs two columns of
+     * one type otherwise, so the type of either column decides, while the optimiser may not have resolved the
+     * other. A regular expression matches the text of every text type the same way.
+     */
+    private boolean isTransitiveFilterTypeSafe(
+            ObjList<IQueryModel> joinModels,
+            int sourceIndex,
+            CharSequence sourceName,
+            int targetIndex,
+            CharSequence targetName,
+            ExpressionNode constNode,
+            CharSequence token,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        if (joinOps.get(token) == JOIN_OP_REGEX) {
+            return true;
+        }
+        final int sourceType = getJoinColumnType(joinModels, sourceIndex, sourceName);
+        final int targetType = getJoinColumnType(joinModels, targetIndex, targetName);
+        if (ColumnType.isSymbolOrStringOrVarchar(sourceType) || ColumnType.isSymbolOrStringOrVarchar(targetType)) {
+            return isTextConstant(constNode, sqlExecutionContext.getBindVariableService());
+        }
+        if ((sourceType >= 0 && ColumnType.isTimestamp(sourceType))
+                || (targetType >= 0 && ColumnType.isTimestamp(targetType))) {
+            return sourceType == targetType;
+        }
+        return sourceType >= 0 || targetType >= 0;
     }
 
     // Whether addTopDownColumn() gives the join model at index of projectionJoinHolder no column of the
