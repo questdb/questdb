@@ -40,7 +40,6 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -63,6 +62,7 @@ public class InSymbolFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         int n = args.size();
         if (n == 1) {
+            Misc.freeObjList(args);
             return BooleanConstant.FALSE;
         }
 
@@ -117,7 +117,16 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         SymbolFunction var = (SymbolFunction) args.getQuick(0);
         if (var.isConstant() && deferredValues == null) {
             // Fast path for all constants case.
-            return BooleanConstant.of(set.contains(var.getSymbol(null)));
+            final boolean isContained = set.contains(var.getSymbol(null));
+            Misc.freeObjList(args);
+            return BooleanConstant.of(isContained);
+        }
+        // the returned function keeps the deferred values and closes them
+        for (int i = 1; i < n; i++) {
+            final Function func = args.getQuick(i);
+            if (func.isConstant() || !func.isRuntimeConstant()) {
+                Misc.free(func);
+            }
         }
         return new Func(var, set, deferredValues, deferredValuePositions);
     }
@@ -137,8 +146,8 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         private final CharSequenceHashSet deferredSet;
         private final IntList deferredValuePositions;
         private final ObjList<Function> deferredValues;
-        private final IntHashSet intSet = new IntHashSet();
         private final TestFunc intTest = this::testAsInt;
+        private final StaticSymbolKeys keys = new StaticSymbolKeys();
         private final CharSequenceHashSet set;
         private final TestFunc strTest = this::testAsString;
         private TestFunc testFunc;
@@ -196,15 +205,11 @@ public class InSymbolFunctionFactory implements FunctionFactory {
             }
 
             final StaticSymbolTable symbolTable = arg.getStaticSymbolTable();
+            final boolean isResolved = keys.of(symbolTable, set);
             if (symbolTable != null) {
-                intSet.clear();
-                for (int i = 0, n = set.size(); i < n; i++) {
-                    intSet.add(symbolTable.keyOf(set.get(i)));
-                }
-                if (deferredValues != null) {
+                if (isResolved && deferredValues != null) {
                     for (int i = 0, n = deferredValues.size(); i < n; i++) {
-                        final Function func = deferredValues.getQuick(i);
-                        intSet.add(symbolTable.keyOf(deferredValueToString(func)));
+                        keys.add(symbolTable.keyOf(deferredValueToString(deferredValues.getQuick(i))));
                     }
                 }
                 testFunc = intTest;
@@ -241,6 +246,14 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void offerStateTo(Function that) {
+            if (testFunc == intTest && that instanceof Func thatFunc) {
+                keys.offerTo(thatFunc.keys);
+            }
+            UnaryFunction.super.offerStateTo(that);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(arg);
             boolean hasLiterals = set != null && set.size() > 0;
@@ -256,7 +269,7 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         }
 
         private boolean testAsInt(Record rec) {
-            return intSet.contains(arg.getInt(rec));
+            return keys.contains(arg.getInt(rec));
         }
 
         private boolean testAsString(Record rec) {

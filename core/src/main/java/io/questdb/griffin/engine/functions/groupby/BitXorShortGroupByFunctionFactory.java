@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class BitXorShortGroupByFunctionFactory implements FunctionFactory {
@@ -54,7 +55,9 @@ public class BitXorShortGroupByFunctionFactory implements FunctionFactory {
     ) {
         Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            return new ShortConstant(arg.getShort(null));
+            final Function result = new ShortConstant(arg.getShort(null));
+            Misc.freeObjList(args);
+            return result;
         }
         return new BitXorShortGroupByFunction(arg);
     }

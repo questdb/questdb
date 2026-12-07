@@ -259,6 +259,11 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         return getArrayDouble1d2d0(columnIndex, columnType, idx0, idx1, rowIndex);
     }
 
+    public long getBatchPageAddress(int columnIndex, long rowIndex, long compactedRowIndex, long valueSize) {
+        final long pageAddress = getPageAddress(columnIndex);
+        return pageAddress != 0 ? pageAddress + rowIndex * valueSize : 0;
+    }
+
     @Override
     public BinarySequence getBin(int columnIndex) {
         final long dataPageAddress = pageAddresses.get(columnOffset + columnIndex);
