@@ -925,7 +925,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             insertTieRows("base", TIE_TS, 1, 10, "{n}");
             execute("TRUNCATE TABLE base");
             drainWalQueue();
-            assertSeedMatchesModel(x -> true, "", 10);
+            assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> true, "", 10);
         });
     }
 
@@ -944,7 +944,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
                 firstN += groupSizes[group];
             }
             drainWalQueue();
-            final LiveViewSeedSweepModel model = assertSeedMatchesModel(x -> x % 4 == 1, " WHERE x % 4 = 1", 5);
+            final LiveViewSeedSweepModel model = assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x % 4 == 1, " WHERE x % 4 = 1", 5);
             Assert.assertTrue("some turn re-filters", model.refilteredRows > 0);
         });
     }
@@ -957,7 +957,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             createTieBase("TIMESTAMP", "SYMBOL");
             insertTieRows("base", TIE_TS, 1, 1, "{n}");
             drainWalQueue();
-            final LiveViewSeedSweepModel model = assertSeedMatchesModel(x -> x > 0, " WHERE x > 0", 1);
+            final LiveViewSeedSweepModel model = assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x > 0, " WHERE x > 0", 1);
             Assert.assertEquals(1, model.skippedRows);
         });
     }
@@ -1129,7 +1129,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             createTieBase("TIMESTAMP", "SYMBOL");
             insertTieRows("base", TIE_TS, 1, 1_000, "{n}");
             drainWalQueue();
-            assertSeedMatchesModel(x -> x % 3 == 0, " WHERE x % 3 = 0", 10);
+            assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x % 3 == 0, " WHERE x % 3 = 0", 10);
         });
     }
 
@@ -1175,7 +1175,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
                     FROM long_sequence(20)""");
             insertTieRows("base", TIE_TS, 21, 200, "{n}");
             drainWalQueue();
-            assertSeedMatchesModel(x -> x % 5 == 1, " WHERE x % 5 = 1", 7);
+            assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x % 5 == 1, " WHERE x % 5 = 1", 7);
         });
     }
 
@@ -1187,7 +1187,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             insertTieRows("base", "2026-01-01T12:00:00.000000123Z", 1, 300, "{n}");
             insertTieRows("base", "2026-01-01T12:00:00.000000124Z", 301, 30, "{n}");
             drainWalQueue();
-            assertSeedMatchesModel(x -> x % 3 == 0, " WHERE x % 3 = 0", 10);
+            assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x % 3 == 0, " WHERE x % 3 = 0", 10);
         });
     }
 
@@ -1200,7 +1200,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             createTieBase("TIMESTAMP", "SYMBOL");
             insertTieRows("base", TIE_TS, 1, 50, "{n}");
             drainWalQueue();
-            final LiveViewSeedSweepModel model = assertSeedMatchesModel(x -> x == 50, " WHERE x = 50", 1);
+            final LiveViewSeedSweepModel model = assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x == 50, " WHERE x = 50", 1);
             Assert.assertEquals(50, model.refilteredRows);
             Assert.assertEquals(100, model.evaluations);
         });
@@ -1267,7 +1267,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             createTieBase("TIMESTAMP", "SYMBOL");
             insertTieRows("base", TIE_TS, 1, 200, "CASE WHEN {n} % 4 = 0 THEN NULL WHEN {n} % 4 = 1 THEN -{n} ELSE {n} END");
             drainWalQueue();
-            assertSeedMatchesModel(x -> x != Numbers.LONG_NULL && x > 0, " WHERE x > 0", 7);
+            assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x != Numbers.LONG_NULL && x > 0, " WHERE x > 0", 7);
         });
     }
 
@@ -2121,7 +2121,8 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
     }
 
     // 500 rows at one timestamp and 200 at the next, ten rows a turn: only a turn after one that started a
-    // timestamp past rows the filter rejected runs the filter again; every other turn skips by count.
+    // timestamp past rows the filter rejected runs the filter again; every other turn skips by count, without
+    // reading a row of the base scan.
     private void assertFilteredSeedSkipsTieGroupWithoutRefilter(String symbolType, String where, LongPredicate isPassing) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
         assertMemoryLeak(() -> {
@@ -2129,14 +2130,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             insertTieRows("base", TIE_TS, 1, 500, "{n}");
             insertTieRows("base", "2026-01-01T12:00:01.000000Z", 501, 200, "{n}");
             drainWalQueue();
-            final LiveViewSeedSweepModel model = seedSweepModel("SELECT ts, x FROM base", x -> true, isPassing, 10);
-            createLiveView(TIE_SELECT + where);
-            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                model.assertTurns(job.getStatsForTest(), driveSeedTurns(job, "lv", new LongList()));
-                driveRefreshToQuiescence(job);
-                assertNoRefreshFaults("lv");
-            }
-            assertTieViewEquals(TIE_SELECT + where);
+            assertTieSeedMatchesModel(where, x -> true, isPassing, where, 10);
         });
     }
 
@@ -2228,28 +2222,6 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             }
             assertTieViewEquals(TIE_SELECT + oracleWhere);
         });
-    }
-
-    // Seeds the view over the base as it stands under a test_latched_counter() filter that passes the rows whose x
-    // isPassing accepts, turnRows rows a turn, and checks every turn's rows, the filter's runs and the sweep's
-    // counters against the model, and the view against its SELECT with oracleWhere. The turns that skip by count
-    // are the model's, and each of their skips reads no row of the base scan.
-    private LiveViewSeedSweepModel assertSeedMatchesModel(LongPredicate isPassing, String oracleWhere, int turnRows) throws Exception {
-        installSeedFilter("lv", isPassing);
-        final LiveViewSeedSweepModel model = seedSweepModel("SELECT ts, x FROM base", x -> true, isPassing, turnRows);
-        createLiveView(TIE_SELECT + " WHERE test_latched_counter()");
-        final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
-        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-            final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
-            final LongList fedRowsPerTurn = driveSeedTurns(job, "lv", new LongList());
-            Assert.assertEquals("filter runs", model.evaluations, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
-            model.assertTurns(job.getStatsForTest(), fedRowsPerTurn);
-            seedSkipCost.assertSkipsReadNoRow(model.countedSkipCount);
-            driveRefreshToQuiescence(job);
-            assertNoRefreshFaults("lv");
-        }
-        assertTieViewEquals(TIE_SELECT + oracleWhere);
-        return model;
     }
 
     private void createLiveView(String select) throws Exception {

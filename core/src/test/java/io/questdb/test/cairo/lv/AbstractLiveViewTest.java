@@ -1629,6 +1629,45 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * Creates view lv over {@link #TIE_SELECT} and {@code where} from the beginning, seeds it over the base as it
+     * stands, {@code turnRows} rows a turn, and checks every turn's rows and the sweep's counters against the model
+     * over the base rows the scan yields, those whose x {@code isYielded} accepts, of which the view passes those whose
+     * x {@code isPassing} accepts. A {@code where} naming {@code test_latched_counter()} gets the filter
+     * {@link #installSeedFilter} installs for {@code isPassing}, whose runs it checks against the model too. The
+     * turns that skip by count are the model's, and each of their skips reads no row of the scan and decodes only the
+     * frame it lands in. Last, it compares the view with {@link #TIE_SELECT} and {@code oracleWhere}, and returns the
+     * model.
+     */
+    protected LiveViewSeedSweepModel assertTieSeedMatchesModel(
+            String where,
+            LongPredicate isYielded,
+            LongPredicate isPassing,
+            String oracleWhere,
+            int turnRows
+    ) throws Exception {
+        final boolean hasSeedFilter = where.contains(TestLatchedCounterFunctionFactory.SIGNATURE);
+        if (hasSeedFilter) {
+            installSeedFilter("lv", isPassing);
+        }
+        final LiveViewSeedSweepModel model = seedSweepModel("SELECT ts, x FROM base", isYielded, isPassing, turnRows);
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + where);
+        final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
+            final LongList fedRowsPerTurn = driveSeedTurns(job, "lv", new LongList());
+            if (hasSeedFilter) {
+                Assert.assertEquals("filter runs", model.evaluations, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
+            }
+            model.assertTurns(job.getStatsForTest(), fedRowsPerTurn);
+            seedSkipCost.assertSkipsReadNoRow(model.countedSkipCount);
+            driveRefreshToQuiescence(job);
+            assertNoRefreshFaults("lv");
+        }
+        assertTieViewEquals(TIE_SELECT + oracleWhere);
+        return model;
+    }
+
+    /**
      * A base for the tie-group cases, which {@link #insertTieRows} fills.
      */
     protected void createTieBase(String timestampType, String symbolType) throws Exception {
