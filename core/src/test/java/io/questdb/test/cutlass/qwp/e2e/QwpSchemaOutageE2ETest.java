@@ -62,10 +62,11 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
             int port = RestartableQwpServer.pickFreePort();
             String sfDir = temp.newFolder("qwp-schema-outage-auto").getAbsolutePath();
             CountDownLatch disconnected = new CountDownLatch(1);
+            CountDownLatch reconnected = new CountDownLatch(1);
 
             try (RestartableQwpServer server = new RestartableQwpServer(engine, configuration, port)) {
                 server.start();
-                try (Sender sender = sender(port, sfDir, "", disconnected)) {
+                try (Sender sender = sender(port, sfDir, "", disconnected, reconnected)) {
                     sender.table(KNOWN_TABLE).longColumn("id", 1).atNow();
                     sender.flush();
                     Assert.assertTrue("known-table row was not acked before the outage", sender.drain(30_000));
@@ -83,6 +84,7 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
                     Assert.assertTrue("offline row blocked for " + elapsedMillis + " ms", elapsedMillis < 10_000);
 
                     server.start();
+                    Assert.assertTrue("sender did not reconnect", reconnected.await(10, TimeUnit.SECONDS));
                     // The first row after the flush looks the table up on the fresh
                     // connection and adopts the schema contract.
                     sender.table(UNSEEN_TABLE).longColumn("id", 2).stringColumn("marker", "online").atNow();
@@ -114,10 +116,11 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
             int port = RestartableQwpServer.pickFreePort();
             String sfDir = temp.newFolder("qwp-schema-outage-strict").getAbsolutePath();
             CountDownLatch disconnected = new CountDownLatch(1);
+            CountDownLatch reconnected = new CountDownLatch(1);
 
             try (RestartableQwpServer server = new RestartableQwpServer(engine, configuration, port)) {
                 server.start();
-                try (Sender sender = sender(port, sfDir, "schema_mode=strict;schema_wait_millis=500;", disconnected)) {
+                try (Sender sender = sender(port, sfDir, "schema_mode=strict;schema_wait_millis=500;", disconnected, reconnected)) {
                     sender.table(KNOWN_TABLE).longColumn("id", 1).atNow();
                     sender.flush();
                     Assert.assertTrue("known-table row was not acked before the outage", sender.drain(30_000));
@@ -135,6 +138,8 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
                     sender.table(KNOWN_TABLE).longColumn("id", 2).atNow();
 
                     server.start();
+                    // The 500 ms budget covers the lookup, not the reconnect.
+                    Assert.assertTrue("sender did not reconnect", reconnected.await(10, TimeUnit.SECONDS));
                     sender.table(UNSEEN_TABLE).longColumn("id", 1).stringColumn("marker", "online").atNow();
                     sender.flush();
                     Assert.assertTrue("rows were not acked after the restart", sender.drain(30_000));
@@ -266,7 +271,13 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
         });
     }
 
-    private static Sender sender(int port, String sfDir, String extraConfig, CountDownLatch disconnected) {
+    private static Sender sender(
+            int port,
+            String sfDir,
+            String extraConfig,
+            CountDownLatch disconnected,
+            CountDownLatch reconnected
+    ) {
         return Sender.builder("ws::addr=localhost:" + port + ";sf_dir=" + sfDir
                         + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=100;"
                         + "auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
@@ -274,6 +285,8 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
                 .connectionListener(event -> {
                     if (event.getKind() == SenderConnectionEvent.Kind.DISCONNECTED) {
                         disconnected.countDown();
+                    } else if (event.getKind() == SenderConnectionEvent.Kind.RECONNECTED) {
+                        reconnected.countDown();
                     }
                 })
                 .build();

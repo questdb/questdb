@@ -48,6 +48,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * which frames reach the server.
  */
 final class QwpSchemaE2ETestUtils {
+    // Bounds only a failing wait. A frame that writes a table at the column limit
+    // takes the server about a second on a quiet Linux host and more on slower
+    // file systems, so a few seconds would fail a correct run.
+    private static final int RESPONSE_TIMEOUT_MILLIS = 60_000;
 
     private QwpSchemaE2ETestUtils() {
     }
@@ -149,7 +153,7 @@ final class QwpSchemaE2ETestUtils {
             public void onClose(int code, String reason) {
                 Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
             }
-        }, 5_000));
+        }, RESPONSE_TIMEOUT_MILLIS));
         Assert.assertNotNull(response.get());
         Assert.assertEquals(requestId, response.get().getRequestId());
         return response.get();
@@ -194,7 +198,7 @@ final class QwpSchemaE2ETestUtils {
             public void onClose(int code, String reason) {
                 Assert.fail("unexpected close [code=" + code + ", reason=" + reason + ']');
             }
-        }, 5_000));
+        }, RESPONSE_TIMEOUT_MILLIS));
         Assert.assertNotNull(response.get());
         return response.get();
     }
