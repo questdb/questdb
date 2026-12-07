@@ -8033,7 +8033,7 @@ public final class IntervalUtils {
                             slotSteps.numericTzOffset = slot.numericTzOffset;
                             slotSteps.tzRules = slot.tzRules;
                             slotSteps.nextDstCache = slot.nextDstCache;
-                        } else if (tzLo < 0 && enclosingSteps.hasParsedTz) {
+                        } else if (tzLo < 0 && globalTzLo >= 0 && enclosingSteps.hasParsedTz) {
                             slotSteps.hasParsedTz = true;
                             slotSteps.numericTzOffset = enclosingSteps.numericTzOffset;
                             slotSteps.tzRules = enclosingSteps.tzRules;
@@ -8042,7 +8042,7 @@ public final class IntervalUtils {
                             slotSteps.tzSeq = tzLo >= 0 ? seq : globalTzSeq;
                             slotSteps.tzLo = slotTzLo;
                             slotSteps.tzHi = tzLo >= 0 ? tzHi : globalTzHi;
-                            if (tzLo < 0) {
+                            if (tzLo < 0 && globalTzLo >= 0) {
                                 slotSteps.tzCacheOwner = enclosingSteps.tzCacheOwner;
                             }
                         }
