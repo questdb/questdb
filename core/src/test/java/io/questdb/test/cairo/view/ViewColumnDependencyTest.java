@@ -1564,6 +1564,37 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testSubQueryInExpressionOfInnerViewReadsThroughOuterView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // The view reads v_sub in its FROM clause, so the sub-queries in the filter and the SELECT list of v_sub read
+            // y through the view, as the scans of v_sub do: the view lends the columns of y they read, and a principal
+            // without permission on y or on v_sub reads the view. min(c) is 5, so the filter keeps the row of x whose a
+            // is 3, and the row of y whose d is above 6 has the k of that row.
+            execute("CREATE VIEW v_sub AS (SELECT a, k IN (SELECT k FROM y WHERE d > 6) f FROM x WHERE a * 2 > (SELECT min(c) FROM y))");
+            drainWalAndViewQueues();
+            final String viewSql = "SELECT a, f FROM v_sub";
+            final String expected = """
+                    a\tf
+                    3\ttrue
+                    """;
+            assertViewResult(viewSql, "{v_sub=[], x=[a, k], y=[c, d, k]}", expected);
+            forEachViewStatement(viewSql, statement -> {
+                try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_sub")) {
+                    assertQuery("SELECT * FROM v_sub").withContext(context).noLeakCheck().failsWith("permission denied [view=v_sub]");
+                    assertQuery("SELECT * FROM v")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferTimestamp()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns(expected);
+                }
+            });
+        });
+    }
+
+    @Test
     public void testSubQueryInExpressionOfStatementReadsAsReader() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
