@@ -8670,26 +8670,31 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             try {
                 final String tl32Expr = "concat('[',rpad('',51057,concat('00:00;',rpad('',1640,'0M0s'),',')),'00:00;',rpad('',1640,'0M0s'),']')";
                 final StringBuilder tmplA = new StringBuilder("'[");
-                for (int d = 0; d < 8; d++) {
-                    if (d > 0) {
+                for (int d = 1; d < 8; d++) {
+                    if (d > 1) {
                         tmplA.append(',');
                     }
-                    tmplA.append("2025-01-01T").append("[@+00:00]".repeat(d)).append('#');
+                    tmplA.append("2025-01-[01..02]T").append("[@+00:00]".repeat(d - 1)).append('#');
                 }
                 tmplA.append("]'");
 
-                final StringBuilder tmplB = new StringBuilder("'[2025-01-01");
-                for (int d = 0; d < 8; d++) {
-                    tmplB.append(",2025-01-01T09:").append("[@+00:00]".repeat(d)).append('#');
+                final StringBuilder tmplB = new StringBuilder("'[2025-01-01,2025-01-02");
+                for (int d = 1; d < 8; d++) {
+                    tmplB.append(",2025-01-[01..02]T09:").append("[@+00:00]".repeat(d - 1)).append('#');
                 }
                 tmplB.append("]T[09:00]'");
 
                 for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
-                    // Compact ~1.1 KiB read-only tableless SQL targeting 2 caches x 8 depths x 32 slots x 4096-long variableParts.
+                    // Compact read-only tableless SQL targeting 2 caches x 8 revisited depths x 32 slots x 4096-long variableParts.
                     final String compactSql = "SELECT count() FROM long_sequence(1) WHERE cast('2025-01-01' AS " + tsType
                             + ") IN concat(replace(" + tmplB + ",'#'," + tl32Expr
                             + ")) AND cast('2025-01-01' AS " + tsType
-                            + ") IN concat(replace(" + tmplA + ",'#'," + tl32Expr + "))";
+                            + ") IN concat(replace(" + tmplA + ",'#'," + tl32Expr + "))"
+                            + " AND cast('2025-01-01' AS " + tsType
+                            + ") IN '[2025-01-01,2025-01-02]T[01:00,01:01,01:02,01:03,01:04,01:05,01:06,01:07,"
+                            + "01:08,01:09,01:10,01:11,01:12,01:13,01:14,01:15,"
+                            + "01:16,01:17,01:18,01:19,01:20,01:21,01:22,01:23,"
+                            + "01:24,01:25,01:26,01:27,01:28,01:29,01:30,01:31]'";
                     assertQuery(compactSql)
                             .noLeakCheck()
                             .noRandomAccess()
@@ -8708,9 +8713,9 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                         }
                     }
 
-                    // Empty weekend business-day range + non-sharing bracketed element + 2049-entry numeric suffix.
+                    // Empty weekend business-day range + non-sharing revisited bracketed element + 2049-entry numeric suffix.
                     final String weekendSql = "SELECT count() FROM long_sequence(1) WHERE cast('2025-01-01T09:00:00Z' AS " + tsType
-                            + ") IN concat('[$today..$today+0bd,2025-01-[01]T09:00]T[@+00:00][@+00:00][',rpad('',4096,'1,'),'1]:00')";
+                            + ") IN concat('[$today..$today+0bd,2025-01-[01..02]T09:00]T[@+00:00][@+00:00][',rpad('',4096,'1,'),'1]:00')";
                     assertQuery(weekendSql)
                             .noLeakCheck()
                             .noRandomAccess()
@@ -8727,13 +8732,213 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                             IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting() <= 16
                     );
                     Assert.assertTrue(
-                            "retained numericRanges capacity must be <= 64, got " + IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting(),
-                            IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting() <= 64
+                            "total retained numericRanges capacity per cache must be <= 512, got " + IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting(),
+                            IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting() <= 512
                     );
                     Assert.assertTrue(
-                            "retained time-list slots must be <= 32, got " + IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting(),
-                            IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 32
+                            "total retained time-list slots per cache must be <= 256, got " + IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting(),
+                            IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 256
                     );
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
+    public void testEqTimestampStrLargeBracketZeroAllocation() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-15T12:00:00.000000Z"));
+            try {
+                final StringBuilder slots48 = new StringBuilder("[");
+                final StringBuilder slots48Dur = new StringBuilder("[");
+                final StringBuilder slots48Tz = new StringBuilder("[");
+                final StringBuilder slots48DurTz = new StringBuilder("[");
+                for (int i = 0; i < 48; i++) {
+                    if (i > 0) {
+                        slots48.append(',');
+                        slots48Dur.append(',');
+                        slots48Tz.append(',');
+                        slots48DurTz.append(',');
+                    }
+                    final String hm = String.format("%02d:%02d", (i * 30) / 60, (i * 30) % 60);
+                    slots48.append(hm);
+                    slots48Dur.append(hm).append(";15m");
+                    slots48Tz.append(hm).append("@America/New_York");
+                    slots48DurTz.append(hm).append(";15m@America/New_York");
+                }
+                slots48.append(']');
+                slots48Dur.append(']');
+                slots48Tz.append(']');
+                slots48DurTz.append(']');
+
+                final StringBuilder slots96 = new StringBuilder("[");
+                for (int i = 0; i < 96; i++) {
+                    if (i > 0) {
+                        slots96.append(',');
+                    }
+                    slots96.append(String.format("%02d:%02d", (i * 15) / 60, (i * 15) % 60));
+                }
+                slots96.append(']');
+
+                final StringBuilder slots300 = new StringBuilder("[");
+                for (int i = 0; i < 300; i++) {
+                    if (i > 0) {
+                        slots300.append(',');
+                    }
+                    slots300.append(String.format("%02d:%02d", (i * 2) / 60, (i * 2) % 60));
+                }
+                slots300.append(']');
+
+                final StringBuilder slots33 = new StringBuilder("[");
+                for (int i = 0; i < 33; i++) {
+                    if (i > 0) {
+                        slots33.append(',');
+                    }
+                    slots33.append(String.format("%02d:%02d", (i * 30) / 60, (i * 30) % 60));
+                }
+                slots33.append(']');
+
+                final StringBuilder num65Yr = new StringBuilder("[");
+                for (int i = 0; i < 65; i++) {
+                    if (i > 0) {
+                        num65Yr.append(',');
+                    }
+                    num65Yr.append(2000 + i);
+                }
+                num65Yr.append("]-01-15");
+
+                final int rows = 480;
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    final String tbl = "t_d1_" + tsType.toLowerCase();
+                    final String dimTbl = "t_d1_dim_" + tsType.toLowerCase();
+                    final String tsExpr = tsType.equals("TIMESTAMP_NS")
+                            ? "'2025-01-15T00:00:00.000000000Z'::TIMESTAMP_NS + ((x - 1) % 48) * 1_800_000_000_000L"
+                            : "'2025-01-15T00:00:00.000000Z'::TIMESTAMP + ((x - 1) % 48) * 1_800_000_000L";
+                    final String rotTsExpr = tsType.equals("TIMESTAMP_NS")
+                            ? "'2025-01-01T00:00:00.000000000Z'::TIMESTAMP_NS + ((x - 1) % 28) * 86_400_000_000_000L"
+                            : "'2025-01-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) % 28) * 86_400_000_000L";
+                    execute("CREATE TABLE " + tbl + " ("
+                            + "ts " + tsType
+                            + ", rot_ts " + tsType
+                            + ", sched_id INT"
+                            + ", tl48 STRING"
+                            + ", tl48_v VARCHAR"
+                            + ", tl48_rot STRING"
+                            + ", tl48_dur STRING"
+                            + ", tl48_tz STRING"
+                            + ", tl48_dur_tz STRING"
+                            + ", tl96 STRING"
+                            + ", tl96_v VARCHAR"
+                            + ", tl300 STRING"
+                            + ", num65 STRING"
+                            + ", md5x48 STRING"
+                            + ", md5x96 STRING"
+                            + ", feb33 STRING"
+                            + ", list5x48 STRING"
+                            + ", range5x48 STRING"
+                            + ", range1x48 STRING"
+                            + ", depth8 STRING"
+                            + ", depth8_rev STRING"
+                            + ")");
+                    execute("INSERT INTO " + tbl + " SELECT "
+                            + tsExpr + ", "
+                            + rotTsExpr + ", "
+                            + "1, "
+                            + "'2025-01-15T" + slots48 + "', "
+                            + "'2025-01-15T" + slots48 + "'::VARCHAR, "
+                            + "concat('2025-01-', CASE WHEN ((x - 1) % 28) < 9 THEN '0' ELSE '' END, ((x - 1) % 28) + 1, 'T" + slots48 + "'), "
+                            + "'2025-01-15T" + slots48Dur + "', "
+                            + "'2025-01-15T" + slots48Tz + "', "
+                            + "'2025-01-15T" + slots48DurTz + "', "
+                            + "'2025-01-15T" + slots96 + "', "
+                            + "'2025-01-15T" + slots96 + "'::VARCHAR, "
+                            + "'2025-01-15T" + slots300 + "', "
+                            + "'" + num65Yr + "', "
+                            + "'2025-01-[13..17]T" + slots48 + "', "
+                            + "'2025-01-[13..17]T" + slots96 + "', "
+                            + "'2025-02T" + slots33 + "', "
+                            + "'[2025-01-13,2025-01-14,2025-01-15,2025-01-16,2025-01-17]T" + slots48 + "', "
+                            + "'[$today..$today+4d]T" + slots48 + "', "
+                            + "'[$today..$today]T" + slots48 + "', "
+                            + "'[2025]-[01]-[15]T[00]:[00]:[00].[000][000]', "
+                            + "'[2025..2026]-[01]-[15]T[00]:[00]:[00].[000][000]' "
+                            + "FROM long_sequence(" + rows + ")");
+                    execute("CREATE TABLE " + dimTbl + " (id INT, expr STRING)");
+                    execute("INSERT INTO " + dimTbl + " VALUES (1, '2025-01-15T" + slots48 + "')");
+
+                    // 48 half-hour slots starting at 00:00 UTC: in EST (UTC-5), 00:00..18:30 EST map to 05:00..23:30 UTC (38 of 48 slots = 380 rows).
+                    // 300 2-min slots span 00:00..09:58 UTC, matching 20 of the 48 half-hour timestamps (00:00..09:30 = 200 rows).
+                    // depth8 matches only 00:00:00.000000 (1 of 48 = 10 rows).
+                    final String[] queries = {
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl48",
+                            "SELECT count() FROM " + tbl + " WHERE ts NOT IN tl48",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl48_v",
+                            "SELECT count() FROM " + tbl + " WHERE rot_ts IN tl48_rot",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl48_dur",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl48_tz",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl48_dur_tz",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl96",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl96_v",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN tl300",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN num65",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN md5x48",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN md5x96",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN feb33",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN list5x48",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN range5x48",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN range1x48",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN depth8",
+                            "SELECT count() FROM " + tbl + " WHERE ts IN depth8_rev",
+                            "SELECT count() FROM " + tbl + " e JOIN " + dimTbl + " s ON e.sched_id = s.id WHERE e.ts IN s.expr"
+                    };
+                    final long[] expectedCounts = {
+                            480L, 0L, 480L, 480L, 480L, 380L, 380L, 480L, 480L, 200L,
+                            480L, 480L, 480L, 0L, 480L, 480L, 480L, 10L, 10L, 480L
+                    };
+
+                    try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                        final ThreadMXBean bean = scope.getBean();
+                        final long tid = Thread.currentThread().threadId();
+                        for (int q = 0; q < queries.length; q++) {
+                            final String sql = queries[q];
+                            final long expected = expectedCounts[q];
+                            try (RecordCursorFactory factory = select(sql)) {
+                                for (int i = 0; i < 3; i++) {
+                                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                        Assert.assertTrue(cursor.hasNext());
+                                        Assert.assertEquals(sql, expected, cursor.getRecord().getLong(0));
+                                        Assert.assertFalse(cursor.hasNext());
+                                    }
+                                }
+                                long leastAllocated = Long.MAX_VALUE;
+                                for (int round = 0; round < 5; round++) {
+                                    final long before = bean.getThreadAllocatedBytes(tid);
+                                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                        Assert.assertTrue(cursor.hasNext());
+                                        Assert.assertEquals(sql, expected, cursor.getRecord().getLong(0));
+                                        Assert.assertFalse(cursor.hasNext());
+                                    }
+                                    leastAllocated = Math.min(leastAllocated, bean.getThreadAllocatedBytes(tid) - before);
+                                    if (leastAllocated == 0L) {
+                                        break;
+                                    }
+                                }
+                                Assert.assertTrue(
+                                        sql + " allocated at least " + leastAllocated + " bytes across " + rows + " rows",
+                                        leastAllocated < 4_096
+                                );
+                            }
+                        }
+                    }
+
+                    Assert.assertEquals(2, IntervalUtils.getBracketCachePoolSizeForTesting());
+                    Assert.assertTrue(IntervalUtils.getMaxRetainedBracketLevelsForTesting() <= 8);
+                    Assert.assertTrue(IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 256);
+                    Assert.assertTrue(IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting() <= 512);
                 }
             } finally {
                 setCurrentMicros(-1);

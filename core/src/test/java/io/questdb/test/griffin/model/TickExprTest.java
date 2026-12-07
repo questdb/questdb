@@ -24129,8 +24129,7 @@ public class TickExprTest {
                 final LongList expected = new LongList();
                 final StringSink sink = new StringSink();
 
-                // 1. Exact boundary checks at depth 0 on a fresh pool:
-                //    - time-list slots without a duration allocate no slotSuffix (retained capacity == 0)
+                // 1. Single-visit expressions stream directly without touching BracketExpansionCache.
                 final String noDurationSlots = "2025-01-01T[09:00,10:00]";
                 out.clear();
                 IntervalUtils.parseTickExpr(driver, configuration, noDurationSlots, 0, noDurationSlots.length(), 0, out, sink, saturday);
@@ -24139,59 +24138,180 @@ public class TickExprTest {
                 Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T09:01:00.000000Z") - 1, out.getQuick(1));
                 Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T10:00:00.000000Z"), out.getQuick(2));
                 Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T10:01:00.000000Z") - 1, out.getQuick(3));
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketLevelsForTesting());
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting());
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
+
+                final String singleVisitCal = "2025-01-01T[09:00;1y1d2M2h3y3m4M4s]";
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, singleVisitCal, 0, singleVisitCal.length(), 0, out, sink, saturday);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T09:00:00.000000Z"), out.getQuick(0));
+                Assert.assertEquals(driver.parseFloorLiteral("2029-07-02T11:03:04.000000Z") - 1, out.getQuick(1));
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketLevelsForTesting());
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
+                // Single-visit slot durations must not allocate variableParts on the reused tlParsedSuffixes slot either.
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedParsedSuffixVariablePartsCapacityForTesting());
+
+                final String singleElemList = "[2025-01-01]T[09:00,10:00]";
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, singleElemList, 0, singleElemList.length(), 0, out, sink, saturday);
+                Assert.assertEquals(4, out.size());
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketLevelsForTesting());
+
+                final String singleDayRange = "[$today..$today]T[09:00,10:00]";
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, singleDayRange, 0, singleDayRange.length(), 0, out, sink, saturday);
+                Assert.assertEquals(4, out.size());
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketLevelsForTesting());
+
+                final String singleWrapper = "[2025]-[01]-[01]T[09:00,10:00]";
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, singleWrapper, 0, singleWrapper.length(), 0, out, sink, saturday);
+                Assert.assertEquals(4, out.size());
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketLevelsForTesting());
+
+                // 2. Exact revisited per-cache retention boundary checks on a fresh pool:
+                //    - time-list slots without a duration allocate no slotSuffix (retained capacity == 0)
+                final String revisitedNoDuration = "2025-01-[01..02]T[09:00,10:00]";
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, revisitedNoDuration, 0, revisitedNoDuration.length(), 0, out, sink, saturday);
+                Assert.assertEquals(8, out.size());
                 Assert.assertEquals(2, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
                 Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
 
                 //    - 3 alternating calendar+fixed pairs -> 15 longs -> cap 16 (retained)
                 //    - 4 alternating calendar+fixed pairs -> 20 longs -> cap 32 > 16 (dropped to 0)
-                final String threeAltPairs = "2025-01-01T[09:00;1y1d2M2h3y3m]";
+                final String threeAltPairs = "2025-01-[01..02]T[09:00;1y1d2M2h3y3m]";
                 out.clear();
                 IntervalUtils.parseTickExpr(driver, configuration, threeAltPairs, 0, threeAltPairs.length(), 0, out, sink, saturday);
                 Assert.assertEquals(2, out.size());
                 Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T09:00:00.000000Z"), out.getQuick(0));
-                Assert.assertEquals(driver.parseFloorLiteral("2029-03-02T11:03:00.000000Z") - 1, out.getQuick(1));
+                Assert.assertEquals(driver.parseFloorLiteral("2029-03-03T11:03:00.000000Z") - 1, out.getQuick(1));
                 Assert.assertEquals(16, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
 
-                final String fourAltPairs = "2025-01-01T[09:00;1y1d2M2h3y3m4M4s]";
+                final String fourAltPairs = "2025-01-[01..02]T[09:00;1y1d2M2h3y3m4M4s]";
                 out.clear();
                 IntervalUtils.parseTickExpr(driver, configuration, fourAltPairs, 0, fourAltPairs.length(), 0, out, sink, saturday);
                 Assert.assertEquals(2, out.size());
                 Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T09:00:00.000000Z"), out.getQuick(0));
-                Assert.assertEquals(driver.parseFloorLiteral("2029-07-02T11:03:04.000000Z") - 1, out.getQuick(1));
+                Assert.assertEquals(driver.parseFloorLiteral("2029-07-03T11:03:04.000000Z") - 1, out.getQuick(1));
                 Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
 
-                //    - 60 discrete numeric items -> cap 64 (retained); 65 items -> cap 128 > 64 (dropped to 0)
-                final StringBuilder discrete60 = new StringBuilder("2025-01-01T09:[");
-                for (int i = 0; i < 60; i++) {
+                //    - 512 discrete numeric items -> cap 512 (retained); 513 items -> cap 1024 > 512 (dropped to 0)
+                final StringBuilder discrete512 = new StringBuilder("2025-01-[01..02]T09:[");
+                for (int i = 0; i < 512; i++) {
                     if (i > 0) {
-                        discrete60.append(',');
+                        discrete512.append(',');
                     }
-                    discrete60.append(i);
+                    discrete512.append('1');
                 }
-                discrete60.append(']');
+                discrete512.append(']');
                 out.clear();
-                IntervalUtils.parseTickExpr(driver, configuration, discrete60, 0, discrete60.length(), 0, out, sink, saturday);
-                Assert.assertEquals(2, out.size());
-                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T09:00:00.000000Z"), out.getQuick(0));
-                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T10:00:00.000000Z") - 1, out.getQuick(1));
-                Assert.assertEquals(64, IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting());
+                IntervalUtils.parseTickExpr(driver, configuration, discrete512, 0, discrete512.length(), 0, out, sink, saturday);
+                Assert.assertEquals(4, out.size());
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T09:01:00.000000Z"), out.getQuick(0));
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T09:02:00.000000Z") - 1, out.getQuick(1));
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-02T09:01:00.000000Z"), out.getQuick(2));
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-02T09:02:00.000000Z") - 1, out.getQuick(3));
+                Assert.assertEquals(512, IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting());
 
-                final StringBuilder discrete65 = new StringBuilder("2025-01-[");
-                for (int i = 0; i < 65; i++) {
+                final StringBuilder discrete513 = new StringBuilder("2025-01-[01..02]T09:[");
+                for (int i = 0; i < 513; i++) {
                     if (i > 0) {
-                        discrete65.append(',');
+                        discrete513.append(',');
                     }
-                    discrete65.append('1');
+                    discrete513.append('1');
                 }
-                discrete65.append(']');
+                discrete513.append(']');
                 out.clear();
-                IntervalUtils.parseTickExpr(driver, configuration, discrete65, 0, discrete65.length(), 0, out, sink, saturday);
-                Assert.assertEquals(2, out.size());
-                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z"), out.getQuick(0));
-                Assert.assertEquals(driver.parseFloorLiteral("2025-01-02T00:00:00.000000Z") - 1, out.getQuick(1));
+                IntervalUtils.parseTickExpr(driver, configuration, discrete513, 0, discrete513.length(), 0, out, sink, saturday);
+                Assert.assertEquals(4, out.size());
                 Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting());
 
-                //    - 32 slots retained; 33 slots dropped to 0
+                //    - 256 revisited time-list slots retained; 257 slots dropped to 0
+                final StringBuilder slots256 = new StringBuilder("2025-01-[01..02]T[");
+                for (int i = 0; i < 256; i++) {
+                    if (i > 0) {
+                        slots256.append(',');
+                    }
+                    slots256.append(String.format("%02d:%02d;1y", i / 60, i % 60));
+                }
+                slots256.append(']');
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, slots256, 0, slots256.length(), 0, out, sink, saturday);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z"), out.getQuick(0));
+                Assert.assertEquals(driver.parseFloorLiteral("2026-01-02T04:15:00.000000Z") - 1, out.getQuick(1));
+                Assert.assertEquals(256, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+
+                final StringBuilder slots257 = new StringBuilder("2025-01-[01..02]T[");
+                for (int i = 0; i < 257; i++) {
+                    if (i > 0) {
+                        slots257.append(',');
+                    }
+                    slots257.append(String.format("%02d:%02d;1y", i / 60, i % 60));
+                }
+                slots257.append(']');
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, slots257, 0, slots257.length(), 0, out, sink, saturday);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z"), out.getQuick(0));
+                Assert.assertEquals(driver.parseFloorLiteral("2026-01-02T04:16:00.000000Z") - 1, out.getQuick(1));
+                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+
+                //    - alternating-depth queries evict idle levels so total retained stays <= 256 slots / <= 512 longs
+                final StringBuilder body200 = new StringBuilder("[");
+                for (int i = 0; i < 200; i++) {
+                    if (i > 0) {
+                        body200.append(',');
+                    }
+                    body200.append(String.format("%02d:%02d", i / 60, i % 60));
+                }
+                body200.append("];1y");
+                final String depth0Slots200 = "[2025-01-01,2025-01-02]T" + body200;
+                final String depth1Slots200 = "2025-01-[01..02]T" + body200;
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, depth1Slots200, 0, depth1Slots200.length(), 0, out, sink, saturday);
+                Assert.assertEquals(200, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, depth0Slots200, 0, depth0Slots200.length(), 0, out, sink, saturday);
+                Assert.assertEquals(200, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+                // Active depth-1 level (96 slots) must evict idle depth-0 level (200 slots) instead of thrashing.
+                final StringBuilder body96 = new StringBuilder("[");
+                for (int i = 0; i < 96; i++) {
+                    if (i > 0) {
+                        body96.append(',');
+                    }
+                    body96.append(String.format("%02d:%02d", (i * 15) / 60, (i * 15) % 60));
+                }
+                body96.append(']');
+                final String depth1Slots96 = "2025-01-[01..02]T" + body96;
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, depth1Slots96, 0, depth1Slots96.length(), 0, out, sink, saturday);
+                Assert.assertEquals(96 * 4, out.size());
+                Assert.assertEquals(96, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+
+                // Same active-before-idle eviction for numericRanges across depths 0 and 1.
+                final StringBuilder num300Body = new StringBuilder("[");
+                for (int i = 0; i < 300; i++) {
+                    if (i > 0) {
+                        num300Body.append(',');
+                    }
+                    num300Body.append('1');
+                }
+                num300Body.append(']');
+                final String depth0Num300 = "[2025-01-01,2025-01-02]T09:" + num300Body;
+                final String depth1Num200 = "2025-01-[01..02]T09:[" + "1,".repeat(199) + "1]";
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, depth0Num300, 0, depth0Num300.length(), 0, out, sink, saturday);
+                Assert.assertEquals(512, IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting());
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, depth1Num200, 0, depth1Num200.length(), 0, out, sink, saturday);
+                Assert.assertEquals(256, IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting());
+
+                // 3. Realistic multi-level calendar query retains its small buffers without churn across repeated parses.
                 final StringBuilder slots32Cal = new StringBuilder("[");
                 for (int i = 0; i < 32; i++) {
                     if (i > 0) {
@@ -24200,31 +24320,6 @@ public class TickExprTest {
                     slots32Cal.append(String.format("%02d:%02d;1y6M15d", i / 60, i % 60));
                 }
                 slots32Cal.append(']');
-                final String slots32Depth0 = "2025-01-01T" + slots32Cal;
-                out.clear();
-                IntervalUtils.parseTickExpr(driver, configuration, slots32Depth0, 0, slots32Depth0.length(), 0, out, sink, saturday);
-                Assert.assertEquals(2, out.size());
-                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z"), out.getQuick(0));
-                Assert.assertEquals(driver.parseFloorLiteral("2026-07-16T00:31:00.000000Z") - 1, out.getQuick(1));
-                Assert.assertEquals(32, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
-                Assert.assertEquals(8, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
-
-                final StringBuilder slots33 = new StringBuilder("2025-01-01T[");
-                for (int i = 0; i < 33; i++) {
-                    if (i > 0) {
-                        slots33.append(',');
-                    }
-                    slots33.append(String.format("%02d:%02d;1y", i / 60, i % 60));
-                }
-                slots33.append(']');
-                out.clear();
-                IntervalUtils.parseTickExpr(driver, configuration, slots33, 0, slots33.length(), 0, out, sink, saturday);
-                Assert.assertEquals(2, out.size());
-                Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z"), out.getQuick(0));
-                Assert.assertEquals(driver.parseFloorLiteral("2026-01-01T00:32:00.000000Z") - 1, out.getQuick(1));
-                Assert.assertEquals(0, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
-
-                // 2. Realistic multi-level calendar query retains its small buffers without churn across repeated parses.
                 final String realisticCalExpr = "2025-01-[01..02]T" + slots32Cal;
                 final long realisticLo = driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z");
                 final long realisticHi = driver.parseFloorLiteral("2026-07-17T00:31:00.000000Z") - 1;
@@ -24234,7 +24329,7 @@ public class TickExprTest {
                 Assert.assertEquals(realisticLo, out.getQuick(0));
                 Assert.assertEquals(realisticHi, out.getQuick(1));
                 Assert.assertEquals(8, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
-                Assert.assertEquals(32, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+                Assert.assertEquals(96, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
                 Assert.assertEquals(2, IntervalUtils.getBracketCachePoolSizeForTesting());
                 // Second parse keeps exact same retained capacities.
                 out.clear();
@@ -24243,9 +24338,16 @@ public class TickExprTest {
                 Assert.assertEquals(realisticLo, out.getQuick(0));
                 Assert.assertEquals(realisticHi, out.getQuick(1));
                 Assert.assertEquals(8, IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting());
-                Assert.assertEquals(32, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
+                Assert.assertEquals(96, IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting());
 
-                // 3. Crafted multi-cache, multi-depth payload (32 slots x 410 alternating 0M0s pairs = 2050 longs -> 4096 cap,
+                // 8-bracket revisited expression must not allocate a 9th trailing leaf BracketLevel.
+                final String depth8Rev = "[2025..2026]-[01]-[15]T[09]:[30]:[00].[001][002]";
+                out.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, depth8Rev, 0, depth8Rev.length(), 0, out, sink, saturday);
+                Assert.assertEquals(4, out.size());
+                Assert.assertTrue(IntervalUtils.getMaxRetainedBracketLevelsForTesting() <= 8);
+
+                // 4. Crafted multi-cache, multi-depth revisited payload (32 slots x 410 alternating 0M0s pairs = 2050 longs -> 4096 cap,
                 //    plus 2049-entry numeric bracket, plus empty weekend business-day range triggering validateTimeSuffix).
                 final String dur4096 = "0M0s".repeat(410);
                 final StringBuilder tl32Crafted = new StringBuilder("[");
@@ -24255,10 +24357,14 @@ public class TickExprTest {
                         tl32Crafted.append(',');
                     }
                     tl32Crafted.append(String.format("%02d:%02d;%s", i / 60, i % 60, dur4096));
-                    final long slotStart = driver.parseFloorLiteral(String.format("2025-01-01T%02d:%02d:00.000000Z", i / 60, i % 60));
-                    expectedTl.add(slotStart, slotStart - 1);
                 }
                 tl32Crafted.append(']');
+                for (int day = 1; day <= 2; day++) {
+                    for (int i = 0; i < 32; i++) {
+                        final long slotStart = driver.parseFloorLiteral(String.format("2025-01-%02dT%02d:%02d:00.000000Z", day, i / 60, i % 60));
+                        expectedTl.add(slotStart, slotStart - 1);
+                    }
+                }
                 final StringBuilder num2049 = new StringBuilder("[");
                 for (int i = 0; i < 2_049; i++) {
                     if (i > 0) {
@@ -24281,7 +24387,27 @@ public class TickExprTest {
                     final long secStart = driver.parseFloorLiteral(String.format("2025-01-01T09:00:%02d.000000Z", i));
                     expectedTwoCache.add(secStart, secStart - 1);
                 }
+                expectedTwoCache.add(
+                        driver.parseFloorLiteral("2025-01-02T01:00:00.000000Z"),
+                        driver.parseFloorLiteral("2025-01-02T01:01:00.000000Z") - 1
+                );
+                expectedTwoCache.add(
+                        driver.parseFloorLiteral("2025-01-02T02:01:00.000000Z"),
+                        driver.parseFloorLiteral("2025-01-02T02:02:00.000000Z") - 1
+                );
+                for (int i = 0; i < 32; i++) {
+                    final long secStart = driver.parseFloorLiteral(String.format("2025-01-02T09:00:%02d.000000Z", i));
+                    expectedTwoCache.add(secStart, secStart - 1);
+                }
 
+                final StringBuilder tl32Plain = new StringBuilder("[");
+                for (int i = 0; i < 32; i++) {
+                    if (i > 0) {
+                        tl32Plain.append(',');
+                    }
+                    tl32Plain.append(String.format("%02d:%02d", i / 60, i % 60));
+                }
+                tl32Plain.append(']');
                 final CairoConfiguration depth16Cfg = new DefaultCairoConfiguration(".") {
                     @Override
                     public int getSqlIntervalMaxBracketDepth() {
@@ -24291,46 +24417,45 @@ public class TickExprTest {
                 for (CairoConfiguration cfg : new CairoConfiguration[]{configuration, depth16Cfg}) {
                     final int maxDepth = cfg.getSqlIntervalMaxBracketDepth();
                     for (int d = 0; d < maxDepth; d++) {
-                        final String exprTl = "2025-01-01T" + "[@+00:00]".repeat(d) + tl32Crafted;
+                        final String exprTl = d == 0
+                                ? "[2025-01-01,2025-01-02]T" + tl32Plain + ";" + dur4096
+                                : "2025-01-[01..02]T" + "[@+00:00]".repeat(d - 1) + tl32Crafted;
                         out.clear();
                         IntervalUtils.parseTickExpr(driver, cfg, exprTl, 0, exprTl.length(), 0, out, sink, saturday);
                         Assert.assertEquals(expectedTl, out);
 
                         final String exprNum = d == 0
-                                ? "2025-01-" + num2049
-                                : "2025-01-01T" + "[@+00:00]".repeat(d) + num2049 + ":00";
+                                ? "[2025-01-01,2025-01-02]T" + num2049 + ":00"
+                                : "2025-01-[01..02]T" + "[@+00:00]".repeat(d - 1) + num2049 + ":00";
                         out.clear();
                         IntervalUtils.parseTickExpr(driver, cfg, exprNum, 0, exprNum.length(), 0, out, sink, saturday);
-                        Assert.assertEquals(2, out.size());
-                        if (d == 0) {
-                            Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T00:00:00.000000Z"), out.getQuick(0));
-                            Assert.assertEquals(driver.parseFloorLiteral("2025-01-02T00:00:00.000000Z") - 1, out.getQuick(1));
-                        } else {
-                            Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T01:00:00.000000Z"), out.getQuick(0));
-                            Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T01:01:00.000000Z") - 1, out.getQuick(1));
-                        }
+                        Assert.assertEquals(4, out.size());
+                        Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T01:00:00.000000Z"), out.getQuick(0));
+                        Assert.assertEquals(driver.parseFloorLiteral("2025-01-01T01:01:00.000000Z") - 1, out.getQuick(1));
+                        Assert.assertEquals(driver.parseFloorLiteral("2025-01-02T01:00:00.000000Z"), out.getQuick(2));
+                        Assert.assertEquals(driver.parseFloorLiteral("2025-01-02T01:01:00.000000Z") - 1, out.getQuick(3));
                     }
 
-                    // Populate both caches concurrently (listSuffixBracketCache + elemBracketCache) at max depth,
+                    // Populate both caches concurrently (listSuffixBracketCache + nested element cache) at max depth,
                     // covering oversized numericRanges on both caches and oversized slot variableParts on the second cache.
-                    final StringBuilder twoCacheExpr = new StringBuilder("[2025-01-01");
-                    for (int d = 0; d < maxDepth; d++) {
-                        twoCacheExpr.append(",2025-01-01T09:").append("[@+00:00]".repeat(d)).append(tl32Crafted);
+                    final StringBuilder twoCacheExpr = new StringBuilder("[2025-01-01,2025-01-02");
+                    for (int d = 1; d < maxDepth; d++) {
+                        twoCacheExpr.append(",2025-01-[01..02]T09:").append("[@+00:00]".repeat(d - 1)).append(tl32Crafted);
                     }
-                    twoCacheExpr.append(",2025-01-01T02:").append("[@+00:00]".repeat(maxDepth - 1)).append(num2049);
+                    twoCacheExpr.append(",2025-01-[01..02]T02:").append("[@+00:00]".repeat(maxDepth - 2)).append(num2049);
                     twoCacheExpr.append("]T").append("[@+00:00]".repeat(maxDepth - 1)).append(num2049).append(":00");
                     out.clear();
                     IntervalUtils.parseTickExpr(driver, cfg, twoCacheExpr, 0, twoCacheExpr.length(), 0, out, sink, saturday);
                     Assert.assertEquals(expectedTwoCache, out);
 
-                    // Empty weekend business-day range + non-sharing bracketed element + post-loop validateTimeSuffix
+                    // Empty weekend business-day range + non-sharing revisited element + post-loop validateTimeSuffix
                     // must not expand tlBracketCaches past 2.
-                    final String weekendSuffixExpr = "[$today..$today+0bd,2025-01-[01]T09:00]T"
+                    final String weekendSuffixExpr = "[$today..$today+0bd,2025-01-[01..02]T09:00]T"
                             + "[@+00:00]".repeat(maxDepth - 1) + num2049 + ":00";
                     out.clear();
                     IntervalUtils.parseTickExpr(driver, cfg, weekendSuffixExpr, 0, weekendSuffixExpr.length(), 0, out, sink, saturday);
                     expected.clear();
-                    parseTickExprAt("2025-01-01T09:00", saturday, expected, sink);
+                    parseTickExprAt("[2025-01-01T09:00,2025-01-02T09:00]", saturday, expected, sink);
                     Assert.assertEquals(expected, out);
 
                     Assert.assertEquals("tlBracketCaches must stay at pool size 2", 2, IntervalUtils.getBracketCachePoolSizeForTesting());
@@ -24343,12 +24468,12 @@ public class TickExprTest {
                             IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting() <= 16
                     );
                     Assert.assertTrue(
-                            "retained numericRanges capacity must be <= 64, got " + IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting(),
-                            IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting() <= 64
+                            "total retained numericRanges capacity per cache must be <= 512, got " + IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting(),
+                            IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting() <= 512
                     );
                     Assert.assertTrue(
-                            "retained time-list slots must be <= 32, got " + IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting(),
-                            IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 32
+                            "total retained time-list slots per cache must be <= 256, got " + IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting(),
+                            IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 256
                     );
                 }
 
@@ -24367,7 +24492,7 @@ public class TickExprTest {
 
                 // 5. Failure paths: parse error mid-slot duration, error inside elemBracketCache, error in post-loop
                 //    validateTimeSuffix, and circuit-breaker cancellation all trim oversized buffers and leak no pooled objects.
-                final String badSlotDur = "2025-01-01T[09:00;" + dur4096 + "1x]";
+                final String badSlotDur = "2025-01-[01..02]T[09:00;" + dur4096 + "1x]";
                 try {
                     out.clear();
                     IntervalUtils.parseTickExpr(driver, configuration, badSlotDur, 0, badSlotDur.length(), 0, out, sink, saturday);
@@ -24378,7 +24503,17 @@ public class TickExprTest {
                 Assert.assertTrue(IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting() <= 16);
                 Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
 
-                final String badElemInDateList = "[2025-01-01,2025-01-[01]T[09:00;" + dur4096 + "1x]]T[09:00]";
+                final String badSingleVisitSlotDur = "2025-01-01T[09:00;" + dur4096 + "1x]";
+                try {
+                    out.clear();
+                    IntervalUtils.parseTickExpr(driver, configuration, badSingleVisitSlotDur, 0, badSingleVisitSlotDur.length(), 0, out, sink, saturday);
+                    Assert.fail("Expected invalid duration unit error");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid duration unit: x");
+                }
+                Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+
+                final String badElemInDateList = "[2025-01-01,2025-01-[01..02]T[09:00;" + dur4096 + "1x]]T[09:00]";
                 try {
                     out.clear();
                     IntervalUtils.parseTickExpr(driver, configuration, badElemInDateList, 0, badElemInDateList.length(), 0, out, sink, saturday);
@@ -24402,7 +24537,7 @@ public class TickExprTest {
                 Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
 
                 final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(2, true);
-                final String cancelSlotDur = "2025-01-01T[09:00;" + "0M0s".repeat(1_500) + "]";
+                final String cancelSlotDur = "2025-01-[01..02]T[09:00;" + "0M0s".repeat(1_500) + "]";
                 try {
                     out.clear();
                     IntervalUtils.parseTickExpr(driver, configuration, cancelSlotDur, 0, cancelSlotDur.length(), 0, out, sink, saturday, IntervalUtils.TICK_CHECK_ALL, breaker);
@@ -24411,6 +24546,17 @@ public class TickExprTest {
                     Assert.assertTrue(e.isInterruption());
                 }
                 Assert.assertTrue(IntervalUtils.getMaxRetainedBracketSlotVariablePartsCapacityForTesting() <= 16);
+                Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+
+                final TrippingCircuitBreaker singleBreaker = new TrippingCircuitBreaker(2, true);
+                final String cancelSingleSlotDur = "2025-01-01T[09:00;" + "0M0s".repeat(1_500) + "]";
+                try {
+                    out.clear();
+                    IntervalUtils.parseTickExpr(driver, configuration, cancelSingleSlotDur, 0, cancelSingleSlotDur.length(), 0, out, sink, saturday, IntervalUtils.TICK_CHECK_ALL, singleBreaker);
+                    Assert.fail("Expected query cancellation");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isInterruption());
+                }
                 Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
 
                 // Subsequent parse remains clean after all error paths.
@@ -24435,6 +24581,315 @@ public class TickExprTest {
                 throw e;
             }
             throw new AssertionError(threadErr[0]);
+        }
+    }
+
+    @Test
+    public void testBracketExpansionZeroAllocStreamingAndBudget() throws Exception {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-15T12:00:00.000000Z");
+
+        final StringBuilder tl33 = new StringBuilder("[");
+        for (int i = 0; i < 33; i++) {
+            if (i > 0) {
+                tl33.append(',');
+            }
+            tl33.append(String.format("%02d:%02d", (i * 30) / 60, (i * 30) % 60));
+        }
+        tl33.append(']');
+
+        final StringBuilder tl48 = new StringBuilder("[");
+        final StringBuilder tl48Dur = new StringBuilder("[");
+        final StringBuilder tl48CalDur = new StringBuilder("[");
+        final StringBuilder tl48Tz = new StringBuilder("[");
+        final StringBuilder tl48DurTz = new StringBuilder("[");
+        final StringBuilder tl48SplitPC = new StringBuilder("[");
+        final StringBuilder tl48SplitC = new StringBuilder("[");
+        for (int i = 0; i < 48; i++) {
+            if (i > 0) {
+                tl48.append(',');
+                tl48Dur.append(',');
+                tl48CalDur.append(',');
+                tl48Tz.append(',');
+                tl48DurTz.append(',');
+                tl48SplitPC.append(',');
+                tl48SplitC.append(',');
+            }
+            final String hm = String.format("%02d:%02d", (i * 30) / 60, (i * 30) % 60);
+            tl48.append(hm);
+            tl48Dur.append(hm).append(";15m");
+            tl48CalDur.append(hm).append(";1y1d2M2h3y3m4M4s");
+            tl48Tz.append(hm).append("@America/New_York");
+            tl48DurTz.append(hm).append(";15m@America/New_York");
+            tl48SplitPC.append(hm).append(";10m");
+            tl48SplitC.append(hm).append(";10m;1d");
+        }
+        tl48.append(']');
+        tl48Dur.append(']');
+        tl48CalDur.append(']');
+        tl48Tz.append(']');
+        tl48DurTz.append(']');
+        tl48SplitPC.append(']');
+        tl48SplitC.append(']');
+
+        final StringBuilder tl96 = new StringBuilder("[");
+        final StringBuilder tl96Dur = new StringBuilder("[");
+        for (int i = 0; i < 96; i++) {
+            if (i > 0) {
+                tl96.append(',');
+                tl96Dur.append(',');
+            }
+            final String hm = String.format("%02d:%02d", (i * 15) / 60, (i * 15) % 60);
+            tl96.append(hm);
+            tl96Dur.append(hm).append(";10m");
+        }
+        tl96.append(']');
+        tl96Dur.append(']');
+
+        final StringBuilder tl300 = new StringBuilder("[");
+        for (int i = 0; i < 300; i++) {
+            if (i > 0) {
+                tl300.append(',');
+            }
+            tl300.append(String.format("%02d:%02d", (i * 2) / 60, (i * 2) % 60));
+        }
+        tl300.append(']');
+
+        final StringBuilder num65Yr = new StringBuilder("[");
+        for (int i = 0; i < 65; i++) {
+            if (i > 0) {
+                num65Yr.append(',');
+            }
+            num65Yr.append(2000 + i);
+        }
+        num65Yr.append("]-01-15");
+
+        final StringBuilder num600Ms = new StringBuilder("2025-01-15T00:00:00.[");
+        for (int i = 0; i < 600; i++) {
+            if (i > 0) {
+                num600Ms.append(',');
+            }
+            num600Ms.append(String.format("%03d", i));
+        }
+        num600Ms.append(']');
+
+        final StringBuilder num65MsBody = new StringBuilder("[");
+        for (int i = 0; i < 65; i++) {
+            if (i > 0) {
+                num65MsBody.append(',');
+            }
+            num65MsBody.append(String.format("%03d", i));
+        }
+        num65MsBody.append(']');
+
+        final String[] exprs = {
+                "2025-01-15T" + tl33,
+                "2025-01-15T" + tl48,
+                "2025-01-15T" + tl48Dur,
+                "2025-01-15T" + tl48CalDur,
+                "2025-01-15T[09:00;" + "0M0s".repeat(1_000) + "]",
+                "2025-01-15T" + tl48Tz,
+                "2025-01-15T" + tl48DurTz,
+                "2025-01-15T" + tl48SplitPC + ";1d;2",
+                "2025-01-15T" + tl48SplitC + ";2",
+                "2025-01-15T" + tl48Dur + "5m",
+                "2025-01-15T" + tl96,
+                "2025-01-15T" + tl96Dur,
+                "2025-01-15T" + tl300,
+                num65Yr.toString(),
+                num600Ms.toString(),
+                "[2025]-[01]-[15]T" + tl48,
+                "[2025-01-15]T" + tl48,
+                "[$today..$today]T" + tl48,
+                "2025-01-15T[09:00]:00." + num65MsBody,
+                "2025-01-15T[09:00,10:00]:00." + num65MsBody,
+                "2025-01-[01..05]T" + tl48,
+                "2025-01-[01,02]T" + tl48,
+                "2025-01-[01..05]T" + tl96,
+                "2025-01-[01..05]T" + tl48DurTz,
+                "2025-02T" + tl33,
+                "[2025]-02T" + tl33,
+                "[2025..2026]-02T[09:00,10:00]",
+                "[2025-01-15,2025-01-16,2025-01-17]T" + tl48,
+                "[$today..$today+4d]T" + tl48,
+                "[$today..$today+1d,2025-01-15]T" + tl48,
+                "2025-01-[01..05]T00:00:00." + num65MsBody,
+                "[2025]-[01]-[15]T[09]:[30]:[00].[001][002]",
+                "[2025..2026]-[01]-[15]T[09]:[30]:[00].[001][002]"
+        };
+        final int[] expectedIntervals = {
+                33, 48, 48, 1, 1, 48, 48, 96, 96, 48, 96, 96, 300,
+                65, 1, 48, 48, 48, 1, 2, 240, 96, 480, 240, 28 * 33, 28 * 33, (28 + 28) * 2, 144, 240, 96, 5, 1, 2
+        };
+
+        final Throwable[] workerErr = {null};
+        final Thread worker = new Thread(() -> {
+            try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                final ThreadMXBean bean = scope.getBean();
+                final long tid = Thread.currentThread().threadId();
+                final LongList out = new LongList(2_048);
+                final StringSink sink = new StringSink();
+                for (int i = 0; i < exprs.length; i++) {
+                    final String expr = exprs[i];
+                    for (int w = 0; w < 20; w++) {
+                        out.clear();
+                        IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, now);
+                    }
+                    Assert.assertEquals("interval count mismatch for " + expr, expectedIntervals[i], out.size() / 2);
+
+                    long leastAlloc = Long.MAX_VALUE;
+                    for (int round = 0; round < 5; round++) {
+                        final long before = bean.getThreadAllocatedBytes(tid);
+                        for (int r = 0; r < 50; r++) {
+                            out.clear();
+                            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, now);
+                        }
+                        leastAlloc = Math.min(leastAlloc, bean.getThreadAllocatedBytes(tid) - before);
+                        if (leastAlloc == 0L) {
+                            break;
+                        }
+                    }
+                    Assert.assertEquals(
+                            "expected 0 B steady-state allocation across 50 parses of " + expr,
+                            0L,
+                            leastAlloc
+                    );
+                }
+
+                // Verify split-tail raw fallback and combined-tail equivalence on single-visit time lists.
+                assertSameIntervals("2025-01-15T" + tl48SplitPC + ";1d;2", "2025-01-[15..16]T" + tl48SplitPC, now);
+                assertSameIntervals("2025-01-15T" + tl48SplitC + ";2", "2025-01-[15..16]T" + tl48SplitPC, now);
+                assertSameIntervals("2025-01-15T[09:00;10m,10:00;10m]5m", "2025-01-15T[09:00;15m,10:00;15m]", now);
+                assertTickParseError("2025-01-15T[09:00;1h;1q];2", now, "Unknown period: q");
+                assertTickParseError("2025-01-15T[09:00;1h;bad];2", now, "Period not a number");
+
+                // Single-visit multi-step calendar duration still charges maxExpandedLeaves via recordVariableStep().
+                final CairoConfiguration tightLeafCfg = new DefaultCairoConfiguration(".") {
+                    @Override
+                    public int getSqlIntervalMaxExpandedLeaves() {
+                        return 1_024;
+                    }
+                };
+                final String hugeSingleVisitCal = "2025-01-15T[09:00;" + "1M-1M".repeat(600) + "]";
+                try {
+                    out.clear();
+                    IntervalUtils.parseTickExpr(driver, tightLeafCfg, hugeSingleVisitCal, 0, hugeSingleVisitCal.length(), 0, out, sink, now);
+                    Assert.fail("Expected leaf limit error on single-visit calendar duration");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Interval expansion exceeds maximum leaf count");
+                }
+
+                // Error precedence with single-visit whitespace peek before leaf evaluation.
+                assertTickParseError("[2025  x]-[01]", now, "Expected ',' or end of bracket");
+                assertTickParseError("[99999999  x]-[01]", now, "Invalid date: 99999999-01");
+                assertTickParseError("[2025]-[99]-[01x]", now, "Invalid date: 2025-99-01");
+                assertTickParseError("[2025]-[01]-[15]T[09]:[30]:[00].[001][002][003]", now, "Too many bracket groups (max 8)");
+                assertTickParseError("[2025..2026]-[01]-[15]T[09]:[30]:[00].[001][002][003]", now, "Too many bracket groups (max 8)");
+
+                // Imprecise month (depth 0) and 1-element multi-day date-variable range must still cache across days.
+                final String spaces4k = " ".repeat(4_000);
+                final String febHead = "2025-02T[09:00";
+                assertSliceReadsBounded(configuration, febHead + spaces4k + "];4d", "2025-02T09:00;4d", febHead.length(), febHead.length() + spaces4k.length(), now, 12);
+                final String singleRangeHead = "[$today..$today+29d]T[09:00";
+                assertSliceReadsBounded(configuration, singleRangeHead + spaces4k + "];4d", "[$today..$today+29d]T09:00;4d", singleRangeHead.length(), singleRangeHead.length() + spaces4k.length(), now, 12);
+
+                // Trailing comma with whitespace (single-visit and revisited), bracket inside timezone,
+                // imprecise bracket leaf with time/duration/invalid month, split-tail 3-semicolon error,
+                // fixed-offset per-slot TZ, date-variable range with non-sharing element bracket,
+                // and >16,384-char whitespace peek & hasOpenBracket circuit-breaker polling.
+                assertSameIntervals("2025-01-[15,]T[09:00,10:00]", "2025-01-15T[09:00,10:00]", now);
+                assertSameIntervals("2025-01-[15,  ]", "2025-01-15", now);
+                assertSameIntervals("2025-01-[01..02]T[09,  ]:00", "2025-01-[01..02]T09:00", now);
+                assertSameIntervals("2025-01-15T[09:00,  ]", "2025-01-15T09:00", now);
+                assertSameIntervals("2025-01-[01..02]T[09:00,  ]", "2025-01-[01..02]T09:00", now);
+                assertSameIntervals("2025-01-15T[09:00@+02:00]", "2025-01-15T07:00", now);
+                assertSameIntervals("2025-01-[01..02]T[09:00@+02:00]", "2025-01-[01..02]T07:00", now);
+                assertSameIntervals("2025-[02]T09:00", "2025-02-[01..28]T09:00", now);
+                assertSameIntervals("2025-[02];1h", "2025-02-[01..28];1h", now);
+                assertTickParseError("2025-[99]T09:00", now, "Invalid date: 2025-99T09:00");
+                assertTickParseError("[2025]-99T[09:00,10:00]", now, "Invalid date: 2025-99T09:00");
+                assertTickParseError("2025-99T[09:00,10:00]", now, "Invalid date: 2025-99");
+                assertTickParseError("2025-01-15@[foo]", now, "invalid timezone: [foo]");
+                assertTickParseError("2025-01-15T[09:00;1h;1d;2];3", now, "too many semicolons");
+                assertTickParseError("[$today..$today+1d@[foo]]T[09:00]", now, "invalid timezone");
+                final String febBracketHead = "[2025]-02T[09:00";
+                assertSliceReadsBounded(configuration, febBracketHead + spaces4k + "];4d", "2025-02-[01..28]T09:00;4d", febBracketHead.length(), febBracketHead.length() + spaces4k.length(), now, 12);
+                final String ws17k = " ".repeat(17_000);
+                assertSameIntervals("[2025..2025" + ws17k + "]-[01]-[15]", "2025-01-15", now);
+                assertSameIntervals("[2025-01-15,$today..$today+1d]T[09:00]", "2025-01-[15..16]T09:00", now);
+                assertSameIntervals("2025-01-[01..02]T[09:00@+02:00,10:00;1h]", "[2025-01-01T07:00,2025-01-01T10:00;1h,2025-01-02T07:00,2025-01-02T10:00;1h]", now);
+                assertTickParseError("2025-01-[15]" + ws17k + "x", now, "Invalid date");
+                final TrippingCircuitBreaker wsBreaker = new TrippingCircuitBreaker(1, true);
+                final String wsCancelExpr = "[2025..2025" + ws17k + "]-[01]-[15]";
+                try {
+                    out.clear();
+                    IntervalUtils.parseTickExpr(driver, configuration, wsCancelExpr, 0, wsCancelExpr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL, wsBreaker);
+                    Assert.fail("Expected cancellation while peeking bracket whitespace");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isInterruption());
+                }
+
+                Assert.assertEquals(2, IntervalUtils.getBracketCachePoolSizeForTesting());
+                Assert.assertTrue(IntervalUtils.getMaxRetainedBracketLevelsForTesting() <= 8);
+                Assert.assertTrue(IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 256);
+                Assert.assertTrue(IntervalUtils.getMaxRetainedBracketNumericRangesCapacityForTesting() <= 512);
+                Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+            } catch (Throwable t) {
+                workerErr[0] = t;
+            }
+        }, "tick-bracket-zero-alloc-test");
+        worker.start();
+        worker.join();
+        if (workerErr[0] != null) {
+            if (workerErr[0] instanceof Error e) {
+                throw e;
+            }
+            if (workerErr[0] instanceof Exception e) {
+                throw e;
+            }
+            throw new AssertionError(workerErr[0]);
+        }
+
+        // Concurrent threads racing single-visit, revisited, and alternating-depth expansions stay isolated and leak-free.
+        final int threads = 4;
+        final CyclicBarrier barrier = new CyclicBarrier(threads);
+        final AtomicReference<Throwable> concErr = new AtomicReference<>();
+        final Thread[] pool = new Thread[threads];
+        final String singleExpr = "2025-01-15T" + tl96Dur;
+        final String revExpr = "2025-01-[01..05]T" + tl96;
+        final String listExpr = "[2025-01-15,2025-01-16]T" + tl96;
+        for (int t = 0; t < threads; t++) {
+            pool[t] = new Thread(() -> {
+                try {
+                    final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                    final LongList out = new LongList(1_024);
+                    final StringSink sink = new StringSink();
+                    barrier.await();
+                    for (int iter = 0; iter < 50; iter++) {
+                        out.clear();
+                        IntervalUtils.parseTickExpr(driver, configuration, singleExpr, 0, singleExpr.length(), 0, out, sink, now);
+                        Assert.assertEquals(96 * 2, out.size());
+                        out.clear();
+                        IntervalUtils.parseTickExpr(driver, configuration, revExpr, 0, revExpr.length(), 0, out, sink, now);
+                        Assert.assertEquals(5 * 96 * 2, out.size());
+                        out.clear();
+                        IntervalUtils.parseTickExpr(driver, configuration, listExpr, 0, listExpr.length(), 0, out, sink, now);
+                        Assert.assertEquals(2 * 96 * 2, out.size());
+                    }
+                    Assert.assertTrue(IntervalUtils.getMaxRetainedBracketTimeListSlotsForTesting() <= 256);
+                    Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+                } catch (Throwable th) {
+                    concErr.compareAndSet(null, th);
+                }
+            }, "tick-bracket-conc-" + t);
+            pool[t].start();
+        }
+        for (Thread th : pool) {
+            th.join();
+        }
+        if (concErr.get() != null) {
+            throw new AssertionError(concErr.get());
         }
     }
 
