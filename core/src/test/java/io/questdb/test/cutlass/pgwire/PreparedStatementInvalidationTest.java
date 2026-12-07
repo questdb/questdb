@@ -782,15 +782,9 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
             // First prepare and execute with VARCHAR/STRING bind variable: transitive filter is pushed to r.vk
             try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + sql)) {
                 explainPs.setString(1, "5");
-                try (ResultSet rs = explainPs.executeQuery()) {
-                    sink.clear();
-                    while (rs.next()) {
-                        sink.put(rs.getString(1)).put('\n');
-                    }
-                    final String plan = sink.toString();
-                    final String expectedFilter = mode == Mode.SIMPLE ? "filter: vk='5'" : "$0::string=vk";
-                    Assert.assertTrue("expected transitive filter [" + expectedFilter + "] in plan:\n" + plan, plan.contains(expectedFilter));
-                }
+                final String plan = readExplainPlan(explainPs);
+                final String expectedFilter = mode == Mode.SIMPLE ? "filter: vk='5'" : "$0::string=vk";
+                Assert.assertTrue("expected transitive filter [" + expectedFilter + "] in plan:\n" + plan, plan.contains(expectedFilter));
             }
 
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -818,15 +812,9 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
             // Fresh prepared statement with INT bind variable must not copy filter to r.vk
             try (PreparedStatement explainPs = connection.prepareStatement("EXPLAIN " + sql)) {
                 explainPs.setInt(1, 5);
-                try (ResultSet rs = explainPs.executeQuery()) {
-                    sink.clear();
-                    while (rs.next()) {
-                        sink.put(rs.getString(1)).put('\n');
-                    }
-                    final String plan = sink.toString();
-                    Assert.assertFalse("INT bind must not be copied to vk:\n" + plan, plan.contains("vk=$0::int"));
-                    Assert.assertFalse("INT literal must not be copied to vk:\n" + plan, plan.contains("filter: vk=5"));
-                }
+                final String plan = readExplainPlan(explainPs);
+                Assert.assertFalse("INT bind must not be copied to vk:\n" + plan, plan.contains("vk=$0::int"));
+                Assert.assertFalse("INT literal must not be copied to vk:\n" + plan, plan.contains("filter: vk=5"));
             }
         });
     }

@@ -6274,18 +6274,18 @@ public class SqlOptimiser implements Mutable {
                 }
                 if (nested.getJoinModels().size() > 1) {
                     final int dot = Chars.indexOfLastUnquoted(token, '.');
+                    int colStart = dot > 0 ? dot + 1 : 0;
+                    int colEnd = token.length();
+                    if (colEnd - colStart >= 2 && token.charAt(colStart) == '"' && token.charAt(colEnd - 1) == '"') {
+                        colStart++;
+                        colEnd--;
+                    }
                     if (dot > 0) {
                         final int index = nested.getModelAliasIndex(token, 0, dot);
                         if (index < 0) {
                             return -1;
                         }
                         model = nested.getJoinModels().getQuick(index);
-                        int colStart = dot + 1;
-                        int colEnd = token.length();
-                        if (colEnd - colStart >= 2 && token.charAt(colStart) == '"' && token.charAt(colEnd - 1) == '"') {
-                            colStart++;
-                            colEnd--;
-                        }
                         column = model.getAliasToColumnMap().get(token, colStart, colEnd);
                     } else {
                         final ObjList<IQueryModel> joinModels = nested.getJoinModels();
@@ -6293,7 +6293,7 @@ public class SqlOptimiser implements Mutable {
                         QueryColumn matchedColumn = null;
                         for (int i = 0, n = joinModels.size(); i < n; i++) {
                             final IQueryModel jm = joinModels.getQuick(i);
-                            final QueryColumn qc = jm.getAliasToColumnMap().get(token);
+                            final QueryColumn qc = jm.getAliasToColumnMap().get(token, colStart, colEnd);
                             if (qc != null) {
                                 if (matchedColumn != null) {
                                     return -1;
@@ -6448,53 +6448,6 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return true;
-    }
-
-    private boolean hasUndefinedBindOrNonConstantLeaf(
-            ExpressionNode node,
-            @Nullable BindVariableService bindVariableService,
-            @Nullable IntList outUndefinedBindIndexes
-    ) {
-        final int initialSize = outUndefinedBindIndexes != null ? outUndefinedBindIndexes.size() : 0;
-        boolean hasUndefinedBind = false;
-        sqlNodeStack2.clear();
-        while (node != null) {
-            if (node.type == ExpressionNode.QUERY || node.type == LITERAL) {
-                sqlNodeStack2.clear();
-                if (outUndefinedBindIndexes != null) {
-                    outUndefinedBindIndexes.setPos(initialSize);
-                }
-                return true;
-            }
-            if (node.type == BIND_VARIABLE) {
-                final Function bind = SqlUtil.getBindVariableFunction(bindVariableService, node.token);
-                if (bind == null || ColumnType.isUndefined(bind.getType())) {
-                    hasUndefinedBind = true;
-                    if (outUndefinedBindIndexes == null) {
-                        sqlNodeStack2.clear();
-                        return true;
-                    }
-                    final int index = SqlUtil.getIndexedBindVariableIndex(node.token);
-                    if (index >= 0) {
-                        outUndefinedBindIndexes.add(index);
-                    }
-                }
-            }
-            if (node.lhs != null) {
-                sqlNodeStack2.push(node.lhs);
-            }
-            for (int i = 0, n = node.args.size(); i < n; i++) {
-                sqlNodeStack2.push(node.args.getQuick(i));
-            }
-            if (node.rhs != null) {
-                node = node.rhs;
-            } else if (!sqlNodeStack2.isEmpty()) {
-                node = sqlNodeStack2.poll();
-            } else {
-                node = null;
-            }
-        }
-        return hasUndefinedBind;
     }
 
     private boolean hasUnsupportedFunctionOrOperationInEquals(
@@ -7296,19 +7249,12 @@ public class SqlOptimiser implements Mutable {
             // VARCHAR and indexed SYMBOL match NULL only.
             return ColumnType.isSymbolOrStringOrVarchar(bind.getType());
         }
-        // Reject expressions with undefined bind variables, columns or subqueries before calling
-        // functionParser so probing never mutates bindVariableService or compiles a subquery.
-        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService(), skippedUndefinedExprBindIndexes)) {
+        final Function function = parseJoinFilterConstantFunction(node, sqlExecutionContext, skippedUndefinedExprBindIndexes);
+        if (function == null) {
             return false;
         }
-        Function function = null;
         try {
-            function = functionParser.parseFunction(
-                    ExpressionNode.deepClone(expressionNodePool, node),
-                    EmptyRecordMetadata.INSTANCE,
-                    sqlExecutionContext
-            );
-            if (function == null || (!function.isConstant() && !function.isRuntimeConstant())) {
+            if (!function.isConstant() && !function.isRuntimeConstant()) {
                 return false;
             }
             final int type = function.getType();
@@ -7318,7 +7264,7 @@ public class SqlOptimiser implements Mutable {
             // Only allow compile-time constant non-zero CHAR; runtime-constant CHAR (e.g. $1::CHAR)
             // can evaluate to (char) 0 at runtime with divergent NULL/"\u0000" semantics across text types.
             return type == ColumnType.CHAR && function.isConstant() && function.getChar(null) != 0;
-        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+        } catch (CairoException | ImplicitCastException | UnsupportedOperationException ignored) {
             return false;
         } finally {
             Misc.free(function);
@@ -7336,19 +7282,12 @@ public class SqlOptimiser implements Mutable {
         if (node.type == CONSTANT) {
             return Chars.isQuoted(node.token) && isSameInstantTimestampLiteral(node.token, targetType);
         }
-        // Reject expressions with undefined bind variables, columns or subqueries before calling
-        // functionParser so probing never mutates bindVariableService or compiles a subquery.
-        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService(), null)) {
+        final Function function = parseJoinFilterConstantFunction(node, sqlExecutionContext, null);
+        if (function == null) {
             return false;
         }
-        Function function = null;
         try {
-            function = functionParser.parseFunction(
-                    ExpressionNode.deepClone(expressionNodePool, node),
-                    EmptyRecordMetadata.INSTANCE,
-                    sqlExecutionContext
-            );
-            if (function == null || !function.isConstant()) {
+            if (!function.isConstant()) {
                 return false;
             }
             final int type = function.getType();
@@ -7360,7 +7299,7 @@ public class SqlOptimiser implements Mutable {
                 return nanos != Numbers.LONG_NULL && nanos % Nanos.MICRO_NANOS == 0;
             }
             return false;
-        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+        } catch (CairoException | ImplicitCastException | UnsupportedOperationException ignored) {
             return false;
         } finally {
             Misc.free(function);
@@ -8929,6 +8868,27 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    private @Nullable Function parseJoinFilterConstantFunction(
+            ExpressionNode node,
+            SqlExecutionContext sqlExecutionContext,
+            @Nullable IntList outUndefinedBindIndexes
+    ) {
+        // Reject expressions with undefined bind variables, columns or subqueries before calling
+        // functionParser so probing never mutates bindVariableService or compiles a subquery.
+        if (rejectNonConstantOrRecordUndefinedBinds(node, sqlExecutionContext.getBindVariableService(), outUndefinedBindIndexes)) {
+            return null;
+        }
+        try {
+            return functionParser.parseFunction(
+                    ExpressionNode.deepClone(expressionNodePool, node),
+                    EmptyRecordMetadata.INSTANCE,
+                    sqlExecutionContext
+            );
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return null;
+        }
+    }
+
     private void parseFunctionAndEnumerateColumns(
             @NotNull IQueryModel model,
             @NotNull SqlExecutionContext executionContext,
@@ -9987,6 +9947,53 @@ public class SqlOptimiser implements Mutable {
     private void registerWindowFunction(QueryColumn column, int hash) {
         ObjList<QueryColumn> list = getOrCreateColumnListForHash(hash);
         list.add(column);
+    }
+
+    private boolean rejectNonConstantOrRecordUndefinedBinds(
+            ExpressionNode node,
+            @Nullable BindVariableService bindVariableService,
+            @Nullable IntList outUndefinedBindIndexes
+    ) {
+        final int initialSize = outUndefinedBindIndexes != null ? outUndefinedBindIndexes.size() : 0;
+        boolean hasUndefinedBind = false;
+        sqlNodeStack2.clear();
+        while (node != null) {
+            if (node.type == ExpressionNode.QUERY || node.type == LITERAL) {
+                sqlNodeStack2.clear();
+                if (outUndefinedBindIndexes != null) {
+                    outUndefinedBindIndexes.setPos(initialSize);
+                }
+                return true;
+            }
+            if (node.type == BIND_VARIABLE) {
+                final Function bind = SqlUtil.getBindVariableFunction(bindVariableService, node.token);
+                if (bind == null || ColumnType.isUndefined(bind.getType())) {
+                    hasUndefinedBind = true;
+                    if (outUndefinedBindIndexes == null) {
+                        sqlNodeStack2.clear();
+                        return true;
+                    }
+                    final int index = SqlUtil.getIndexedBindVariableIndex(node.token);
+                    if (index >= 0) {
+                        outUndefinedBindIndexes.add(index);
+                    }
+                }
+            }
+            if (node.lhs != null) {
+                sqlNodeStack2.push(node.lhs);
+            }
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                sqlNodeStack2.push(node.args.getQuick(i));
+            }
+            if (node.rhs != null) {
+                node = node.rhs;
+            } else if (!sqlNodeStack2.isEmpty()) {
+                node = sqlNodeStack2.poll();
+            } else {
+                node = null;
+            }
+        }
+        return hasUndefinedBind;
     }
 
     // SAMPLE BY FILL cannot tell apart the rows of two grouping sets that hold the same keys, so it

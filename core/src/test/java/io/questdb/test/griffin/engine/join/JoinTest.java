@@ -11023,6 +11023,26 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("name\tpx\nn5\t5.0\nn5\t15.0\n");
+
+            // UPDATE ... FROM ... JOIN also retries once with inferred text binds
+            final String updateSql = "UPDATE ref_vc SET name = 'hit' FROM trades_idx t WHERE ref_vc.ticker = t.sym AND ref_vc.ticker = $1";
+            bindVariableService.clear();
+            final String updatePlan = queryResult("EXPLAIN " + updateSql);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected indexed symbol scan in UPDATE plan:\n" + updatePlan, updatePlan.contains("Index forward scan on: sym"));
+            bindVariableService.clear();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final var cq = compiler.compile(updateSql, sqlExecutionContext);
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "S5");
+                try (var future = cq.execute(sqlExecutionContext, null, true)) {
+                    future.await();
+                }
+            }
+            assertQuery("SELECT ticker, name FROM ref_vc ORDER BY ticker")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("ticker\tname\nS1\tn1\nS5\thit\nS9\tn9\n");
         });
     }
 
@@ -11709,9 +11729,9 @@ public class JoinTest extends AbstractCairoTest {
                     "Interval forward scan on: ts_big",
                     1
             );
-            // EXCEPT / INTERSECT do NOT re-symbolise when another column triggers widenSetMetadata:
+            // EXCEPT / INTERSECT do not re-symbolise when another column triggers widenSetMetadata:
             // here id is INT vs LONG, so l.sym widens to STRING at runtime ('05' matches l.sym = 5).
-            // Copying l.sym = 5 onto r.sym (SYMBOL) would drop '05', so it MUST be skipped.
+            // Copying l.sym = 5 onto r.sym (SYMBOL) would drop '05', so it must be skipped.
             assertTransitiveFilter(
                     select + "(SELECT sym, id FROM tf_n EXCEPT SELECT sym, id FROM tf_sym_long) l JOIN tf_r r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
                     "1\t1\n2\t2\n",
@@ -11856,9 +11876,15 @@ public class JoinTest extends AbstractCairoTest {
                     1
             );
 
-            // Unqualified reference (unique to one join branch) inside join sub-query
+            // Unqualified reference (unique to one join branch) inside join sub-query, unquoted and quoted
             assertTransitiveFilter(
                     select + "(SELECT sym, a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
+                    "1\t10\n",
+                    "filter: sym='5'",
+                    2
+            );
+            assertTransitiveFilter(
+                    select + "(SELECT \"sym\", a.id FROM jt_a a JOIN jt_b b ON a.id = b.id) l JOIN jt_big r ON l.sym = r.sym WHERE l.sym = 5 ORDER BY lid",
                     "1\t10\n",
                     "filter: sym='5'",
                     2
@@ -12214,7 +12240,7 @@ public class JoinTest extends AbstractCairoTest {
                     1
             );
 
-            // Mixed-precision SAMPLE BY: exact-instant literal restores interval scan, numeric filter MUST be skipped
+            // Mixed-precision SAMPLE BY: exact-instant literal restores interval scan, numeric filter is skipped
             assertTransitiveFilter(
                     select + "(SELECT ts, count() cnt FROM sb_m SAMPLE BY 1h) l JOIN sb_big_n r ON l.ts = r.ts WHERE l.ts = '2024-01-02T00:00:00.000000Z' ORDER BY rid",
                     "2\t20\n",
