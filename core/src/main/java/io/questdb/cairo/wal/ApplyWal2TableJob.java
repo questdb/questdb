@@ -364,7 +364,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         if (writer == null) {
             final String lockedReason;
             try {
-                lockedReason = engine.lockAll(tableToken, WAL_2_TABLE_WRITE_REASON, false);
+                lockedReason = engine.lockAll(tableToken, WAL_2_TABLE_WRITE_REASON, false, true);
             } catch (CairoException e) {
                 LOG.info().$("table is dropped, could not lock it to delete the table files [table=").$(tableToken)
                         .$(", msg=").$safe(e.getFlyweightMessage())

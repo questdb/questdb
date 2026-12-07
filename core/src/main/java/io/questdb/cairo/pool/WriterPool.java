@@ -277,6 +277,15 @@ public class WriterPool extends AbstractPool {
      * @return lock reason as String
      */
     public String lock(TableToken tableToken, String lockReason) {
+        return lock(tableToken, lockReason, false);
+    }
+
+    /**
+     * Locks the table as {@link #lock(TableToken, String)} does. With {@code isDropped}, for the purge of a dropped
+     * table, it destroys an idle writer rather than close it: a close would truncate the files about to be deleted,
+     * and an adaptive writer would publish a durable epoch of the table the drop has released.
+     */
+    public String lock(TableToken tableToken, String lockReason, boolean isDropped) {
         checkClosed();
 
         long thread = Thread.currentThread().threadId();
@@ -307,7 +316,8 @@ public class WriterPool extends AbstractPool {
             if (Unsafe.cas(e, ENTRY_OWNER, UNALLOCATED, thread)) {
                 e.ownershipReason = lockReason;
                 try {
-                    closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_NAME_LOCK);
+                    final int closeReason = isDropped ? PoolConstants.CR_DROPPED : PoolConstants.CR_NAME_LOCK;
+                    closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, closeReason);
                 } catch (Throwable th) {
                     // The writer is unusable after a close, thrown or not, and closeWriter() has already nulled it.
                     // Leave the entry free and empty, with the reason a completed close sets and the owner a failed
@@ -534,7 +544,11 @@ public class WriterPool extends AbstractPool {
             // writer command queue (see drainCommandPublishers).
             drainCommandPublishers(e);
             w.setLifecycleManager(DefaultLifecycleManager.INSTANCE);
-            w.close();
+            if (reason == PoolConstants.CR_DROPPED) {
+                w.destroy();
+            } else {
+                w.close();
+            }
             e.ownershipReason = OWNERSHIP_REASON_RELEASED;
             LOG.info().$("closed [table=").$(tableToken)
                     .$(", reason=").$(PoolConstants.closeReasonText(reason))

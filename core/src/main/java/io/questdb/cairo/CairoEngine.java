@@ -3527,6 +3527,20 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public String lockAll(TableToken tableToken, String lockReason, boolean ignoreInProgressCheckpoint) {
+        return lockAll(tableToken, lockReason, ignoreInProgressCheckpoint, false);
+    }
+
+    /**
+     * Locks the table as {@link #lockAll(TableToken, String, boolean)} does. With {@code isDropped}, for the purge of
+     * a dropped table, the writer pool destroys an idle writer rather than close it, see
+     * {@link WriterPool#lock(TableToken, String, boolean)}.
+     */
+    public String lockAll(
+            TableToken tableToken,
+            String lockReason,
+            boolean ignoreInProgressCheckpoint,
+            boolean isDropped
+    ) {
         assert lockReason != null;
         if (!ignoreInProgressCheckpoint && checkpointAgent.isInProgress()) {
             // prevent reader locking before checkpoint is released
@@ -3537,7 +3551,7 @@ public class CairoEngine implements Closeable, WriterSource {
         if (tableMetadataPool.lock(tableToken)) {
             if (sequencerMetadataPool.lock(tableToken)) {
                 try {
-                    lockedReason = writerPool.lock(tableToken, lockReason);
+                    lockedReason = writerPool.lock(tableToken, lockReason, isDropped);
                 } catch (Throwable th) {
                     // A writer close inside lock() can throw: release the metadata locks taken above.
                     sequencerMetadataPool.unlock(tableToken);
