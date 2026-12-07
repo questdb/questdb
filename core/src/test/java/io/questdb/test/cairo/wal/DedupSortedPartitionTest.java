@@ -345,6 +345,36 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTouchingTimestampAppendKeyOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k LONG, s SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k, s)");
+            final TableToken token = engine.verifyTableName("x");
+            // Single-timestamp partition so a non-duplicate commit at the same timestamp takes the appendOnly path.
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:01', 5, 'b', 1)");
+            drainWalQueue();
+            assertSortedBits(token, true);
+            assertKeyOrder(token);
+
+            // Touching timestamp with a larger key: appending preserves key order and keeps the bit.
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:01', 10, 'a', 2)");
+            drainWalQueue();
+            assertSortedBits(token, true);
+            assertKeyOrder(token);
+
+            // Touching timestamp with a smaller key: appending puts k=1 after k=10, so the bit must be cleared.
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:01', 1, 'a', 3)");
+            drainWalQueue();
+            assertSortedBits(token, false);
+            assertQuery("SELECT * FROM x ORDER BY ts, k, s").noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns("""
+                    ts\tk\ts\tv
+                    2024-01-01T00:00:01.000000Z\t1\ta\t3
+                    2024-01-01T00:00:01.000000Z\t5\tb\t1
+                    2024-01-01T00:00:01.000000Z\t10\ta\t2
+                    """);
+        });
+    }
+
     private static void assertKeyOrder(TableToken token) {
         try (TableReader reader = engine.getReader(token)) {
             for (int i = 0, n = reader.getPartitionCount(); i < n; i++) {

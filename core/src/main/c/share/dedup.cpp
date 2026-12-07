@@ -151,6 +151,113 @@ int64_t merge_dedup_long_index_int_keys(
     return dest - dest_index;
 }
 
+// Same contract as merge_dedup_long_index_int_keys, when existing partition rows within each
+// timestamp are already in dedup key order (O3 rows are already in key order with unique keys per
+// timestamp). Merges each tied timestamp group with a two-pointer scan so the output is in key
+// order by construction without binary search, bit vectors, or a second sort pass.
+template<typename LambdaDiff>
+int64_t merge_dedup_long_index_int_keys_key_ordered(
+        const uint64_t *src,
+        int64_t src_lo,
+        const int64_t src_hi_incl,
+        const index_t *index,
+        int64_t index_lo,
+        const int64_t index_hi_incl,
+        index_t *dest_index,
+        const LambdaDiff compare,
+        const bool skip_mode
+) {
+    int64_t &src_pos = src_lo;
+    int64_t &index_pos = index_lo;
+    index_t *dest = dest_index;
+
+    while (src_pos <= src_hi_incl && index_pos <= index_hi_incl) {
+        // Perform normal merge until the timestamp matches.
+        if (src[src_pos] < index[index_pos].ts) {
+            (*dest).ts = src[src_pos];
+            // The first bit is used by merge procedures to know where to take the value from. 1 indicates column, 0 O3 data
+            (*dest).i = src_pos | (1ull << 63);
+            dest++;
+            src_pos++;
+        } else if (src[src_pos] > index[index_pos].ts) {
+            *dest++ = index[index_pos];
+            index_pos++;
+        } else {
+            // index_ts == src_ts
+            const uint64_t conflict_ts = src[src_pos];
+            while (src_pos <= src_hi_incl && src[src_pos] == conflict_ts
+                   && index_pos <= index_hi_incl && index[index_pos].ts == conflict_ts) {
+                const int diff = compare(src_pos, index[index_pos].i);
+                if (diff < 0) {
+                    (*dest).ts = conflict_ts;
+                    (*dest).i = src_pos | (1ull << 63);
+                    ++dest;
+                    ++src_pos;
+                } else if (diff > 0) {
+                    *dest++ = index[index_pos];
+                    ++index_pos;
+                } else {
+                    // src key == o3 key: consume O3 row (replace src in UPSERT, keep src in SKIP).
+                    // Advance across any run of equal src keys so every matching src row behaves
+                    // the same way as the binary-search merge.
+                    const index_t matched_o3 = index[index_pos];
+                    ++index_pos;
+                    do {
+                        (*dest).ts = conflict_ts;
+                        (*dest).i = skip_mode ? (src_pos | (1ull << 63)) : matched_o3.i;
+                        ++dest;
+                        ++src_pos;
+                    } while (src_pos <= src_hi_incl && src[src_pos] == conflict_ts
+                             && compare(src_pos, matched_o3.i) == 0);
+                }
+            }
+            while (src_pos <= src_hi_incl && src[src_pos] == conflict_ts) {
+                (*dest).ts = conflict_ts;
+                (*dest).i = src_pos | (1ull << 63);
+                ++dest;
+                ++src_pos;
+            }
+            while (index_pos <= index_hi_incl && index[index_pos].ts == conflict_ts) {
+                *dest++ = index[index_pos];
+                ++index_pos;
+            }
+        }
+    }
+
+    if (index_pos <= index_hi_incl) {
+        __MEMCPY(dest, &index[index_pos], (index_hi_incl - index_pos + 1) * sizeof(index_t));
+        dest += index_hi_incl - index_pos + 1;
+    } else {
+        for (; src_pos <= src_hi_incl; src_pos++, dest++) {
+            (*dest).ts = src[src_pos];
+            // The first bit is used by merge procedures to know where to take the value from. 1 indicates column, 0 O3 data
+            (*dest).i = src_pos | (1ull << 63);
+        }
+    }
+
+    return dest - dest_index;
+}
+
+template<typename LambdaDiff>
+inline int64_t dispatch_merge_dedup_long_index_int_keys(
+        const uint64_t *src,
+        const int64_t src_lo,
+        const int64_t src_hi_incl,
+        const index_t *index,
+        const int64_t index_lo,
+        const int64_t index_hi_incl,
+        index_t *dest_index,
+        const LambdaDiff compare,
+        const bool skip_mode,
+        const bool src_key_ordered
+) {
+    return src_key_ordered
+           ? merge_dedup_long_index_int_keys_key_ordered(
+                   src, src_lo, src_hi_incl, index, index_lo, index_hi_incl, dest_index, compare, skip_mode)
+           : merge_dedup_long_index_int_keys(
+                   src, src_lo, src_hi_incl, index, index_lo, index_hi_incl, dest_index, compare, skip_mode);
+}
+
 // Keeps one row per timestamp of a timestamp-sorted index. Rows with the same timestamp are in
 // commit order, so UPSERT keeps the last row of each run (the latest write wins), while SKIP
 // (skip_mode == true) keeps the first row (the earliest write wins). The function supports
@@ -1118,9 +1225,11 @@ Java_io_questdb_std_Vect_mergeDedupTimestampWithLongIndexIntKeys(
         jlong tempIndexAddr,
         jint dedupKeyCount,
         jlong dedupColBuffs,
-        jboolean skipMode
+        jboolean skipMode,
+        jboolean srcKeyOrdered
 ) {
     const bool skip_mode = skipMode;
+    const bool src_key_ordered = srcKeyOrdered;
     auto *src = reinterpret_cast<uint64_t *> (srcTimestampAddr);
     auto data_lo = __JLONG_REINTERPRET_CAST__(int64_t, mergeDataLo);
     auto data_hi = __JLONG_REINTERPRET_CAST__(int64_t, mergeDataHi);
@@ -1135,102 +1244,113 @@ Java_io_questdb_std_Vect_mergeDedupTimestampWithLongIndexIntKeys(
         switch (col_key->value_size_bytes) {
             // inline comparison of 1 column type without any loops and switches
             case 1: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi, index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int8_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 2: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi, index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int16_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 4: {
                 if ((ColumnType) col_key->column_type == ColumnType::FLOAT) {
-                    return merge_dedup_long_index_int_keys(
+                    return dispatch_merge_dedup_long_index_int_keys(
                             src, data_lo, data_hi,
                             index, index_lo, index_hi,
                             index_tmp,
                             *reinterpret_cast<const MergeColumnComparer<float_key> *>(src_keys),
-                            skip_mode
+                            skip_mode,
+                            src_key_ordered
                     );
                 }
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int32_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 8: {
                 if ((ColumnType) col_key->column_type == ColumnType::DOUBLE) {
-                    return merge_dedup_long_index_int_keys(
+                    return dispatch_merge_dedup_long_index_int_keys(
                             src, data_lo, data_hi,
                             index, index_lo, index_hi,
                             index_tmp,
                             *reinterpret_cast<const MergeColumnComparer<double_key> *>(src_keys),
-                            skip_mode
+                            skip_mode,
+                            src_key_ordered
                     );
                 }
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int64_t> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 16: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<__int128> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case 32: {
-                return merge_dedup_long_index_int_keys(
+                return dispatch_merge_dedup_long_index_int_keys(
                         src, data_lo, data_hi,
                         index, index_lo, index_hi,
                         index_tmp,
                         *reinterpret_cast<const MergeColumnComparer<int256> *>(src_keys),
-                        skip_mode
+                        skip_mode,
+                        src_key_ordered
                 );
             }
             case -1: {
                 switch ((ColumnType) (col_key->column_type)) {
                     case ColumnType::VARCHAR: {
-                        return merge_dedup_long_index_int_keys(
+                        return dispatch_merge_dedup_long_index_int_keys(
                                 src, data_lo, data_hi,
                                 index, index_lo, index_hi,
                                 index_tmp,
                                 *reinterpret_cast<const MergeVarcharColumnComparer *>(src_keys),
-                                skip_mode
+                                skip_mode,
+                                src_key_ordered
                         );
                     }
                     case ColumnType::STRING: {
-                        return merge_dedup_long_index_int_keys(
+                        return dispatch_merge_dedup_long_index_int_keys(
                                 src, data_lo, data_hi,
                                 index, index_lo, index_hi,
                                 index_tmp,
                                 *reinterpret_cast<const MergeStrBinColumnComparer<int32_t, 2> *>(src_keys),
-                                skip_mode
+                                skip_mode,
+                                src_key_ordered
                         );
                     }
                     case ColumnType::BINARY: {
-                        return merge_dedup_long_index_int_keys(
+                        return dispatch_merge_dedup_long_index_int_keys(
                                 src, data_lo, data_hi,
                                 index, index_lo, index_hi,
                                 index_tmp,
                                 *reinterpret_cast<const MergeStrBinColumnComparer<int64_t, 1> *>(src_keys),
-                                skip_mode
+                                skip_mode,
+                                src_key_ordered
                         );
                     }
                     default: {
@@ -1321,7 +1441,8 @@ Java_io_questdb_std_Vect_mergeDedupTimestampWithLongIndexIntKeys(
         }
         return 0;
     };
-    return merge_dedup_long_index_int_keys(src, data_lo, data_hi, index, index_lo, index_hi, index_tmp, compareIndexes, skip_mode);
+    return dispatch_merge_dedup_long_index_int_keys(
+            src, data_lo, data_hi, index, index_lo, index_hi, index_tmp, compareIndexes, skip_mode, src_key_ordered);
 }
 
 JNIEXPORT jlong JNICALL

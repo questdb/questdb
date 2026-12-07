@@ -325,6 +325,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             final TxReader txReader = tableWriter.getTxReader();
             final long partitionTs = txReader.getPartitionTimestampByIndex(partitionIndex);
             final long nameTxn = txReader.getPartitionNameTxn(partitionIndex);
+            final long commitDedupSortVersion = tableWriter.getCommitDedupSortVersion();
             final Path partitionPath = Path.getThreadLocal(pathToTable);
             TableUtils.setPathForNativePartition(partitionPath, tableWriter.getMetadata().getTimestampType(),
                     tableWriter.getPartitionBy(), partitionTs, nameTxn);
@@ -338,6 +339,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     final long pieceLo = O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex);
                     final long pieceRows = O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex);
                     final long pieceHi = pieceLo + pieceRows;
+                    final boolean isPieceDedupSorted = commitDedupSortVersion != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
+                            && O3CompositeMergeStrategy.getDedupSortVersion(bounds, action.pieceIndex) == commitDedupSortVersion;
                     final long indexSize = (pieceRows + action.getO3RowCount()) * TIMESTAMP_MERGE_ENTRY_BYTES;
                     assert action.mergeIndexAddr == 0;
                     // Owned by the action from here on, so a throw below leaves it for the caller to free.
@@ -351,7 +354,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                 tableWriter.getColumnVersionWriter(), timestampColumn.getContiguousDataAddr(pieceHi),
                                 pieceLo, pieceHi - 1, sortedTimestampsAddr, action.o3Lo, action.o3Hi,
                                 oooColumns, tableWriter.getDedupCommitAddresses(), dedupColSinkAddr,
-                                tableWriter, Path.getThreadLocal2(pathToTable), indexAddr);
+                                tableWriter, Path.getThreadLocal2(pathToTable), indexAddr, isPieceDedupSorted);
                         // SKIP discards the duplicates, so the merge reproduces the piece whatever values
                         // they carry; UPSERT reproduces it only when they carry the stored values
                         action.isProjectedNoop = action.projectedRows == pieceRows
@@ -1111,6 +1114,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         final long pieceRows = O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex);
                         final long pieceLo = O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex);
                         final long pieceHi = pieceLo + pieceRows;
+                        final boolean isPieceDedupSorted = commitDedupSortVersion != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
+                                && O3CompositeMergeStrategy.getDedupSortVersion(bounds, action.pieceIndex) == commitDedupSortVersion;
                         final long at = e;
                         // Both sides added together: the merge's output when nothing dedups, its ceiling otherwise.
                         final long maxMergeRows = pieceRows + o3Rows;
@@ -1155,7 +1160,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                             dedupColSinkAddr,
                                             tableWriter,
                                             Path.getThreadLocal2(pathToTable),
-                                            mergeIndexAddr
+                                            mergeIndexAddr,
+                                            isPieceDedupSorted
                                     );
                                     final long duplicates = maxMergeRows - mergeRows;
                                     if (duplicates > 0) {
@@ -1188,10 +1194,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                     );
                                 }
                                 if (!isNoop) {
-                                    if (commitDedupSortVersion != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
-                                        // The dedup merge keeps the piece's row order and adds the new keys of a
-                                        // timestamp after its rows. Every row of the piece goes through the
-                                        // index, so ordering the index puts the whole image in key order.
+                                    if (commitDedupSortVersion != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET && !isPieceDedupSorted) {
+                                        // The unsorted-source merge keeps the piece's row order and adds the new
+                                        // keys of a timestamp after its rows. Every row of the piece goes through
+                                        // the index, so ordering the index puts the whole image in key order.
                                         orderDedupMergeIndexKeys(
                                                 partitionTimestamp,
                                                 srcNameTxn,
@@ -1875,6 +1881,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                         }
                                         // As below, a fully-duplicate merge still lands in the fresh directory.
                                     } else if (tableWriter.isCommitDedupMode()) {
+                                        final long commitDedupSortVersion = tableWriter.getCommitDedupSortVersion();
+                                        final boolean isPieceDedupSorted = commitDedupSortVersion != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
+                                                && O3CompositeMergeStrategy.getDedupSortVersion(bounds, action.pieceIndex) == commitDedupSortVersion;
                                         mergeRows = getDedupRows(
                                                 partitionTimestamp,
                                                 srcNameTxn,
@@ -1890,7 +1899,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                                 dedupColSinkAddr,
                                                 tableWriter,
                                                 Path.getThreadLocal2(pathToTable),
-                                                mergeIndexAddr
+                                                mergeIndexAddr,
+                                                isPieceDedupSorted
                                         );
                                         final long duplicates = maxMergeRows - mergeRows;
                                         if (duplicates > 0) {
@@ -4891,7 +4901,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             long dedupColSinkAddr,
             TableWriter tableWriter,
             Path tableRootPath,
-            long tempIndexAddr
+            long tempIndexAddr,
+            boolean isSrcKeyOrdered
     ) {
         if (dedupCommitAddresses == null || dedupCommitAddresses.getColumnCount() == 0) {
             return Vect.mergeDedupTimestampWithLongIndexAsc(
@@ -4920,7 +4931,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     dedupColSinkAddr,
                     tableWriter,
                     tableRootPath,
-                    tempIndexAddr
+                    tempIndexAddr,
+                    isSrcKeyOrdered
             );
         }
     }
@@ -4940,7 +4952,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             long dedupColSinkAddr,
             TableWriter tableWriter,
             Path tableRootPath,
-            long tempIndexAddr
+            long tempIndexAddr,
+            boolean isSrcKeyOrdered
     ) {
         LOG.info().$("merge dedup with additional keys [table=").$(tableWriter.getTableToken())
                 .$(", columnRowCount=").$(mergeDataHi - mergeDataLo + 1)
@@ -4970,7 +4983,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     tempIndexAddr,
                     dedupCommitAddresses.getColumnCount(),
                     DedupColumnCommitAddresses.getAddress(dedupColSinkAddr),
-                    tableWriter.isCommitDedupSkipMode()
+                    tableWriter.isCommitDedupSkipMode(),
+                    isSrcKeyOrdered
             );
         } catch (Throwable th) {
             releaseDedupKeyColumnsQuietly(ff, dedupColSinkAddr, 0, dedupCommitAddresses.getColumnCount());
@@ -6100,6 +6114,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 }
             }
 
+            final boolean isSrcKeyOrdered = mergeDedupSortVersion != ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET
+                    && !(isKeyColumnsOnly && !isSkipMode);
             dedupRows = Vect.mergeDedupTimestampWithLongIndexIntKeys(
                     timestampDataPtr,
                     0,
@@ -6110,20 +6126,18 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     timestampMergeIndexAddr,
                     dedupCommitAddresses.getColumnCount(),
                     DedupColumnCommitAddresses.getAddress(dedupColSinkAddr),
-                    isSkipMode
+                    isSkipMode,
+                    isSrcKeyOrdered
             );
             if ((dedupRows > rowGroupSize || mergeDedupSortVersion == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET)
                     && tableWriter.getCommitDedupSortVersion() != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
-                // The merge keeps the stored row order and adds the new keys of a timestamp after its rows. Put the
-                // rows of each timestamp in key order, as a native merge does, when the commit adds a key or when the
-                // stored rows do not claim that order: the merge writes every row again anyway, and the pass sorts
-                // only the timestamps whose rows are out of order. The new keys may all be past the partition max,
-                // where the UPSERT identity check still compares the index with the stored rows by position, see
-                // isUpsertIdenticalUpToPartitionMax(): an UPSERT first stage of the keys only, which the check
-                // prepares, leaves the pass to sortPendingMergeKeys(), which runs once the check is done.
+                // When the stored row group is already in key order and not in the keys-only UPSERT first stage
+                // (whose identity check compares positions before sorting), the merge above built the index in key
+                // order directly. Otherwise put the rows of each timestamp in key order, or defer it to
+                // sortPendingMergeKeys() once isUpsertIdenticalUpToPartitionMax() finishes.
                 if (isKeyColumnsOnly && !isSkipMode) {
                     ctx.setMergeKeySortPending(true);
-                } else {
+                } else if (!isSrcKeyOrdered) {
                     Vect.dedupMergeIndexSortKeys(
                             timestampMergeIndexAddr,
                             dedupRows,
@@ -7327,7 +7341,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             dedupColSinkAddr,
                             tableWriter,
                             tempTablePath,
-                            tempIndexAddr
+                            tempIndexAddr,
+                            isSourceDedupSorted
                     );
                     final long dedupIndexSize = dedupRows * TIMESTAMP_MERGE_ENTRY_BYTES;
                     // A failed realloc leaves the buffer as it was: update the size only once it succeeds.
@@ -7404,23 +7419,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     if (appendOnly) {
                         if (duplicateCount == 0 && isSourceDedupSorted) {
                             // The O3 rows may start at the partition's last timestamp. An append leaves them
-                            // after its rows of that timestamp, which is the key order only when the merge
-                            // index, read before it is freed below, already has it.
-                            final Path tempTablePath2 = Path.getThreadLocal(tableWriter.getConfiguration().getDbRoot()).concat(tableWriter.getTableToken());
-                            isAppendKeyOrdered = orderDedupMergeIndexKeys(
-                                    oldPartitionTimestamp,
-                                    srcNameTxn,
-                                    tableWriter.getColumnVersionWriter(),
-                                    mergeDataHi,
-                                    oooColumns,
-                                    dedupCommitAddresses,
-                                    dedupColSinkAddr,
-                                    tableWriter,
-                                    tempTablePath2,
-                                    timestampMergeIndexAddr,
-                                    dedupRows,
-                                    false
-                            ) == 0;
+                            // after its rows of that timestamp, which is in key order iff the key-ordered
+                            // merge index placed every partition row before every O3 row (i.e. the last
+                            // partition row sits at slot mergeDataHi - mergeDataLo).
+                            final long lastSrcSlotOffset = (mergeDataHi - mergeDataLo) * TIMESTAMP_MERGE_ENTRY_BYTES + Long.BYTES;
+                            isAppendKeyOrdered = Unsafe.getLong(timestampMergeIndexAddr + lastSrcSlotOffset) == (mergeDataHi | (1L << 63));
                         }
                         mergeType = O3_BLOCK_NONE;
                         mergeDataHi = -1;
@@ -7514,7 +7517,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     final boolean isKeyOrdered = isSourceDedupSorted
                             || (prefixType != O3_BLOCK_DATA && mergeType != O3_BLOCK_DATA && suffixType != O3_BLOCK_DATA);
                     if (isKeyOrdered) {
-                        if (mergeType == O3_BLOCK_MERGE) {
+                        if (mergeType == O3_BLOCK_MERGE && !isSourceDedupSorted) {
                             final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
                             final Path tempTablePath = Path.getThreadLocal(tableWriter.getConfiguration().getDbRoot()).concat(tableWriter.getTableToken());
                             orderDedupMergeIndexKeys(

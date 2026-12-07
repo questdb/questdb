@@ -458,6 +458,43 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
     }
 
     @Test
+    public void testRandomColumnsDedupAllEqualTimestamps() throws Exception {
+        Rnd rnd = generateRandomAndProps();
+        boolean createAsParquet = rnd.nextBoolean();
+        setFuzzProbabilities(
+                rnd.nextDouble() / 100,
+                rnd.nextDouble(),
+                rnd.nextDouble(),
+                0.1 * rnd.nextDouble(),
+                0.1 * rnd.nextDouble(),
+                0,
+                rnd.nextDouble(),
+                0.0,
+                rnd.nextDouble(),
+                1.0,
+                0.0,
+                0.1 * rnd.nextDouble(),
+                0.0,
+                0.0,
+                0.0,
+                0
+        );
+
+        setFuzzCounts(
+                rnd.nextBoolean(),
+                500 + rnd.nextInt(50_000),
+                5 + rnd.nextInt(20),
+                rnd.nextInt(20),
+                rnd.nextInt(20),
+                10 + rnd.nextInt(500),
+                0,
+                1
+        );
+
+        runFuzzWithRandomColsDedup(rnd, 1 + rnd.nextInt(3), createAsParquet, false, rnd.nextBoolean(), true);
+    }
+
+    @Test
     public void testRandomColumnsDedupMultipleKeyCol() throws Exception {
         Rnd rnd = generateRandomAndProps();
         boolean createAsParquet = rnd.nextBoolean();
@@ -1727,6 +1764,17 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
             boolean convertToParquet,
             boolean isSkipMode
     ) throws Exception {
+        runFuzzWithRandomColsDedup(rnd, dedupKeys, createAsParquet, convertToParquet, isSkipMode, false);
+    }
+
+    private void runFuzzWithRandomColsDedup(
+            Rnd rnd,
+            int dedupKeys,
+            boolean createAsParquet,
+            boolean convertToParquet,
+            boolean isSkipMode,
+            boolean allEqualTimestamps
+    ) throws Exception {
         assertMemoryLeak(() -> {
             String tableNameBase = getTestName();
             String tableNameDedup = tableNameBase + "_wal";
@@ -1782,6 +1830,10 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                         Misc.freeObjListAndClear(transactions);
                         transactions = generateSet(rnd, sequencerMetadata, readerMetadata, start, end, tableNameWalNoDedup);
                     }
+                    if (allEqualTimestamps) {
+                        long fixedTs = ColumnType.getTimestampDriver(readerMetadata.getTimestampType()).fromMicros(start);
+                        pinAllInsertTimestamps(transactions, fixedTs);
+                    }
                     comaSeparatedUpsertCols = toCommaSeparatedString(readerMetadata, upsertKeyIndexes);
                 }
                 String alterStatement = String.format(
@@ -1818,6 +1870,14 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
 
                     fuzzer.assertCounts(tableNameDedup, timestampColumnName);
                     fuzzer.assertStringColDensity(tableNameDedup);
+                    if (allEqualTimestamps) {
+                        try (TableReader reader = getReader(tableNameDedup)) {
+                            Assert.assertTrue("expected at most 1 partition", reader.getPartitionCount() <= 1);
+                            if (reader.size() > 0) {
+                                Assert.assertEquals("all rows must share one timestamp", reader.getMinTimestamp(), reader.getMaxTimestamp());
+                            }
+                        }
+                    }
 
                     counts.log(LOG, getTestName());
 
@@ -1855,6 +1915,18 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                 Misc.freeObjListAndClear(transactions);
             }
         });
+    }
+
+    private static void pinAllInsertTimestamps(ObjList<FuzzTransaction> transactions, long fixedTs) {
+        for (int i = 0, n = transactions.size(); i < n; i++) {
+            ObjList<FuzzTransactionOperation> ops = transactions.getQuick(i).operationList;
+            for (int j = 0, m = ops.size(); j < m; j++) {
+                FuzzTransactionOperation op = ops.getQuick(j);
+                if (op instanceof FuzzInsertOperation insertOp) {
+                    ops.setQuick(j, new FuzzInsertOperation(insertOp, fixedTs));
+                }
+            }
+        }
     }
 
     private void runFuzzWithRepeatDedup(Rnd rnd, boolean convertToParquet, boolean isSkipMode, double conversionRequestProb) throws Exception {

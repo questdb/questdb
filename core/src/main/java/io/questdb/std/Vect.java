@@ -267,8 +267,11 @@ public final class Vect {
      * Merges existing partition timestamps with a sorted O3 index, deduplicating on the timestamp and
      * the dedup key columns described by {@code dedupColBuffs}.
      *
-     * @param isSkipMode when false (DEDUP UPSERT), the new row replaces the matching existing row;
-     *                   when true (DEDUP SKIP), the existing row stays and the new row is dropped
+     * @param isSkipMode    when false (DEDUP UPSERT), the new row replaces the matching existing row;
+     *                      when true (DEDUP SKIP), the existing row stays and the new row is dropped
+     * @param srcKeyOrdered when true, existing partition rows within each timestamp are already in
+     *                      dedup key order, so tied groups are merged with a two-pointer scan and the
+     *                      output is in key order by construction
      */
     public static native long mergeDedupTimestampWithLongIndexIntKeys(
             long srcTimestampAddr,
@@ -280,7 +283,8 @@ public final class Vect {
             long tempIndexAddr,
             int dedupKeyCount,
             long dedupColBuffs,
-            boolean isSkipMode
+            boolean isSkipMode,
+            boolean srcKeyOrdered
     );
 
     public static void mergeLongIndexesAsc(long pIndexStructArray, int count, long mergedIndexAddr) {
