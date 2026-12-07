@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 
 public final class BooleanFunctionMemoizer extends BooleanFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private boolean value;
 
@@ -52,6 +53,10 @@ public final class BooleanFunctionMemoizer extends BooleanFunction implements Me
 
     @Override
     public boolean getBool(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getBool(rec);
             validValue = true;

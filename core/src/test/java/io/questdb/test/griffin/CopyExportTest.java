@@ -4282,6 +4282,40 @@ public class CopyExportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyQueryMemoizedColumnValues() throws Exception {
+        // The page-frame-backed export evaluates the projection through one record that it moves
+        // from row to row, so it has to clear the memoizers on every row.
+        assertMemoryLeak(() -> {
+            allowFunctionMemoization();
+            execute("CREATE TABLE memo_values_src (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO memo_values_src SELECT x, timestamp_sequence('2024-01-01', 3_600_000_000L) FROM long_sequence(5)");
+
+            // a and s are memoized: the projection references each of them twice
+            final String query = """
+                    SELECT x, x * 2 a, a + 1 b, concat('s', x::string) s, s || '!' s1, ts
+                    FROM memo_values_src
+                    """;
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlanContaining("memoize(x*2)", "memoize(concat(");
+            assertExportMode(query, ParquetExportMode.PAGE_FRAME_BACKED);
+            copyToParquet("COPY (" + query + ") TO 'memo_values' WITH FORMAT PARQUET");
+            assertQuery("SELECT * FROM read_parquet('" + parquetPath("memo_values") + "')")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\ta\tb\ts\ts1\tts
+                            1\t2\t3\ts1\ts1!\t2024-01-01T00:00:00.000000Z
+                            2\t4\t5\ts2\ts2!\t2024-01-01T01:00:00.000000Z
+                            3\t6\t7\ts3\ts3!\t2024-01-01T02:00:00.000000Z
+                            4\t8\t9\ts4\ts4!\t2024-01-01T03:00:00.000000Z
+                            5\t10\t11\ts5\ts5!\t2024-01-01T04:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testCopyQueryNestedProjectionPreservesDictionaryEncoding() throws Exception {
         // Nested virtual projections: the outer factory's base is another VRCF, not the
         // underlying reader. The per-column parquet encoding must ride through both levels

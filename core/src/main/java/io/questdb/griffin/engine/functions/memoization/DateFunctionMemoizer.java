@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.DateFunction;
 
 public final class DateFunctionMemoizer extends DateFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private long value;
 
@@ -52,6 +53,10 @@ public final class DateFunctionMemoizer extends DateFunction implements Memoizer
 
     @Override
     public long getDate(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getDate(rec);
             validValue = true;

@@ -243,6 +243,8 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     private final Decimal128 decimal128A = new Decimal128();
     private final Decimal256 decimal256A = new Decimal256();
     private final HybridSymbolTableSource hybridSymbolTableSource = new HybridSymbolTableSource();
+    // The memoizers among the projection's functions; they hold the previous row's value until cleared (page-frame path only)
+    private final ObjList<MemoizerFunction> memoizers = new ObjList<>();
     private final ReusablePageFrameMemory pageFrameMemory = new ReusablePageFrameMemory();
     private final PageFrameMemoryRecord pageFrameRecord = new PageFrameMemoryRecord();
     private final ParquetExportColumnResolver parquetColumnResolver = new ParquetExportColumnResolver();
@@ -409,6 +411,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         computedOutputTypes.clear();
         computedSourceTypes.clear();
         cursorSymbolMaps.clear();
+        memoizers.clear();
         functions = null;
         functionRecord = null;
         adjustedMetadata.clear();
@@ -666,6 +669,14 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                     && computedOutputTypes.getQuick(k) == ColumnType.STRING);
         }
 
+        // A computed column reads the projected columns it references through their memoizers
+        memoizers.clear();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            if (functions.getQuick(i) instanceof MemoizerFunction memoizer) {
+                memoizers.add(memoizer);
+            }
+        }
+
         // Set timestamp index
         int tsIdx = outputMeta.getTimestampIndex();
         if (tsIdx >= 0) {
@@ -780,8 +791,13 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
 
     private void materializeComputedColumns(long frameRowCount) {
         resetBuffers();
+        final int memoizerCount = memoizers.size();
         for (long row = 0; row < frameRowCount; row++) {
             pageFrameRecord.setRowIndex(row);
+            // the function record stays the same object on every row, so the memoizers cannot tell the rows apart
+            for (int k = 0; k < memoizerCount; k++) {
+                memoizers.getQuick(k).clearMemo();
+            }
             for (int k = 0; k < computedCount; k++) {
                 int bufIdx = computedBufferIdx.getQuick(computedColumnIndices.getQuick(k));
                 MemoryCARWImpl dataBuf = dataBuffers.getQuick(bufIdx);

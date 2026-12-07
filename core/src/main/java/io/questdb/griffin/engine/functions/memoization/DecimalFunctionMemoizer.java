@@ -37,6 +37,7 @@ public final class DecimalFunctionMemoizer extends DecimalFunction implements Me
     private final Decimal128 decimal128Value = new Decimal128();
     private final Decimal256 decimal256Value = new Decimal256();
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private long value;
 
@@ -57,6 +58,10 @@ public final class DecimalFunctionMemoizer extends DecimalFunction implements Me
 
     @Override
     public void getDecimal128(Record rec, Decimal128 sink) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             fn.getDecimal128(rec, decimal128Value);
             validValue = true;
@@ -66,6 +71,10 @@ public final class DecimalFunctionMemoizer extends DecimalFunction implements Me
 
     @Override
     public short getDecimal16(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getDecimal16(rec);
             validValue = true;
@@ -75,6 +84,10 @@ public final class DecimalFunctionMemoizer extends DecimalFunction implements Me
 
     @Override
     public void getDecimal256(Record rec, Decimal256 sink) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             fn.getDecimal256(rec, decimal256Value);
             validValue = true;
@@ -84,6 +97,10 @@ public final class DecimalFunctionMemoizer extends DecimalFunction implements Me
 
     @Override
     public int getDecimal32(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getDecimal32(rec);
             validValue = true;
@@ -93,6 +110,10 @@ public final class DecimalFunctionMemoizer extends DecimalFunction implements Me
 
     @Override
     public long getDecimal64(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getDecimal64(rec);
             validValue = true;
@@ -102,6 +123,10 @@ public final class DecimalFunctionMemoizer extends DecimalFunction implements Me
 
     @Override
     public byte getDecimal8(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getDecimal8(rec);
             validValue = true;

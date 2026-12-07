@@ -34,6 +34,7 @@ import io.questdb.griffin.engine.functions.IntFunction;
 public final class IntFunctionMemoizer extends IntFunction implements MemoizerFunction {
     private final Function fn;
     private boolean isValidValue;
+    private Record memoRec;
     private int value;
 
     public IntFunctionMemoizer(Function fn) {
@@ -52,6 +53,10 @@ public final class IntFunctionMemoizer extends IntFunction implements MemoizerFu
 
     @Override
     public int getInt(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!isValidValue) {
             value = fn.getInt(rec);
             isValidValue = true;

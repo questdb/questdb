@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.ShortFunction;
 
 public final class ShortFunctionMemoizer extends ShortFunction implements MemoizerFunction {
     private final Function fn;
+    private Record memoRec;
     private boolean validValue;
     private short value;
 
@@ -57,6 +58,10 @@ public final class ShortFunctionMemoizer extends ShortFunction implements Memoiz
 
     @Override
     public short getShort(Record rec) {
+        if (rec != memoRec) {
+            clearMemo();
+            memoRec = rec;
+        }
         if (!validValue) {
             value = fn.getShort(rec);
             validValue = true;
