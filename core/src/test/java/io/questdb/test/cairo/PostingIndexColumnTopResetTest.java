@@ -2483,6 +2483,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
     @Test
     public void testInPlaceSquashInitFaultCleansUpAndDoubleFaultRecovers() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 10);
+        final String targetPkPath = Files.SEPARATOR + DAY_DIR + Files.SEPARATOR + "sym_top.pk";
         for (boolean isDoubleFault : new boolean[]{false, true}) {
             final AtomicBoolean isArmed = new AtomicBoolean(false);
             final AtomicBoolean isFailRemoveOnce = new AtomicBoolean(false);
@@ -2508,7 +2509,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 @Override
                 public long openRW(LPSZ name, int opts) {
                     long fd = super.openRW(name, opts);
-                    if (isArmed.get() && fd >= 0 && Utf8s.containsAscii(name, "/" + DAY_DIR + "/sym_top.pk")) {
+                    if (isArmed.get() && fd >= 0 && Utf8s.containsAscii(name, targetPkPath)) {
                         openPkFds.put(fd, Boolean.TRUE);
                     }
                     return fd;
@@ -2516,7 +2517,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
 
                 @Override
                 public boolean removeQuiet(LPSZ name) {
-                    if (Utf8s.containsAscii(name, "/" + DAY_DIR + "/sym_top.pk") && allocFailCount.get() > 0) {
+                    if (Utf8s.containsAscii(name, targetPkPath) && allocFailCount.get() > 0) {
                         if (!openPkFds.isEmpty()) {
                             isRemoveSawOpenFd.set(true);
                         }
