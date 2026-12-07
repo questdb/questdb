@@ -121,7 +121,7 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                             r
                             123.500
                             -123.500
-
+                            
                             """);
             try (RecordCursorFactory factory = select("SELECT round(d, $1) r FROM t")) {
                 assertRows(
@@ -130,7 +130,7 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                                 r
                                 123.500
                                 -123.500
-
+                                
                                 """
                 );
                 bindVariableService.setInt(0, -1);
@@ -140,7 +140,7 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                                 r
                                 120.000
                                 -120.000
-
+                                
                                 """
                 );
                 bindVariableService.setInt(0, 5);
@@ -150,7 +150,7 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                                 r
                                 123.456
                                 -123.456
-
+                                
                                 """
                 );
                 bindVariableService.setInt(0, Numbers.INT_NULL);
@@ -158,9 +158,9 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                         factory,
                         """
                                 r
-
-
-
+                                
+                                
+                                
                                 """
                 );
             }
@@ -208,12 +208,13 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                             r
                             123.5
                             -123.5
-
+                            
                             """);
             // the parser turns a constant value with a constant scale into a constant
             assertQuery("SELECT round(123.456m, 2) r")
                     .noLeakCheck()
                     .expectSize()
+                    .withPlanContaining("functions: [123.46]")
                     .returns("""
                             r
                             123.46
@@ -963,7 +964,7 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                                 r
                                 123.460
                                 -123.460
-
+                                
                                 """
                 );
                 bindVariableService.setStr(0, "{\"s\":0}");
@@ -973,7 +974,7 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
                                 r
                                 123.000
                                 -123.000
-
+                                
                                 """
                 );
             }
