@@ -26468,6 +26468,701 @@ public class TickExprTest {
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
+    @Test
+    public void testAbsorbDroppedIntervalsBoundaryCases() {
+        final LongList dropped = new LongList();
+        final LongList oracle = new LongList();
+
+        // 1. Strictly contained intervals drop with zero writes.
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 12, 18);
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 30);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        assertIntervalPairs(dropped, 10, 20, 30, 40);
+
+        // 2. Extend right: adjacent (lo == mHi + 1) and overlapping on interior and last interval.
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 21, 25);
+        addPair(dropped, 35, 50);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        assertIntervalPairs(dropped, 10, 25, 30, 50);
+
+        // 3. Extend right touching next interval (hi == nextLo - 1, hi == nextLo, hi > nextLo) sets hasBridge.
+        for (long hi : new long[]{29, 30, 35}) {
+            dropped.clear();
+            addPair(dropped, 10, 20);
+            addPair(dropped, 30, 40);
+            addPair(dropped, 15, hi);
+            Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+            assertIntervalPairs(dropped, 10, 20, 30, 40, 15, hi);
+        }
+
+        // 4. lo < mLo (idx == 0): strictly before, adjacent left, overlap left, spanning sole/interior, bridging.
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 0, 8);
+        Assert.assertEquals(1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 0, 8);
+        Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 3));
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 5, 9);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        assertIntervalPairs(dropped, 5, 20, 30, 40);
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 5, 15);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 2, 1));
+        assertIntervalPairs(dropped, 5, 20);
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 5, 25);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 2, 1));
+        assertIntervalPairs(dropped, 5, 25);
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 5, 28);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        assertIntervalPairs(dropped, 5, 28, 30, 40);
+
+        for (long hi : new long[]{29, 30, 45}) {
+            dropped.clear();
+            addPair(dropped, 10, 20);
+            addPair(dropped, 30, 40);
+            addPair(dropped, 5, hi);
+            Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+            assertIntervalPairs(dropped, 10, 20, 30, 40, 5, hi);
+        }
+
+        // 5. lo > mHi + 1 (target = idx + 2): after tail, interior gap, extend left, span last/interior, bridge.
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 42, 45);
+        Assert.assertEquals(1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 22, 28);
+        Assert.assertEquals(1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 50, 60);
+        addPair(dropped, 25, 29);
+        addPair(dropped, 45, 70);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 6, 3));
+        assertIntervalPairs(dropped, 10, 20, 25, 40, 45, 70);
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 50, 60);
+        addPair(dropped, 25, 48);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 6, 3));
+        assertIntervalPairs(dropped, 10, 20, 25, 48, 50, 60);
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 50, 60);
+        addPair(dropped, 25, 49);
+        Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 6, 3));
+
+        // 6. Compaction (writeIdx != i): absorbed interval precedes an unabsorbed interval.
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 12, 15);
+        addPair(dropped, 20, 30);
+        Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        assertIntervalPairs(dropped, 10, 20, 30, 40, 20, 30);
+
+        // 7. Intra-slot ascending-then-descending overflow: mergedCount > maxDropped, all appended absorbed.
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, 30, 40);
+        addPair(dropped, 50, 60);
+        addPair(dropped, 10, 20);
+        Assert.assertEquals(1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 6, 2));
+
+        // 8. Disjoint-then-extend guard: [4,6] looks disjoint until [1,3] extends [0,0] -> [0,3].
+        dropped.clear();
+        addPair(dropped, 0, 0);
+        addPair(dropped, 10, 10);
+        addPair(dropped, 4, 6);
+        addPair(dropped, 1, 3);
+        Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        IntervalUtils.unionAppendedIntervalsForTesting(dropped, 0, 4);
+        assertIntervalPairs(dropped, 0, 6, 10, 10);
+
+        // 9. Long.MIN_VALUE and Long.MAX_VALUE endpoints never wrap on +1L adjacency checks.
+        dropped.clear();
+        addPair(dropped, Long.MIN_VALUE + 2, Long.MIN_VALUE + 5);
+        addPair(dropped, Long.MAX_VALUE - 5, Long.MAX_VALUE);
+        addPair(dropped, Long.MIN_VALUE, Long.MIN_VALUE + 1);
+        addPair(dropped, Long.MAX_VALUE - 1, Long.MAX_VALUE);
+        Assert.assertEquals(0, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+        assertIntervalPairs(dropped, Long.MIN_VALUE, Long.MIN_VALUE + 5, Long.MAX_VALUE - 5, Long.MAX_VALUE);
+
+        dropped.clear();
+        addPair(dropped, Long.MIN_VALUE, Long.MIN_VALUE + 2);
+        addPair(dropped, Long.MAX_VALUE, Long.MAX_VALUE);
+        addPair(dropped, Long.MIN_VALUE + 1, Long.MAX_VALUE);
+        Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+
+        dropped.clear();
+        addPair(dropped, 10, 20);
+        addPair(dropped, Long.MAX_VALUE, Long.MAX_VALUE);
+        addPair(dropped, 5, Long.MAX_VALUE);
+        Assert.assertEquals(-1, IntervalUtils.absorbDroppedIntervalsForTesting(dropped, 4, 2));
+
+        // 10. Seeded differential check against unionBracketExpandedIntervalsForTesting.
+        final long seed0 = 0x5EED_B101L;
+        final long seed1 = 0xCAFE_0042L;
+        final Rnd rnd = new Rnd(seed0, seed1);
+        for (int iter = 0; iter < 200; iter++) {
+            dropped.clear();
+            final int prefixCount = 1 + rnd.nextInt(12);
+            long cursor = -200L + rnd.nextInt(20);
+            for (int i = 0; i < prefixCount; i++) {
+                final long len = rnd.nextInt(8);
+                dropped.add(cursor, cursor + len);
+                cursor += len + 2 + rnd.nextInt(10);
+            }
+            final int mergedLim = dropped.size();
+            final int appendCount = 1 + rnd.nextInt(6);
+            for (int i = 0; i < appendCount; i++) {
+                final long a = -210L + rnd.nextInt((int) (cursor + 230L));
+                final long b = a + rnd.nextInt(25);
+                dropped.add(a, b);
+            }
+            oracle.clear();
+            oracle.add(dropped);
+            IntervalUtils.unionBracketExpandedIntervalsForTesting(oracle, 0);
+            final long maxDropped = Math.max(1, prefixCount - 1 + rnd.nextInt(3));
+            final int res = IntervalUtils.absorbDroppedIntervalsForTesting(dropped, mergedLim, maxDropped);
+            final int exactCount = oracle.size() / 2;
+            if (res == 1) {
+                Assert.assertTrue("seed=(" + seed0 + "," + seed1 + ") iter=" + iter + " false overflow", exactCount > maxDropped);
+            } else if (res == 0) {
+                Assert.assertTrue("seed=(" + seed0 + "," + seed1 + ") iter=" + iter + " missed overflow", exactCount <= maxDropped);
+                Assert.assertEquals("seed=(" + seed0 + "," + seed1 + ") iter=" + iter, oracle, dropped);
+            } else {
+                Assert.assertEquals(-1, res);
+                IntervalUtils.unionAppendedIntervalsForTesting(dropped, 0, mergedLim);
+                Assert.assertEquals("seed=(" + seed0 + "," + seed1 + ") iter=" + iter, oracle, dropped);
+            }
+        }
+    }
+
+    @Test
+    public void testDroppedIntervalAbsorptionAndAmortization() throws Exception {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long tue2024 = driver.parseFloorLiteral("2024-01-02T12:00:00.000000Z");
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+
+        // 1. At-cap duplicate spanning ping-pong (L = 200,288, default maxDropped = 12,288):
+        //    absorbDroppedIntervals() absorbs every 2-leaf slot with zero unionAppendedIntervals()
+        //    calls and retains the 32,768-long buffer without doubling or pool eviction.
+        final String mon200k = buildAtCapTimeListDropExpr("2024-01-02", "2024", "01", "02", "00:00", 50, 47, 40, null, "#mon", false);
+        long mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, mon200k, 0, mon200k.length(), 0, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+        Assert.assertEquals(0L, IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore);
+        Assert.assertEquals(32_768, IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting());
+
+        // 2. Global and per-element DST spring-forward gap variants (2024-03-10 02:00 in America/New_York).
+        final String dstGlobal = buildAtCapTimeListDropExpr("2024-03-10", "2024", "03", "10", "02:00", 25, 20, 38, null, "@America/New_York", false);
+        final String dstPerElem = buildAtCapTimeListDropExpr("2024-03-10", "2024", "03", "10", "02:00", 25, 20, 38, null, "@America/New_York", true);
+        for (String expr : new String[]{dstGlobal, dstPerElem}) {
+            mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, tue2024);
+            Assert.assertEquals(0, out.size());
+            Assert.assertEquals(0L, IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore);
+            Assert.assertTrue(IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting() <= 32_768);
+        }
+
+        // 3. Per-element DST fallback with ,$today evaluates repeatedly with zero dropped-interval merges.
+        final String dynDst = buildAtCapTimeListDropExpr("2024-03-10", "2024", "03", "10", "02:00", 25, 20, 38, "$today", "@America/New_York", true);
+        final long expectedDayLo = driver.parseFloorLiteral("2024-01-02T00:00:00.000000Z");
+        final long expectedDayHi = driver.addDays(expectedDayLo, 1) - 1;
+        mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, dynDst, 0, dynDst.length(), 0)) {
+            compiled.validate(tue2024);
+            for (int r = 0; r < 2; r++) {
+                out.clear();
+                compiled.evaluate(out, tue2024);
+                assertIntervalPairs(out, expectedDayLo, expectedDayHi);
+            }
+        }
+        Assert.assertEquals(0L, IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore);
+
+        // 4. Bridge-at-head + append-at-tail defeats pure absorption; capped droppedMergeWorkDebt
+        //    (maxDropped >>> 2 = 3,072) keeps merge work linear and retains the 32,768-long buffer.
+        final String evenSec = "[00,02,04,06,08,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58]";
+        final StringBuilder bridgeExpr = new StringBuilder();
+        bridgeExpr.append("[2024-01-02T[00..05]:[00..59]:").append(evenSec)
+                .append(",2024-01-02T06:[00..48]:").append(evenSec)
+                .append(",2024-01-02T06:49:[00,02,04,06,08,10,12,14,16,18,20,22,24,26,28,30,32,34],2024-01-02T[");
+        for (int i = 0; i < 6_000; i++) {
+            if (i > 0) {
+                bridgeExpr.append(',');
+            }
+            final int s = i * 2 + 1;
+            bridgeExpr.append(String.format("%02d:%02d:%02d.00", s / 3600, (s / 60) % 60, s % 60));
+        }
+        bridgeExpr.append("][0];1s;24575s;2]#mon");
+        mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, bridgeExpr, 0, bridgeExpr.length(), 0, out, sink, tue2024);
+        final long bridgeMergeWork = IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore;
+        Assert.assertEquals(0, out.size());
+        Assert.assertTrue("expected linear bridgeMergeWork, got " + bridgeMergeWork, bridgeMergeWork > 0L && bridgeMergeWork <= 200_000L);
+        Assert.assertEquals(32_768, IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting());
+
+        // 5. Per-slot timezone openMergeRange()/restoreMergeRange() preserves droppedMergeWorkDebt.
+        final CairoConfiguration smallCfg = intervalLimitConfiguration(8, 16); // maxDropped = 192, maxDebt = 48
+        final StringBuilder slotTzDebt = new StringBuilder("[");
+        appendBridgeableSeconds(slotTzDebt, "2024-03-10", 2, 192, "@America/New_York");
+        // 02:00:01 bridges 02:00:00 and 02:00:02 (M: 192 -> 191, debt = 48); repeat 400 per-slot zoned pairs.
+        slotTzDebt.append(",2024-03-10T02:00:01@America/New_York,")
+                .append(repeatBracketToken("2024", 20)).append('-')
+                .append(repeatBracketToken("03", 20)).append("-10T[02:00:@America/New_York][00,06]]");
+        mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, slotTzDebt, 0, slotTzDebt.length(), 0, out, sink, tue2024);
+        final long slotTzWork = IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore;
+        Assert.assertEquals(0, out.size());
+        Assert.assertTrue("expected debt preserved across slot tz scopes, got " + slotTzWork, slotTzWork > 0L && slotTzWork <= 6_000L);
+
+        // 6. Debt payoff (nextDebt <= 0): after a bridge sets debt = 48, 60 tail duplicates trigger
+        //    an append-fast-path merge that pays down debt back to 0 so a later duplicate absorbs in place.
+        final StringBuilder payoffExpr = new StringBuilder("[");
+        appendStridedSeconds(payoffExpr, "2024-01-02", 0, 0, 192, 4, "");
+        payoffExpr.append(",2024-01-02T00:00:01;3s");
+        for (int i = 0; i < 60; i++) {
+            payoffExpr.append(",2024-01-02T00:12:44");
+        }
+        payoffExpr.append(",2024-01-02T00:00:08]#mon");
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, payoffExpr, 0, payoffExpr.length(), 0, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+
+        // 7. Large batch (pending > droppedMergedLim >>> 6) skips absorption and merges directly.
+        final StringBuilder largeBatchExpr = new StringBuilder("[");
+        appendStridedSeconds(largeBatchExpr, "2024-01-02", 0, 0, 192, 4, "");
+        largeBatchExpr.append(",2024-01-02T00:00:[00,04,08,12,16,20,24,28,32,36,40,44]]#mon");
+        mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, largeBatchExpr, 0, largeBatchExpr.length(), 0, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+        Assert.assertTrue(IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore > 0L);
+
+        // 8. Concurrent multi-thread isolation across pooled MergeRange instances.
+        final String mon50k = buildAtCapTimeListDropExpr("2024-01-02", "2024", "01", "02", "00:00", 25, 20, 38, null, "#mon", false);
+        final int threads = 4;
+        final CyclicBarrier barrier = new CyclicBarrier(threads);
+        final AtomicReference<Throwable> err = new AtomicReference<>();
+        final Thread[] workers = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            final int id = t;
+            workers[t] = new Thread(() -> {
+                try {
+                    final LongList tOut = new LongList();
+                    final StringSink tSink = new StringSink();
+                    barrier.await();
+                    for (int i = 0; i < 3; i++) {
+                        tOut.clear();
+                        tSink.clear();
+                        final String expr = ((id + i) & 1) == 0 ? mon50k : dstPerElem;
+                        IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, tOut, tSink, tue2024);
+                        Assert.assertEquals(0, tOut.size());
+                        Assert.assertTrue(IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting() <= 32_768);
+                    }
+                } catch (Throwable th) {
+                    err.compareAndSet(null, th);
+                }
+            }, "tick-drop-amort-" + id);
+            workers[t].start();
+        }
+        for (Thread w : workers) {
+            w.join();
+        }
+        if (err.get() != null) {
+            throw new AssertionError("Concurrent dropped-interval parse failed", err.get());
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testDroppedIntervalFlushSitesUnderDebt() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long tue2024 = driver.parseFloorLiteral("2024-01-02T12:00:00.000000Z");
+        final long sunDst = driver.parseFloorLiteral("2024-03-10T12:00:00.000000Z");
+        final CairoConfiguration smallCfg = intervalLimitConfiguration(8, 16); // maxDropped = 192, maxDebt = 48
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+
+        // 1. compileBracketListElements0(): non-bracketed static drops + ,$today under deferred debt.
+        final StringBuilder siteABase = new StringBuilder("[");
+        appendStridedSeconds(siteABase, "2024-01-02", 0, 0, 192, 4, "");
+        final String siteADebtValid = siteABase + ",2024-01-02T00:00:01;3s,2024-01-02T00:00:08,2024-01-02T00:00:12,$today]#mon";
+        final String siteADebtOver = siteABase + ",2024-01-02T00:00:01;3s,2024-01-02T00:00:06,2024-01-02T00:00:10,$today]#mon";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCfg, siteADebtValid, 0, siteADebtValid.length(), 7)) {
+            out.clear();
+            compiled.evaluate(out, tue2024);
+            Assert.assertEquals(0, out.size());
+        }
+        assertCompileFails(driver, smallCfg, siteADebtOver, 7, "Bracket expansion produces too many intervals (max 16)");
+        final String siteAAbsorbOver = siteABase + ",2024-01-02T00:00:00,2024-01-02T00:00:02,$today]#mon";
+        assertCompileFails(driver, smallCfg, siteAAbsorbOver, 7, "Bracket expansion produces too many intervals (max 16)");
+
+        // 2. expandDateVariableRange(): single-day range with time-list suffix under deferred debt.
+        //    Bridgeable prefix: 00:00:00, 00:00:02, 00:00:06, 00:00:10, ... (192 x 1s intervals via trailing ;1s).
+        //    00:00:01 bridges 0 and 2 (M = 191, debt = 48); trailing 06,10 are duplicates (valid), 04,08 are disjoint (over-cap).
+        final StringBuilder siteBBase = new StringBuilder("[$today..$today]T[");
+        appendBridgeableTimeSlots(siteBBase, 0, 192, ".00", "");
+        final String siteBDebtValid = siteBBase + ",00:00:01.00,00:00:06.00,00:00:10.00][0]#mon;1s";
+        final String siteBDebtOver = siteBBase + ",00:00:01.00,00:00:04.00,00:00:08.00][0]#mon;1s";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, siteBDebtValid, 0, siteBDebtValid.length(), 9, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+        assertParseFailsWithCfg(driver, smallCfg, siteBDebtOver, tue2024, 9, "Date range expansion produces too many intervals (max 16)");
+        // Without a prior bridge, absorbDroppedIntervals() rejects eagerly with "Bracket expansion".
+        final String siteBAbsorbOver = siteBBase + ",00:00:00.00,00:00:04.00][0]#mon;1s";
+        assertParseFailsWithCfg(driver, smallCfg, siteBAbsorbOver, tue2024, 9, "Bracket expansion produces too many intervals (max 16)");
+
+        // 3. validateTimeSuffix(): unused list time suffix with per-slot DST drops under deferred debt.
+        //    validateTimeSuffix() stops before ';', so expand [0..9] (10 contiguous 1ms drops = 10ms
+        //    unioned interval per slot): slots 0, 2, 6, 10, ... (x10ms) fill 192 disjoint drops, slot 1
+        //    bridges [0,10ms) and [20,30ms) (M = 191, debt = 48), and 2 trailing slots (pending = 20 < 48)
+        //    stay deferred until validateTimeSuffix() forces the final check.
+        final StringBuilder siteCBase = new StringBuilder("[2024-03-10T01:00:00]T[");
+        for (int i = 0; i < 192; i++) {
+            if (i > 0) {
+                siteCBase.append(',');
+            }
+            final int cs = i == 0 ? 0 : (i == 1 ? 2 : 2 + (i - 1) * 4); // centiseconds (10ms)
+            siteCBase.append(String.format("02:00:%02d.%02d@America/New_York", cs / 100, cs % 100));
+        }
+        final String siteCDebtValid = siteCBase + ",02:00:00.01@America/New_York,02:00:00.06@America/New_York,02:00:00.10@America/New_York][0..9]";
+        final String siteCDebtOver = siteCBase + ",02:00:00.01@America/New_York,02:00:00.04@America/New_York,02:00:00.08@America/New_York][0..9]";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, siteCDebtValid, 0, siteCDebtValid.length(), 11, out, sink, sunDst);
+        Assert.assertEquals(2, out.size());
+        assertParseFailsWithCfg(driver, smallCfg, siteCDebtOver, sunDst, 11, "Bracket expansion produces too many intervals (max 16)");
+
+        // 4. expandDateList0() under deferred debt.
+        final String siteDValid = siteABase + ",2024-01-02T00:00:01;3s,2024-01-02T00:00:08,2024-01-02T00:00:12]#mon";
+        final String siteDOver = siteABase + ",2024-01-02T00:00:01;3s,2024-01-02T00:00:06,2024-01-02T00:00:10]#mon";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, siteDValid, 0, siteDValid.length(), 5, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+        assertParseFailsWithCfg(driver, smallCfg, siteDOver, tue2024, 5, "Bracket expansion produces too many intervals (max 16)");
+
+        // 5. Top-level parseTickExpr() with isLocalDeferred() == false and isLocalDeferred() == true ($todayT...).
+        final StringBuilder siteETop = new StringBuilder("2024-01-02T[");
+        appendBridgeableTimeSlots(siteETop, 0, 192, ".00", "");
+        final String topValid = siteETop + ",00:00:01.00,00:00:06.00,00:00:10.00][0]#mon;1s";
+        final String topOver = siteETop + ",00:00:01.00,00:00:04.00,00:00:08.00][0]#mon;1s";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, topValid, 0, topValid.length(), 3, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+        assertParseFailsWithCfg(driver, smallCfg, topOver, tue2024, 3, "Bracket expansion produces too many intervals (max 16)");
+
+        final StringBuilder siteEDeferred = new StringBuilder("$todayT[");
+        appendBridgeableTimeSlots(siteEDeferred, 0, 192, ".00", "");
+        final String defValid = siteEDeferred + ",00:00:01.00,00:00:06.00,00:00:10.00][0]#mon;1s";
+        final String defOver = siteEDeferred + ",00:00:01.00,00:00:04.00,00:00:08.00][0]#mon;1s";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, defValid, 0, defValid.length(), 4, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+        assertParseFailsWithCfg(driver, smallCfg, defOver, tue2024, 4, "Bracket expansion produces too many intervals (max 16)");
+
+        // 6. compileStaticElement() bracketed child MergeRange (tmp.size() == 0 and tmp.size() >= 2).
+        final String staticEmptyValid = "[" + siteETop + ",00:00:01.00,00:00:06.00,00:00:10.00][0],$today]#mon;1s";
+        final String staticEmptyOver = "[" + siteETop + ",00:00:01.00,00:00:04.00,00:00:08.00][0],$today]#mon;1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCfg, staticEmptyValid, 0, staticEmptyValid.length(), 6)) {
+            out.clear();
+            compiled.evaluate(out, tue2024);
+            Assert.assertEquals(0, out.size());
+        }
+        assertCompileFails(driver, smallCfg, staticEmptyOver, 6, "Bracket expansion produces too many intervals (max 16)");
+
+        final CairoConfiguration tinyCfg = intervalLimitConfiguration(1, 4); // maxDropped = 48, maxDebt = 12
+        final StringBuilder tinySurvive = new StringBuilder("[2024-03-10T[01:00:00.00@America/New_York,");
+        appendBridgeableTimeSlots(tinySurvive, 2, 48, ".00", "@America/New_York");
+        final String tinySurviveValid = tinySurvive + ",02:00:01.00@America/New_York,02:00:06.00@America/New_York,02:00:10.00@America/New_York][0];1s,$today]";
+        final String tinySurviveOver = tinySurvive + ",02:00:01.00@America/New_York,02:00:04.00@America/New_York,02:00:08.00@America/New_York][0];1s,$today]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyCfg, tinySurviveValid, 0, tinySurviveValid.length(), 8)) {
+            out.clear();
+            compiled.evaluate(out, tue2024);
+            Assert.assertEquals(4, out.size());
+        }
+        assertCompileFails(driver, tinyCfg, tinySurviveOver, 8, "Bracket expansion produces too many intervals (max 4)");
+
+        // 7. CompiledTickExpression.emitRange() end-of-range dropTarget flush under deferred debt:
+        //    Negative duration (;-1s) keeps reversed slots off the monotone day-drop stride path,
+        //    and two high slots (22:00, 23:00) before 01:00 bypass addNonMonotoneDropped()'s
+        //    single-interval rewind so the non-append merge builds droppedMergeWorkDebt > pending.
+        final String emitDebtValid = "[$today..$today+15bd]T[22:00,23:00,01:00,01:00]#Sun;-1s";
+        final String emitDebtOver = "[$today..$today+16bd]T[22:00,23:00,01:00,01:00]#Sun;-1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyCfg, emitDebtValid, 0, emitDebtValid.length(), 12)) {
+            out.clear();
+            compiled.evaluate(out, tue2024);
+            Assert.assertEquals(0, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyCfg, emitDebtOver, 0, emitDebtOver.length(), 12)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, tue2024);
+                Assert.fail("Expected emitRange dropped-interval limit error");
+            } catch (CairoException e) {
+                Assert.assertEquals(12, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 4)");
+            }
+        }
+        // Valid end-of-range deferred flush (dropTarget.hasUncheckedDrops == true, exceededLimit == -1):
+        // maxIntervals = 6 (maxDropped = 72); 01:00:01 bridges 01:00:00 and 01:00:02 (2 distinct/day,
+        // 5 slots/day, pending = 3 after rewinding 02:00:00), so day 35 merges with debt > 3 and
+        // day 36 stays deferred (75 > 72) until emitRange() flushes and coalesces back to 72 <= 72.
+        final CairoConfiguration sixCfg = intervalLimitConfiguration(1, 6);
+        final String emitDebtValidDeferred = "[$today..$today+35bd]T[01:00:00,01:00:02,02:00:00,01:00:01,01:00:01]#Sun;-1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, sixCfg, emitDebtValidDeferred, 0, emitDebtValidDeferred.length(), 12)) {
+            out.clear();
+            compiled.evaluate(out, tue2024);
+            Assert.assertEquals(0, out.size());
+        }
+        // Unfiltered/unclipped IR range (dropTarget == null).
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyCfg, "[$today..$today+1d]T09:00;1h", 0, 28, 0)) {
+            out.clear();
+            compiled.evaluate(out, tue2024);
+            Assert.assertEquals(4, out.size());
+        }
+
+        // Month-level time-list bracket (1 hyphen -> isLocalDeferred() == true): exercises the
+        // forced deferred drop flush in applyPendingSteps() as well as the no-drop and non-forced paths.
+        final String[] branchExprs = {
+                "[2024]-02T[09:00:00.00,10:00:00.00][0]#mon",
+                "[[2024]-02T[09:00:00.00,10:00:00.00][0]]#mon",
+                "2024-[01,02]#mon",
+                "[2024-01-02T00:00:10,2024-01-02T00:00:00]#mon",
+                "[2024-03-10T01:00:00]T[01:00:00,01:05:00]",
+                "[$today..$today+1d]T09:00;1h"
+        };
+        final int[] expectedCounts = {8, 8, 9, 0, 1, 2};
+        for (int i = 0; i < branchExprs.length; i++) {
+            final String expr = branchExprs[i];
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, out, sink, tue2024);
+            Assert.assertEquals(expr, expectedCounts[i], out.size() / 2);
+        }
+        // Empty weekend business-day range (hasDay == false in expandDateVariableRange()).
+        final long sat2024 = driver.parseFloorLiteral("2024-01-06T12:00:00.000000Z");
+        final String emptyBd = "[$today..$today+0bd]T09:00;1h";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, emptyBd, 0, emptyBd.length(), 0, out, sink, sat2024);
+        Assert.assertEquals(0, out.size());
+
+        // 8. Intra-slot ascending-then-descending overflow: 192 drops, then [d_192, d_0] in one slot.
+        final String intraSlotOver = siteABase + ",2024-01-02T[00:12:][48,00]]#mon";
+        assertParseFailsWithCfg(driver, smallCfg, intraSlotOver, tue2024, 13, "Bracket expansion produces too many intervals (max 16)");
+
+        // 9. Disjoint-then-extend in one slot at exact cap (192): [02] disjoint, [01] extends [00] to touch [02].
+        final StringBuilder disjointExtendSlot = new StringBuilder("[");
+        appendStridedSeconds(disjointExtendSlot, "2024-01-02", 0, 0, 192, 6, "");
+        disjointExtendSlot.append(",2024-01-02T[00:00:][02,01]]#mon");
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, smallCfg, disjointExtendSlot, 0, disjointExtendSlot.length(), 15, out, sink, tue2024);
+        Assert.assertEquals(0, out.size());
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    private static void addPair(LongList list, long lo, long hi) {
+        list.add(lo, hi);
+    }
+
+    // Emits count disjoint 1-second timestamps: 0, 2, 6, 10, 14, ... so second 1 bridges 0 and 2
+    // while seconds 4 and 8 remain strictly disjoint interior gaps.
+    private static void appendBridgeableSeconds(
+            StringBuilder sb,
+            String date,
+            int baseHour,
+            int count,
+            String tzSuffix
+    ) {
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            final int total = i == 0 ? 0 : (i == 1 ? 2 : 2 + (i - 1) * 4);
+            sb.append(date).append('T')
+                    .append(String.format("%02d:%02d:%02d", baseHour + total / 3600, (total / 60) % 60, total % 60))
+                    .append(tzSuffix);
+        }
+    }
+
+    private static void appendBridgeableTimeSlots(
+            StringBuilder sb,
+            int baseHour,
+            int count,
+            String fracPrefix,
+            String tzSuffix
+    ) {
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            final int total = i == 0 ? 0 : (i == 1 ? 2 : 2 + (i - 1) * 4);
+            sb.append(String.format("%02d:%02d:%02d", baseHour + total / 3600, (total / 60) % 60, total % 60))
+                    .append(fracPrefix)
+                    .append(tzSuffix);
+        }
+    }
+
+    private static void appendStridedSeconds(
+            StringBuilder sb,
+            String date,
+            int baseHour,
+            int startSec,
+            int count,
+            int strideSec,
+            String tzSuffix
+    ) {
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            final int total = startSec + i * strideSec;
+            sb.append(date).append('T')
+                    .append(String.format("%02d:%02d:%02d", baseHour + total / 3600, (total / 60) % 60, total % 60))
+                    .append(tzSuffix);
+        }
+    }
+
+    private static void assertCompileFails(
+            TimestampDriver driver,
+            CairoConfiguration cfg,
+            String expr,
+            int pos,
+            String expectedMsg
+    ) {
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), pos)) {
+            Assert.fail("Expected SqlException: " + expectedMsg);
+        } catch (SqlException e) {
+            Assert.assertEquals(pos, e.getPosition());
+            TestUtils.assertEquals(expectedMsg, e.getFlyweightMessage());
+        }
+    }
+
+    private static void assertIntervalPairs(LongList actual, long... expected) {
+        Assert.assertEquals(expected.length, actual.size());
+        for (int i = 0; i < expected.length; i++) {
+            Assert.assertEquals("index " + i, expected[i], actual.getQuick(i));
+        }
+    }
+
+    private static void assertParseFailsWithCfg(
+            TimestampDriver driver,
+            CairoConfiguration cfg,
+            String expr,
+            long now,
+            int pos,
+            String expectedMsg
+    ) {
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        try {
+            IntervalUtils.parseTickExpr(driver, cfg, expr, 0, expr.length(), pos, out, sink, now);
+            Assert.fail("Expected SqlException: " + expectedMsg);
+        } catch (SqlException e) {
+            Assert.assertEquals(pos, e.getPosition());
+            TestUtils.assertEquals(expectedMsg, e.getFlyweightMessage());
+        }
+    }
+
+    private static String buildAtCapTimeListDropExpr(
+            String date,
+            String y,
+            String m,
+            String d,
+            String hhmm,
+            int a,
+            int b,
+            int c,
+            String extraElem,
+            String suffix,
+            boolean isPerElementSuffix
+    ) {
+        final String elemSuffix = isPerElementSuffix ? suffix : "";
+        final String tailSuffix = isPerElementSuffix ? "" : suffix;
+        final StringBuilder sb = new StringBuilder(1024);
+        sb.append('[')
+                .append(date).append('T').append(hhmm).append(":[00..23].[0..9][0..9][0,2,4,6,8]").append(elemSuffix).append(',')
+                .append(date).append('T').append(hhmm).append(":24.[0..4][0..9][0,2,4,6,8]").append(elemSuffix).append(',')
+                .append(date).append('T').append(hhmm).append(":24.5[0..6][0,2,4,6,8]").append(elemSuffix).append(',')
+                .append(date).append('T').append(hhmm).append(":24.57[0,2,4]").append(elemSuffix).append(',')
+                .append(repeatBracketToken(y, a)).append('-')
+                .append(repeatBracketToken(m, b)).append('-')
+                .append(repeatBracketToken(d, c)).append("T[").append(hhmm).append(":][00,24].000").append(elemSuffix);
+        if (extraElem != null) {
+            sb.append(',').append(extraElem);
+        }
+        sb.append(']').append(tailSuffix);
+        return sb.toString();
+    }
+
+    private static String repeatBracketToken(String token, int count) {
+        final StringBuilder sb = new StringBuilder(count * (token.length() + 1) + 2);
+        sb.append('[');
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(token);
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
     // Appends the date variable in a random spelling, which the IR encodes as the variable: the name
     // in a random case, spaces around the operator and before the unit, a leading zero, an
     // underscore in an offset of 10 or more, bd in any case, and - for an offset of 0 half the time

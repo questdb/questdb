@@ -187,6 +187,7 @@ public final class IntervalUtils {
     // production builds (which run with -ea) eliminate all counter updates via C2 constant folding.
     private static final AtomicLong compileStaticMergeIntervalCount = new AtomicLong();
     private static final AtomicLong dateVarRangeMergeIntervalCount = new AtomicLong();
+    private static final AtomicLong droppedMergeIntervalCount = new AtomicLong();
     private static final AtomicLong durationValidateCallCount = new AtomicLong();
     private static final AtomicLong finalMergeSortedIntervalCount = new AtomicLong();
     private static final AtomicLong staticElementCompileCallCount = new AtomicLong();
@@ -234,6 +235,23 @@ public final class IntervalUtils {
     // Scratch output buffer for out-of-order merges in unionAppendedIntervals() so out never grows
     // past its pre-merge size during incremental unions.
     private static final FiberLocal<LongList> tlUnionScratch = new FiberLocal<>(LongList::new);
+
+    /**
+     * Exposes {@link MergeRange#absorbDroppedIntervals(LongList, int, long)} to tests that live
+     * outside this package.
+     *
+     * @param dropped    interval list whose prefix {@code [0, mergedLim)} is sorted, disjoint, and
+     *                   non-adjacent, followed by appended intervals {@code [mergedLim, size)}
+     * @param mergedLim  end index (even, positive) of the merged prefix
+     * @param maxDropped maximum allowed disjoint dropped intervals
+     * @return {@code 1} when the union is proven to exceed {@code maxDropped}, {@code 0} when all
+     * appended intervals were absorbed within {@code maxDropped}, or {@code -1} when unabsorbed
+     * intervals remain and require {@link #unionAppendedIntervals(LongList, int, int)}
+     */
+    @TestOnly
+    public static int absorbDroppedIntervalsForTesting(LongList dropped, int mergedLim, long maxDropped) {
+        return MergeRange.absorbDroppedIntervals(dropped, mergedLim, maxDropped);
+    }
 
     /**
      * Formats a timestamp as "YYYY-MM-DD" into the given sink.
@@ -538,6 +556,16 @@ public final class IntervalUtils {
         } finally {
             pool.release(mr);
         }
+    }
+
+    /**
+     * Returns the cumulative count of dropped intervals that {@link MergeRange#checkDroppedLimit}
+     * passed through {@link #unionAppendedIntervals} since class load. Only calls inside
+     * JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this counter.
+     */
+    @TestOnly
+    public static long getDroppedMergeIntervalCountForTesting() {
+        return droppedMergeIntervalCount.get();
     }
 
     /**
@@ -1681,6 +1709,7 @@ public final class IntervalUtils {
             // Day filter applies BEFORE timezone conversion (based on local time), tick calendar
             // filter AFTER it (intersects with UTC trading hours)
             applyPendingSteps(timestampDriver, configuration, checks, out, expressionSteps, mergeRange, LIMIT_UNREAD, true, position, "Bracket expansion");
+            assert !mergeRange.hasUncheckedDrops;
             if (isDurationExcluded && out.size() == outSize) {
                 validateDuration(timestampDriver, effectiveSeq, semicolonPos + 1, effectiveSeqLim, position, effectiveCircuitBreaker);
             }
@@ -2755,11 +2784,14 @@ public final class IntervalUtils {
             int errorPos,
             String expansion
     ) throws SqlException {
+        assert !forceDroppedCheck || mergeRange != null;
         if (!steps.isLocalDeferred()) {
             applyLocalSteps(timestampDriver, configuration, checks, out, steps, steps.lo, mergeRange, errorPos);
             if (mergeRange != null && mergeRange.hasUncheckedDrops) {
                 mergeRange.checkDroppedIntervals(configuration, checks, knownLimit, forceDroppedCheck, errorPos, expansion);
             }
+        } else if (forceDroppedCheck && mergeRange.hasUncheckedDrops) {
+            mergeRange.checkDroppedIntervals(configuration, checks, knownLimit, true, errorPos, expansion);
         }
         final int calendarMergedEnd = !steps.isLocalDeferred() && mergeRange != null && mergeRange.mergeBase == steps.deferredLo
                 ? mergeRange.mergedLim
@@ -3456,6 +3488,9 @@ public final class IntervalUtils {
                 elementStart = elementEnd + 1;
             }
         }
+        if (compileMergeRange.hasUncheckedDrops) {
+            compileMergeRange.checkDroppedIntervals(configuration, TICK_CHECK_ALL, maxIntervalsAfterMerge, true, position, "Bracket expansion");
+        }
         assert !compileMergeRange.hasUncheckedDrops;
         flushedStaticCount = flushStaticIntervals(
                 irList,
@@ -4128,6 +4163,7 @@ public final class IntervalUtils {
                     } else if (mergeRange.hasUncheckedDrops) {
                         mergeRange.checkDroppedIntervals(configuration, TICK_CHECK_ALL, maxIntervalsAfterMerge, true, position, "Bracket expansion");
                     }
+                    assert !mergeRange.hasUncheckedDrops;
                 } finally {
                     releaseBracketCache(bracketCaches, bracketCache);
                     compileMergeRange.copyBudgetStateFrom(mergeRange);
@@ -6462,6 +6498,7 @@ public final class IntervalUtils {
             if (mergeRange.hasUncheckedDrops) {
                 mergeRange.checkDroppedIntervals(configuration, checks, LIMIT_UNREAD, true, errorPos, "Bracket expansion");
             }
+            assert !mergeRange.hasUncheckedDrops;
             if (globalTzMarker >= 0 && !globalTzUsed) {
                 // Every element or time-list slot overrode the list timezone (or no element produced
                 // days); validate the shadowed list timezone so an invalid one still fails.
@@ -7222,6 +7259,9 @@ public final class IntervalUtils {
                     "Date range expansion",
                     true
             );
+        }
+        if (hasDay && mergeRange.hasUncheckedDrops) {
+            mergeRange.checkDroppedIntervals(configuration, checks, intervalLimit, true, errorPos, "Date range expansion");
         }
         assert !hasDay || !mergeRange.hasUncheckedDrops;
         if (!hasDay) {
@@ -10429,6 +10469,10 @@ public final class IntervalUtils {
                 );
                 if (isLimitChecked) {
                     unionRange(timestampDriver, configuration, checks, intervals, false, mergeRange, errorPos, "Bracket expansion");
+                    if (mergeRange.hasUncheckedDrops) {
+                        mergeRange.checkDroppedIntervals(configuration, checks, LIMIT_UNREAD, true, errorPos, "Bracket expansion");
+                    }
+                    assert !mergeRange.hasUncheckedDrops;
                 }
             } finally {
                 releaseBracketCache(bracketCaches, bracketCache);
@@ -11424,6 +11468,11 @@ public final class IntervalUtils {
         // Lazily allocated list of unioned intervals dropped by local steps (day filters, DST
         // gaps and $now clips), bounded at DROPPED_INTERVAL_LIMIT_MULTIPLIER * intervalLimit.
         private @Nullable LongList droppedIntervals;
+        // Unpaid non-append merge overhead (in intervals) for droppedIntervals, capped at
+        // max(mergeThreshold, maxDropped / 4) so power-of-2 limits stay within the already
+        // allocated LongList capacity (32,768 longs at the default 1,024 limit) while bounding
+        // total merge scan work to O(N).
+        private int droppedMergeWorkDebt;
         private int droppedMergedLim;
         // First full-day fallback timestamp recorded by an empty non-calendar day-level range in
         // expandDateList() so post-loop duration validation can run addDuration() without formatting
@@ -11490,6 +11539,7 @@ public final class IntervalUtils {
             canApplyListDurationEarly = false;
             circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             configuration = null;
+            droppedMergeWorkDebt = 0;
             droppedMergedLim = 0;
             emptyRangeFallbackDay = Numbers.LONG_NULL;
             hasCalendarMergedPrefix = false;
@@ -11751,6 +11801,7 @@ public final class IntervalUtils {
             assert listDurationSeq == null;
             assert listExchangeSchedule == null;
             assert droppedIntervals == null || droppedIntervals.size() == 0;
+            assert droppedMergeWorkDebt == 0;
             assert !isMonotoneDropsOnly;
             assert leafCount == 0;
             assert monotoneDroppedCount == 0L;
@@ -11948,14 +11999,99 @@ public final class IntervalUtils {
         void updateWorkDebt(int overhead, int pendingBefore, int intervalCount, boolean isOverCap) {
             assert overhead >= 0;
             final boolean isOverCapBypass = isOverCap && pendingBefore < mergeWorkDebt;
-            final long nextDebt = (long) mergeWorkDebt + overhead - pendingBefore;
-            mergeWorkDebt = nextDebt <= 0 ? 0 : (int) Math.min(nextDebt, intervalCount);
+            mergeWorkDebt = nextWorkDebt(mergeWorkDebt, overhead, pendingBefore, intervalCount);
             if (isOverCapBypass) {
-                final long nextOverCapDebt = (long) overCapMergeDebt + overhead - pendingBefore;
-                overCapMergeDebt = nextOverCapDebt <= 0 ? 0 : (int) Math.min(nextOverCapDebt, intervalCount);
+                overCapMergeDebt = nextWorkDebt(overCapMergeDebt, overhead, pendingBefore, intervalCount);
             } else if (overCapMergeDebt > 0) {
                 overCapMergeDebt = Math.max(0, overCapMergeDebt - pendingBefore);
             }
+        }
+
+        // Absorbs appended intervals in [mergedLim, size) that lie inside or extend a single
+        // interval of the sorted, disjoint, non-adjacent prefix [0, mergedLim) without touching
+        // a neighbor. Compacts unabsorbed intervals down to mergedLim and returns:
+        //   1 when the union necessarily exceeds maxDropped,
+        //   0 when every appended interval was absorbed and mergedLim / 2 <= maxDropped,
+        //  -1 when unabsorbed intervals remain and callers must invoke unionAppendedIntervals().
+        private static int absorbDroppedIntervals(LongList dropped, int mergedLim, long maxDropped) {
+            final int size = dropped.size();
+            assert mergedLim > 0 && (mergedLim & 1) == 0 && mergedLim < size && (size & 1) == 0;
+            int writeIdx = mergedLim;
+            boolean hasBridge = false;
+            boolean hasExtended = false;
+            for (int i = mergedLim; i < size; i += 2) {
+                final long lo = dropped.getQuick(i);
+                final long hi = dropped.getQuick(i + 1);
+                assert hi >= lo;
+                final int idx = findIntervalIndex(dropped, 0, mergedLim, lo);
+                final long mLo = dropped.getQuick(idx);
+                final long mHi = dropped.getQuick(idx + 1);
+                if (lo >= mLo && (lo <= mHi || lo == mHi + 1L)) {
+                    if (hi <= mHi) {
+                        continue;
+                    }
+                    final int next = idx + 2;
+                    if (next == mergedLim) {
+                        dropped.setQuick(idx + 1, hi);
+                        hasExtended = true;
+                        continue;
+                    }
+                    final long nextLo = dropped.getQuick(next);
+                    if (hi < nextLo && hi + 1L < nextLo) {
+                        dropped.setQuick(idx + 1, hi);
+                        hasExtended = true;
+                        continue;
+                    }
+                    hasBridge = true;
+                } else {
+                    final int target = lo < mLo ? idx : idx + 2;
+                    if (target < mergedLim) {
+                        final long tLo = dropped.getQuick(target);
+                        final long tHi = dropped.getQuick(target + 1);
+                        if (hi >= tLo || hi + 1L == tLo) {
+                            if (hi <= tHi) {
+                                dropped.setQuick(target, lo);
+                                hasExtended = true;
+                                continue;
+                            }
+                            final int next = target + 2;
+                            if (next == mergedLim) {
+                                dropped.setQuick(target, lo);
+                                dropped.setQuick(target + 1, hi);
+                                hasExtended = true;
+                                continue;
+                            }
+                            final long nextLo = dropped.getQuick(next);
+                            if (hi < nextLo && hi + 1L < nextLo) {
+                                dropped.setQuick(target, lo);
+                                dropped.setQuick(target + 1, hi);
+                                hasExtended = true;
+                                continue;
+                            }
+                            hasBridge = true;
+                        }
+                    }
+                }
+                if (writeIdx != i) {
+                    dropped.setQuick(writeIdx, lo);
+                    dropped.setQuick(writeIdx + 1, hi);
+                }
+                writeIdx += 2;
+            }
+            dropped.setPos(writeIdx);
+            final int mergedCount = mergedLim / 2;
+            if (writeIdx == mergedLim) {
+                return mergedCount > maxDropped ? 1 : 0;
+            }
+            if (!hasBridge && !hasExtended && mergedCount >= maxDropped) {
+                return 1;
+            }
+            return -1;
+        }
+
+        private static int nextWorkDebt(int currentDebt, int overhead, int pending, int cap) {
+            final long nextDebt = (long) currentDebt + overhead - pending;
+            return nextDebt <= 0 ? 0 : (int) Math.min(nextDebt, cap);
         }
 
         private void addNonMonotoneDropped(long lo, long effectiveHi) {
@@ -12034,15 +12170,52 @@ public final class IntervalUtils {
                 hasUncheckedDrops = false;
                 return -1;
             }
+            assert droppedMergedLim >= 0;
             final int mergeThreshold = cachedMergeThreshold(configuration);
-            if (size >= nextRangeMergeSize(0, droppedMergedLim, mergeThreshold, maxDropped, true)) {
-                unionAppendedIntervals(droppedIntervals, 0, droppedMergedLim);
+            int pending = (size - droppedMergedLim) / 2;
+            final boolean isForcedOverCap = forceCheck && size / 2 > maxDropped;
+            if (isForcedOverCap || (size >= nextRangeMergeSize(0, droppedMergedLim, mergeThreshold, maxDropped, true)
+                    && pending >= droppedMergeWorkDebt)) {
+                // When droppedMergeWorkDebt == 0 and the unmerged tail is small relative to the
+                // sorted prefix, absorb contained or single-neighbor-extending drops in place via
+                // findIntervalIndex() to avoid unionAppendedIntervals() scratch allocations.
+                // Include the single trailing interval rewound by addNonMonotoneDropped() as part
+                // of the prefix during absorption, restoring droppedMergedLim only when every
+                // remaining drop absorbs so unionAppendedIntervals() keeps its in-place append
+                // fast path on daily-reversed runs.
+                if (droppedMergeWorkDebt == 0 && pending <= (droppedMergedLim >>> 6)) {
+                    final int absorbLim = droppedMergedLim + 2;
+                    assert droppedIntervals.getQuick(droppedMergedLim - 1) < Long.MAX_VALUE
+                            && droppedIntervals.getQuick(droppedMergedLim) > droppedIntervals.getQuick(droppedMergedLim - 1) + 1L;
+                    assert absorbLim < size;
+                    final int absorbed = absorbDroppedIntervals(droppedIntervals, absorbLim, maxDropped);
+                    if (absorbed > 0) {
+                        return limit;
+                    }
+                    if (absorbed == 0) {
+                        droppedMergedLim = absorbLim;
+                        hasUncheckedDrops = false;
+                        return -1;
+                    }
+                    pending = (droppedIntervals.size() - droppedMergedLim) / 2;
+                    assert pending > 0;
+                }
+                final int mergeWork = unionAppendedIntervals(droppedIntervals, 0, droppedMergedLim);
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    droppedMergeIntervalCount.addAndGet(mergeWork);
+                }
                 droppedMergedLim = droppedIntervals.size();
-                if (droppedIntervals.size() / 2 > maxDropped) {
+                final int mergedCount = droppedMergedLim / 2;
+                final int overhead = Math.max(0, mergeWork - pending);
+                final int maxDebt = (int) Math.min(mergedCount, Math.max(mergeThreshold, maxDropped >>> 2));
+                droppedMergeWorkDebt = nextWorkDebt(droppedMergeWorkDebt, overhead, pending, maxDebt);
+                if (mergedCount > maxDropped) {
                     return limit;
                 }
             }
-            hasUncheckedDrops = false;
+            if (droppedIntervals.size() / 2 <= maxDropped) {
+                hasUncheckedDrops = false;
+            }
             return -1;
         }
     }

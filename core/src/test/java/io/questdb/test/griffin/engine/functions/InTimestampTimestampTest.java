@@ -10009,6 +10009,115 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testAtCapDroppedIntervalsSqlPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final String repeat2024 = repeatTickToken("2024", 25);
+            final String repeat01 = repeatTickToken("01", 20);
+            final String repeat02 = repeatTickToken("02", 38);
+            final String repeat03 = repeatTickToken("03", 20);
+            final String repeat10 = repeatTickToken("10", 38);
+
+            // L = 50,288 (12,288 disjoint dropped intervals + 19,000 x 2 spanning repeats).
+            final String mon50k = "[2024-01-02T00:00:[00..23].[0..9][0..9][0,2,4,6,8],"
+                    + "2024-01-02T00:00:24.[0..4][0..9][0,2,4,6,8],"
+                    + "2024-01-02T00:00:24.5[0..6][0,2,4,6,8],"
+                    + "2024-01-02T00:00:24.57[0,2,4],"
+                    + repeat2024 + '-' + repeat01 + '-' + repeat02 + "T[00:00:][00,24].000]#mon";
+            final String tz = "@America/New_York";
+            final String dynDst50k = "[2024-03-10T02:00:[00..23].[0..9][0..9][0,2,4,6,8]" + tz + ','
+                    + "2024-03-10T02:00:24.[0..4][0..9][0,2,4,6,8]" + tz + ','
+                    + "2024-03-10T02:00:24.5[0..6][0,2,4,6,8]" + tz + ','
+                    + "2024-03-10T02:00:24.57[0,2,4]" + tz + ','
+                    + repeat2024 + '-' + repeat03 + '-' + repeat10 + "T[02:00:][00,24].000" + tz + ",$today]";
+
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z"));
+            try {
+                // 1. Tableless static literal IN (constant-folded to FALSE with zero dropped-interval merges).
+                long mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+                assertQuery("SELECT '2024-01-01'::timestamp IN '" + mon50k + "' AS m")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                m
+                                false
+                                """);
+                Assert.assertEquals(0L, IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore);
+                Assert.assertEquals(32_768, IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting());
+
+                // 2. Tableless per-element DST fallback with ,$today (re-evaluated on every cursor pass).
+                mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+                assertQuery("SELECT '2024-01-01'::timestamp IN '" + dynDst50k + "' AS m")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                m
+                                false
+                                """);
+                assertQuery("SELECT '2024-01-02T15:00:00'::timestamp IN '" + dynDst50k + "' AS m")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                m
+                                true
+                                """);
+                Assert.assertEquals(0L, IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore);
+
+                // 3. Bind variables (STR and VARCHAR) executed twice without re-merging droppedIntervals.
+                for (boolean isVarchar : new boolean[]{false, true}) {
+                    setTickExprBindVariable(mon50k, isVarchar);
+                    mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+                    assertQuery("SELECT '2024-01-01'::timestamp IN $1 AS m")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    m
+                                    false
+                                    """);
+                    Assert.assertEquals(0L, IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore);
+                }
+
+                // 4. WHERE pushdown across designated TIMESTAMP and TIMESTAMP_NS columns.
+                execute("CREATE TABLE t_drop_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t_drop_us VALUES ('2024-01-01T00:00:00.000000Z'), ('2024-01-02T00:00:00.000000Z')");
+                execute("CREATE TABLE t_drop_ns (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t_drop_ns VALUES ('2024-01-01T00:00:00.000000000Z'), ('2024-01-02T00:00:00.000000000Z')");
+                for (String tbl : new String[]{"t_drop_us", "t_drop_ns"}) {
+                    mergeBefore = IntervalUtils.getDroppedMergeIntervalCountForTesting();
+                    assertQuery("SELECT count() FROM " + tbl + " WHERE ts IN '" + mon50k + "'")
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .returns("""
+                                    count
+                                    0
+                                    """);
+                    Assert.assertEquals(0L, IntervalUtils.getDroppedMergeIntervalCountForTesting() - mergeBefore);
+                }
+
+                // 5. Retained droppedIntervals capacity remains bounded and pool is balanced.
+                Assert.assertEquals(32_768, IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting());
+                Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    private static String repeatTickToken(String token, int count) {
+        final StringBuilder sb = new StringBuilder(count * (token.length() + 1) + 2);
+        sb.append('[');
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(token);
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
     private void assertQueryInterrupted(
             String sql,
             SqlExecutionContextImpl ctx,

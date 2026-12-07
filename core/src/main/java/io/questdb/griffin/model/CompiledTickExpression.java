@@ -2975,6 +2975,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 assert nextDay > currentDay : "Date range iteration wrapped";
                 currentDay = nextDay;
             }
+            if (dropTarget != null && dropTarget.hasUncheckedDrops) {
+                final long exceededLimit = dropTarget.checkDroppedLimit(configuration, checks, maxIntervals, true);
+                if (exceededLimit >= 0) {
+                    out.setPos(outStart);
+                    throw tickEvaluationException(position)
+                            .put("Date range expansion produces too many intervals (max ").put(exceededLimit).put(')');
+                }
+                assert !dropTarget.hasUncheckedDrops;
+            }
             if (hasCalendarMergedPrefix && (out.size() > mergedEnd || pendingSegStart < pendingSegEnd)) {
                 mergedEnd = flushCalendarRangeBatch(out, outStart, mergedEnd);
                 if (mergedEnd < 0) {
