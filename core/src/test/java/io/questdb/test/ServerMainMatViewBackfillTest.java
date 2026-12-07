@@ -2929,7 +2929,8 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
             if (target < 0) {
                 final int viewRow = -1 - target;
                 switch (viewRowKinds[viewRow]) {
-                    case VIEW_ROW_SERVER_STAMPED -> sender.table("v").symbol("sym", "c").doubleColumn("price", flush).atNow();
+                    case VIEW_ROW_SERVER_STAMPED ->
+                            sender.table("v").symbol("sym", "c").doubleColumn("price", flush).atNow();
                     case VIEW_ROW_MANAGED -> sender.table("v").symbol("sym", "b").doubleColumn("price", flush)
                             .at(managedLo + flush * 1_000L + viewRow, ChronoUnit.MICROS);
                     default -> sender.table("v").symbol("sym", "b").doubleColumn("price", flush)

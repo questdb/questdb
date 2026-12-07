@@ -256,10 +256,12 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                     final int outcome = op.isRefused ? 1 : 0;
                     final boolean isAdd = op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN;
                     switch (op.columnChangeForm) {
-                        case MatViewFuzzOpGenerator.COLUMN_CHANGE_COMPILED_ONLY -> (isAdd ? addCompiledOnly : dropCompiledOnly)[outcome]++;
+                        case MatViewFuzzOpGenerator.COLUMN_CHANGE_COMPILED_ONLY ->
+                                (isAdd ? addCompiledOnly : dropCompiledOnly)[outcome]++;
                         case MatViewFuzzOpGenerator.COLUMN_CHANGE_WRITER_APPLY_FAILING ->
                                 (isAdd ? addWriterApplyFailing : dropWriterApplyFailing)[outcome]++;
-                        default -> Assert.assertEquals(MatViewFuzzOpGenerator.COLUMN_CHANGE_EXECUTED, op.columnChangeForm);
+                        default ->
+                                Assert.assertEquals(MatViewFuzzOpGenerator.COLUMN_CHANGE_EXECUTED, op.columnChangeForm);
                     }
                     if (!isColumnChangeFormRound) {
                         Assert.assertEquals(MatViewFuzzOpGenerator.COLUMN_CHANGE_EXECUTED, op.columnChangeForm);

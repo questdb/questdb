@@ -3267,9 +3267,11 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             job.setOnBatchCommittedForTesting(() -> {
                 if (seamCalls.incrementAndGet() == gapCommit) {
                     switch (failure) {
-                        case NON_RETRIABLE -> throw CairoException.nonCritical().put("injected failure after gap commit ").put(gapCommit);
+                        case NON_RETRIABLE ->
+                                throw CairoException.nonCritical().put("injected failure after gap commit ").put(gapCommit);
                         case CANCEL -> isCancelArmed.set(true);
-                        case RETRIABLE -> throw EntryUnavailableException.instance("injected busy after gap commit " + gapCommit);
+                        case RETRIABLE ->
+                                throw EntryUnavailableException.instance("injected busy after gap commit " + gapCommit);
                         case OUT_OF_MEMORY -> throw CairoException.nonCritical()
                                 .put("injected out-of-memory after gap commit ").put(gapCommit)
                                 .setOutOfMemory(true);

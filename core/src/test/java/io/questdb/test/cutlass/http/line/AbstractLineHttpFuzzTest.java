@@ -511,10 +511,10 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
             } catch (LineSenderException e) {
                 final boolean isExpectedRefusal = batch.serverStampedViewRows > 0
                         ? !e.isRetryable() && e.getMessage().contains("[http-status=400, ")
-                        && e.getMessage().contains(": table: " + BACKFILL_VIEW + "; backfill row without a designated timestamp takes the server's time, "
-                        + "which falls in or past the managed zone of the materialized view")
+                          && e.getMessage().contains(": table: " + BACKFILL_VIEW + "; backfill row without a designated timestamp takes the server's time, "
+                                                     + "which falls in or past the managed zone of the materialized view")
                         : e.isRetryable() && e.getMessage().contains("[http-status=503, ")
-                        && e.getMessage().contains("backfill row falls in or past the managed zone of materialized view [view=" + BACKFILL_VIEW + ", ");
+                          && e.getMessage().contains("backfill row falls in or past the managed zone of materialized view [view=" + BACKFILL_VIEW + ", ");
                 if (!isExpectedRefusal) {
                     throw new IllegalStateException("expected the batch's refusal [serverStampedViewRows=" + batch.serverStampedViewRows
                             + ", isRetryable=" + e.isRetryable() + ", message=" + e.getMessage() + ']');
