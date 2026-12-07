@@ -135,7 +135,9 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     private static final int MAX_COMBINATIONS = 4096;
     private static final String NEVER_RETURNS = "throws for every combination of arguments";
     // signature -> why it throws for every combination of the probes
-    private static final Map<String, String> NEVER_RETURNING_SIGNATURES = Map.of();
+    private static final Map<String, String> NEVER_RETURNING_SIGNATURES = Map.of(
+            "test_worker_clone(TD)", "it builds only in dev mode, on a thread a test armed"
+    );
     private static final String STALE_EXEMPTION = "returns a function, but NEVER_RETURNING_SIGNATURES names it";
     private static final int[] VAR_ARG_TYPES = {
             ColumnType.INT,
