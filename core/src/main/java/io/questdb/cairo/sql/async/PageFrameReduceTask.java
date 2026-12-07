@@ -103,7 +103,8 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
             this.accumulatedRows = new DirectLongList(configuration.getPageFrameReduceRowIdListCapacity(), memoryTag, true);
             this.dataAddresses = new DirectLongList(configuration.getPageFrameReduceColumnListCapacity(), memoryTag);
             this.auxAddresses = new DirectLongList(configuration.getPageFrameReduceColumnListCapacity(), memoryTag);
-            this.frameMemoryPool = new PageFrameMemoryPool(configuration, 0L);
+            // collected() clears the pool while the collecting cursor may still read the frame's strings.
+            this.frameMemoryPool = new PageFrameMemoryPool(configuration, 0L, false);
         } catch (Throwable th) {
             close();
             throw th;
