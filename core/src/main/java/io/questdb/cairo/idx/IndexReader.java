@@ -83,6 +83,17 @@ public interface IndexReader extends Closeable {
         return collectDistinctKeysInRange(foundKeys, rowLo, rowHi);
     }
 
+    default int collectDistinctKeysInRange(
+            DirectBitSet foundKeys,
+            long rowLo,
+            long rowHi,
+            long timestampLo,
+            long timestampHi,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return collectDistinctKeysInRange(foundKeys, rowLo, rowHi, timestampLo, timestampHi);
+    }
+
     long getColumnTop();
 
     long getColumnTxn();

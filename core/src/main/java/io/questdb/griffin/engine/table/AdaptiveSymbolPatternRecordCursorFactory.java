@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -253,6 +254,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
     private final NonOwningPartitionFrameCursorFactory sharedFrameFactory;
     private final SourceRowCountCursor sourceRowCountCursor = new SourceRowCountCursor();
     private final SymbolTableSourceMapper symbolTableSourceMapper;
+    private int[] estimateIndexKeys;
     // Set by halfClose(). Marks that a parent took the scan delegate's base and the prepared filter,
     // so _close() must free neither them nor anything halfClose() already freed.
     private boolean isFilterStolen;
@@ -596,7 +598,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         return true;
     }
 
-    private boolean estimate(PartitionFrameCursor frameCursor) {
+    private boolean estimate(PartitionFrameCursor frameCursor, SqlExecutionCircuitBreaker circuitBreaker) {
         if (effectiveKeys.size() == 0) {
             return true;
         }
@@ -667,6 +669,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         int remainingBlockHops = maxEstimateProbes;
         PartitionFrame frame;
         while ((frame = frameCursor.next()) != null) {
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             if (isEstimatorCounterEnabled) {
                 testEstimatorFramesWalked.incrementAndGet();
             }
@@ -683,6 +686,50 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
             if (!isTotalRowsKnown) {
                 selectedRows += rowHiExclusive - rowLo;
                 maxIndexRows = Math.max(1, selectedRows / maxRowShareDivisor);
+            }
+            final int effectiveKeyCount = effectiveKeys.size();
+            if (effectiveKeyCount > 0
+                    && !(reader instanceof AbstractPostingIndexReader)
+                    && !(reader instanceof BitmapIndexFwdReader)
+                    && !(reader instanceof IndexFwdNullReader)) {
+                // A Delta reader hides its POSTING base from the per-reader instanceof guard below.
+                if (coveringDelegate == null && IndexType.isPosting(
+                        tableReader.getMetadata().getColumnIndexType(indexReaderColumnIndex))) {
+                    return false;
+                }
+                if (estimateIndexKeys == null || estimateIndexKeys.length < effectiveKeyCount) {
+                    estimateIndexKeys = new int[effectiveKeyCount];
+                }
+                for (int i = 0; i < effectiveKeyCount; i++) {
+                    estimateIndexKeys[i] = TableUtils.toIndexKey(effectiveKeys.getQuick(i));
+                }
+                final SourceRowCursor sourceCursor = reader.getSourceRowCursor(
+                        estimateIndexKeys,
+                        effectiveKeyCount,
+                        null,
+                        frame.getTimestampLo(),
+                        frame.getTimestampHi()
+                );
+                if (sourceCursor != null) {
+                    try (sourceCursor) {
+                        while (sourceCursor.hasNext()) {
+                            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                            if (traversedIndexEntries >= maxEstimateProbes) {
+                                return false;
+                            }
+                            sourceCursor.nextOrdinal();
+                            matchedRows++;
+                            traversedIndexEntries++;
+                            if (isEstimatorCounterEnabled) {
+                                testEstimatorIndexEntryReads.incrementAndGet();
+                            }
+                            if (matchedRows > maxIndexRows) {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             // The row ranges to ask the INDEX about.
             estimateRanges.clear();
@@ -810,7 +857,8 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         final PartitionFrameCursor frameCursor = dfcFactory.getCursor(executionContext, columnIndexes, order);
         final boolean isSelective;
         try {
-            isSelective = prepareKeysFor(frameCursor, executionContext, true) && estimate(frameCursor);
+            isSelective = prepareKeysFor(frameCursor, executionContext, true)
+                    && estimate(frameCursor, executionContext.getCircuitBreaker());
         } catch (Throwable th) {
             Misc.free(frameCursor);
             throw th;
