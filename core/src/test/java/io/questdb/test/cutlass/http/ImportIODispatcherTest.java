@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.http;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -32,8 +33,10 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxnScoreboard;
 import io.questdb.cairo.TxnScoreboardV2;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
@@ -873,6 +876,86 @@ public class ImportIODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testImportIntoMatViewRefusalRollbackFaultLoggedCritical() throws Exception {
+        // An import into a REFRESH LIMIT 1 HOUR view over a base row at 02:00 commits Files.PAGE_SIZE / 16 + 1 frozen-zone
+        // rows and a row past the frozen zone at once, which the view refuses, and the rollback of the refused transaction
+        // fails: the files facade fails the mmap that remaps the transaction's first WAL page, as its 16-byte WAL
+        // timestamps span two pages of Files.PAGE_SIZE. The import answers with the refusal and logs nothing, so the WAL
+        // writer logs the fault, which distressed it, as a critical line with the fault's stack trace. The import returns
+        // the writer, which the pool expels, and the view takes the next import through a new one.
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        final int rowCount = (int) (Files.PAGE_SIZE / 16 + 2);
+        final DefaultTestCairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            // wal_transactions() reports the row count and the timestamp range of a WAL transaction only from the
+            // chunked sequencer transaction log
+            @Override
+            public int getDefaultSeqPartTxnCount() {
+                return 10;
+            }
+
+            @Override
+            public FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            // a view's own maxUncommittedRows: the import commits its rows at once
+            @Override
+            public int getMaxUncommittedRows() {
+                return rowCount + 1;
+            }
+
+            @Override
+            public long getWalDataAppendPageSize() {
+                return Files.PAGE_SIZE;
+            }
+        };
+        getSimpleTester().run(configuration, (engine, context) -> {
+            // the materialized view state store
+            engine.load();
+            createBaseTable(engine, context, "base_price", "TIMESTAMP");
+            createBackfillableMatViews(engine, context, "base_price", new ObjList<>("v"));
+            final TableToken viewToken = engine.verifyTableName("v");
+            try (TableMetadata metadata = engine.getTableMetadata(viewToken)) {
+                Assert.assertEquals(rowCount + 1, metadata.getMaxUncommittedRows());
+            }
+            // frozen-zone rows a millisecond apart from 00:00, then a row at 01:30
+            final String[][] rows = new String[rowCount][];
+            for (int i = 0; i < rowCount - 1; i++) {
+                rows[i] = new String[]{MatViewBackfillModel.format(i * Micros.MILLI_MICROS, false), Integer.toString(i)};
+            }
+            rows[rowCount - 1] = new String[]{"1970-01-01T01:30:00.000000Z", "7"};
+            final long txnBeforeImports = engine.getTableSequencerAPI().lastTxn(viewToken);
+            final MatViewBackfillModel model = new MatViewBackfillModel("v", false);
+            final int walId = installRollbackFault(engine, viewToken, ff);
+            final LogCapture capture = new LogCapture();
+            try {
+                capture.start();
+                new SendAndReceiveRequestBuilder().execute(
+                        importRequest("name=v&fmt=json", rows),
+                        model.replayImport(rows, rowCount + 1, false, true)
+                );
+                capture.drain();
+                Assert.assertEquals(1, ff.faultCount.get());
+                assertRollbackFaultCriticalLine(capture, walId);
+            } finally {
+                capture.stop();
+            }
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+            Assert.assertEquals(txnBeforeImports, engine.getTableSequencerAPI().lastTxn(viewToken));
+            drainWalAndMatViewQueues(engine);
+            assertMatViewBackfill(engine, context, model, txnBeforeImports);
+
+            // the pool expelled the distressed writer, and a new one takes the next import
+            new SendAndReceiveRequestBuilder().execute(
+                    importRequest("name=v&fmt=json&maxUncommittedRows=2", BACKFILL_ROWS_FOLLOW_UP),
+                    model.replayImport(BACKFILL_ROWS_FOLLOW_UP, 2, false, true)
+            );
+            drainWalAndMatViewQueues(engine);
+            assertMatViewBackfill(engine, context, model, txnBeforeImports);
+        });
+    }
+
+    @Test
     public void testImportIntoNonWalTableFailsAtFailedO3Commit() throws Exception {
         // A non-WAL table whose intermediate O3 commit fails on storage: the import fails at that commit with its
         // error, in every atomicity mode, rather than going on while the writer's next commit silently rolls the
@@ -1644,6 +1727,17 @@ public class ImportIODispatcherTest extends AbstractTest {
                 });
     }
 
+    // The WAL writer of view v with the WAL id logged the failed rollback of a refused transaction once, as the only
+    // critical line it logged: the failed remap of a WAL page of Files.PAGE_SIZE that RollbackFaultFacade injects, with
+    // its stack trace.
+    private static void assertRollbackFaultCriticalLine(LogCapture capture, int walId) {
+        Assert.assertEquals(1, capture.countLoggedRE("Z C i\\.q\\.c\\.w\\.WalWriter "));
+        final String regex = "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table=v~\\d+, walId="
+                + walId + ", ex=io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+] could not mmap column \\[fd=\\d+, size=" + Files.PAGE_SIZE
+                + "]\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n";
+        Assert.assertEquals(regex, 1, capture.countLoggedRE(regex));
+    }
+
     // Views of the base table with REFRESH LIMIT 1 HOUR: over the base row at 02:00 their frozen zone ends at 01:00.
     private static void createBackfillableMatViews(
             CairoEngine engine,
@@ -1756,6 +1850,24 @@ public class ImportIODispatcherTest extends AbstractTest {
                 "Content-Type: multipart/form-data; boundary=" + MULTIPART_BOUNDARY + "\r\n" +
                 "\r\n" +
                 body;
+    }
+
+    // Installs on the view's pooled WAL writer, which the next import into the view takes, the view's own validator,
+    // which arms the files facade to fail the thread's next mmap when it refuses: the remap of the refused transaction's
+    // first WAL page as the writer rolls the transaction back. Returns the writer's WAL id.
+    private static int installRollbackFault(CairoEngine engine, TableToken viewToken, RollbackFaultFacade ff) {
+        final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+        try (WalWriter viewWriter = engine.getWalWriter(viewToken)) {
+            viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                try {
+                    validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                } catch (CairoException e) {
+                    ff.faultThread = Thread.currentThread();
+                    throw e;
+                }
+            });
+            return viewWriter.getWalId();
+        }
     }
 
     // The /imp answer: HTTP 200 with the body in one chunk, whose size goes in an even number of hex digits.
@@ -2184,6 +2296,22 @@ public class ImportIODispatcherTest extends AbstractTest {
                     .append(batch.size()).append('\n');
             batch.clear();
             return null;
+        }
+    }
+
+    // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
+    private static class RollbackFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private volatile Thread faultThread;
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (faultThread == Thread.currentThread()) {
+                faultThread = null;
+                faultCount.incrementAndGet();
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
         }
     }
 }

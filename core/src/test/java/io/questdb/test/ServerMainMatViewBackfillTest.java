@@ -40,6 +40,10 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.client.LineSenderServerException;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderError;
+import io.questdb.client.cutlass.http.client.Fragment;
+import io.questdb.client.cutlass.http.client.HttpClient;
+import io.questdb.client.cutlass.http.client.HttpClientFactory;
+import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.griffin.SqlParser;
@@ -51,6 +55,7 @@ import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
@@ -63,6 +68,7 @@ import org.postgresql.util.PSQLException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -505,6 +511,85 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
 
                 awaitRefreshed(engine, "price_1h", seqTxn(engine, "base_price"), true);
                 assertBandBackfillRows(serverMain, accepted, mayBeOverwritten);
+            }
+        });
+    }
+
+    @Test
+    public void testHttpExecViewInsertRefusalRollbackFaultLoggedCritical() throws Exception {
+        // An INSERT over /exec writes 5,000 rows into the view, one past its frozen zone, so the view refuses the commit,
+        // and the rollback of the refused transaction fails: the files facade fails the mmap that remaps the transaction's
+        // first WAL page, as the 5,000 rows of 16-byte WAL timestamps span two 64 KiB pages. The client gets the refusal,
+        // and /exec logs the refusal's message alone, so the WAL writer logs the fault, which distressed it, as a critical
+        // line with the fault's stack trace. The pool expels the writer, and the next INSERT lands through a new one. A
+        // refusal whose rollback succeeds logs no critical line.
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    ff,
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE.getEnvVarName(), "65536"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, engine);
+                final TableToken viewToken = engine.verifyTableName("v");
+                final long viewSeqTxn = seqTxn(engine, "v");
+                final ViewWriterReleases writerReleases = new ViewWriterReleases();
+                engine.setPoolListener(writerReleases);
+                final int walId = installRollbackFault(engine, viewToken, ff);
+                final int releasedCount = writerReleases.getReleasedCount();
+                capture.start();
+                final String insert = twoPageInsertSql("f");
+                Assert.assertEquals(
+                        "400 {\"query\":\"" + insert + "\",\"error\":\"" + MANAGED_ZONE_MESSAGE + "\",\"position\":0}",
+                        execOverHttp(serverMain, insert)
+                );
+                writerReleases.awaitReleased(releasedCount + 1);
+                capture.drain();
+                Assert.assertEquals(1, ff.faultCount.get());
+                assertDiscardedRows(capture, 5_000, "00:00", "12:45", MANAGED_ZONE_MESSAGE);
+                assertRollbackFaultCriticalLine(capture, walId);
+                // the refusal's message names no fault
+                assertLogCount(
+                        capture,
+                        "Z E i\\.q\\.c\\.h\\.p\\.JsonQueryProcessorState \\[\\d+] error \\[msg="
+                                + Pattern.quote("`" + MANAGED_ZONE_MESSAGE + "`, errno=-1, q=`" + insert + "`]") + "\\r?\\n",
+                        1
+                );
+                Assert.assertEquals(1, writerReleases.expelledCount.get());
+                Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+
+                Assert.assertEquals("200 {\"dml\":\"OK\"}", execOverHttp(serverMain, "INSERT INTO v VALUES ('f', 42.0, '2024-09-10T01:00')"));
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn(engine, "v"));
+                awaitRefreshed(engine, "v", 1, true);
+                // none of the 5,000 rows landed
+                serverMain.assertSql("select * from v where sym = 'f'", """
+                        sym\tprice\tts
+                        f\t42.0\t2024-09-10T01:00:00.000000Z
+                        """);
+
+                // a clean refusal through the new writer, whose validator is the view's own
+                capture.start();
+                final String managedRowInsert = "INSERT INTO v VALUES ('g', 1.0, '2024-09-10T12:45')";
+                Assert.assertEquals(
+                        "400 {\"query\":\"" + managedRowInsert + "\",\"error\":\"" + MANAGED_ZONE_MESSAGE + "\",\"position\":0}",
+                        execOverHttp(serverMain, managedRowInsert)
+                );
+                capture.drain();
+                assertDiscardedRows(capture, 1, "12:45", "12:45", MANAGED_ZONE_MESSAGE);
+                assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 0);
+                Assert.assertEquals(1, ff.faultCount.get());
+                Assert.assertEquals(1, writerReleases.expelledCount.get());
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn(engine, "v"));
+                serverMain.assertSql("select count() from v where sym = 'g'", "count\n0\n");
+                serverMain.assertSql(
+                        "select view_status, invalidation_reason from materialized_views() where view_name = 'v'",
+                        "view_status\tinvalidation_reason\n" +
+                                "valid\t\n"
+                );
+            } finally {
+                capture.stop();
             }
         });
     }
@@ -1361,9 +1446,10 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // transaction fails: the files facade fails the mmap that remaps the transaction's first WAL page, as the 5,000
         // rows of 16-byte WAL timestamps span two 64 KiB pages. The writer is distressed, a server fault on top of the
         // sender's bad data, so the server logs the refusal with its stack trace and the rollback fault, and the commit
-        // interval logs it as one critical line, where the max-uncommitted-rows commit logs two. The commit interval
-        // refuses no line: the connection stays open, and its next row closes the distressed writer, which the pool
-        // expels, and lands through a new one.
+        // interval logs it as one ILP critical line, where the max-uncommitted-rows commit logs two. The WAL writer logs
+        // the failed rollback as a critical line of its own, with the fault's stack trace. The commit interval refuses no
+        // line: the connection stays open, and its next row closes the distressed writer, which the pool expels, and
+        // lands through a new one.
         final RollbackFaultFacade ff = new RollbackFaultFacade();
         TestUtils.assertMemoryLeak(() -> {
             final LogCapture capture = new LogCapture();
@@ -1406,6 +1492,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         MMAP_FAULT_REGEX
                 );
                 assertIntervalCommitCriticalLine(capture, MANAGED_ZONE_MESSAGE);
+                assertRollbackFaultCriticalLine(capture, walId);
                 // Every other critical line is the commit interval retrying the distressed writer, which it does only when
                 // an interval elapses before the next row arrives.
                 final String distressedMessage = "WAL writer is distressed and cannot be used any more [table=v, wal=" + walId + ']';
@@ -1445,8 +1532,10 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // facade fails the mmap that remaps the transaction's first WAL page, as the 5,000 rows of 16-byte WAL timestamps
         // span two 64 KiB pages. The writer is distressed, a server fault on top of the sender's bad data, so the server
         // logs the refusal with its stack trace and the rollback fault, and answers the line that met the commit at
-        // cairo.max.uncommitted.rows as a writer fault, with two critical lines. The pool expels the writer, and a new
-        // connection's row lands. The commit as the connection closes fails the same way, without the critical lines.
+        // cairo.max.uncommitted.rows as a writer fault, with two ILP critical lines. The pool expels the writer, and a new
+        // connection's row lands. The commit as the connection closes fails the same way, without the ILP critical lines.
+        // At either commit the WAL writer logs the failed rollback as a critical line of its own, with the fault's stack
+        // trace.
         final RollbackFaultFacade ff = new RollbackFaultFacade();
         TestUtils.assertMemoryLeak(() -> {
             final LogCapture capture = new LogCapture();
@@ -1477,6 +1566,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         MMAP_FAULT_REGEX
                 );
                 assertWriterFaultLines(capture, MANAGED_ZONE_MESSAGE);
+                assertRollbackFaultCriticalLine(capture, walId);
                 // the connection's close finds the writer distressed
                 assertLogCount(capture, "Z E i\\.q\\.c\\.l\\.t\\.TableUpdateDetails cannot commit writer transaction, rolling back before releasing it \\[table=v~\\d+,ex="
                         + Pattern.quote("io.questdb.cairo.CairoException: [0] WAL writer is distressed and cannot be used any more [table=v, wal=" + walId + ']'), 1);
@@ -1491,7 +1581,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 Assert.assertEquals(viewSeqTxn + 1, seqTxn(engine, "v"));
 
                 // at the commit as the connection closes
-                installRollbackFault(engine, viewToken, ff);
+                final int closeWalId = installRollbackFault(engine, viewToken, ff);
                 releasedCount = writerReleases.getReleasedCount();
                 capture.start();
                 try (Sender sender = newTcpSender()) {
@@ -1508,6 +1598,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         MMAP_FAULT_REGEX
                 );
                 assertNoCriticalIlpLine(capture);
+                assertRollbackFaultCriticalLine(capture, closeWalId);
                 Assert.assertEquals(2, writerReleases.expelledCount.get());
                 sendFreshViewRow(serverMain, "g");
                 serverMain.assertSql("select * from v where sym = 'g'", """
@@ -1977,6 +2068,75 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testPgWireViewCommitRefusalRollbackFaultLoggedCritical() throws Exception {
+        // A pg-wire INSERT in autocommit writes 5,000 rows into the view, one past its frozen zone. The commit checks the
+        // rows before any table commits, and the frozen zone can shrink before the view's commit checks them again, as
+        // when a refresh starts in between: a validator that passes its first check and runs the view's own on the
+        // second forces that order. The commit refuses the rows, and the rollback of the refused transaction fails: the
+        // files facade fails the mmap that remaps the transaction's first WAL page. The client gets the refusal's message
+        // alone, so the WAL writer logs the fault, which distressed it, as a critical line with the fault's stack trace.
+        // The connection stays open, the pool expels the writer, and the connection's next INSERT lands through a new one.
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    ff,
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE.getEnvVarName(), "65536"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, engine);
+                final TableToken viewToken = engine.verifyTableName("v");
+                final long viewSeqTxn = seqTxn(engine, "v");
+                final ViewWriterReleases writerReleases = new ViewWriterReleases();
+                engine.setPoolListener(writerReleases);
+                final int walId = installRollbackFault(engine, viewToken, ff, 1);
+                final int releasedCount = writerReleases.getReleasedCount();
+                final Properties properties = new Properties();
+                properties.setProperty("user", "admin");
+                properties.setProperty("password", "quest");
+                try (
+                        Connection connection = DriverManager.getConnection(getPgConnectionUri(serverMain.getPgWireServerPort()), properties);
+                        Statement statement = connection.createStatement()
+                ) {
+                    capture.start();
+                    try {
+                        statement.executeUpdate(twoPageInsertSql("p"));
+                        Assert.fail("the view must refuse the INSERT");
+                    } catch (PSQLException e) {
+                        Assert.assertNotNull(e.getServerErrorMessage());
+                        TestUtils.assertEquals(MANAGED_ZONE_MESSAGE, e.getServerErrorMessage().getMessage());
+                    }
+                    writerReleases.awaitReleased(releasedCount + 1);
+                    capture.drain();
+                    Assert.assertFalse(connection.isClosed());
+                    Assert.assertEquals(1, ff.faultCount.get());
+                    assertDiscardedRows(capture, 5_000, "00:00", "12:45", MANAGED_ZONE_MESSAGE);
+                    assertRollbackFaultCriticalLine(capture, walId);
+                    Assert.assertEquals(1, writerReleases.expelledCount.get());
+                    Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+
+                    Assert.assertEquals(1, statement.executeUpdate("INSERT INTO v VALUES ('p', 42.0, '2024-09-10T01:00')"));
+                }
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn(engine, "v"));
+                awaitRefreshed(engine, "v", 1, true);
+                // none of the 5,000 rows landed
+                serverMain.assertSql("select * from v where sym = 'p'", """
+                        sym\tprice\tts
+                        p\t42.0\t2024-09-10T01:00:00.000000Z
+                        """);
+                serverMain.assertSql(
+                        "select view_status, invalidation_reason from materialized_views() where view_name = 'v'",
+                        "view_status\tinvalidation_reason\n" +
+                                "valid\t\n"
+                );
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testQwpDurableAckRetryReplaysUndurableFrames() throws Exception {
         // A sender that asks for a durable ack trims a frame only once the server reports its commit durable, so a
         // retry replays from the oldest frame that is not durable yet: frames before the refused one, which the server
@@ -2373,6 +2533,19 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         assertCommitErrorWithoutStackTrace(capture, viewName, refusal);
     }
 
+    // The WAL writer of view v with the WAL id logged the failed rollback of a refused transaction once, as the only
+    // critical line it logged: the failed remap of a 64 KiB WAL page that RollbackFaultFacade injects, with its stack
+    // trace.
+    private static void assertRollbackFaultCriticalLine(LogCapture capture, int walId) {
+        assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 1);
+        assertLogCount(
+                capture,
+                "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table=v~\\d+, walId="
+                        + walId + ", ex=" + MMAP_FAULT_REGEX + "\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n",
+                1
+        );
+    }
+
     // The server answered the ILP/TCP line whose commit of view rows failed as a writer fault: two critical lines that
     // quote the failure, and no refused-line error.
     private static void assertWriterFaultLines(LogCapture capture, String failure) {
@@ -2500,6 +2673,25 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
     }
 
+    // Runs the statement over /exec through the HTTP client, and returns the answer's status code and body, as
+    // "<status> <body>".
+    private static String execOverHttp(TestServerMain serverMain, String sql) {
+        try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance()) {
+            final HttpClient.Request request = httpClient.newRequest("localhost", serverMain.getHttpServerPort());
+            request.GET().url("/exec").query("query", sql);
+            try (HttpClient.ResponseHeaders headers = request.send()) {
+                headers.await();
+                final StringSink body = new StringSink();
+                final Response response = headers.getResponse();
+                Fragment fragment;
+                while ((fragment = response.recv()) != null) {
+                    Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), body);
+                }
+                return headers.getStatusCode().asAsciiCharSequence() + " " + body;
+            }
+        }
+    }
+
     private static void executeBackfill(PreparedStatement insert, long ts, boolean isAccepted) throws Exception {
         insert.setDouble(1, 1.0);
         insert.setString(2, Micros.toUSecString(ts));
@@ -2550,9 +2742,20 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     // the remap of the refused transaction's first WAL page as the writer rolls the transaction back. Returns the
     // writer's WAL id.
     private static int installRollbackFault(CairoEngine engine, TableToken viewToken, RollbackFaultFacade ff) {
+        return installRollbackFault(engine, viewToken, ff, 0);
+    }
+
+    // As installRollbackFault(CairoEngine, TableToken, RollbackFaultFacade), with the validator passing its first
+    // passedCheckCount checks unchecked: a pg-wire COMMIT checks the rows before it commits them, which checks them
+    // again, and a frozen zone that shrinks in between refuses them only at the commit.
+    private static int installRollbackFault(CairoEngine engine, TableToken viewToken, RollbackFaultFacade ff, int passedCheckCount) {
         final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+        final AtomicInteger checkCount = new AtomicInteger();
         try (WalWriter viewWriter = engine.getWalWriter(viewToken)) {
             viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                if (checkCount.incrementAndGet() <= passedCheckCount) {
+                    return;
+                }
                 try {
                     validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
                 } catch (CairoException e) {
@@ -2707,6 +2910,13 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         final String[] allEnvs = Arrays.copyOf(commitEnvs, commitEnvs.length + envs.length);
         System.arraycopy(envs, 0, allEnvs, commitEnvs.length, envs.length);
         return ff != null ? startWithEnvVariables(ff, allEnvs) : startWithEnvVariables(allEnvs);
+    }
+
+    // An INSERT into view v of 5,000 rows with the symbol, a microsecond apart from 2024-09-10T00:00, but for row 2,501 at
+    // 12:45, past the frozen zone. Their 16-byte WAL timestamps span two 64 KiB WAL pages.
+    private static String twoPageInsertSql(String sym) {
+        return "INSERT INTO v SELECT '" + sym + "', x::DOUBLE, "
+                + "(CASE WHEN x = 2_501 THEN 1_725_972_300_000_000 ELSE 1_725_926_399_999_999 + x END)::TIMESTAMP FROM long_sequence(5_000)";
     }
 
     // Writes a fuzz flush's rows in the given order: -1 - i is view row i, of the kind viewRowKinds[i], any other value

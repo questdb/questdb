@@ -34,6 +34,7 @@ import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.InsertOperation;
+import io.questdb.cairo.wal.WalPreCommitValidator;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -41,12 +42,19 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 import static io.questdb.test.tools.TestUtils.assertContains;
 
@@ -62,6 +70,9 @@ import static io.questdb.test.tools.TestUtils.assertContains;
 public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     // the backfill gate's refusal, which the commit-time check repeats for a view without a frozen zone
     private static final String GATE_MESSAGE = "cannot modify materialized view [view=price_1h]";
+    // the failed remap of a WAL page of Files.PAGE_SIZE that RollbackFaultFacade injects, as the WAL writer reports it
+    private static final String MMAP_FAULT_REGEX = "io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+] could not mmap column \\[fd=\\d+, size="
+            + Files.PAGE_SIZE + ']';
     // the refusal of a view without a frozen zone that gains one once its WAL applies a SET REFRESH LIMIT
     private static final String PENDING_LIMIT_MESSAGE = "cannot modify materialized view until its REFRESH LIMIT applies [view=price_1h]";
 
@@ -664,6 +675,172 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
             final long latestTs = parseFloorPartialTimestamp("9999-12-31T23:59:59.999999");
             assertRejectedByGate(validator, latestTs, latestTs);
             assertRejectedByGate(validator, 0, managedTs);
+        });
+    }
+
+    @Test
+    public void testWalWriterLogsNoRollbackFaultLineForCleanRefusal() throws Exception {
+        // A refusal whose rollback succeeds is the sender's bad data: the writer rolls back a refused transaction that
+        // spans two WAL append pages, which remaps the first, stays healthy and logs no critical line, through commit()
+        // and prepareCommit(). A validator fault other than a CairoException distresses the writer before the rollback,
+        // which the writer then skips, so it logs no critical line either.
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        assertMemoryLeak(() -> {
+            createRefreshedView();
+            setRefreshLimit("1 HOUR");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final String refusal = managedZoneMessage("2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00");
+            final LogCapture capture = new LogCapture();
+            try {
+                for (boolean isPrepared : new boolean[]{false, true}) {
+                    capture.start();
+                    final long viewSeqTxn = viewSeqTxn();
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        appendTwoPageTransaction(walWriter);
+                        try {
+                            commitOrPrepare(walWriter, isPrepared);
+                            Assert.fail("expected the managed-zone row to be refused [isPrepared=" + isPrepared + ']');
+                        } catch (CairoException e) {
+                            TestUtils.assertEquals(refusal, e.getFlyweightMessage());
+                            Assert.assertEquals(0, e.getSuppressed().length);
+                        }
+                        Assert.assertFalse(walWriter.isDistressed());
+                        Assert.assertFalse(walWriter.isCommitPrepared());
+                        Assert.assertEquals(0, walWriter.getUncommittedRowCount());
+                        appendViewRow(walWriter, isPrepared ? 6.0 : 5.0, "2024-09-10T10:00");
+                        walWriter.commit();
+                    }
+                    Assert.assertEquals(viewSeqTxn + 1, viewSeqTxn());
+                    capture.drain();
+                    assertDiscardedTwoPageTransaction(capture, refusal);
+                    assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 0);
+                }
+
+                for (boolean isPrepared : new boolean[]{false, true}) {
+                    capture.start();
+                    final long viewSeqTxn = viewSeqTxn();
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        walWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                            throw new RuntimeException("simulated validator fault");
+                        });
+                        appendTwoPageTransaction(walWriter);
+                        try {
+                            commitOrPrepare(walWriter, isPrepared);
+                            Assert.fail("expected the validator's runtime exception to propagate [isPrepared=" + isPrepared + ']');
+                        } catch (RuntimeException e) {
+                            Assert.assertEquals("simulated validator fault", e.getMessage());
+                            Assert.assertEquals(0, e.getSuppressed().length);
+                        }
+                        Assert.assertTrue(walWriter.isDistressed());
+                        Assert.assertFalse(walWriter.isCommitPrepared());
+                    }
+                    Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+                    capture.drain();
+                    assertLogCount(capture, "pre-commit check refused the transaction", 0);
+                    assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 0);
+                }
+            } finally {
+                capture.stop();
+            }
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t5.0\t2024-09-10T10:00:00.000000Z
+                    a\t6.0\t2024-09-10T10:00:00.000000Z
+                    a\t8.0\t2024-09-10T10:00:00.000000Z
+                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testWalWriterLogsRefusedTransactionRollbackFaultAsCritical() throws Exception {
+        // The writer refuses a transaction for its pre-commit validator and rolls it back, and the rollback fails: the
+        // files facade fails the mmap that remaps the transaction's first WAL page, as its 16-byte WAL timestamps span
+        // two pages. The writer is distressed, a server fault that a caller which logs only the refusal's message would
+        // leave out of the log: the writer logs the fault as one critical line with its stack trace, keeps it as
+        // suppressed on the refusal and rethrows the refusal. Through commit() and prepareCommit(), for a row past the
+        // frozen zone, and for a write handle that outlives SET REFRESH LIMIT 0. The pool expels the distressed writer,
+        // and a new one commits a frozen-zone row.
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            createRefreshedView();
+            setRefreshLimit("1 HOUR");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final String managedZoneRefusal = managedZoneMessage("2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00");
+            final RollbackFaultCase[] cases = {
+                    new RollbackFaultCase(false, false, managedZoneRefusal),
+                    new RollbackFaultCase(true, false, managedZoneRefusal),
+                    new RollbackFaultCase(false, true, GATE_MESSAGE)
+            };
+            final LogCapture capture = new LogCapture();
+            try {
+                for (int i = 0; i < cases.length; i++) {
+                    final RollbackFaultCase rollbackFaultCase = cases[i];
+                    capture.start();
+                    final int walId;
+                    final long viewSeqTxn;
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        walId = walWriter.getWalId();
+                        walWriter.setPreCommitValidator(newRollbackFaultValidator(viewToken, ff));
+                        appendTwoPageTransaction(walWriter);
+                        if (rollbackFaultCase.isRefreshLimitRemoved()) {
+                            setRefreshLimit("0 HOUR");
+                        }
+                        viewSeqTxn = viewSeqTxn();
+                        try {
+                            commitOrPrepare(walWriter, rollbackFaultCase.isPrepared());
+                            Assert.fail("expected the refusal " + rollbackFaultCase);
+                        } catch (CairoException e) {
+                            TestUtils.assertEquals(rollbackFaultCase.refusal(), e.getFlyweightMessage());
+                            Assert.assertFalse(e.isCritical());
+                            Assert.assertEquals(rollbackFaultCase.isRefreshLimitRemoved(), e.isSchemaMismatch());
+                            Assert.assertEquals(!rollbackFaultCase.isRefreshLimitRemoved(), e.isManagedZoneRefusal());
+                            final Throwable[] suppressed = e.getSuppressed();
+                            Assert.assertEquals(1, suppressed.length);
+                            Assert.assertTrue(suppressed[0] instanceof CairoException);
+                            final CairoException fault = (CairoException) suppressed[0];
+                            Assert.assertTrue(fault.isCritical());
+                            Assert.assertTrue(
+                                    fault.getMessage(),
+                                    Pattern.matches("could not mmap column \\[fd=\\d+, size=" + Files.PAGE_SIZE + ']', fault.getFlyweightMessage())
+                            );
+                        }
+                        Assert.assertEquals(i + 1, ff.faultCount.get());
+                        Assert.assertTrue(walWriter.isDistressed());
+                        Assert.assertFalse(walWriter.isCommitPrepared());
+                    }
+                    Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+                    capture.drain();
+                    assertDiscardedTwoPageTransaction(capture, rollbackFaultCase.refusal());
+                    assertRollbackFaultCriticalLine(capture, "price_1h", walId, MMAP_FAULT_REGEX);
+
+                    // the pool expelled the distressed writer, and a new one takes the next frozen-zone row
+                    if (rollbackFaultCase.isRefreshLimitRemoved()) {
+                        setRefreshLimit("1 HOUR");
+                    }
+                    final long followUpSeqTxn = viewSeqTxn();
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        Assert.assertNotEquals(walId, walWriter.getWalId());
+                        appendViewRow(walWriter, 5.0 + i, "2024-09-10T10:00");
+                        walWriter.commit();
+                    }
+                    Assert.assertEquals(followUpSeqTxn + 1, viewSeqTxn());
+                }
+            } finally {
+                capture.stop();
+            }
+            drainWalAndMatViewQueues();
+            // none of the refused rows landed
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t5.0\t2024-09-10T10:00:00.000000Z
+                    a\t6.0\t2024-09-10T10:00:00.000000Z
+                    a\t7.0\t2024-09-10T10:00:00.000000Z
+                    a\t8.0\t2024-09-10T10:00:00.000000Z
+                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                    """);
         });
     }
 
@@ -1358,11 +1535,37 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30");
     }
 
+    // Appends a transaction that spans two WAL append pages of Files.PAGE_SIZE, as a WAL timestamp takes 16 bytes:
+    // Files.PAGE_SIZE / 16 + 1 frozen-zone rows a microsecond apart from 09:00, then a row at 11:30, past the frozen zone.
+    private static void appendTwoPageTransaction(WalWriter walWriter) {
+        final long frozenLo = parseFloorPartialTimestamp("2024-09-10T09:00");
+        for (int i = 0, n = (int) (Files.PAGE_SIZE / 16 + 1); i < n; i++) {
+            final TableWriter.Row row = walWriter.newRow(frozenLo + i);
+            row.putSym(0, "a");
+            row.putDouble(1, i);
+            row.append();
+        }
+        appendViewRow(walWriter, 95.0, "2024-09-10T11:30");
+    }
+
     private static void appendViewRow(WalWriter walWriter, double price, String ts) {
         final TableWriter.Row row = walWriter.newRow(parseFloorPartialTimestamp(ts));
         row.putSym(0, "a");
         row.putDouble(1, price);
         row.append();
+    }
+
+    // The view's writer refused the transaction that appendTwoPageTransaction() appended for the reason, and logged the
+    // rows that it discarded once.
+    private static void assertDiscardedTwoPageTransaction(LogCapture capture, String reason) {
+        assertLogCount(capture, "pre-commit check refused the transaction", 1);
+        assertLogCount(
+                capture,
+                "Z E i\\.q\\.c\\.w\\.WalWriter pre-commit check refused the transaction, discarding its rows \\[table=price_1h~\\d+, "
+                        + Pattern.quote("rows=" + (Files.PAGE_SIZE / 16 + 2) + ", minTs=2024-09-10T09:00:00.000000Z, maxTs=2024-09-10T11:30:00.000000Z, reason="
+                        + reason + ']'),
+                1
+        );
     }
 
     private static void assertInsertRejectedByGate(InsertOperation insert, double price, String ts) throws SqlException {
@@ -1372,6 +1575,10 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         } catch (CairoException e) {
             TestUtils.assertEquals(GATE_MESSAGE, e.getFlyweightMessage());
         }
+    }
+
+    private static void assertLogCount(LogCapture capture, String regex, int expectedCount) {
+        Assert.assertEquals(regex, expectedCount, capture.countLoggedRE(regex));
     }
 
     // The refusal of a view without a frozen zone repeats at every write: it carries the schema-mismatch marker.
@@ -1429,6 +1636,27 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         }
     }
 
+    // The view's WAL writer logged the failed rollback of a refused transaction once, as the only critical line it
+    // logged: the view, the writer's WAL id and the fault that faultRegex matches, with the fault's stack trace.
+    private static void assertRollbackFaultCriticalLine(LogCapture capture, String viewName, int walId, String faultRegex) {
+        assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 1);
+        assertLogCount(
+                capture,
+                "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table="
+                        + Pattern.quote(viewName) + "~\\d+, walId=" + walId + ", ex=" + faultRegex + "\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n",
+                1
+        );
+    }
+
+    // Commits the writer's transaction, or prepares its commit, as a QWP commit batch does under SYNC and ADAPTIVE.
+    private static void commitOrPrepare(WalWriter walWriter, boolean isPrepared) {
+        if (isPrepared) {
+            walWriter.prepareCommit();
+        } else {
+            walWriter.commit();
+        }
+    }
+
     // INSERT with the price and the timestamp as bind variables, which each execution reads anew.
     private static InsertOperation compileInsert(SqlCompiler compiler) throws SqlException {
         bindVariableService.clear();
@@ -1464,6 +1692,20 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
                 + boundaryBucketFloor + ".000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
     }
 
+    // The view's own validator, which arms the files facade to fail the thread's next mmap when it refuses: the remap
+    // of the refused transaction's first WAL page as the writer rolls the transaction back.
+    private static WalPreCommitValidator newRollbackFaultValidator(TableToken viewToken, RollbackFaultFacade ff) {
+        final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+        return (txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+            try {
+                validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+            } catch (CairoException e) {
+                ff.faultThread = Thread.currentThread();
+                throw e;
+            }
+        };
+    }
+
     private static MatViewBackfillValidator newValidator() {
         final TableToken viewToken = engine.verifyTableName("price_1h");
         return new MatViewBackfillValidator(engine, viewToken);
@@ -1476,5 +1718,26 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
 
     private static long viewSeqTxn() {
         return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("price_1h"));
+    }
+
+    // A refused transaction whose rollback fails: committed or prepared, and refused for a row past the frozen zone or,
+    // once SET REFRESH LIMIT 0 has applied, for want of a frozen zone, with the refusal's message.
+    private record RollbackFaultCase(boolean isPrepared, boolean isRefreshLimitRemoved, String refusal) {
+    }
+
+    // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
+    private static class RollbackFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private volatile Thread faultThread;
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (faultThread == Thread.currentThread()) {
+                faultThread = null;
+                faultCount.incrementAndGet();
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
+        }
     }
 }

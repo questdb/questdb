@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.http.processors;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
@@ -40,24 +41,33 @@ import io.questdb.cutlass.line.tcp.LineTcpParser;
 import io.questdb.cutlass.line.tcp.LineWalAppender;
 import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 public class LineHttpTudCacheTest extends AbstractCairoTest {
     // base max 12:00 and REFRESH LIMIT 1 HOUR put the view's boundary bucket floor at 11:00
     private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
             + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
             + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // the failed remap of a WAL page of Files.PAGE_SIZE that RollbackFaultFacade injects, as the WAL writer reports it
+    private static final String MMAP_FAULT_REGEX = "io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+] could not mmap column \\[fd=\\d+, size="
+            + Files.PAGE_SIZE + ']';
     private static final String SERVER_TIMESTAMP_MESSAGE = "table: v; backfill row without a designated timestamp takes the server's time, "
             + "which falls in or past the managed zone of the materialized view";
 
@@ -351,6 +361,102 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCommitAllViewRefusedAtCommitAfterEarlyCheckRollbackFault() throws Exception {
+        // As testCommitAllViewRefusedAtCommitAfterEarlyCheck(), with Files.PAGE_SIZE / 16 + 1 view rows, whose 16-byte WAL
+        // timestamps span two WAL append pages of Files.PAGE_SIZE, and the rollback of the refused transaction failing:
+        // the files facade fails the mmap that remaps its first page. The refusal carries the fault as suppressed, which
+        // the table's entry logs with the refusal and both stack traces, and the WAL writer logs the fault, which
+        // distressed it, as a critical line with its stack trace. The request discards its rows, the pool expels the
+        // writer, and a new connection's request lands a frozen-zone row through a new one.
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            createBackfillableView();
+            final TableToken viewToken = engine.verifyTableName("v");
+            final AtomicInteger validationCount = new AtomicInteger();
+            final AtomicReference<CairoException> refusal = new AtomicReference<>();
+            final long viewSeqTxn = seqTxn("v");
+            final LogCapture capture = new LogCapture();
+            try {
+                final int walId;
+                try (IlpRequest request = new IlpRequest()) {
+                    final long frozenLo = micros("2024-09-10T00:00");
+                    WalTableUpdateDetails viewTud = null;
+                    for (int i = 0, n = (int) (Files.PAGE_SIZE / 16 + 1); i < n; i++) {
+                        viewTud = request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=1.0 " + (frozenLo + i));
+                    }
+                    final WalWriter viewWriter = (WalWriter) viewTud.getWriter();
+                    walId = viewWriter.getWalId();
+                    viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                        if (validationCount.incrementAndGet() > 1) {
+                            ff.faultThread = Thread.currentThread();
+                            refusal.set(CairoException.managedZoneRefusal().put("frozen zone moved [view=v]"));
+                            throw refusal.get();
+                        }
+                    });
+                    try {
+                        capture.start();
+                        final Throwable failure = request.commitAllFailure();
+                        Assert.assertSame(refusal.get(), failure);
+                        final CairoException e = (CairoException) failure;
+                        TestUtils.assertEquals("frozen zone moved [view=v]", e.getFlyweightMessage());
+                        Assert.assertTrue(e.isManagedZoneRefusal());
+                        final Throwable[] suppressed = e.getSuppressed();
+                        Assert.assertEquals(1, suppressed.length);
+                        Assert.assertTrue(suppressed[0] instanceof CairoException);
+                        final CairoException fault = (CairoException) suppressed[0];
+                        Assert.assertTrue(fault.isCritical());
+                        Assert.assertTrue(
+                                fault.getMessage(),
+                                Pattern.matches("could not mmap column \\[fd=\\d+, size=" + Files.PAGE_SIZE + ']', fault.getFlyweightMessage())
+                        );
+                        Assert.assertEquals(2, validationCount.get());
+                        Assert.assertEquals(1, ff.faultCount.get());
+                        Assert.assertTrue(viewWriter.isDistressed());
+                        Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+                    } finally {
+                        viewWriter.setPreCommitValidator(new MatViewBackfillValidator(engine, viewToken));
+                    }
+                    request.discard();
+                }
+                Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                capture.drain();
+                assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 1);
+                assertLogCount(
+                        capture,
+                        "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table=v~\\d+, walId="
+                                + walId + ", ex=" + MMAP_FAULT_REGEX + "\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n",
+                        1
+                );
+                assertLogCount(
+                        capture,
+                        "Z E i\\.q\\.c\\.l\\.t\\.TableUpdateDetails could not commit \\[table=v~\\d+, e="
+                                + Pattern.quote("io.questdb.cairo.CairoException: [-1] frozen zone moved [view=v]")
+                                + "\\r?\\n(\\tat [^\\n]*\\n)+\\tSuppressed: " + MMAP_FAULT_REGEX + "\\r?\\n",
+                        1
+                );
+            } finally {
+                capture.stop();
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=7.0 " + micros("2024-09-10T08:00"));
+                request.commitAll();
+            }
+            Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            // none of the refused rows landed
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testGetTableUpdateDetailsRefusesViewWithPendingLimitAsRetriable() throws Exception {
         // The backfill gate refuses a view without REFRESH LIMIT. While a SET REFRESH LIMIT waits in the view's WAL, the
         // WAL apply opens the gate without user action, so the lookup refuses with the managed-zone marker, which the
@@ -428,6 +534,10 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    private static void assertLogCount(LogCapture capture, String regex, int expectedCount) {
+        Assert.assertEquals(regex, expectedCount, capture.countLoggedRE(regex));
     }
 
     // Collects garbage until no referent is reachable, then asserts that none is. A full
@@ -539,6 +649,22 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             if (isRefusing && tableToken.getTableName().equals(refusedTableName)) {
                 throw CairoException.authorization().put("insert refused [table=").put(tableToken.getTableName()).put(']');
             }
+        }
+    }
+
+    // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
+    private static class RollbackFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private volatile Thread faultThread;
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (faultThread == Thread.currentThread()) {
+                faultThread = null;
+                faultCount.incrementAndGet();
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
         }
     }
 

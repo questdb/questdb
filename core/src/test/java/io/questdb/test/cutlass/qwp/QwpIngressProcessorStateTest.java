@@ -68,6 +68,8 @@ import io.questdb.cutlass.qwp.server.QwpTudCache;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.CharSequenceLongHashMap;
 import io.questdb.std.CharSequenceObjHashMap;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.LongList;
 import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
@@ -84,6 +86,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -97,6 +100,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     private static final int[] DECIMAL_PRECISIONS = {18, 38, 76};
@@ -107,6 +111,9 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
             + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
             + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // the failed remap of a WAL page of Files.PAGE_SIZE that RollbackFaultFacade injects, as the WAL writer reports it
+    private static final String MMAP_FAULT_REGEX = "io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+] could not mmap column \\[fd=\\d+, size="
+            + Files.PAGE_SIZE + ']';
     private static final String SERVER_TIMESTAMP_MESSAGE = "backfill row without a designated timestamp takes the server's time, "
             + "which falls in or past the managed zone of materialized view [view=v]";
 
@@ -303,6 +310,26 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         // under NOSYNC the batch commits table by table, and the view's commit refuses
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         assertCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoin("cannot modify materialized view [view=v]");
+    }
+
+    @Test
+    public void testCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoinRollbackFault() throws Exception {
+        // under the suite's ADAPTIVE mode the batch prepares each table's commit first, and the prepare refuses
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        assertCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoinRollbackFault(
+                "commit batch prepare failed [table=v]: cannot modify materialized view [view=v]",
+                "commit batch prepare error"
+        );
+    }
+
+    @Test
+    public void testCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoinRollbackFaultNosync() throws Exception {
+        // under NOSYNC the batch commits table by table, and the view's commit refuses
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoinRollbackFault(
+                "cannot modify materialized view [view=v]",
+                "commit batch error"
+        );
     }
 
     @Test
@@ -8120,6 +8147,77 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         });
     }
 
+    // As assertCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoin(), with a view block of Files.PAGE_SIZE / 16 + 1 rows,
+    // whose 16-byte WAL timestamps span two WAL append pages of Files.PAGE_SIZE, and the rollback of the refused
+    // transaction failing: the files facade fails the mmap that remaps its first page. The batch gets the same answer, and
+    // its error line, which batchErrorLine starts, carries the fault as suppressed on the refusal; the WAL writer logs
+    // the fault, which distressed it, as a critical line with its stack trace.
+    private void assertCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoinRollbackFault(String expectedError, String batchErrorLine) throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            createBackfillableView();
+            final TableToken viewToken = engine.verifyTableName("v");
+            LineHttpProcessorConfiguration config = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final long viewSeqTxn;
+            final int walId;
+            final LogCapture capture = new LogCapture();
+            try {
+                try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, config)) {
+                    state.of(1, AllowAllSecurityContext.INSTANCE);
+                    final long[] viewTimestamps = new long[(int) (Files.PAGE_SIZE / 16 + 1)];
+                    final long frozenLo = parseFloorPartialTimestamp("2024-09-10T08:00");
+                    for (int i = 0; i < viewTimestamps.length; i++) {
+                        viewTimestamps[i] = frozenLo + i;
+                    }
+                    prepareViewFrame(state, null, viewTimestamps);
+                    Assert.assertTrue(state.joinCommitBatch(0));
+                    state.clearMessageState();
+                    final WalWriter viewWriter = state.getCommitBatchWriter(0);
+                    Assert.assertEquals(viewTimestamps.length, viewWriter.getUncommittedRowCount());
+                    walId = viewWriter.getWalId();
+                    // the view's own validator, which arms the files facade to fail the thread's next mmap when it refuses
+                    final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+                    viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                        try {
+                            validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                        } catch (CairoException e) {
+                            ff.faultThread = Thread.currentThread();
+                            throw e;
+                        }
+                    });
+                    execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+                    drainWalAndMatViewQueues();
+                    Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+                    viewSeqTxn = seqTxn("v");
+                    capture.start();
+                    Assert.assertFalse(state.commitBatch());
+                    Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                    TestUtils.assertEquals(expectedError, state.getErrorText());
+                    Assert.assertEquals(0, state.getCommitBatchFailureSequence());
+                    Assert.assertEquals(1, ff.faultCount.get());
+                    Assert.assertTrue(viewWriter.isDistressed());
+                    state.abandonCommitBatch();
+                    state.clear();
+                }
+                capture.drain();
+                Assert.assertEquals(1, capture.countLoggedRE("Z C i\\.q\\.c\\.w\\.WalWriter "));
+                final String criticalLineRegex = "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table=v~\\d+, walId="
+                        + walId + ", ex=" + MMAP_FAULT_REGEX + "\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n";
+                Assert.assertEquals(criticalLineRegex, 1, capture.countLoggedRE(criticalLineRegex));
+                final String batchErrorLineRegex = "Z E i\\.q\\.c\\.q\\.s\\.QwpIngressProcessorState \\[1] " + batchErrorLine + " \\[table=v~\\d+, firstSeq=0]: "
+                        + Pattern.quote("io.questdb.cairo.CairoException: [-1] cannot modify materialized view [view=v]")
+                        + "\\r?\\n(\\tat [^\\n]*\\n)+\\tSuppressed: " + MMAP_FAULT_REGEX + "\\r?\\n";
+                Assert.assertEquals(batchErrorLineRegex, 1, capture.countLoggedRE(batchErrorLineRegex));
+            } finally {
+                capture.stop();
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertViewRowsUnchanged();
+        });
+    }
+
     // Renames table round_trip away and back, the first rename ahead of the second lookup when isFirstRenameBeforeLookup,
     // and appends a block that adds a column through the entry that lookup served: the row lands in round_trip.
     private void assertRenameRoundTripKeepsColumnAddRows(boolean isFirstRenameBeforeLookup) throws Exception {
@@ -8997,6 +9095,22 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
 
         void set(String dirName, long seqTxn) {
             watermarks.put(dirName, seqTxn);
+        }
+    }
+
+    // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
+    private static final class RollbackFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private volatile Thread faultThread;
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (faultThread == Thread.currentThread()) {
+                faultThread = null;
+                faultCount.incrementAndGet();
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
         }
     }
 

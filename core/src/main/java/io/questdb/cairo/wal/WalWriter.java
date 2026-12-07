@@ -3300,8 +3300,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     // leaving the writer healthy and reusable. Any other Throwable is treated as an internal validator fault -- the writer is marked
     // distressed first, so the pool expels this tenant and the next acquisition starts clean; rollback0() then
     // short-circuits (it no-ops once distressed) since a distressed writer's segment is truncated on close anyway.
-    // Either way, if rollback itself throws, the original cause is preserved via addSuppressed so the validator's
-    // rejection is not lost in diagnostics.
+    // When the rollback itself throws, the writer logs the fault at CRITICAL with its stack trace, because some callers
+    // log only the refusal's message, and keeps the fault as suppressed on the refusal it rethrows.
     private void validatePreCommit(byte txnType, byte dedupMode) {
         if (preCommitValidator != null) {
             try {
@@ -3322,6 +3322,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 try {
                     rollback0();
                 } catch (Throwable rollbackEx) {
+                    LOG.critical().$("could not roll back the refused transaction, WAL writer will be closed [table=").$(tableToken)
+                            .$(", walId=").$(walId)
+                            .$(", ex=").$(rollbackEx)
+                            .I$();
                     ex.addSuppressed(rollbackEx);
                 }
                 throw ex;
