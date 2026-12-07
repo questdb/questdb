@@ -55,6 +55,8 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.DateLocale;
+import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.TimeZoneRuleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
@@ -101,6 +103,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -25215,6 +25218,201 @@ public class TickExprTest {
                         leastAllocated < 1_024
                 );
             }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testValidateReusesAndTrimsCompileTmpScratch() throws Exception {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String[] zeroAllocExprs = {
+                "[$today-100d..$today]T09:00;1h",
+                "[$today-1000d..$today]T09:00;1h",
+                "[$today-7000d..$today]T09:00#Sat;1h",
+                "[$today+1d..$today+500d, $today-500d..$today]T09:00;1h"
+        };
+
+        // 1. Both 1-arg validate() overloads reuse tlCompileTmp with zero steady-state heap
+        // allocation and keep the retained scratch buffer bounded <= 4,096 longs.
+        final MicrosecondClock fixedMicroClock = () -> driver.toMicros(now);
+        final NanosecondClock fixedNanoClock = () -> driver.toNanos(now);
+        final CairoConfiguration fixedClockCfg = new DefaultCairoConfiguration(configuration.getDbRoot()) {
+            @Override
+            public MicrosecondClock getMicrosecondClock() {
+                return fixedMicroClock;
+            }
+
+            @Override
+            public NanosecondClock getNanosecondClock() {
+                return fixedNanoClock;
+            }
+        };
+        try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+            final ThreadMXBean bean = scope.getBean();
+            final long tid = Thread.currentThread().threadId();
+            for (String expr : zeroAllocExprs) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, fixedClockCfg, expr, 0, expr.length(), 0)) {
+                    for (int i = 0; i < 100; i++) {
+                        compiled.validate(now);
+                        compiled.validate((SqlExecutionContext) null);
+                    }
+                    long leastNowAlloc = Long.MAX_VALUE;
+                    long leastNullCtxAlloc = Long.MAX_VALUE;
+                    for (int round = 0; round < 5; round++) {
+                        final long b1 = bean.getThreadAllocatedBytes(tid);
+                        for (int i = 0; i < 50; i++) {
+                            compiled.validate(now);
+                        }
+                        leastNowAlloc = Math.min(leastNowAlloc, bean.getThreadAllocatedBytes(tid) - b1);
+
+                        final long b2 = bean.getThreadAllocatedBytes(tid);
+                        for (int i = 0; i < 50; i++) {
+                            compiled.validate((SqlExecutionContext) null);
+                        }
+                        leastNullCtxAlloc = Math.min(leastNullCtxAlloc, bean.getThreadAllocatedBytes(tid) - b2);
+                        if (leastNowAlloc == 0L && leastNullCtxAlloc == 0L) {
+                            break;
+                        }
+                    }
+                    Assert.assertEquals("50 validate(long) calls allocated bytes for " + expr, 0L, leastNowAlloc);
+                    Assert.assertEquals("50 validate(null) calls allocated bytes for " + expr, 0L, leastNullCtxAlloc);
+                    final int cap = IntervalUtils.getCompileTmpCapacityForTesting();
+                    Assert.assertTrue("tlCompileTmp should stay warm within 4096 longs, was " + cap, cap >= 202 && cap <= 4_096);
+                }
+            }
+        }
+
+        // 2. Oversized validations (> 4,096 longs) trim tlCompileTmp on exit for both overloads.
+        final CairoConfiguration highCapCfg = leafLimitConfiguration(256, 3_000, 100_000);
+        final SqlExecutionContext ctx = tickContext(now, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, false);
+        final String oversizedExpr = "[$today-2500d..$today]T09:00;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, oversizedExpr, 0, oversizedExpr.length(), 7)) {
+            compiled.validate(ctx);
+            Assert.assertTrue(
+                    "tlCompileTmp must trim <= 4096 after validate(ctx), was " + IntervalUtils.getCompileTmpCapacityForTesting(),
+                    IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096
+            );
+            compiled.validate(now);
+            Assert.assertTrue(
+                    "tlCompileTmp must trim <= 4096 after validate(now), was " + IntervalUtils.getCompileTmpCapacityForTesting(),
+                    IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096
+            );
+        }
+
+        // 3. Failure paths: cap overflow (default & oversized), parse-on-eval (ir == null), and
+        // circuit breaker interruption all clear and trim tlCompileTmp so subsequent compiles work.
+        final String overDefault = "[$today-1050d..$today]T09:00;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, overDefault, 0, overDefault.length(), 7)) {
+            try {
+                compiled.validate(ctx);
+                Assert.fail("Expected SqlException for validate(ctx)");
+            } catch (SqlException e) {
+                Assert.assertEquals(7, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1024)");
+            }
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            try {
+                compiled.validate(now);
+                Assert.fail("Expected SqlException for validate(now)");
+            } catch (SqlException e) {
+                Assert.assertEquals(7, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1024)");
+            }
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+
+        final CairoConfiguration midCapCfg = leafLimitConfiguration(256, 2_500, 100_000);
+        final String overMidCap = "[$today-2600d..$today]T09:00;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, midCapCfg, overMidCap, 0, overMidCap.length(), 9)) {
+            try {
+                compiled.validate(ctx);
+                Assert.fail("Expected SqlException for oversized validate(ctx)");
+            } catch (SqlException e) {
+                Assert.assertEquals(9, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 2500)");
+            }
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+
+        // Parse-on-evaluation path (repeating suffix forces ir == null -> IntervalUtils.parseTickExpr).
+        final String repeatingValid = "[$today-10d..$today]T09:00;1h;2h;2";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, repeatingValid, 0, repeatingValid.length(), 5)) {
+            compiled.validate(ctx);
+            compiled.validate(now);
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+        final String repeatingOver = "[$today-100d..$today]T09:00;1h;2h;20";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, repeatingOver, 0, repeatingOver.length(), 5)) {
+            try {
+                compiled.validate(ctx);
+                Assert.fail("Expected SqlException for repeating parse-on-eval validate(ctx)");
+            } catch (SqlException e) {
+                Assert.assertEquals(5, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 1024)");
+            }
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+
+        // Circuit breaker interruption during validate(ctx).
+        final SqlExecutionContext cancelCtx = tickContext(now, new TrippingCircuitBreaker(1, true), false);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, oversizedExpr, 0, oversizedExpr.length(), 3)) {
+            try {
+                compiled.validate(cancelCtx);
+                Assert.fail("Expected CairoException interruption");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertTrue(e.isCancellation());
+            }
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            // Subsequent validation on the same thread succeeds cleanly (scratch cleared in finally).
+            compiled.validate(ctx);
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+
+        // 4. Multi-threaded isolation: concurrent compile + validate across threads share no scratch.
+        final int threadCount = 4;
+        final CyclicBarrier barrier = new CyclicBarrier(threadCount);
+        final AtomicReference<Throwable> workerError = new AtomicReference<>();
+        final Thread[] workers = new Thread[threadCount];
+        for (int t = 0; t < threadCount; t++) {
+            final int id = t;
+            workers[t] = new Thread(() -> {
+                try {
+                    final SqlExecutionContext localCtx = tickContext(now, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, false);
+                    barrier.await();
+                    for (int iter = 0; iter < 25; iter++) {
+                        final String ok = zeroAllocExprs[(id + iter) % zeroAllocExprs.length];
+                        try (CompiledTickExpression c = IntervalUtils.compileTickExpr(driver, configuration, ok, 0, ok.length(), 0)) {
+                            c.validate(localCtx);
+                            c.validate(now);
+                        }
+                        try (CompiledTickExpression c = IntervalUtils.compileTickExpr(driver, highCapCfg, oversizedExpr, 0, oversizedExpr.length(), 0)) {
+                            c.validate(localCtx);
+                            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+                        }
+                        try (CompiledTickExpression c = IntervalUtils.compileTickExpr(driver, configuration, overDefault, 0, overDefault.length(), 11)) {
+                            try {
+                                c.validate(localCtx);
+                                Assert.fail("Expected cap error");
+                            } catch (SqlException e) {
+                                Assert.assertEquals(11, e.getPosition());
+                            }
+                        }
+                    }
+                } catch (Throwable th) {
+                    workerError.compareAndSet(null, th);
+                }
+            }, "tick-validate-scratch-" + id);
+            workers[t].start();
+        }
+        for (Thread worker : workers) {
+            worker.join();
+        }
+        if (workerError.get() != null) {
+            throw new AssertionError("Concurrent validate() failed", workerError.get());
         }
 
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());

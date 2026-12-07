@@ -9697,6 +9697,84 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testValidateWithExecutionContextZeroAllocAndSqlCompilePaths() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_val (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_val VALUES
+                    ('2024-01-10T09:30:00.000000Z', '2024-01-10T09:30:00.000000Z'),
+                    ('2025-01-24T09:30:00.000000Z', '2025-01-24T09:30:00.000000Z'),
+                    ('2025-01-24T15:00:00.000000Z', '2025-01-24T15:00:00.000000Z')
+                    """);
+            final long nowMicros = MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z");
+            setCurrentMicros(nowMicros);
+            try {
+                final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                final String expr = "[$today-1000d..$today]T09:00;1h";
+
+                // 1. Direct validate(SqlExecutionContext) allocates zero heap bytes in steady state
+                // for both microsecond and nanosecond timestamp drivers.
+                try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                    final ThreadMXBean bean = scope.getBean();
+                    final long tid = Thread.currentThread().threadId();
+                    for (int tsType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+                        final TimestampDriver driver = ColumnType.getTimestampDriver(tsType);
+                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                            for (int i = 0; i < 100; i++) {
+                                compiled.validate(sqlExecutionContext);
+                            }
+                            long leastAlloc = Long.MAX_VALUE;
+                            for (int round = 0; round < 5; round++) {
+                                final long before = bean.getThreadAllocatedBytes(tid);
+                                for (int i = 0; i < 50; i++) {
+                                    compiled.validate(sqlExecutionContext);
+                                }
+                                leastAlloc = Math.min(leastAlloc, bean.getThreadAllocatedBytes(tid) - before);
+                                if (leastAlloc == 0L) {
+                                    break;
+                                }
+                            }
+                            Assert.assertEquals("50 validate(sqlExecutionContext) calls allocated bytes", 0L, leastAlloc);
+                            final int cap = IntervalUtils.getCompileTmpCapacityForTesting();
+                            Assert.assertTrue("tlCompileTmp capacity out of expected range: " + cap, cap >= 2_002 && cap <= 4_096);
+                        }
+                    }
+                }
+
+                // 2. End-to-end SQL compile & execution through RuntimeIntervalModelBuilder (ts)
+                // and InTimestampTimestampFunctionFactory (ts2), including cap-overflow cleanup.
+                for (String col : new String[]{"ts", "ts2"}) {
+                    assertQuery("SELECT count() FROM t_val WHERE " + col + " IN '" + expr + "'")
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .returns("count\n2\n");
+                    Assert.assertTrue(col, IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+
+                    final String errSql = "SELECT count() FROM t_val WHERE " + col + " IN '[$today-1050d..$today]T09:00;1h'";
+                    assertExceptionNoLeakCheck(
+                            errSql,
+                            errSql.indexOf('\''),
+                            "Date range expansion produces too many intervals (max 1024)"
+                    );
+                    Assert.assertTrue(col, IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+
+                    // Table and compiler remain healthy after validation failure.
+                    assertQuery("SELECT count() FROM t_val WHERE " + col + " IN '" + expr + "'")
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .returns("count\n2\n");
+                }
+
+                Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private void assertQueryInterrupted(
             String sql,
             SqlExecutionContextImpl ctx,

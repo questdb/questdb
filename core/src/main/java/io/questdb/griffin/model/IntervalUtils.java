@@ -203,7 +203,7 @@ public final class IntervalUtils {
     //   tlCompileSink3  — bracket expansion inside static elements (expansionSink)
     //   tlCompileStaticIntervals — the static intervals of the date list being compiled, with the
     //                              day filter and the time zone applied
-    //   tlCompileTmp    — scratch list for intermediate parsing
+    //   tlCompileTmp    — scratch list for intermediate parsing and CompiledTickExpression.validate()
     private static final FiberLocal<LongLongHashSet> tlCompileDateVarElements = new FiberLocal<>(
             () -> new LongLongHashSet(16, 0.5, Long.MIN_VALUE, LongLongHashSet.LONG_LONG_STRATEGY)
     );
@@ -327,12 +327,11 @@ public final class IntervalUtils {
     ) throws SqlException {
         StringSink sink = tlCompileSink1.get();
         sink.clear();
-        LongList tmp = tlCompileTmp.get();
-        tmp.clear();
+        final LongList tmp = acquireCompileTmp();
         try {
             return compileTickExpr0(timestampDriver, configuration, seq, lo, lim, position, sink, tmp, circuitBreaker);
         } finally {
-            releaseOversizedScratch(tlCompileTmp, tmp);
+            releaseCompileTmp(tmp);
         }
     }
 
@@ -508,8 +507,8 @@ public final class IntervalUtils {
 
     /**
      * Returns the backing capacity (in longs) of the current thread/fiber's {@code tlCompileTmp}
-     * scratch list, for tests asserting that tick expression compilation never permanently retains
-     * oversized buffers.
+     * scratch list, for tests asserting that tick expression compilation and validation never
+     * permanently retain oversized buffers.
      */
     @TestOnly
     public static int getCompileTmpCapacityForTesting() {
@@ -10411,6 +10410,13 @@ public final class IntervalUtils {
         return maxHi == queryHi;
     }
 
+    static LongList acquireCompileTmp() {
+        final LongList tmp = tlCompileTmp.get();
+        assert tmp.size() == 0;
+        tmp.clear();
+        return tmp;
+    }
+
     static MergeRange acquireMergeRange() {
         return tlMergeRanges.get().next().of(0);
     }
@@ -10938,6 +10944,10 @@ public final class IntervalUtils {
             return Math.min(batchSize, mergedEnd + 2L * (maxIntervals - mergedCount + 1));
         }
         return batchSize;
+    }
+
+    static void releaseCompileTmp(LongList tmp) {
+        releaseOversizedScratch(tlCompileTmp, tmp);
     }
 
     static void releaseMergeRange(MergeRange mergeRange) {

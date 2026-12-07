@@ -1505,7 +1505,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * is null).
      */
     public void validate(@Nullable SqlExecutionContext executionContext) throws SqlException {
-        validate(executionContext, new LongList());
+        final LongList scratch = IntervalUtils.acquireCompileTmp();
+        try {
+            validate(executionContext, scratch);
+        } finally {
+            IntervalUtils.releaseCompileTmp(scratch);
+        }
     }
 
     /**
@@ -1536,7 +1541,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * the UPDATE is acknowledged.
      */
     public void validate(long now) throws SqlException {
-        validate(now, new LongList());
+        final LongList scratch = IntervalUtils.acquireCompileTmp();
+        try {
+            validate(now, scratch);
+        } finally {
+            IntervalUtils.releaseCompileTmp(scratch);
+        }
     }
 
     /**
