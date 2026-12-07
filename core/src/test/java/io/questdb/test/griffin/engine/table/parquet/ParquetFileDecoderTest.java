@@ -347,7 +347,7 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
     // A VARCHAR_SLICE chunk whose entries were copied out keeps only the bytes they point into:
     // releaseChunks frees the other decoded columns, releaseAux frees the entries, and the copies
     // still read every value. The chunk reports whether the entries point into the source.
-    private void assertVarcharSliceRelease(int codec, boolean borrowed) throws Exception {
+    private void assertVarcharSliceRelease(int codec, boolean isSourceBorrowed) throws Exception {
         final FilesFacade ff = configuration.getFilesFacade();
         final int rows = 20_000;
         assertMemoryLeak(() -> {
@@ -398,8 +398,8 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
                 final long withoutAux = rowGroupBuffers.sumChunkBytesWithoutAux(0, 1);
                 Assert.assertEquals(rowGroupBuffers.sumChunkBytes(0, 1) - auxSize, withoutAux);
                 Assert.assertEquals("page buffers must hold the values unless the source lends them, got "
-                        + rowGroupBuffers.getChunkPageBuffersSize(0), borrowed, rowGroupBuffers.getChunkPageBuffersSize(0) == 0);
-                Assert.assertEquals(borrowed, rowGroupBuffers.isChunkSourceBorrowed(0));
+                        + rowGroupBuffers.getChunkPageBuffersSize(0), isSourceBorrowed, rowGroupBuffers.getChunkPageBuffersSize(0) == 0);
+                Assert.assertEquals(isSourceBorrowed, rowGroupBuffers.isChunkSourceBorrowed(0));
                 Assert.assertFalse("a timestamp chunk lends no slices", rowGroupBuffers.isChunkSourceBorrowed(1));
 
                 entries = Unsafe.malloc(entriesSize, MemoryTag.NATIVE_DEFAULT);
@@ -436,7 +436,7 @@ public class ParquetFileDecoderTest extends AbstractCairoTest {
                 Assert.assertEquals(0, rowGroupBuffers.getChunkAuxSize(0));
                 Assert.assertEquals(withoutAux, rowGroupBuffers.sumChunkBytes(0, 1));
                 Assert.assertEquals(withoutAux, rowGroupBuffers.sumChunkBytesWithoutAux(0, 1));
-                Assert.assertEquals("the copies still point where the entries did", borrowed, rowGroupBuffers.isChunkSourceBorrowed(0));
+                Assert.assertEquals("the copies still point where the entries did", isSourceBorrowed, rowGroupBuffers.isChunkSourceBorrowed(0));
                 Assert.assertTrue("releaseAux must free the entries",
                         Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER) <= memBefore - entriesSize);
                 int nulls = 0;

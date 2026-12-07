@@ -53,7 +53,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     private final BaseViewLease baseViewLease;
     private final PartitionFrameDecoder decoder;
     private final ProjectionPlan projectionPlan;
-    private boolean preparedBaseStable = true;
+    private boolean isPreparedBaseStable = true;
     private long preparedPlanRevision = -1;
     private long preparedTrackerAddress;
     private int preparedWindow = -1;
@@ -90,23 +90,23 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         state = 0;
     }
 
-    // Whether the frame holds every row of its window.
-    private static boolean coversWindow(PageFrameAddressCache addressCache, int frameIndex, long state, int window) {
-        return addressCache.getParquetRowGroupLo(frameIndex) == 0
-                && addressCache.getParquetRowGroupHi(frameIndex) == PartitionFrameState.getLogicalRowCount(state, window);
-    }
-
     private void invalidatePreparedKey() {
-        preparedBaseStable = true;
+        isPreparedBaseStable = true;
         preparedPlanRevision = -1;
         preparedTrackerAddress = 0;
         preparedWindow = -1;
     }
 
+    // Whether the frame holds every row of its window.
+    private static boolean isFrameCoveringWindow(PageFrameAddressCache addressCache, int frameIndex, long state, int window) {
+        return addressCache.getParquetRowGroupLo(frameIndex) == 0
+                && addressCache.getParquetRowGroupHi(frameIndex) == PartitionFrameState.getLogicalRowCount(state, window);
+    }
+
     // Reopens the native cursor of the prepared window with another base stability, as when the
     // frame that covers its window is decoded in full and then for selected rows. The decoded
     // base still backs the window, so it is not decoded again.
-    private void reopenWindow(int window, boolean baseStable, long trackerAddress) {
+    private void reopenWindow(int window, boolean isBaseStable, long trackerAddress) {
         try {
             decoder.prepareWindow(
                     window,
@@ -114,10 +114,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                     projectionPlan.primaryColumnCount(),
                     baseViewLease.viewAddress(),
                     baseViewLease.viewCount(),
-                    baseStable,
+                    isBaseStable,
                     trackerAddress
             );
-            preparedBaseStable = baseStable;
+            isPreparedBaseStable = isBaseStable;
         } catch (Throwable th) {
             releaseWindow();
             throw th;
@@ -130,7 +130,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
      */
     @Nullable
     ParquetBaseLease baseLease() {
-        return preparedBaseStable ? baseViewLease.sliceLease() : null;
+        return isPreparedBaseStable ? baseViewLease.sliceLease() : null;
     }
 
     boolean bind(long state) {
@@ -159,7 +159,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             PageFrameAddressCache addressCache,
             int frameIndex,
             RowGroupBuffers targetBuffers,
-            boolean allowBaseLease
+            boolean isBaseLeaseAllowed
     ) {
         final long frameState = addressCache.getPartitionFrameState(frameIndex);
         if (frameState == 0 || frameState != state) {
@@ -170,14 +170,14 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         // it covers its whole window, as a plain Parquet frame covers its whole row group, so a
         // window's lease belongs to one frame: sibling frames visited apart would each keep the
         // window's VARCHAR pages.
-        final boolean baseStable = addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE
-                || (allowBaseLease && coversWindow(addressCache, frameIndex, frameState, window));
+        final boolean isBaseStable = addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE
+                || (isBaseLeaseAllowed && isFrameCoveringWindow(addressCache, frameIndex, frameState, window));
         final long trackerAddress = targetBuffers.memoryTrackerAddr();
         if (preparedWindow == window
                 && preparedPlanRevision == projectionPlan.revision()
                 && preparedTrackerAddress == trackerAddress) {
-            if (preparedBaseStable != baseStable) {
-                reopenWindow(window, baseStable, trackerAddress);
+            if (isPreparedBaseStable != isBaseStable) {
+                reopenWindow(window, isBaseStable, trackerAddress);
             }
             return;
         }
@@ -192,7 +192,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                     frameState,
                     window
             );
-            // Slices may point into the base when baseStable is true: the decoded frame buffers
+            // Slices may point into the base when isBaseStable is true: the decoded frame buffers
             // retain a Parquet base's lease with each resource built from a window that lends
             // VARCHAR slices. Otherwise the decoder copies slices into the decode resource, and it
             // always copies the other columns.
@@ -202,10 +202,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                     projectionPlan.primaryColumnCount(),
                     baseViewLease.viewAddress(),
                     baseViewLease.viewCount(),
-                    baseStable,
+                    isBaseStable,
                     trackerAddress
             );
-            preparedBaseStable = baseStable;
+            isPreparedBaseStable = isBaseStable;
             preparedPlanRevision = projectionPlan.revision();
             preparedTrackerAddress = trackerAddress;
             preparedWindow = window;
@@ -543,8 +543,8 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         private final BaseViewLease owner;
         // The bytes the lease keeps once its window lets go of it, counted once per pool cache.
         private long bytes;
-        private boolean cacheAccounted;
         private int cacheRefCount;
+        private boolean isCacheAccounted;
         private int refCount;
         private ParquetPartitionDecoder releaser;
         private long resource;
@@ -567,18 +567,18 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             return bytes;
         }
 
+        // Whether the lease still holds the chunk resource that maps or pins its source.
+        boolean hasResource() {
+            return resource != 0;
+        }
+
         // The decoded bytes the lease still holds.
         long heldBytes() {
             return slotCount == 0 ? 0 : buffers.sumChunkBytes(0, slotCount);
         }
 
-        // Whether the lease still holds the chunk resource that maps or pins its source.
-        boolean holdsResource() {
-            return resource != 0;
-        }
-
         boolean isCacheAccounted() {
-            return cacheAccounted;
+            return isCacheAccounted;
         }
 
         void release() {
@@ -603,12 +603,12 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             return cacheRefCount++ == 0;
         }
 
-        void setCacheAccounted(boolean cacheAccounted) {
-            this.cacheAccounted = cacheAccounted;
+        void setCacheAccounted(boolean isCacheAccounted) {
+            this.isCacheAccounted = isCacheAccounted;
         }
 
         private void freeContents() {
-            assert cacheRefCount == 0 && !cacheAccounted : "parquet base lease freed while still accounted in cache";
+            assert cacheRefCount == 0 && !isCacheAccounted : "parquet base lease freed while still accounted in cache";
             if (owner.isFreedBufferPoisonEnabled) {
                 poisonBuffers();
             }

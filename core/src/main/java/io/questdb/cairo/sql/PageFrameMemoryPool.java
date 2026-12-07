@@ -362,7 +362,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         for (DecodedFrameBuffers buffers = lruHead; buffers != null; buffers = buffers.next) {
             for (int i = 0, n = buffers.baseLeases.size(); i < n; i++) {
                 final PartitionFrameWindowContext.ParquetBaseLease lease = buffers.baseLeases.getQuick(i);
-                if (lease != prepared && lease.holdsResource() && leases.indexOf(lease) < 0) {
+                if (lease != prepared && lease.hasResource() && leases.indexOf(lease) < 0) {
                     leases.add(lease);
                 }
             }
