@@ -1619,8 +1619,10 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         assertTrue(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.malformedUtf8().put("bad utf8")));
         assertTrue(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.schemaMismatch().put("bad schema")));
 
-        // Non-deferrable CairoExceptions: non-NON_CRITICAL errnos (including non-critical table errors)
+        // Non-deferrable CairoExceptions: non-NON_CRITICAL errnos (including non-critical table errors
+        // and data-sync failures, which always carry a critical OS errno)
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.critical(1).put("io")));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.dataSyncFailureCarry(5, "fsync")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(
                 CairoException.tableDropped(new TableToken("t", "t", null, 1, false, false, false))
         ));
@@ -1633,9 +1635,6 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.nonCritical().setCancellation(true).put("cancelled")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.authorization().put("denied")));
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.readOnlyAccess()));
-        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(
-                CairoException.dataSyncFailureCarry(CairoException.NON_CRITICAL, "fsync")
-        ));
         final CairoException housekeeping = CairoException.nonCritical().put("housekeeping");
         housekeeping.setHousekeeping(true);
         assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(housekeeping));

@@ -103,12 +103,13 @@ public interface RuntimeConstFunction extends UnaryFunction {
             return true;
         }
         if (e instanceof CairoException ce) {
+            // Data-sync failures always carry a critical OS errno (never NON_CRITICAL), so the
+            // errno check excludes them without reading the flush-failure flag outside CairoEngine.
             return ce.getErrno() == CairoException.NON_CRITICAL
                     && !ce.isOutOfMemory()
                     && !ce.isInterruption()
                     && !ce.isCancellation()
                     && !ce.isAuthorizationError()
-                    && !ce.isDataSyncFailure()
                     && !ce.isHousekeeping()
                     && !ce.isPreferencesOutOfDateError();
         }
