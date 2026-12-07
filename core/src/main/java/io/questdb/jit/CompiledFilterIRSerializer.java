@@ -67,6 +67,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.Uuid;
+import io.questdb.std.Vect;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
@@ -209,7 +210,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     // List to collect predicates from AND chains for reordering
     private final ObjList<ExpressionNode> collectedPredicates = new ObjList<>();
     // The bounds of each IN over a date variable expression whose lean filter leaves out trailing
-    // padded ranges, see writeLeanFilter()
+    // padded ranges, see compactToLeanFilter()
     private final ObjList<CompiledFilterTickBounds> leanBounds = new ObjList<>();
     // For each of leanBounds, the IR range [lo, hi) that the lean filter leaves out: the range checks
     // after the IN's lean limit and the inline ORs that join them
@@ -940,7 +941,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         final int options = serializeFilter(node, forceScalar, debug, nullChecks);
         if (leanBounds.size() > 0) {
             // the last slot, which the IR does not read, tells CompiledFilter whether its lean
-            // function serves the execution, see writeLeanFilter()
+            // function serves the execution, see compactToLeanFilter()
             bindVarFunctions.add(new CompiledFilterLeanSelector(leanBounds, leanLimits));
         }
         final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
@@ -955,7 +956,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     }
 
     /**
-     * Returns whether {@link #writeLeanFilter} has a lean filter to write for the filter that
+     * Returns whether {@link #compactToLeanFilter} has a lean filter to compact for the filter that
      * {@link #serialize} wrote last: the filter has an IN over a date variable expression whose
      * normal-day interval count is smaller than its worst-case range check count, see
      * {@link CompiledTickExpression#getLeanIntervalCount(int)}.
@@ -965,30 +966,44 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
     }
 
     /**
-     * Writes the lean filter of the filter that {@link #serialize} wrote last, see
-     * {@link #hasLeanFilter}. The IR checks every range that an IN over a date variable expression
-     * can yield, as {@link CompiledTickExpression#getMaxIntervalCount(int)} counts them, and the
-     * execution pads the ranges that the expression does not yield with an interval that matches no
-     * row. On normal executions, each such expression yields at most its lean interval limit, as
-     * clock changes and the like account for the others, so the lean filter keeps the first
-     * {@code leanIntervalCount} range checks of each such IN and leaves out the rest, which then
-     * hold the padding. The last bind variable slot, see {@link CompiledFilterLeanSelector}, tells
-     * whether the execution can run the lean filter, see {@link CompiledFilter#call}. It reads the
-     * same bind variable slots, and with the same operand types it takes the same compiler options
-     * as the filter.
-     *
-     * @param out the memory to write the IR of the lean filter to, which this method truncates
-     *            first
+     * Compacts the IR buffer passed to {@link #of} in place into the lean filter of the filter that
+     * {@link #serialize} wrote last, see {@link #hasLeanFilter}. The full IR checks every range
+     * that an IN over a date variable expression can yield, as
+     * {@link CompiledTickExpression#getMaxIntervalCount(int)} counts them, and the execution pads
+     * the ranges that the expression does not yield with an interval that matches no row. On normal
+     * executions, each such expression yields at most its lean interval limit, as clock changes and
+     * the like account for the others, so this method keeps the first {@code leanIntervalCount}
+     * range checks of each such IN and shifts subsequent instructions down over the trailing padded
+     * checks. Callers compile the full filter from {@code memory} synchronously before calling this
+     * method, then compile the lean filter from the same {@code memory}. Repeating the call after
+     * compaction is a no-op.
      */
-    public void writeLeanFilter(MemoryCARW out) {
+    public void compactToLeanFilter() {
         assert hasLeanFilter();
-        out.truncate();
-        long lo = 0;
-        for (int i = 0, n = leanCuts.size(); i < n; i += 2) {
-            copyInstructions(lo, leanCuts.getQuick(i), out);
-            lo = leanCuts.getQuick(i + 1);
+        final int n = leanCuts.size();
+        if (n == 0) {
+            return;
         }
-        copyInstructions(lo, memory.getAppendOffset(), out);
+        final long end = memory.getAppendOffset();
+        long writeOffset = leanCuts.getQuick(0);
+        long lo = leanCuts.getQuick(1);
+        assert writeOffset > 0 && writeOffset < lo && lo < end;
+        final long base = memory.getAddress();
+        assert base != 0;
+        for (int i = 2; i < n; i += 2) {
+            final long hi = leanCuts.getQuick(i);
+            assert hi > lo && hi < end;
+            final long len = hi - lo;
+            Vect.memmove(base + writeOffset, base + lo, len);
+            writeOffset += len;
+            lo = leanCuts.getQuick(i + 1);
+            assert lo > hi && lo < end;
+        }
+        final long tailLen = end - lo;
+        Vect.memmove(base + writeOffset, base + lo, tailLen);
+        writeOffset += tailLen;
+        memory.jumpTo(writeOffset);
+        leanCuts.clear();
     }
 
     private int serializeFilter(ExpressionNode node, boolean forceScalar, boolean debug, boolean nullChecks) throws SqlException {
@@ -2302,15 +2317,6 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
             // the range has to raise PRIORITY_COUNT with it.
             assert priority >= 0 && priority < PRIORITY_COUNT;
             predicatePriorities.add(priority);
-        }
-    }
-
-    private void copyInstructions(long lo, long hi, MemoryCARW out) {
-        for (long offset = lo; offset < hi; offset += INSTRUCTION_SIZE) {
-            out.putInt(memory.getInt(offset));
-            out.putInt(memory.getInt(offset + Integer.BYTES));
-            out.putLong(memory.getLong(offset + 2 * Integer.BYTES));
-            out.putLong(memory.getLong(offset + 2 * Integer.BYTES + Long.BYTES));
         }
     }
 
@@ -4616,7 +4622,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
         bindVarIndexes.clear();
         discardBackfillNodesFrom(offset);
         // The operands of a CHAR or IPv4 ordering comparison hold no IN, so no range check that
-        // writeLeanFilter() leaves out lies past the offset.
+        // compactToLeanFilter() leaves out lies past the offset.
         assert leanCuts.size() == 0 || leanCuts.getLast() <= offset : "rewind over an IN of a date variable";
     }
 
@@ -5105,6 +5111,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
             }
         }
         if (leanIntervalCount < maxIntervalCount) {
+            assert leanCheckHi > 0 && leanCheckHi < memory.getAppendOffset();
             leanBounds.add(bounds);
             leanLimits.add(leanIntervalCount);
             leanCuts.add(leanCheckHi, memory.getAppendOffset());

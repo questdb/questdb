@@ -358,7 +358,7 @@ multipliers so `CompiledFilterIRSerializer` gates `cairo.sql.jit.max.in.list.siz
 on the normal-day interval count while compiling the worst-case fallback up to
 `3 * threshold`. `getLeanIntervalCount(maxIntervalCount)` returns each IN's
 normal-day check count `k` (`1 <= k <= maxIntervalCount`); when `k < maxIntervalCount`,
-`writeLeanFilter()` trims the trailing padded checks and `CompiledFilterLeanSelector`
+`compactToLeanFilter()` trims the trailing padded checks in place and `CompiledFilterLeanSelector`
 selects the lean function whenever every lean-eligible IN emits at most its limit `k`.
 
 ## Compile-Time Construction

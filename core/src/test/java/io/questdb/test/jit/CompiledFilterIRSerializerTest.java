@@ -82,7 +82,6 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     private static ObjList<Function> bindVarFunctions;
     private static MemoryCARW irMemory;
-    private static MemoryCARW leanIrMemory;
     private static CompiledFilterIRSerializer serializer;
 
     private RecordCursorFactory factory;
@@ -95,15 +94,12 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // Materialise the single page maxPages=1 allows: MemoryCARWImpl allocates lazily and only
         // @AfterClass frees, so a first page taken inside a method reads as a NATIVE_JIT leak.
         irMemory.extend(1);
-        leanIrMemory = Vm.getCARWInstance(8192, 1, MemoryTag.NATIVE_JIT);
-        leanIrMemory.extend(1);
         serializer = new CompiledFilterIRSerializer();
     }
 
     @AfterClass
     public static void tearDownStatic2() {
         irMemory.close();
-        leanIrMemory.close();
     }
 
     @Before
@@ -351,6 +347,43 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 serialize(col + " = " + col);
                 assertIR("different results for " + type, "(" + type + " " + col + ")(" + type + " " + col + ")(=)(ret)");
             }
+        }
+    }
+
+    @Test
+    public void testCompactToLeanFilterAcrossMultiplePages() throws Exception {
+        // Multi-cut filter whose IR spans several 256-byte pages and whose kept middle and tail
+        // slices overlap their destinations when shifted down in place.
+        final String filter = "atimestamp IN '$todayT01:30@Europe/London'"
+                + " AND atimestamp IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'"
+                + " AND atimestamp IN '[$today]T[09:00,14:00]'";
+
+        serialize(filter);
+        final String expectedLeanIr = leanIR();
+
+        try (MemoryCARW multiPageIr = Vm.getCARWInstance(256, 64, MemoryTag.NATIVE_JIT)) {
+            serialize(multiPageIr, filter, false, false, true);
+            final long fullAppendOffset = multiPageIr.getAppendOffset();
+            Assert.assertTrue("expected multi-page IR, got size=" + multiPageIr.size(), multiPageIr.size() > 256);
+            Assert.assertTrue("expected multi-page append offset, got " + fullAppendOffset, fullAppendOffset > 256);
+            Assert.assertTrue(serializer.hasLeanFilter());
+
+            serializer.compactToLeanFilter();
+            final long leanAppendOffset = multiPageIr.getAppendOffset();
+            Assert.assertTrue(leanAppendOffset > 0 && leanAppendOffset < fullAppendOffset);
+            Assert.assertEquals(expectedLeanIr, new TestIRSerializer(multiPageIr, metadata).serialize());
+            assertIRStackBalanced(multiPageIr);
+
+            // Repeating compactToLeanFilter() on the already-compacted buffer is a no-op.
+            Assert.assertTrue(serializer.hasLeanFilter());
+            serializer.compactToLeanFilter();
+            Assert.assertEquals(leanAppendOffset, multiPageIr.getAppendOffset());
+            Assert.assertEquals(expectedLeanIr, new TestIRSerializer(multiPageIr, metadata).serialize());
+
+            // clearJitScratch() truncates jitIRMem afterwards, reclaiming any multi-page growth.
+            multiPageIr.truncate();
+            Assert.assertEquals(0L, multiPageIr.getAppendOffset());
+            Assert.assertEquals(256L, multiPageIr.size());
         }
     }
 
@@ -1665,14 +1698,14 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
             assertIR(c0 + c1 + "(||)(ret)");
             assertTickBoundBindVariables(4);
             Assert.assertEquals(c0 + "(ret)", leanIR());
-            assertIRStackBalanced(leanIrMemory);
+            assertIRStackBalanced(irMemory);
 
             serialize(c + " IN " + londonThree);
             assertIR(c0 + c1 + "(||)" + c2 + "(||)(ret)");
             assertTickBoundBindVariables(6);
             Assert.assertEquals(c0 + "(ret)", leanIR());
-            assertIRStackBalanced(leanIrMemory);
-            // the lean filter takes the memory as it finds it
+            assertIRStackBalanced(irMemory);
+            // compactToLeanFilter() is idempotent when called again on the same buffer
             Assert.assertEquals(c0 + "(ret)", leanIR());
 
             serialize(c + " NOT IN " + londonThree);
@@ -1691,7 +1724,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
             final String leanIr = leanIR();
             Assert.assertEquals(leanIr, 3, leanIr.split("\\(>=\\)", -1).length - 1);
             Assert.assertEquals(leanIr, 1, leanIr.split("\\(\\|\\|\\)", -1).length - 1); // along IN (1, 2)
-            assertIRStackBalanced(leanIrMemory);
+            assertIRStackBalanced(irMemory);
 
             // Multi-slot DST-doubled IN (4 -> 8 checks): lean filter keeps the first 4 checks and
             // their 3 inline ORs, leaving out checks 4..7.
@@ -1700,7 +1733,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
             final String fourSlotLean = leanIR();
             Assert.assertEquals(fourSlotLean, 4, fourSlotLean.split("\\(>=\\)", -1).length - 1);
             Assert.assertEquals(fourSlotLean, 3, fourSlotLean.split("\\(\\|\\|\\)", -1).length - 1);
-            assertIRStackBalanced(leanIrMemory);
+            assertIRStackBalanced(irMemory);
 
             // 6-slot repeated-hour IN (normal 6 <= threshold 10, max 12): compiles with 6-check lean.
             serialize(c + " IN '[$today]T[01:05,01:10,01:15,01:20,01:25,01:30]@Europe/London'");
@@ -1708,7 +1741,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
             final String sixSlotLean = leanIR();
             Assert.assertEquals(sixSlotLean, 6, sixSlotLean.split("\\(>=\\)", -1).length - 1);
             Assert.assertEquals(sixSlotLean, 5, sixSlotLean.split("\\(\\|\\|\\)", -1).length - 1);
-            assertIRStackBalanced(leanIrMemory);
+            assertIRStackBalanced(irMemory);
         }
 
         // In a short-circuit AND chain, the chain emits the exit of the IN after its checks.
@@ -1767,7 +1800,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         final String mixedLeanIr = leanIR();
         Assert.assertEquals(mixedLeanIr, 7, mixedLeanIr.split("\\(>=\\)", -1).length - 1);
         Assert.assertEquals(mixedLeanIr, 4, mixedLeanIr.split("\\(\\|\\|\\)", -1).length - 1);
-        assertIRStackBalanced(leanIrMemory);
+        assertIRStackBalanced(irMemory);
     }
 
     @Test
@@ -4951,7 +4984,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         Assert.assertEquals(filter, isLeanExpected, serializer.hasLeanFilter());
         if (isLeanExpected) {
             final String leanIr = leanIR();
-            assertIRStackBalanced(leanIrMemory);
+            assertIRStackBalanced(irMemory);
             Assert.assertEquals(filter, expectedLeanCheckCount, leanIr.split("\\(>=\\)", -1).length - 1);
             Assert.assertEquals(filter, expectedLeanCheckCount - 1, leanIr.split("\\(\\|\\|\\)", -1).length - 1);
             Assert.assertTrue(filter, ir.startsWith(leanIr.substring(0, leanIr.length() - "(ret)".length())));
@@ -5139,11 +5172,11 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         return ir.substring(0, ir.length() - "(ret)".length());
     }
 
-    // Writes the lean filter of the last serialized filter and returns its IR
+    // Compacts the last serialized filter to its lean filter in place and returns its IR
     private String leanIR() {
         Assert.assertTrue(serializer.hasLeanFilter());
-        serializer.writeLeanFilter(leanIrMemory);
-        return new TestIRSerializer(leanIrMemory, metadata).serialize();
+        serializer.compactToLeanFilter();
+        return new TestIRSerializer(irMemory, metadata).serialize();
     }
 
     private int serialize(CharSequence seq, boolean isScalar, boolean isDebug, boolean hasNullChecks) throws SqlException {

@@ -99,7 +99,7 @@ import java.util.stream.Stream;
  *   that touch fill one</li>
  * </ul>
  * The JIT runs a lean filter with one range check per IN where each of them yields one interval
- * at most, see {@code CompiledFilterIRSerializer.writeLeanFilter()}, which serves
+ * at most, see {@code CompiledFilterIRSerializer.compactToLeanFilter()}, which serves
  * {@code ZONE_REPEATED_HOUR_SLOT}, {@code ZONE_NOW} and {@code TWO_DAYS}, as "now" falls on no clock
  * change.
  * The setup prints whether each factory compiled its filter with the JIT.

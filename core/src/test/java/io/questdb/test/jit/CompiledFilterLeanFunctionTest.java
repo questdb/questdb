@@ -55,7 +55,7 @@ public class CompiledFilterLeanFunctionTest extends AbstractCairoTest {
     public void testCallRunsLeanFunctionWhereLastSlotHoldsOne() throws Exception {
         // The JIT filter of an IN over a date variable expression that it checks with more than one
         // range has a lean function, which checks the first range only, see
-        // CompiledFilterIRSerializer.writeLeanFilter(), and call() runs it where the last bind
+        // CompiledFilterIRSerializer.compactToLeanFilter(), and call() runs it where the last bind
         // variable slot, which CompiledFilterLeanSelector fills, holds 1. Here the two functions
         // select different rows, column > 0 and column >= 0, so the rows show which one ran.
         Assume.assumeTrue(JitUtil.isJitSupported());

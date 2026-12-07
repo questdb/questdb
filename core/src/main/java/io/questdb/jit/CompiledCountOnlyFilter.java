@@ -136,7 +136,7 @@ public class CompiledCountOnlyFilter implements Closeable {
     }
 
     /**
-     * Compiles the lean filter, see {@link CompiledFilterIRSerializer#writeLeanFilter}, which
+     * Compiles the lean filter, see {@link CompiledFilterIRSerializer#compactToLeanFilter}, which
      * {@link #call} runs instead of the filter where the last bind variable slot, see
      * {@link io.questdb.griffin.engine.functions.bind.CompiledFilterLeanSelector}, holds 1.
      *

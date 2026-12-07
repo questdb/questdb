@@ -38,7 +38,7 @@ import io.questdb.std.ObjList;
  * most its lean interval limit at this execution, and 0 otherwise. Where it holds 1, the ranges
  * after each IN's lean limit hold the padding of {@link CompiledFilterTickBounds}, which matches no
  * row, so {@link io.questdb.jit.CompiledFilter} runs its lean function, see
- * {@link io.questdb.jit.CompiledFilterIRSerializer#writeLeanFilter}. The IR reads no slot of it.
+ * {@link io.questdb.jit.CompiledFilterIRSerializer#compactToLeanFilter}. The IR reads no slot of it.
  */
 public class CompiledFilterLeanSelector extends LongFunction {
     private final ObjList<CompiledFilterTickBounds> bounds;
