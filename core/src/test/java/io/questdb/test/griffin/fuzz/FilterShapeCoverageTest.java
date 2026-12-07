@@ -30,13 +30,16 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.clauses.GroupByClause;
+import io.questdb.test.griffin.fuzz.clauses.PostingClause;
 import io.questdb.test.griffin.fuzz.clauses.SampleByClause;
+import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DateType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnTypes;
 import io.questdb.test.griffin.fuzz.types.IPv4Type;
@@ -45,6 +48,7 @@ import io.questdb.test.griffin.fuzz.types.Long256Type;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
 import io.questdb.test.griffin.fuzz.types.UuidType;
+import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -149,6 +153,12 @@ public class FilterShapeCoverageTest {
     // 8-4-4-4-12, the spelling UuidType.randomLiteral emits.
     private static final String UUID_LITERAL =
             "'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'";
+    private static String cachedCorpus;
+
+    @AfterClass
+    public static void clearCachedCorpus() {
+        cachedCorpus = null;
+    }
 
     @Test
     public void testAllNullCaseReachesAnOperand() {
@@ -505,6 +515,100 @@ public class FilterShapeCoverageTest {
     }
 
     @Test
+    public void testTickPredicateBindDeterminismDateAndPosting() {
+        ObjList<FuzzColumn> temporalCols = new ObjList<>();
+        temporalCols.add(new FuzzColumn("c_date", DateType.INSTANCE));
+        temporalCols.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+
+        Rnd rnd = new Rnd(0x71c4, 0xb14d);
+        boolean hasDateTick = false;
+        boolean hasStringBind = false;
+        boolean hasVarcharBind = false;
+        Pattern dateTick = Pattern.compile("\\bc_date (?:NOT )?IN \\(?'");
+        Pattern dateMonotonic = Pattern.compile("(?:timestamp_floor|timestamp_ceil|dateadd|to_timezone|to_utc)\\([^)]*\\bc_date\\b|\\bc_date::TIMESTAMP_NS");
+        Pattern tickStringBind = Pattern.compile("(?:NOT )?IN \\(?:b\\d+::STRING\\)|(?:NOT )?IN :b\\d+::STRING");
+        Pattern tickVarcharBind = Pattern.compile("(?:NOT )?IN \\(?:b\\d+::VARCHAR\\)|(?:NOT )?IN :b\\d+::VARCHAR");
+
+        for (int i = 0; i < 4_000; i++) {
+            long s0 = rnd.getSeed0();
+            long s1 = rnd.getSeed1();
+            String literalSql = new PredicateGenerator(rnd, 2).generate(temporalCols, null, null);
+            long postS0 = rnd.getSeed0();
+            long postS1 = rnd.getSeed1();
+
+            Assert.assertFalse("DATE column must not wrap in a monotonic timestamp function: " + literalSql,
+                    dateMonotonic.matcher(literalSql).find());
+            hasDateTick |= dateTick.matcher(literalSql).find();
+
+            // QueryFuzzDriver requires identical rnd consumption for plainSpelling() and BindContext.
+            rnd.reset(s0, s1);
+            new PredicateGenerator(rnd, 2).generate(temporalCols, null, BindContext.plainSpelling());
+            Assert.assertEquals("plainSpelling changed seed0 for: " + literalSql, postS0, rnd.getSeed0());
+            Assert.assertEquals("plainSpelling changed seed1 for: " + literalSql, postS1, rnd.getSeed1());
+
+            rnd.reset(s0, s1);
+            BindContext bindCtx = new BindContext(new Rnd(s0 ^ 0x9e3779b97f4a7c15L, s1 + i + 1), 50);
+            String boundSql = new PredicateGenerator(rnd, 2).generate(temporalCols, null, bindCtx);
+            Assert.assertEquals("BindContext changed seed0 for: " + literalSql, postS0, rnd.getSeed0());
+            Assert.assertEquals("BindContext changed seed1 for: " + literalSql, postS1, rnd.getSeed1());
+            hasStringBind |= tickStringBind.matcher(boundSql).find();
+            hasVarcharBind |= tickVarcharBind.matcher(boundSql).find();
+        }
+        Assert.assertTrue("no TICK predicate emitted for DATE column", hasDateTick);
+        Assert.assertTrue("no :bN::STRING bind emitted for TICK predicate", hasStringBind);
+        Assert.assertTrue("no :bN::VARCHAR bind emitted for TICK predicate", hasVarcharBind);
+
+        ObjList<FuzzColumn> postingCols = new ObjList<>();
+        postingCols.add(new FuzzColumn("sym", SymbolType.INSTANCE, new FuzzIndex(FuzzIndex.Kind.POSTING, null)));
+        postingCols.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        FuzzTable postingTable = new FuzzTable("fuzz_t0", postingCols, "ts");
+        Rnd postingRnd = new Rnd(0x9057, 0x71c4);
+        boolean hasDefaultDay = false;
+        boolean hasExpandedTick = false;
+        for (int i = 0; i < 1_000; i++) {
+            GeneratedQuery q = PostingClause.tryGenerate(postingRnd, postingTable, null);
+            Assert.assertNotNull(q);
+            String sql = q.sql();
+            if (sql.contains("WHERE ts in '2024-01-01'")) {
+                hasDefaultDay = true;
+            } else if (sql.contains("WHERE ts in '")) {
+                hasExpandedTick = true;
+            }
+        }
+        Assert.assertTrue("PostingClause stopped emitting plain '2024-01-01' interval", hasDefaultDay);
+        Assert.assertTrue("PostingClause emitted no TICK interval literal", hasExpandedTick);
+    }
+
+    @Test
+    public void testTickPredicateShapes() {
+        assertCorpusMatches("bare ts IN TICK", Pattern.compile("\\bts IN '"));
+        assertCorpusMatches("bare ts NOT IN TICK", Pattern.compile("\\bts NOT IN '"));
+        assertCorpusMatches("parenthesized single-string TICK", Pattern.compile("\\bts (?:NOT )?IN \\('"));
+        assertCorpusMatches("static numeric bracket TICK", Pattern.compile("2024-01-\\[01\\.\\.02\\]"));
+        assertCorpusMatches("periodic duration TICK", Pattern.compile("2024-01-01T00:00;1h;6h;3"));
+        assertCorpusMatches("empty static TICK", Pattern.compile("'2024-01-06#workday'"));
+        assertCorpusMatches("sub-millisecond TICK", Pattern.compile("'2024-01-02T01:00:00\\.000500;1T'"));
+        assertCorpusMatches("DST spring-forward TICK", Pattern.compile("2024-03-(?:10|31)T\\["));
+        assertCorpusMatches("date-variable TICK", Pattern.compile("'(?:\\$today|\\$yesterday\\.\\.\\$now|\\[\\$now)"));
+        assertCorpusMatches("named-TZ workday date-var TICK", Pattern.compile("@America/New_York#workday'"));
+        assertCorpusMatches("per-slot-zone date-var TICK", Pattern.compile("02:00@Europe/London,04:00@America/New_York"));
+        assertCorpusMatches("HDR_BOUND_ONLY mixed list TICK", Pattern.compile("\\[2024-01-01,\\$yesterday\\.\\.\\$today,2024-01-03T06:00\\]"));
+        assertCorpusMatches("above-JIT-threshold TICK", Pattern.compile("'2024-01-01T00:00;10m;30m;12'"));
+        assertCorpusMatches("timestamp_floor TICK", Pattern.compile("timestamp_floor\\('1h', ts\\) (?:NOT )?IN "));
+        assertCorpusMatches("zoned timestamp_floor TICK", Pattern.compile("timestamp_floor\\('h', ts, null, '00:00', 'Europe/London'\\) (?:NOT )?IN "));
+        assertCorpusMatches("timestamp_ceil TICK", Pattern.compile("timestamp_ceil\\('h', ts\\) (?:NOT )?IN "));
+        assertCorpusMatches("dateadd TICK", Pattern.compile("dateadd\\('h', 1, ts\\) (?:NOT )?IN "));
+        assertCorpusMatches("zoned dateadd TICK", Pattern.compile("dateadd\\('h', 1, ts, 'America/New_York'\\) (?:NOT )?IN "));
+        assertCorpusMatches("to_timezone TICK", Pattern.compile("to_timezone\\(ts, 'America/New_York'\\) (?:NOT )?IN "));
+        assertCorpusMatches("to_utc TICK", Pattern.compile("to_utc\\(ts, 'Europe/London'\\) (?:NOT )?IN "));
+        assertCorpusMatches("offset arithmetic TICK", Pattern.compile("\\(ts [+-] 1_800_000_000L\\) (?:NOT )?IN "));
+        assertCorpusMatches("TIMESTAMP_NS cast TICK", Pattern.compile("ts::TIMESTAMP_NS (?:NOT )?IN "));
+        assertCorpusMatches("non-constant CASE TICK RHS", Pattern.compile("(?:NOT )?IN CASE WHEN ts IS NULL THEN '"));
+        assertCorpusMatches("TICK predicate under NOT", Pattern.compile("NOT \\([^\\n]* (?:NOT )?IN \\(?'"));
+        assertCorpusMatches("TICK predicate under OR", Pattern.compile(" OR [^\\n]* (?:NOT )?IN \\(?'"));
+    }
+
+    @Test
     public void testUuidComparesWithOrderingOperator() {
         // uuidCol > uuidCol2 is the shape issue 7546 crashed the JVM on.
         assertCorpusMatches("UUID ordering over two columns", orderingOverColumns("c_uuid", "c_uuid2"));
@@ -627,13 +731,17 @@ public class FilterShapeCoverageTest {
     }
 
     private static String generateCorpus() {
+        if (cachedCorpus != null) {
+            return cachedCorpus;
+        }
         ObjList<FuzzColumn> columns = columns();
         Rnd rnd = new Rnd(0x5eed, 0xf117e5);
         StringSink corpus = new StringSink();
         for (int i = 0; i < CORPUS_SIZE; i++) {
             corpus.put(new PredicateGenerator(rnd, 2).generate(columns, null, null)).put('\n');
         }
-        return corpus.toString();
+        cachedCorpus = corpus.toString();
+        return cachedCorpus;
     }
 
     /**
