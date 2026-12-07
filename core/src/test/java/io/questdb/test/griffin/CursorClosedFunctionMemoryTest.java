@@ -1228,6 +1228,23 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         );
     }
 
+    @Test
+    public void testWindowJoinMasterFilter() throws Exception {
+        // the filter keeps the master row zabcz, whose window from 23:00 of the first day to 01:00
+        // holds zabcz and the NULL row, plus the prevailing row xyz; the parallel window join runs
+        // the master filter itself, in the owner copy and the per-worker copies
+        assertWithTable(
+                "SELECT a.s, count() c FROM t a WINDOW JOIN t b RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING WHERE json_extract(a.v, '$.p') = 'abc'",
+                """
+                        s\tc
+                        zabcz\t3
+                        """,
+                q -> q.noRandomAccess().withPlanContaining(
+                        isParallel ? "master filter: json_extract()='abc'" : "Filter filter: json_extract()='abc'"
+                )
+        );
+    }
+
     private static void assertFactoryRows(RecordCursorFactory factory, String expected) throws Exception {
         final long memoryBefore = QueryAssertion.getMemUsedByFactories();
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
