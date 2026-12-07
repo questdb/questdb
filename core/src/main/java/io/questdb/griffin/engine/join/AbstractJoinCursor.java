@@ -26,9 +26,12 @@ package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import org.jetbrains.annotations.TestOnly;
 
 public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
     protected final int columnSplit;
@@ -48,6 +51,13 @@ public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
         Throwable failure = Misc.freeBestEffort(null, master);
         failure = Misc.freeBestEffort(failure, slave);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    @TestOnly
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        masterCursor.collectFrameMemoryPools(out);
+        slaveCursor.collectFrameMemoryPools(out);
     }
 
     @Override

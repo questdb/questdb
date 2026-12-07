@@ -37,8 +37,12 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 public class SimdJsonParser implements QuietCloseable, Reopenable {
     public static final int SIMDJSON_PADDING;
+    private static final AtomicLong OPEN_COUNT = new AtomicLong();
+    private static final AtomicLong TOTAL_OPEN_COUNT = new AtomicLong();
     private long impl;
     private @Nullable MemoryTracker memoryTracker;
     private long trackedBytes;
@@ -49,7 +53,7 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
 
     public SimdJsonParser(boolean keepClosed) {
         if (!keepClosed) {
-            impl = create();
+            openImpl();
         }
     }
 
@@ -65,11 +69,22 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
         }
     }
 
+    @TestOnly
+    public static long getOpenCount() {
+        return OPEN_COUNT.get();
+    }
+
+    @TestOnly
+    public static long getTotalOpenCount() {
+        return TOTAL_OPEN_COUNT.get();
+    }
+
     @Override
     public void close() {
         if (impl != 0) {
             destroy(impl);
             impl = 0;
+            OPEN_COUNT.decrementAndGet();
         }
         if (trackedBytes > 0) {
             final long toRelease = trackedBytes;
@@ -145,11 +160,6 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
                 elementCount,
                 stringSinkPtr
         );
-    }
-
-    @TestOnly
-    public boolean isOpen() {
-        return impl != 0;
     }
 
     /**
@@ -344,13 +354,19 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
     @Override
     public void reopen() {
         if (impl == 0) {
-            impl = create();
+            openImpl();
         }
     }
 
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         assert trackedBytes == 0 || tracker == memoryTracker : "SimdJsonParser still holds tracked bytes=" + trackedBytes;
         this.memoryTracker = tracker;
+    }
+
+    private void openImpl() {
+        impl = create();
+        OPEN_COUNT.incrementAndGet();
+        TOTAL_OPEN_COUNT.incrementAndGet();
     }
 
     private void prepareForDocument(int jsonSize) {
@@ -365,7 +381,7 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
             }
         }
         if (impl == 0) {
-            impl = create();
+            openImpl();
         }
     }
 

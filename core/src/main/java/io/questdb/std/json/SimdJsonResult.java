@@ -28,11 +28,16 @@ import io.questdb.cairo.Reopenable;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.atomic.AtomicLong;
 
 public class SimdJsonResult implements QuietCloseable, Reopenable {
     private static final int JSON_RESULT_STRUCT_NUMBER_TYPE_OFFSET = 8;
     private static final int JSON_RESULT_STRUCT_SIZE = 16;
     private static final int JSON_RESULT_STRUCT_TYPE_OFFSET = 4;
+    private static final AtomicLong OPEN_COUNT = new AtomicLong();
+    private static final AtomicLong TOTAL_OPEN_COUNT = new AtomicLong();
     private long impl;
 
     public SimdJsonResult() {
@@ -41,14 +46,25 @@ public class SimdJsonResult implements QuietCloseable, Reopenable {
 
     public SimdJsonResult(boolean keepClosed) {
         if (!keepClosed) {
-            this.impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+            openImpl();
         }
+    }
+
+    @TestOnly
+    public static long getOpenCount() {
+        return OPEN_COUNT.get();
+    }
+
+    @TestOnly
+    public static long getTotalOpenCount() {
+        return TOTAL_OPEN_COUNT.get();
     }
 
     @Override
     public void close() {
         if (impl != 0) {
             impl = Unsafe.free(impl, JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+            OPEN_COUNT.decrementAndGet();
         }
     }
 
@@ -85,7 +101,13 @@ public class SimdJsonResult implements QuietCloseable, Reopenable {
     @Override
     public void reopen() {
         if (impl == 0) {
-            impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+            openImpl();
         }
+    }
+
+    private void openImpl() {
+        impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+        OPEN_COUNT.incrementAndGet();
+        TOTAL_OPEN_COUNT.incrementAndGet();
     }
 }

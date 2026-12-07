@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -33,7 +34,9 @@ import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 class SelectedRecordCursor implements RecordCursor {
     private final IntList columnCrossIndex;
@@ -60,6 +63,12 @@ class SelectedRecordCursor implements RecordCursor {
     @Override
     public void close() {
         baseCursor = Misc.free(baseCursor);
+    }
+
+    @Override
+    @TestOnly
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        baseCursor.collectFrameMemoryPools(out);
     }
 
     @Override

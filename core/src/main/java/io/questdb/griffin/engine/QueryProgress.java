@@ -37,6 +37,7 @@ import io.questdb.cairo.pool.ResourcePoolSupervisor;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -811,6 +812,12 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public void close() {
             close0(null);
+        }
+
+        @Override
+        @TestOnly
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            base.collectFrameMemoryPools(out);
         }
 
         @Override

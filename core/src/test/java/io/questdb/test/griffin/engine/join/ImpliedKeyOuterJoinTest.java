@@ -38,7 +38,6 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -52,10 +51,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1975,7 +1972,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         assertPlanContains(factory, "impliedKey: true");
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            collectFrameMemoryPools(cursor, pools);
+                            cursor.collectFrameMemoryPools(pools);
                             Assert.assertTrue(pools.size() >= 1);
                             final PageFrameMemoryPool masterPool = pools.getQuick(0);
                             Assert.assertEquals("master should start MONOTONIC before Phase 3 rewind",
@@ -2000,7 +1997,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compile(noRewindSql, isFullFat)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        collectFrameMemoryPools(cursor, pools);
+                        cursor.collectFrameMemoryPools(pools);
                         final PageFrameMemoryPool masterPool = pools.getQuick(0);
                         while (cursor.hasNext()) {
                             cursor.getRecord().getInt(0);
@@ -2008,6 +2005,15 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertEquals("master should remain MONOTONIC when Phase 3 never rewinds",
                                 ParquetDecodeHint.MONOTONIC, masterPool.getDecodeHint());
                     }
+                }
+            }
+
+            // A cursor without a PageFrameMemoryPool inherits the default no-op hook.
+            try (RecordCursorFactory factory = compile("SELECT x FROM long_sequence(1)", false)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
+                    cursor.collectFrameMemoryPools(pools);
+                    Assert.assertEquals(0, pools.size());
                 }
             }
         });
@@ -2048,7 +2054,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             try (RecordCursorFactory lightFactory = compile(countSql, false)) {
                 try (RecordCursor cursor = lightFactory.getCursor(sqlExecutionContext)) {
                     final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    collectFrameMemoryPools(cursor, pools);
+                    cursor.collectFrameMemoryPools(pools);
                     Assert.assertEquals(2, pools.size());
                     final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     final long genBefore = slavePool.getBindGeneration();
@@ -2189,7 +2195,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try (RecordCursorFactory lightFactory = compile(pqSql, false)) {
                     try (RecordCursor cursor = lightFactory.getCursor(sqlExecutionContext)) {
                         final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        collectFrameMemoryPools(cursor, pools);
+                        cursor.collectFrameMemoryPools(pools);
                         Assert.assertEquals(2, pools.size());
                         final PageFrameMemoryPool slavePool = pools.getQuick(1);
                         final long genBefore = slavePool.getBindGeneration();
@@ -4045,29 +4051,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     private static void assertPlanContains(RecordCursorFactory factory, String expectedSubstring) {
         planSink.of(factory, sqlExecutionContext);
         TestUtils.assertContains(planSink.getSink(), expectedSubstring);
-    }
-
-    private static void collectFrameMemoryPools(RecordCursor cursor, ObjList<PageFrameMemoryPool> out) throws Exception {
-        collectFrameMemoryPools(cursor, out, new IdentityHashMap<>(), 0);
-    }
-
-    private static void collectFrameMemoryPools(Object obj, ObjList<PageFrameMemoryPool> out, IdentityHashMap<Object, Object> seen, int depth) throws Exception {
-        if (obj == null || depth > 32 || seen.put(obj, obj) != null) {
-            return;
-        }
-        if (obj instanceof AbstractPageFrameRecordCursor pageFrameCursor) {
-            out.add(pageFrameCursor.getFrameMemoryPool());
-            return;
-        }
-        for (Class<?> k = obj.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
-            for (Field f : k.getDeclaredFields()) {
-                if (!RecordCursor.class.isAssignableFrom(f.getType())) {
-                    continue;
-                }
-                f.setAccessible(true);
-                collectFrameMemoryPools(f.get(obj), out, seen, depth + 1);
-            }
-        }
     }
 
     private void assertQueryWithEvalCount(

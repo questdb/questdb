@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -48,6 +49,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFactory {
     private RecordCursorFactory base;
@@ -398,6 +400,12 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             baseCursor = Misc.free(baseCursor);
             Misc.free(allocator);
             Misc.clearObjList(groupByFunctions);
+        }
+
+        @Override
+        @TestOnly
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            baseCursor.collectFrameMemoryPools(out);
         }
 
         public boolean earlyExit() {

@@ -67,10 +67,6 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.reflect.Array;
-import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
-import java.util.IdentityHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
@@ -104,23 +100,31 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                     final String sql = "SELECT id FROM sp WHERE sym LIKE $1 AND json_extract(j, '$.k') = 'hit'";
                     bvs.setStr(0, "rare_%");
                     final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    final long openParsersBefore = SimdJsonParser.getOpenCount();
+                    final long openResultsBefore = SimdJsonResult.getOpenCount();
                     try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                         // Run 1: selective index route
+                        long parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                        long resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                         Assert.assertEquals(1L, countRows(factory, ctx));
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                        assertZeroOpenSimdJsonHandles(factory);
+                        assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
 
                         // Run 2: broad scan route (fallback to parallel AsyncFilterAtom)
                         bvs.setStr(0, "common_%");
+                        parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                        resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                         Assert.assertEquals(31L, countRows(factory, ctx));
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                        assertZeroOpenSimdJsonHandles(factory);
+                        assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
 
                         // Run 3: back to selective index route
                         bvs.setStr(0, "rare_%");
+                        parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                        resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                         Assert.assertEquals(1L, countRows(factory, ctx));
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                        assertZeroOpenSimdJsonHandles(factory);
+                        assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
                     }
                     Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
                 }
@@ -483,11 +487,15 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
 
                     final String sql = "SELECT id FROM jt WHERE id = json_extract($1, '$.n')::int";
                     final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    final long openParsersBefore = SimdJsonParser.getOpenCount();
+                    final long openResultsBefore = SimdJsonResult.getOpenCount();
                     try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                         for (int r = 0; r < 3; r++) {
+                            final long parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                            final long resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                             Assert.assertEquals(1L, countRows(factory, ctx));
                             Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                            assertZeroOpenSimdJsonHandles(factory);
+                            assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
                         }
                     }
                     Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
@@ -514,11 +522,30 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertZeroOpenSimdJsonHandles(RecordCursorFactory factory) {
-        final int[] openCounts = new int[2]; // [0] = SimdJsonParser, [1] = SimdJsonResult
-        walkFactory(factory, new IdentityHashMap<>(), openCounts);
-        Assert.assertEquals("Expected 0 open SimdJsonParser handles after cursor close", 0, openCounts[0]);
-        Assert.assertEquals("Expected 0 open SimdJsonResult handles after cursor close", 0, openCounts[1]);
+    private static void assertSimdJsonHandlesDeflated(
+            long openParsersBefore,
+            long openResultsBefore,
+            long parserOpensBefore,
+            long resultOpensBefore
+    ) {
+        Assert.assertTrue(
+                "Expected at least one SimdJsonParser handle to be opened during execution",
+                SimdJsonParser.getTotalOpenCount() > parserOpensBefore
+        );
+        Assert.assertTrue(
+                "Expected at least one SimdJsonResult handle to be opened during execution",
+                SimdJsonResult.getTotalOpenCount() > resultOpensBefore
+        );
+        Assert.assertEquals(
+                "Expected 0 open SimdJsonParser handles after cursor close",
+                openParsersBefore,
+                SimdJsonParser.getOpenCount()
+        );
+        Assert.assertEquals(
+                "Expected 0 open SimdJsonResult handles after cursor close",
+                openResultsBefore,
+                SimdJsonResult.getOpenCount()
+        );
     }
 
     private static long countRows(RecordCursorFactory factory, SqlExecutionContext ctx) throws SqlException {
@@ -530,62 +557,6 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
             }
         }
         return rows;
-    }
-
-    private static void walkFactory(Object obj, IdentityHashMap<Object, Boolean> visited, int[] openCounts) {
-        if (obj == null) {
-            return;
-        }
-        final Class<?> cls = obj.getClass();
-        if (cls.isPrimitive() || cls == String.class || cls == Class.class || Number.class.isAssignableFrom(cls)
-                || cls == Boolean.class || cls == Character.class) {
-            return;
-        }
-        if (visited.put(obj, Boolean.TRUE) != null) {
-            return;
-        }
-        if (obj instanceof SimdJsonParser p) {
-            if (p.isOpen()) {
-                openCounts[0]++;
-            }
-            return;
-        }
-        if (obj instanceof SimdJsonResult r) {
-            if (r.ptr() != 0) {
-                openCounts[1]++;
-            }
-            return;
-        }
-        if (cls.isArray()) {
-            if (!cls.getComponentType().isPrimitive()) {
-                for (int i = 0, len = Array.getLength(obj); i < len; i++) {
-                    walkFactory(Array.get(obj, i), visited, openCounts);
-                }
-            }
-            return;
-        }
-        final String name = cls.getName();
-        if (!name.startsWith("io.questdb.")
-                || name.equals("io.questdb.cairo.CairoEngine")
-                || name.equals("io.questdb.MessageBusImpl")
-                || name.contains("Configuration")
-                || name.equals("io.questdb.cairo.TableReader")
-                || name.equals("io.questdb.griffin.SqlExecutionContextImpl")
-                || name.equals("io.questdb.cairo.sql.async.PageFrameReduceTaskFactory")) {
-            return;
-        }
-        for (Class<?> c = cls; c != null && c.getName().startsWith("io.questdb."); c = c.getSuperclass()) {
-            for (Field f : c.getDeclaredFields()) {
-                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
-                    continue;
-                }
-                try {
-                    f.setAccessible(true);
-                    walkFactory(f.get(obj), visited, openCounts);
-                } catch (Throwable ignored) {
-                }
-            }
-        }
     }
 
     private void assertAmplifiedJoinDeflation(boolean parallel) throws Exception {
@@ -644,25 +615,33 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                     bvs.clear();
                     bvs.setVarchar(0, new Utf8String("hit"));
                     final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    final long openParsersBefore = SimdJsonParser.getOpenCount();
+                    final long openResultsBefore = SimdJsonResult.getOpenCount();
                     try (RecordCursorFactory factory = compiler.compile(
                             "SELECT a.id, b.id, c.id FROM a CROSS JOIN c RIGHT JOIN b ON a.id = b.id WHERE json_extract(a.j, '$.k') = $1",
                             ctx
                     ).getRecordCursorFactory()) {
+                        long parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                        long resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                         Assert.assertEquals(16L, countRows(factory, ctx));
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                        assertZeroOpenSimdJsonHandles(factory);
+                        assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
 
                         // NULL bind passes probe (NULL = NULL), taking the unfiltered scan branch
                         // so the unmatched b row (id=999) survives NULL-extended.
                         bvs.setVarchar(0, null);
+                        parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                        resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                         Assert.assertEquals(1L, countRows(factory, ctx));
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                        assertZeroOpenSimdJsonHandles(factory);
+                        assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
 
                         bvs.setVarchar(0, new Utf8String("hit"));
+                        parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                        resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                         Assert.assertEquals(16L, countRows(factory, ctx));
                         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                        assertZeroOpenSimdJsonHandles(factory);
+                        assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
                     }
                     Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
                 }
@@ -694,15 +673,19 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
         }
 
         final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+        final long openParsersBefore = SimdJsonParser.getOpenCount();
+        final long openResultsBefore = SimdJsonResult.getOpenCount();
         try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
             for (int r = 0; r < 4; r++) {
+                final long parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+                final long resultOpensBefore = SimdJsonResult.getTotalOpenCount();
                 Assert.assertEquals(sql, expectedRows, countRows(factory, ctx));
                 Assert.assertEquals(
                         "Idle factory should retain 0 NATIVE_DIRECT_UTF8_SINK bytes for: " + sql,
                         0L,
                         Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore
                 );
-                assertZeroOpenSimdJsonHandles(factory);
+                assertSimdJsonHandlesDeflated(openParsersBefore, openResultsBefore, parserOpensBefore, resultOpensBefore);
             }
         }
         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);

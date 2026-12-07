@@ -941,6 +941,50 @@ public class SimdJsonParserTest {
     }
 
     @Test
+    public void testParserKeepClosedReopenAndClose() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long openBefore = SimdJsonParser.getOpenCount();
+            final long totalBefore = SimdJsonParser.getTotalOpenCount();
+            try (SimdJsonParser p = new SimdJsonParser(true);
+                 SimdJsonResult r = new SimdJsonResult(false)) {
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(totalBefore, SimdJsonParser.getTotalOpenCount());
+
+                // Closing an already closed parser is a no-op.
+                p.close();
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(totalBefore, SimdJsonParser.getTotalOpenCount());
+
+                // reopen() allocates once and is idempotent.
+                p.reopen();
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(totalBefore + 1, SimdJsonParser.getTotalOpenCount());
+                p.reopen();
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(totalBefore + 1, SimdJsonParser.getTotalOpenCount());
+
+                Assert.assertEquals(30, p.queryPointerLong(json, path2Pointer(".age"), r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+
+                // close() releases back to openBefore and is idempotent; reopening works again.
+                p.close();
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(totalBefore + 1, SimdJsonParser.getTotalOpenCount());
+                p.close();
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+
+                p.reopen();
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(totalBefore + 2, SimdJsonParser.getTotalOpenCount());
+                Assert.assertEquals(30, p.queryPointerLong(json, path2Pointer(".age"), r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+            }
+            Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+            Assert.assertEquals(totalBefore + 2, SimdJsonParser.getTotalOpenCount());
+        });
+    }
+
+    @Test
     public void testQueryAndExtractArrayAndFallback() throws Exception {
         // Exercises queryAndExtractArray(), extractAllArrayElements(), and countArrayElements()
         // directly across non-zero values, JSON null, missing fields, overflow truncation,
@@ -1232,23 +1276,32 @@ public class SimdJsonParserTest {
     public void testResultKeepClosedReopenAndClose() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            final long openBefore = SimdJsonResult.getOpenCount();
+            final long totalBefore = SimdJsonResult.getTotalOpenCount();
             try (SimdJsonResult r = new SimdJsonResult(true)) {
                 Assert.assertEquals(0, r.ptr());
                 Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(openBefore, SimdJsonResult.getOpenCount());
+                Assert.assertEquals(totalBefore, SimdJsonResult.getTotalOpenCount());
 
                 // Closing an already closed result is a no-op.
                 r.close();
                 Assert.assertEquals(0, r.ptr());
                 Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(openBefore, SimdJsonResult.getOpenCount());
 
                 // reopen() allocates the fixed 16-byte struct once and is idempotent.
                 r.reopen();
                 final long ptr = r.ptr();
                 Assert.assertNotEquals(0, ptr);
                 Assert.assertEquals(16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(openBefore + 1, SimdJsonResult.getOpenCount());
+                Assert.assertEquals(totalBefore + 1, SimdJsonResult.getTotalOpenCount());
                 r.reopen();
                 Assert.assertEquals(ptr, r.ptr());
                 Assert.assertEquals(16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(openBefore + 1, SimdJsonResult.getOpenCount());
+                Assert.assertEquals(totalBefore + 1, SimdJsonResult.getTotalOpenCount());
 
                 Assert.assertEquals(30, parser.queryPointerLong(json, path2Pointer(".age"), r));
                 Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
@@ -1258,16 +1311,22 @@ public class SimdJsonParserTest {
                 r.close();
                 Assert.assertEquals(0, r.ptr());
                 Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(openBefore, SimdJsonResult.getOpenCount());
                 r.close();
                 Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(openBefore, SimdJsonResult.getOpenCount());
 
                 r.reopen();
                 Assert.assertNotEquals(0, r.ptr());
                 Assert.assertEquals(16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+                Assert.assertEquals(openBefore + 1, SimdJsonResult.getOpenCount());
+                Assert.assertEquals(totalBefore + 2, SimdJsonResult.getTotalOpenCount());
                 Assert.assertEquals(30, parser.queryPointerLong(json, path2Pointer(".age"), r));
                 Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
             }
             Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore);
+            Assert.assertEquals(openBefore, SimdJsonResult.getOpenCount());
+            Assert.assertEquals(totalBefore + 2, SimdJsonResult.getTotalOpenCount());
         });
     }
 

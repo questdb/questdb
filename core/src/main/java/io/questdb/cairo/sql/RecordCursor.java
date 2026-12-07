@@ -27,7 +27,9 @@ package io.questdb.cairo.sql;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -139,6 +141,14 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      */
     @Override
     void close();
+
+    /**
+     * Appends each {@link PageFrameMemoryPool} owned by this cursor or its child cursors
+     * to {@code out} in deterministic order (master before slave for joins).
+     */
+    @TestOnly
+    default void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+    }
 
     /**
      * Signals the cursor that outer code/cursor will do a limited iteration through
