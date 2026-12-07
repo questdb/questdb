@@ -1847,6 +1847,120 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHandWrittenAndOffsetRejectsQuotedIdentifierOffset() throws Exception {
+        // analyzeAndOffset() must require offsetNode.type == ExpressionNode.CONSTANT, matching
+        // isNonLiteralTimestampPredicate() and rebuildStrandedAndOffsets(). Otherwise a quoted
+        // integer column name such as "1" or "1_000" skips the outermost monotonic rewrite and
+        // enters analyzeMonotonicTimestamp() or analyzeMonotonicTimestampInInterval() with
+        // isInsideAndOffset == true, tripping assert !isInsideAndOffset under -ea and parsing
+        // the column name as a constant offset on single-level calls.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, \"1\" INT, \"1_000\" INT) TIMESTAMP(ts)");
+
+            final String expectedIntErr = "unknown function name: and_offset(BOOLEAN,CHAR,INT)";
+            // Empty unpartitioned table: analyzeMonotonicTimestamp() shapes
+            final String[] nestedMonotonicQueries = {
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 > '2020-01-01', 'h', \"1\"), 'h', 1)",
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 = '2020-01-01', 'h', \"1\"), 'h', 1)",
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 < '2020-01-01', 'h', \"1\"), 'h', 1)",
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 BETWEEN '2020-01-01' AND '2020-01-02', 'h', \"1\"), 'h', 1)",
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 IN 1, 'h', \"1\"), 'h', 1)",
+                    // analyzeMonotonicTimestampInInterval() shapes (date variable and static quoted interval)
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 IN '$today', 'h', \"1\"), 'h', 1)",
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 IN '2020-01-01', 'h', \"1\"), 'h', 1)",
+                    // Underscore integer column name accepted by Numbers.parseInt()
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 > '2020-01-01', 'h', \"1_000\"), 'h', 1)",
+                    // Bare timestamp nested under a valid outer wrapper
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts > '2020-01-01', 'h', \"1\"), 'h', 1)",
+                    // Dynamic bound must not leak native memory when the inner wrapper rejects "1"
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 > alloc_ts('2020-01-01T00:00:00.000000Z'::timestamp), 'h', \"1\"), 'h', 1)",
+                    // 3-level nesting with quoted offset in the middle layer
+                    "SELECT * FROM t WHERE and_offset(and_offset(and_offset(ts + 1 > '2020-01-01', 'h', 1), 'h', \"1\"), 'h', 1)",
+            };
+            for (String sql : nestedMonotonicQueries) {
+                assertExceptionNoLeakCheck(sql, 33, expectedIntErr);
+            }
+
+            // 3-level nesting with quoted offset in the innermost layer
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(and_offset(ts + 1 > '2020-01-01', 'h', \"1\"), 'h', 1), 'h', 1)",
+                    44,
+                    expectedIntErr
+            );
+            assertExceptionNoLeakCheck(
+                    "EXPLAIN SELECT * FROM t WHERE and_offset(and_offset(ts + 1 > '2020-01-01', 'h', \"1\"), 'h', 1)",
+                    41,
+                    expectedIntErr
+            );
+
+            // Bind variable offset fails early on non-CONSTANT type
+            bindVariableService.clear();
+            bindVariableService.setInt("b", 1);
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 > '2020-01-01', 'h', :b), 'h', 1)",
+                    33,
+                    expectedIntErr
+            );
+
+            // Populate rows with value 10 (distinct from column name "1") and verify single-level,
+            // outer-quoted, and unknown-unit forms also fail instead of treating "1" as offset 1.
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2020-01-01T00:30:00.000000Z', 10, 20),
+                        ('2020-01-01T02:30:00.000000Z', 10, 20)
+                    """);
+            final String[] outerOrSingleQueries = {
+                    "SELECT * FROM t WHERE and_offset(ts + 1 > '2020-01-01', 'h', \"1\")",
+                    "SELECT * FROM t WHERE and_offset(ts > '2020-01-01', 'h', \"1\")",
+                    "SELECT * FROM t WHERE and_offset(and_offset(ts + 1 > '2020-01-01', 'h', 1), 'h', \"1\")",
+                    "SELECT * FROM t WHERE and_offset(ts > '2020-01-01', 'Z', \"1\")",
+            };
+            for (String sql : outerOrSingleQueries) {
+                assertExceptionNoLeakCheck(sql, 22, expectedIntErr);
+            }
+
+            // Designated timestamp itself named "1": both hand-written nesting and a single-level
+            // hand-written call wrapped by SqlOptimiser over a dateadd() subquery.
+            execute("CREATE TABLE t_ts (\"1\" TIMESTAMP) TIMESTAMP(\"1\") PARTITION BY DAY");
+            execute("INSERT INTO t_ts VALUES ('2020-01-01T02:30:00.000000Z')");
+            final String expectedTsErr = "unknown function name: and_offset(BOOLEAN,CHAR,TIMESTAMP)";
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM t_ts WHERE and_offset(and_offset(\"1\" + 1 > '2020-01-01', 'h', \"1\"), 'h', 1)",
+                    36,
+                    expectedTsErr
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM (SELECT dateadd('h', -1, \"1\") AS \"1\" FROM t_ts) WHERE and_offset(\"1\" + 1 > '2020-01-01', 'h', \"1\")",
+                    68,
+                    expectedTsErr
+            );
+
+            // Control: constant-offset pushdown and plain queries continue working on the same tables.
+            assertQuery("SELECT ts, \"1\" FROM (SELECT dateadd('h', -1, ts) ts, \"1\" FROM t) WHERE ts + 1 > '2020-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\t1
+                            2020-01-01T01:30:00.000000Z\t10
+                            """);
+            assertQuery("SELECT ts, \"1\" FROM (SELECT dateadd('h', 1, ts) ts, \"1\" FROM t) WHERE ts > '2020-01-01T02:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\t1
+                            2020-01-01T03:30:00.000000Z\t10
+                            """);
+            assertQuery("SELECT * FROM (SELECT dateadd('h', -1, \"1\") AS \"1\" FROM t_ts) WHERE \"1\" + 1 > '2020-01-01'")
+                    .noLeakCheck()
+                    .timestamp("1")
+                    .returns("""
+                            1
+                            2020-01-01T01:30:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testHandWrittenAndOffsetStrandedAboveLimitMatchesTableScan() throws Exception {
         // isStaticTimestampPredicate() admits a hand-written and_offset, so SqlOptimiser wraps
         // and_offset(y > ..., 'd', 1) over the dateadd() column y in a wrapper of its own and pushes

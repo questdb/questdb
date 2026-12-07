@@ -771,7 +771,10 @@ public final class WhereClauseParser implements Mutable {
             return false;
         }
 
-        // Parse offset value
+        // Parse offset value - must be a constant integer token
+        if (offsetNode.type != ExpressionNode.CONSTANT) {
+            return false;  // Reject bind variables, columns (e.g. "1"), etc.
+        }
         int offsetValue;
         try {
             offsetValue = Numbers.parseInt(offsetNode.token);
