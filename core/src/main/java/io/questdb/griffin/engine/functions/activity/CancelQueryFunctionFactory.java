@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CancelQueryFunctionFactory implements FunctionFactory {
@@ -71,6 +72,11 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
             this.queryRegistry = queryRegistry;
             this.queryIdFunc = queryIdFunc;
             this.position = position;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(queryIdFunc);
         }
 
         @Override
