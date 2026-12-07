@@ -34,6 +34,7 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
@@ -63,15 +64,19 @@ public class LtVarcharFunctionFactory implements FunctionFactory {
         if (a.isConstant() && !b.isConstant()) {
             Utf8Sequence constValue = a.getVarcharA(null);
             if (constValue == null) {
+                Misc.free(a);
                 return new VarcharNullSideFunc(b, true);
             }
+            Misc.free(a);
             return new LtStrVarcharFunctionFactory.ConstOnLeftFunc(constValue, b);
         }
         if (!a.isConstant() && b.isConstant()) {
             Utf8Sequence constValue = b.getVarcharA(null);
             if (constValue == null) {
+                Misc.free(b);
                 return new VarcharNullSideFunc(a, false);
             }
+            Misc.free(b);
             return new LtVarcharStrFunctionFactory.ConstOnRightFunc(a, constValue);
         }
         return new Func(a, b);

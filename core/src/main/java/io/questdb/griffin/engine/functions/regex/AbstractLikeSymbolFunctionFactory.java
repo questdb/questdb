@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.eq.EqSymStrFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.TestOnly;
 
@@ -87,10 +88,12 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
                                 // LIKE '%' case
                                 final NegatableBooleanFunction notNullFunc = new EqSymStrFunctionFactory.NullCheckFunc(value);
                                 notNullFunc.setNegated();
+                                Misc.free(pattern);
                                 return notNullFunc;
                             } else if (likeSeq.charAt(0) == '%') {
                                 // LIKE/ILIKE '%abc' case
                                 final String patternStr = likeSeq.subSequence(1, len).toString();
+                                Misc.free(pattern);
                                 if (isCaseInsensitive()) {
                                     return new ConstIEndsWithStaticSymbolTableFunction(value, patternStr);
                                 } else {
@@ -99,6 +102,7 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
                             } else if (likeSeq.charAt(len - 1) == '%') {
                                 // LIKE/ILIKE 'abc%' case
                                 final String patternStr = likeSeq.subSequence(0, len - 1).toString();
+                                Misc.free(pattern);
                                 if (isCaseInsensitive()) {
                                     return new ConstIStartsWithStaticSymbolTableFunction(value, patternStr);
                                 } else {
@@ -110,10 +114,12 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
                                 // LIKE '%%' case
                                 final NegatableBooleanFunction notNullFunc = new EqSymStrFunctionFactory.NullCheckFunc(value);
                                 notNullFunc.setNegated();
+                                Misc.free(pattern);
                                 return notNullFunc;
                             } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
                                 // LIKE/ILIKE '%abc%' case
                                 final String patternStr = likeSeq.subSequence(1, len - 1).toString();
+                                Misc.free(pattern);
                                 if (isCaseInsensitive()) {
                                     return new ConstIContainsStaticSymbolTableFunction(value, patternStr);
                                 } else {
@@ -130,11 +136,14 @@ public abstract class AbstractLikeSymbolFunctionFactory extends AbstractLikeStrF
                         flags |= Pattern.CASE_INSENSITIVE;
                         p = p.toLowerCase();
                     }
-                    return new ConstLikeStaticSymbolTableFunction(
+                    final Function result = new ConstLikeStaticSymbolTableFunction(
                             value,
                             Pattern.compile(p, flags).matcher("")
                     );
+                    Misc.free(pattern);
+                    return result;
                 }
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
 

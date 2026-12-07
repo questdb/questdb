@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class LtStrFunctionFactory implements FunctionFactory {
@@ -62,15 +63,19 @@ public class LtStrFunctionFactory implements FunctionFactory {
         if (a.isConstant() && !b.isConstant()) {
             CharSequence constValue = a.getStrA(null);
             if (constValue == null) {
+                Misc.free(a);
                 return new StrNullSideFunc(b, true);
             }
+            Misc.free(a);
             return new ConstOnLeftFunc(constValue, b);
         }
         if (!a.isConstant() && b.isConstant()) {
             CharSequence constValue = b.getStrA(null);
             if (constValue == null) {
+                Misc.free(b);
                 return new StrNullSideFunc(a, false);
             }
+            Misc.free(b);
             return new ConstOnRightFunc(a, constValue);
         }
         return new Func(a, b);
