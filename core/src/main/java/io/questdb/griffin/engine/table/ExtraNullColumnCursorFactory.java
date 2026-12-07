@@ -432,6 +432,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public long getResolvedRowCount() {
+            return baseFrame.getResolvedRowCount();
+        }
+
+        @Override
         public long getRowCountHi() {
             return baseFrame.getRowCountHi();
         }

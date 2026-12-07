@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.table;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
@@ -58,9 +59,11 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
+import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
+import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.SymbolIndexRowCursorFactory;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.griffin.model.RuntimeIntervalModel;
@@ -2301,6 +2304,70 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 Unsafe.free(inexactState, inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
             }
         });
+    }
+
+    @Test
+    public void testPageFrameWrappersForwardResolvedRowCount() throws Exception {
+        final GenericRecordMetadata baseMeta = new GenericRecordMetadata();
+        baseMeta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+        baseMeta.add(new TableColumnMetadata("v", ColumnType.LONG));
+        baseMeta.setTimestampIndex(0);
+
+        final GenericRecordMetadata selectedMeta = new GenericRecordMetadata();
+        selectedMeta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+        selectedMeta.setTimestampIndex(0);
+
+        final GenericRecordMetadata paddedMeta = new GenericRecordMetadata();
+        paddedMeta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+        paddedMeta.add(new TableColumnMetadata("v", ColumnType.LONG));
+        paddedMeta.add(new TableColumnMetadata("pad", ColumnType.LONG));
+        paddedMeta.setTimestampIndex(0);
+
+        final SyntheticInexactFrame resolvedFrame = new SyntheticInexactFrame(0, 0, 100, 0, 42, 0, 0, 0);
+        final SyntheticInexactFrame unresolvedFrame = new SyntheticInexactFrame(0, 0, 50, 0, -1, 0, 0, 1);
+
+        final RecordCursorFactory baseFactory = new AbstractRecordCursorFactory(baseMeta) {
+            @Override
+            public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) {
+                SyntheticInexactFrameCursor cursor = new SyntheticInexactFrameCursor(resolvedFrame, unresolvedFrame);
+                cursor.getColumnMapping().addColumn(1, 1, 0);
+                return cursor;
+            }
+
+            @Override
+            public boolean recordCursorSupportsRandomAccess() {
+                return false;
+            }
+
+            @Override
+            public boolean supportsPageFrameCursor() {
+                return true;
+            }
+        };
+
+        final IntList crossIndex = new IntList();
+        crossIndex.add(0);
+        try (SelectedRecordCursorFactory selected = new SelectedRecordCursorFactory(selectedMeta, crossIndex, baseFactory);
+             PageFrameCursor cursor = selected.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+            PageFrame first = cursor.next();
+            Assert.assertNotNull(first);
+            Assert.assertEquals(42L, first.getResolvedRowCount());
+            PageFrame second = cursor.next();
+            Assert.assertNotNull(second);
+            Assert.assertEquals(-1L, second.getResolvedRowCount());
+            Assert.assertNull(cursor.next());
+        }
+
+        try (ExtraNullColumnCursorFactory padded = new ExtraNullColumnCursorFactory(paddedMeta, 2, baseFactory);
+             PageFrameCursor cursor = padded.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+            PageFrame first = cursor.next();
+            Assert.assertNotNull(first);
+            Assert.assertEquals(42L, first.getResolvedRowCount());
+            PageFrame second = cursor.next();
+            Assert.assertNotNull(second);
+            Assert.assertEquals(-1L, second.getResolvedRowCount());
+            Assert.assertNull(cursor.next());
+        }
     }
 
     @Test

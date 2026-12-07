@@ -241,7 +241,7 @@ public class RecoveryCoordinator {
         }
     }
 
-    // The dedup sort section of a _pm footer (flag bit 2) sits before the index row map section (bit 32). 10.2.0 knows
+    // The dedup sort section of a _pm footer (footer bit 3) sits before the index row map section (bit 32). 10.2.0 knows
     // the map, not the section, and its Rust reader walks the sections forward skipping only those it knows: it would
     // read the map from the start of the section, and its O3 update would write that wrong map into the partition.
     // So each local parquet partition gets a footer without the section; a missing claim only costs the key-ordered
