@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -57,8 +58,10 @@ public class BitXorLongGroupByFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             long val = arg.getLong(null);
             if (val == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
                 return LongConstant.NULL;
             }
+            Misc.freeObjList(args);
             return new LongConstant(val);
         }
         return new BitXorLongGroupByFunction(arg);
