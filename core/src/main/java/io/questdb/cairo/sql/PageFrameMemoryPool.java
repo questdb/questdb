@@ -1193,23 +1193,27 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     /**
-     * Binds the per-query tracker propagated to each decode buffer on reopen.
-     * Owners set it at per-query init (before the first {@link #navigateTo});
-     * context-less owners leave it null for global-only accounting. A null
-     * tracker is valid and matches pre-tracker behavior.
-     */
-    /**
      * Sets the breaker that index cursors opened through this pool's source-row resolvers consult.
      */
     public void setCircuitBreaker(SqlExecutionCircuitBreaker circuitBreaker) {
         this.circuitBreaker = circuitBreaker;
     }
 
+    /**
+     * Binds the per-query tracker propagated to each decode buffer on reopen.
+     * Owners set it at per-query init (before the first {@link #navigateTo});
+     * context-less owners leave it null for global-only accounting. A null
+     * tracker is valid and matches pre-tracker behavior.
+     */
     public void setMemoryTracker(MemoryTracker memoryTracker) {
-        if (this.memoryTracker != memoryTracker && countRowGroupBuffers != null) {
-            countRowGroupBuffers.close();
+        if (this.memoryTracker != memoryTracker) {
+            this.memoryTracker = memoryTracker;
+            releasePartitionFrameWindow();
+            if (countRowGroupBuffers != null) {
+                countRowGroupBuffers.close();
+                countRowGroupBuffers.setMemoryTracker(memoryTracker);
+            }
         }
-        this.memoryTracker = memoryTracker;
     }
 
     public void setParquetDecodeHint(ParquetDecodeHint hint) {

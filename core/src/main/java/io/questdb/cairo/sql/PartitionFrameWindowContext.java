@@ -722,6 +722,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
         private void clear() {
             parquetBuffers.close();
+            parquetBuffers.setMemoryTracker(null);
             if (parquetResource != 0 && parquetDecoder != null) {
                 parquetDecoder.releaseDecodeResource(parquetResource);
             }

@@ -520,43 +520,77 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     Assert.assertEquals(leadBeforeFullHit, decoder.decodeLeadingCalls);
                     Assert.assertEquals(subBeforeFullHit, decoder.decodeSubframeCalls);
 
-                    // Charge countRowGroupBuffers via installExternalColumnViews so tracker.getUsed()
-                    // proves native allocator rebinding on setMemoryTracker and immediate free on
-                    // of(), clear(), releaseQueryResources(), and close().
+                    // Charge both countRowGroupBuffers (via installExternalColumnViews) and the
+                    // prepared window (via prepareWindow) so tracker.getUsed() proves native
+                    // allocator rebinding and window release on setMemoryTracker, of(), clear(),
+                    // releaseQueryResources(), and close().
                     decoder.chargeCountBuffers = true;
+                    decoder.chargePreparedWindow = true;
                     pool.releaseQueryResources();
                     pool.of(addressCache);
                     pool.setMemoryTracker(tracker1);
                     Assert.assertEquals(0L, tracker1.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(tracker1.nativeAddress(), decoder.lastMemoryTrackerAddress);
+                    Assert.assertTrue(pool.isPartitionFrameWindowPrepared());
                     final long usedOnTracker1 = tracker1.getUsed();
-                    Assert.assertTrue(usedOnTracker1 > 0);
+                    Assert.assertTrue(usedOnTracker1 > SyntheticCustomDecoder.WINDOW_CHARGE_BYTES);
 
-                    // Re-setting the same tracker leaves countRowGroupBuffers open and charged.
+                    // Re-setting the same tracker leaves both countRowGroupBuffers and the
+                    // prepared window open and charged.
+                    final int relWinBeforeSame = decoder.releaseWindowCalls;
                     pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(relWinBeforeSame, decoder.releaseWindowCalls);
+                    Assert.assertTrue(pool.isPartitionFrameWindowPrepared());
                     Assert.assertEquals(usedOnTracker1, tracker1.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(tracker1.nativeAddress(), decoder.lastMemoryTrackerAddress);
                     Assert.assertEquals(usedOnTracker1, tracker1.getUsed());
 
-                    // Switching to tracker2 immediately closes countRowGroupBuffers (dropping tracker1
-                    // to 0) and the next countRows(0) reopens and charges tracker2.
+                    // Switching to tracker2 immediately releases the prepared window and closes
+                    // countRowGroupBuffers (dropping tracker1 to 0); the next countRows(0) reopens
+                    // both and charges tracker2.
+                    final int relWinBeforeSwitch = decoder.releaseWindowCalls;
                     pool.setMemoryTracker(tracker2);
+                    Assert.assertEquals(relWinBeforeSwitch + 1, decoder.releaseWindowCalls);
+                    Assert.assertFalse(pool.isPartitionFrameWindowPrepared());
                     Assert.assertEquals(0L, tracker1.getUsed());
                     Assert.assertEquals(0L, tracker2.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(tracker2.nativeAddress(), decoder.lastMemoryTrackerAddress);
+                    Assert.assertTrue(pool.isPartitionFrameWindowPrepared());
                     Assert.assertEquals(0L, tracker1.getUsed());
-                    Assert.assertTrue(tracker2.getUsed() > 0);
+                    Assert.assertTrue(tracker2.getUsed() > SyntheticCustomDecoder.WINDOW_CHARGE_BYTES);
 
-                    // Switching back to null tracker immediately frees tracker2's allocation and reopens untracked.
+                    // Switching back to null tracker immediately frees tracker2's window and
+                    // countRowGroupBuffers allocations, and reopens untracked.
+                    final int relWinBeforeNull = decoder.releaseWindowCalls;
                     pool.setMemoryTracker(null);
+                    Assert.assertEquals(relWinBeforeNull + 1, decoder.releaseWindowCalls);
+                    Assert.assertFalse(pool.isPartitionFrameWindowPrepared());
                     Assert.assertEquals(0L, tracker2.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(0L, decoder.lastMemoryTrackerAddress);
                     Assert.assertEquals(0L, tracker1.getUsed());
                     Assert.assertEquals(0L, tracker2.getUsed());
+
+                    // Switching tracker after navigateTo() (when countRowGroupBuffers is null)
+                    // still releases the prepared window immediately.
+                    pool.releaseQueryResources();
+                    pool.of(addressCache);
+                    pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(5, pool.navigateTo(0).getRowCount());
+                    Assert.assertTrue(pool.isPartitionFrameWindowPrepared());
+                    final long navUsedOnTracker1 = tracker1.getUsed();
+                    Assert.assertTrue(navUsedOnTracker1 >= SyntheticCustomDecoder.WINDOW_CHARGE_BYTES);
+                    final int relWinBeforeNavSwitch = decoder.releaseWindowCalls;
+                    pool.setMemoryTracker(tracker2);
+                    Assert.assertEquals(relWinBeforeNavSwitch + 1, decoder.releaseWindowCalls);
+                    Assert.assertFalse(pool.isPartitionFrameWindowPrepared());
+                    Assert.assertEquals(navUsedOnTracker1 - SyntheticCustomDecoder.WINDOW_CHARGE_BYTES, tracker1.getUsed());
+                    pool.releaseQueryResources();
+                    Assert.assertEquals(0L, tracker1.getUsed());
+                    pool.of(addressCache);
 
                     // Calling of() directly while countRowGroupBuffers is allocated frees it immediately.
                     pool.setMemoryTracker(tracker1);
@@ -1399,11 +1433,13 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     private static class SyntheticCustomDecoder implements PartitionFrameDecoder {
+        static final long WINDOW_CHARGE_BYTES = 1024L;
         private final DirectLongList viewBuf = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
         private final int totalRows;
         int activeFrame;
         int allocatedResources;
         boolean chargeCountBuffers;
+        boolean chargePreparedWindow;
         int columnCount = 1;
         int decodeLeadingCalls;
         int decodeSubframeCalls;
@@ -1423,6 +1459,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         boolean throwOnPrepareWindow;
         boolean throwOnSubframe;
         boolean useDefaultLeading;
+        private long chargedWindowTrackerAddr;
         private long dataAddr;
         private int lastConsumedInput = -1;
         private int lastDecodedRows;
@@ -1446,10 +1483,12 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
 
         @Override
         public void close() {
+            releaseWindowCharge();
             viewBuf.close();
         }
 
         void freeData() {
+            releaseWindowCharge();
             viewBuf.close();
             if (dataAddr != 0) {
                 Unsafe.free(dataAddr, (long) totalRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
@@ -1555,6 +1594,11 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             if (throwOnPrepareWindow) {
                 throw CairoException.nonCritical().put("synthetic prepareWindow failure");
             }
+            releaseWindowCharge();
+            if (chargePreparedWindow && memoryTrackerAddress != 0) {
+                Unsafe.getUnsafe().getAndAddLong(null, memoryTrackerAddress + Unsafe.MEMORY_TRACKER_USED_OFFSET, WINDOW_CHARGE_BYTES);
+                chargedWindowTrackerAddr = memoryTrackerAddress;
+            }
             lastPrimaryColumnCount = primaryColumnCount;
             lastProjectionPairCount = (int) (projectionPairs.size() / 2);
             lastMemoryTrackerAddress = memoryTrackerAddress;
@@ -1567,7 +1611,15 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
 
         @Override
         public void releaseWindow() {
+            releaseWindowCharge();
             releaseWindowCalls++;
+        }
+
+        private void releaseWindowCharge() {
+            if (chargedWindowTrackerAddr != 0) {
+                Unsafe.getUnsafe().getAndAddLong(null, chargedWindowTrackerAddr + Unsafe.MEMORY_TRACKER_USED_OFFSET, -WINDOW_CHARGE_BYTES);
+                chargedWindowTrackerAddr = 0;
+            }
         }
 
         @Override
