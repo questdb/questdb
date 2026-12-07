@@ -9316,6 +9316,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long lastPartitionTs = txWriter.getLastPartitionTimestamp();
         final long lastPartitionNameTxn = txWriter.getPartitionNameTxnByPartitionTimestamp(lastPartitionTs);
         final long lastPartitionSize = txWriter.getPartitionRowCountByTimestamp(lastPartitionTs);
+        // A delta-active partition takes no direct appends: the O3 path routes its rows into the
+        // table-scoped delta, which serves its indexes once it exists, so its directory need not
+        // hold the key files. Release its writers, as for a row-less column below.
+        final boolean isLastPartitionDeltaActive = txWriter.isPartitionDeltaActiveByPartitionTimestamp(lastPartitionTs);
         setStateForTimestamp(path, lastPartitionTs);
         final int plen = path.size();
         try {
@@ -9339,7 +9343,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // append-blocked partition, so leaving it alone would strand it on whatever
                     // EARLIER partition it was last configured for. No truncate - those are another
                     // partition's files, and this writer is not the one that owns their extent.
-                    if (columnTop >= lastPartitionSize) {
+                    if (isLastPartitionDeltaActive || columnTop >= lastPartitionSize) {
                         indexer.releaseIndexWriterNoTruncate();
                         continue;
                     }
