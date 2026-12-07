@@ -58,7 +58,7 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
     // matched has no random access, which selects the full-fat join; flipped has a non-static symbol key
     private static final String SYMBOL_KEYS = """
             WITH matched AS (SELECT fills.ts, fills.side, quotes.bid FROM fills LT JOIN quotes),
-            flipped AS ((SELECT ts mts, cast(CASE WHEN side = 'B' THEN 'S' ELSE 'B' END AS symbol) k FROM fills) TIMESTAMP(mts))
+            flipped AS ((SELECT ts mts, (CASE WHEN side = 'B' THEN 'S' ELSE 'B' END)::symbol k FROM fills) TIMESTAMP(mts))
             """;
 
     @Test
@@ -228,7 +228,7 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
             createTables();
             // the slave is a table, whose symbol column has a static symbol table of its own
             assertQuery("""
-                    WITH flipped AS ((SELECT ts mts, cast(CASE WHEN side = 'B' THEN 'S' ELSE 'B' END AS symbol) k FROM fills) TIMESTAMP(mts))
+                    WITH flipped AS ((SELECT ts mts, (CASE WHEN side = 'B' THEN 'S' ELSE 'B' END)::symbol k FROM fills) TIMESTAMP(mts))
                     SELECT mts, side, q + 1 q1 FROM flipped ASOF JOIN fills ON (k = side)
                     """)
                     .noLeakCheck()
@@ -376,9 +376,9 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                             2026-12-01T02:00:00.000000Z\tB\t1
                             """);
 
-            // static SYMBOL slave against non-static cast(... AS SYMBOL) master
+            // static SYMBOL slave against non-static cast master
             final String dynamicSymQuery = """
-                    WITH flipped AS ((SELECT ts mts, cast(CASE WHEN sym = 'A' THEN 'B' ELSE 'A' END AS symbol) k FROM m) TIMESTAMP(mts))
+                    WITH flipped AS ((SELECT ts mts, (CASE WHEN sym = 'A' THEN 'B' ELSE 'A' END)::symbol k FROM m) TIMESTAMP(mts))
                     SELECT flipped.mts, b.sym, b.c FROM flipped ASOF JOIN (SELECT ts, sym, count() c FROM kt SAMPLE BY 1h) b ON (k = sym)
                     """;
             assertSlaveKeyMetadata(dynamicSymQuery, rleConfig, false);

@@ -239,7 +239,7 @@ public class QueryRunner {
     private final boolean diffFused;
     private final boolean diffJit;
     // Not final: setDiffMemo() turns the axis on for the one runner that may flip the static switch.
-    private boolean diffMemo;
+    private boolean isDiffMemo;
     private final boolean diffShadow;
     private final boolean diffStream;
     private final CairoEngine engine;
@@ -650,8 +650,8 @@ public class QueryRunner {
      * Turns the function memoization axis on or off. The switch it flips is a static of
      * {@link SqlCodeGenerator}, so only a runner that compiles on one thread at a time may enable it.
      */
-    public void setDiffMemo(boolean diffMemo) {
-        this.diffMemo = diffMemo;
+    public void setDiffMemo(boolean isDiffMemo) {
+        this.isDiffMemo = isDiffMemo;
     }
 
     /**
@@ -2121,7 +2121,7 @@ public class QueryRunner {
 
     private Result runQuery(GeneratedQuery query) {
         String sql = query.sql();
-        if (!diffJit && !diffShadow && !diffStream && !diffMemo && !isFusedAxisApplicable(query) && mapPageOverrides == null && !query.hasBind()
+        if (!diffJit && !diffShadow && !diffStream && !isDiffMemo && !isFusedAxisApplicable(query) && mapPageOverrides == null && !query.hasBind()
                 && query.referenceSql() == null && query.spellingSql() == null) {
             Outcome outcome = runOnce(sql, rowsA, primaryHasAnyParquet, query.deterministic());
             return toResult(sql, outcome);
@@ -2207,7 +2207,7 @@ public class QueryRunner {
                 }
             }
 
-            if (diffMemo) {
+            if (isDiffMemo) {
                 Result memoResult = runMemoVariant(query, bJ);
                 if (memoResult.isFailed()) {
                     return memoResult;
