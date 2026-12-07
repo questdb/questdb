@@ -26,7 +26,6 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -43,7 +42,6 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
-import io.questdb.std.NumericException;
 import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
@@ -129,65 +127,49 @@ class AsyncTailWindowRecordCursor implements AsyncFilteredRecordCursorFactory.Re
             return false;
         }
 
-        try {
-            do {
-                cursor = frameSequence.next(
-                        dispatchLimit.get(
-                                frameSequence.getTaskCount(),
-                                frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
-                        ),
-                        false
-                );
-                if (cursor > -1) {
-                    final PageFrameReduceTask task = frameSequence.getTask(cursor);
-                    LOG.debug()
-                            .$("collected [shard=").$(frameSequence.getShard())
-                            .$(", frameIndex=").$(task.getFrameIndex())
-                            .$(", frameCount=").$(frameSequence.getFrameCount())
-                            .$(", frameId=").$(frameSequence.getId())
-                            .$(", active=").$(frameSequence.isActive())
-                            .$(", cursor=").$(cursor)
-                            .I$();
+        do {
+            cursor = frameSequence.next(
+                    dispatchLimit.get(
+                            frameSequence.getTaskCount(),
+                            frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                    ),
+                    false
+            );
+            if (cursor > -1) {
+                final PageFrameReduceTask task = frameSequence.getTask(cursor);
+                LOG.debug()
+                        .$("collected [shard=").$(frameSequence.getShard())
+                        .$(", frameIndex=").$(task.getFrameIndex())
+                        .$(", frameCount=").$(frameSequence.getFrameCount())
+                        .$(", frameId=").$(frameSequence.getId())
+                        .$(", active=").$(frameSequence.isActive())
+                        .$(", cursor=").$(cursor)
+                        .I$();
 
-                    if (task.hasError()) {
-                        throw task.buildError();
-                    }
-
-                    allFramesActive &= frameSequence.isActive();
-                    frameRowCount = task.getFilteredRowCount();
-                    rows = task.getFilteredRows();
-                    assert rows.size() == frameRowCount;
-                    frameIndex = task.getFrameIndex();
-                    frameRowIndex = 0;
-
-                    if (frameRowCount > 0 && frameSequence.isActive()) {
-                        record.init(task.getFrameMemory());
-                        return true;
-                    }
-                    frameRowCount = 0;
-                    dispatchLimit.onFrameCollected(0, frameSequence.getFrameRowCount(frameIndex));
-                    collectCursor(false);
-                } else if (cursor == -2) {
-                    break;
-                } else {
-                    Os.pause();
+                if (task.hasError()) {
+                    throw task.buildError();
                 }
-            } while (frameIndex < frameLimit);
-        } catch (Throwable th) {
-            if (th instanceof CairoException ce) {
-                if (ce.isInterruption() || ce.isCancellation()) {
-                    LOG.error().$("tail-window filter error [ex=").$safe(ce.getFlyweightMessage()).I$();
-                    throw buildInterruptionException();
+
+                allFramesActive &= frameSequence.isActive();
+                frameRowCount = task.getFilteredRowCount();
+                rows = task.getFilteredRows();
+                assert rows.size() == frameRowCount;
+                frameIndex = task.getFrameIndex();
+                frameRowIndex = 0;
+
+                if (frameRowCount > 0 && frameSequence.isActive()) {
+                    record.init(task.getFrameMemory());
+                    return true;
                 }
-                LOG.error().$("tail-window filter error [ex=").$(th).I$();
-                throw ce;
+                frameRowCount = 0;
+                dispatchLimit.onFrameCollected(0, frameSequence.getFrameRowCount(frameIndex));
+                collectCursor(false);
+            } else if (cursor == -2) {
+                break;
+            } else {
+                Os.pause();
             }
-            LOG.error().$("tail-window filter error [ex=").$(th).I$();
-            if (th instanceof ImplicitCastException || th instanceof NumericException) {
-                throw (RuntimeException) th;
-            }
-            throw CairoException.nonCritical().put(th.getMessage());
-        }
+        } while (frameIndex < frameLimit);
 
         if (!allFramesActive) {
             throw buildInterruptionException();

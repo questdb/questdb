@@ -26,29 +26,40 @@ package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.sql.TailWindowCursor;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.ConcurrentAssociativeCache;
 import io.questdb.std.DefaultConcurrentCacheConfiguration;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -66,6 +77,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * Verifies two-phase tail-window execution for negative LIMIT clauses over
@@ -225,6 +237,135 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(callerParallel);
             }
+        });
+    }
+
+    @Test
+    public void testAsyncTailWindowPropagatesErrorsAndOutOfDateExceptions() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 5);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 5);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 5);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT id, (x % 5 + 1)::INT k, x::INT v,"
+                    + " timestamp_sequence(0, 10_000_000_000L) ts FROM long_sequence(50)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE w AS (SELECT x::INT k FROM long_sequence(5))");
+
+            final String sql = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.v > 0 LIMIT -2";
+            final String expectedRows = """
+                    id\tk
+                    49\t5
+                    50\t1
+                    """;
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                    continue;
+                }
+                sqlExecutionContext.setJitMode(jitMode);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final RecordCursorFactory anchor = jitMode == SqlJitMode.JIT_MODE_ENABLED
+                            ? findFactory(factory, AsyncJitFilteredRecordCursorFactory.class)
+                            : findFactory(factory, AsyncFilteredRecordCursorFactory.class);
+                    Assert.assertNotNull("expected async anchor for jitMode=" + jitMode, anchor);
+
+                    // Owner-thread JVM Errors (including null-message errors) must propagate untouched.
+                    final OutOfMemoryError nullMsgOom = new OutOfMemoryError();
+                    Assert.assertSame(nullMsgOom, runWithOwnerReducedCheckHook(factory, () -> nullMsgOom));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    final OutOfMemoryError heapOom = new OutOfMemoryError("Java heap space");
+                    Assert.assertSame(heapOom, runWithOwnerReducedCheckHook(factory, () -> heapOom));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    final AssertionError assertionError = new AssertionError();
+                    Assert.assertSame(assertionError, runWithOwnerReducedCheckHook(factory, () -> assertionError));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    final CairoError cairoError = new CairoError("fatal cairo error");
+                    Assert.assertSame(cairoError, runWithOwnerReducedCheckHook(factory, () -> cairoError));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Owner-thread null-message RuntimeException must not collapse into CairoException("[-1] ").
+                    final NullPointerException npe = new NullPointerException();
+                    Assert.assertSame(npe, runWithOwnerReducedCheckHook(factory, () -> npe));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // TableReferenceOutOfDateException must propagate so cached plans can recompile.
+                    final TableReferenceOutOfDateException outOfDate = TableReferenceOutOfDateException.of("t");
+                    Assert.assertSame(outOfDate, runWithOwnerReducedCheckHook(factory, () -> outOfDate));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Owner-thread cancellation/disconnect before frameSequence.cancel() must keep its reason and message.
+                    final Throwable cancelled = runWithOwnerReducedCheckHook(factory, CairoException::queryCancelled);
+                    Assert.assertTrue(cancelled instanceof CairoException);
+                    final CairoException cancelledCe = (CairoException) cancelled;
+                    Assert.assertTrue(cancelledCe.isCancellation());
+                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, cancelledCe.getInterruptionReason());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    final Throwable disconnected = runWithOwnerReducedCheckHook(factory, () -> CairoException.queryDisconnected(42));
+                    Assert.assertTrue(disconnected instanceof CairoException);
+                    final CairoException disconnectedCe = (CairoException) disconnected;
+                    Assert.assertTrue(disconnectedCe.isInterruption());
+                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION, disconnectedCe.getInterruptionReason());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    final Throwable customInterrupt = runWithOwnerReducedCheckHook(
+                            factory,
+                            () -> CairoException.nonCritical().put("query aborted, server is closing").setInterruption(true)
+                    );
+                    Assert.assertTrue(customInterrupt instanceof CairoException);
+                    TestUtils.assertContains(((CairoException) customInterrupt).getFlyweightMessage(), "query aborted, server is closing");
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Controls: native OOM, critical CairoException, ImplicitCastException, and NumericException stay intact.
+                    final Throwable nativeOom = runWithOwnerReducedCheckHook(
+                            factory,
+                            () -> CairoException.nonCritical().setOutOfMemory(true).put("native oom")
+                    );
+                    Assert.assertTrue(nativeOom instanceof CairoException);
+                    Assert.assertTrue(((CairoException) nativeOom).isOutOfMemory());
+                    TestUtils.assertContains(((CairoException) nativeOom).getFlyweightMessage(), "native oom");
+
+                    final Throwable criticalCe = runWithOwnerReducedCheckHook(
+                            factory,
+                            () -> CairoException.critical(5).put("io failure")
+                    );
+                    Assert.assertTrue(criticalCe instanceof CairoException);
+                    Assert.assertTrue(((CairoException) criticalCe).isCritical());
+                    Assert.assertEquals(5, ((CairoException) criticalCe).getErrno());
+
+                    final Throwable castEx = runWithOwnerReducedCheckHook(
+                            factory,
+                            () -> ImplicitCastException.instance().put("bad cast")
+                    );
+                    Assert.assertTrue(castEx instanceof ImplicitCastException);
+
+                    final Throwable numEx = runWithOwnerReducedCheckHook(
+                            factory,
+                            () -> NumericException.instance().put("bad number")
+                    );
+                    Assert.assertTrue(numEx instanceof NumericException);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+
+                // After repeated injected failures, the query still executes cleanly and returns exact results.
+                assertTailWindowQuery(sql, expectedRows);
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+
+            // Reducer-side TableReferenceOutOfDateException preserved by PageFrameSequence.nextReduced()
+            // must propagate through AsyncTailWindowRecordCursor without turning into CairoException.
+            final TableReferenceOutOfDateException reducerOutOfDate = TableReferenceOutOfDateException.of("t");
+            Assert.assertSame(reducerOutOfDate, runTailWindowWithReducerThrowable(() -> reducerOutOfDate));
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+
+            // Reducer-side unexpected RuntimeException keeps PageFrameSequence's "unexpected filter error" contract.
+            final Throwable reducerNpe = runTailWindowWithReducerThrowable(NullPointerException::new);
+            Assert.assertTrue(reducerNpe instanceof CairoException);
+            Assert.assertFalse(((CairoException) reducerNpe).isCritical());
+            TestUtils.assertContains(((CairoException) reducerNpe).getFlyweightMessage(), "unexpected filter error");
+            Assert.assertEquals(0, engine.getBusyReaderCount());
         });
     }
 
@@ -2097,6 +2238,11 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
         return new ArrayList<>(Arrays.asList(lines).subList(Math.min(1, lines.length), lines.length));
     }
 
+    private static <T extends Throwable> void sneakyThrow(Throwable th) throws T {
+        //noinspection unchecked
+        throw (T) th;
+    }
+
     private void assertBindRange(
             RecordCursorFactory factory,
             long lo,
@@ -2183,5 +2329,62 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
         printSql(sql, sink);
         final String[] lines = sink.toString().split("\n");
         return new ArrayList<>(Arrays.asList(lines).subList(Math.min(1, lines.length), lines.length));
+    }
+
+    private Throwable runTailWindowWithReducerThrowable(Supplier<Throwable> failureSupplier) throws Exception {
+        final RecordCursorFactory base = select("SELECT * FROM t");
+        final BooleanFunction throwingFilter = new BooleanFunction() {
+            @Override
+            public boolean getBool(Record rec) {
+                sneakyThrow(failureSupplier.get());
+                return false;
+            }
+        };
+        final AsyncFilteredRecordCursorFactory asyncFactory;
+        try {
+            asyncFactory = new AsyncFilteredRecordCursorFactory(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    base,
+                    throwingFilter,
+                    new IntHashSet(),
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER),
+                    null,
+                    ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, "throwing_filter", 0, 0),
+                    null,
+                    0,
+                    1,
+                    false
+            );
+        } catch (Throwable th) {
+            Misc.free(base);
+            throw th;
+        }
+        try (asyncFactory) {
+            asyncFactory.armTailWindow(2);
+            try (RecordCursor cursor = asyncFactory.getCursor(sqlExecutionContext)) {
+                ((TailWindowCursor) cursor).advanceBackwardFrame();
+                Assert.fail("Expected throwable from reducer");
+                return null;
+            } catch (Throwable th) {
+                return th;
+            } finally {
+                asyncFactory.disarmTailWindow();
+            }
+        }
+    }
+
+    private Throwable runWithOwnerReducedCheckHook(RecordCursorFactory factory, Supplier<Throwable> failureSupplier) throws Exception {
+        PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> sneakyThrow(failureSupplier.get()));
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            cursor.hasNext();
+            Assert.fail("Expected throwable from reduced-check hook");
+            return null;
+        } catch (Throwable th) {
+            return th;
+        } finally {
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+        }
     }
 }
