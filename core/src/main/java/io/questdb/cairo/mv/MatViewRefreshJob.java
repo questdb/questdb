@@ -1775,7 +1775,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     if (viewDefinition.getRefreshLimitHoursOrMonths() != 0 && !configuration.isMatViewRefreshLimitWallClockEnabled()) {
                         minTs = Math.max(minTs, viewState.getBackfillBucketEnd());
                         if (minTs <= maxTs) {
-                            final TimestampSampler publishSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+                            final TimestampSampler publishSampler = viewState.getRefreshBucketSampler(viewDefinition);
                             // MatViewDefinition refuses the sampler params that createBucketSampler() cannot read
                             assert publishSampler != null;
                             runBeforeRunningRefreshFloorPublishSeamForTesting();
@@ -1918,7 +1918,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // Stage the floor on the SAME tz-aware grid the validator and REPLACE_RANGE use
                 // (createBucketSampler mirrors intervalIterator), so the validator's clamp is
                 // consistent for ALIGN TO CALENDAR TIME ZONE views.
-                final TimestampSampler publishSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+                final TimestampSampler publishSampler = viewState.getRefreshBucketSampler(viewDefinition);
                 // MatViewDefinition refuses the sampler params that createBucketSampler() cannot read; the check below
                 // stays as a fail-safe for builds without assertions
                 assert publishSampler != null;

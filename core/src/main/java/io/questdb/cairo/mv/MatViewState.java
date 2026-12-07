@@ -30,6 +30,7 @@ import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.RecordToRowCopier;
+import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.table.SelectedRecord;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
@@ -382,6 +383,15 @@ public class MatViewState implements QuietCloseable {
     private long recordRowCopierMetadataVersion;
     // Protected by this.latch.
     private RecordToRowCopier recordToRowCopier;
+    // Protected by this.latch.
+    // The bucket sampler of the view's grid, see MatViewBackfillValidator.createBucketSampler(), that the refresh rounds
+    // its frozen-zone floors with, built for refreshBucketSamplerDefinition. The view definition cannot hold it: a
+    // promote gives the new store's state the old state's definition while a refresh of the old state can still run,
+    // and a RefreshGridSampler rewrites its iterator at every call.
+    private TimestampSampler refreshBucketSampler;
+    // Protected by this.latch.
+    // The definition that refreshBucketSampler was built for, or null before the first build.
+    private MatViewDefinition refreshBucketSamplerDefinition;
     // Protected by this.latch.
     // Base table txn that corresponds to refreshIntervals.
     private volatile long refreshIntervalsBaseTxn = -1;
@@ -1240,6 +1250,28 @@ public class MatViewState implements QuietCloseable {
 
     public RecordToRowCopier getRecordToRowCopier() {
         return recordToRowCopier;
+    }
+
+    /**
+     * Returns the bucket sampler of the definition's grid, see {@link MatViewBackfillValidator#createBucketSampler},
+     * that the refresh rounds its frozen-zone floors with. The first call under a definition builds it, and later
+     * calls under the same definition return it. The caller holds the latch and only rounds with the sampler. Returns
+     * null when the definition's sampler params are unreadable.
+     */
+    public @Nullable TimestampSampler getRefreshBucketSampler(@NotNull MatViewDefinition viewDefinition) {
+        assert latch.get();
+        if (refreshBucketSamplerDefinition != viewDefinition) {
+            refreshBucketSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+            refreshBucketSamplerDefinition = viewDefinition;
+        }
+        return refreshBucketSampler;
+    }
+
+    // Returns the sampler that the state keeps, see getRefreshBucketSampler(), without building one: null until a
+    // refresh rounds a floor.
+    @TestOnly
+    public @Nullable TimestampSampler getRefreshBucketSamplerForTesting() {
+        return refreshBucketSampler;
     }
 
     public LongList getRefreshIntervals() {
