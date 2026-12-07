@@ -35,7 +35,6 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
-import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ex.EntryLockedException;
@@ -62,6 +61,7 @@ import io.questdb.griffin.engine.functions.catalogue.ShowTransactionIsolationLev
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetUtcFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToUTCTimestampFunctionFactory;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.table.ShowColumnsRecordCursorFactory;
 import io.questdb.griffin.engine.table.ShowPartitionsRecordCursorFactory;
@@ -85,6 +85,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.IntLongHashMap;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.IntSortedList;
 import io.questdb.std.LowerCaseAsciiCharSequenceHashSet;
@@ -97,6 +98,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
@@ -110,6 +112,7 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static io.questdb.griffin.SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
 import static io.questdb.griffin.SqlCodeGenerator.joinsRequiringTimestamp;
@@ -130,21 +133,37 @@ public class SqlOptimiser implements Mutable {
     public static final int REWRITE_STATUS_USE_WINDOW_JOIN_MODE = 128;
     public static final int REWRITE_STATUS_USE_WINDOW_MODEL = 2;
     static final String LATERAL_COUNT_MARKER_PREFIX = "__qdb_count_marker__";
+    // stands for the outputs of a column of a projection that every read of the view needs, see
+    // addSameModelReaderOrigins()
+    private static final IntHashSet EVERY_OUTPUT = new IntHashSet();
     private static final int JOIN_OP_AND = 2;
     private static final int JOIN_OP_EQUAL = 1;
     private static final int JOIN_OP_OR = 3;
     private static final int JOIN_OP_REGEX = 4;
+    // The most entries the propagation of the columns of a query in kept-whole mode adds to its sets of outputs and of
+    // columns reached, see takeKeptWholeWork(). A SELECT list whose columns each read the one before it and the nested
+    // model gives column i the outputs of the columns after it, so the entries grow with the square of the columns.
+    // Past the limit, the propagation no longer knows which outputs a column serves, so it keeps whole every sub-query
+    // it has yet to decide on, see emitKeptWholeProjection(): the dependencies of the view then lend, marked, every
+    // column such a sub-query computes, those no read of the view scans included, which the principal that records
+    // the view has to be allowed to read. It keeps the work and the memory of the propagation in proportion to the
+    // SELECT.
+    private static final long KEPT_WHOLE_WORK_LIMIT = 1L << 20;
     // Rewriters that break the 1:1 relationship between baseModel rows and
     // the rows the outer LIMIT counts: DISTINCT and GROUP BY drop rows
     // (SAMPLE BY is encoded as GROUP BY); WINDOW preserves the count but
-    // depends on seeing the full input frame to compute its functions;
-    // HORIZON JOIN runs as a keyed GROUP BY ("GROUP BY with keys" per
-    // HorizonJoinRecordCursorFactory) so it also drops rows. When any of
-    // them sits between the outer LIMIT and baseModel, pushDownLimitAdvice
-    // must not propagate the limit to baseModel, because a row-count
-    // limit at the base cursor produces fewer post-rewrite rows than the
-    // outer LIMIT requested. WINDOW JOIN is intentionally excluded: it
-    // preserves the master side's row count and order, and the rewrite
+    // depends on seeing the full input frame to compute its functions.
+    // rewriteSelectClause0() sets REWRITE_STATUS_USE_HORIZON_JOIN_MODE for
+    // every HORIZON JOIN, with or without aggregates. With aggregates, a
+    // HORIZON JOIN runs as a GROUP BY, keyed or not, so it drops rows.
+    // Without aggregates, it emits one row per left-hand row and offset, so
+    // a row-count limit at the base cursor would count left-hand rows, not
+    // the output rows that the outer LIMIT counts. When any of them sits
+    // between the outer LIMIT and baseModel, pushDownLimitAdvice must not
+    // propagate the limit to baseModel: for the rewriters that drop rows, a
+    // row-count limit at the base cursor produces fewer post-rewrite rows
+    // than the outer LIMIT requested. WINDOW JOIN is intentionally excluded:
+    // it preserves the master side's row count and order, and the rewrite
     // path enforces translationIsRedundant for it (see the assertion on
     // the WINDOW_JOIN branch below), so it never reaches this push-down.
     private static final int LIMIT_PUSH_DOWN_ROW_COUNT_BLOCKERS =
@@ -166,11 +185,15 @@ public class SqlOptimiser implements Mutable {
     private static final int NOT_OP_NOT_EQ = 9;
     private static final int NOT_OP_OR = 3;
     private static final String NULL_REJECTING_PROBE_COLUMN = "__qdb_null_probe";
+    // marks a column of a projection whose readers of the nested model reachedNestedReaders() is collecting
+    private static final IntHashSet REACHED_NESTED_READERS_PENDING = new IntHashSet();
     // these are bit flags
     private static final int SAMPLE_BY_REWRITE_NO_WRAP = 0;
     private static final int SAMPLE_BY_REWRITE_WRAP_ADD_TIMESTAMP_COPIES = 2;
 
     private static final int SAMPLE_BY_REWRITE_WRAP_REMOVE_TIMESTAMP = 1;
+    // The aggregates whose state keeps its size whatever rows they read, see hasFixedSizeState().
+    private static final LowerCaseAsciiCharSequenceHashSet fixedSizeStateGroupByFunctions = new LowerCaseAsciiCharSequenceHashSet();
     private static final IntHashSet flexColumnModelTypes = new IntHashSet();
     // list of join types that don't support all optimisations (e.g., pushing table-specific predicates to both left and right table)
     private static final IntHashSet joinBarriers;
@@ -181,6 +204,14 @@ public class SqlOptimiser implements Mutable {
     private static final CharSequenceIntHashMap notOps = new CharSequenceIntHashMap();
     private static final CharSequenceHashSet nullConstants = new CharSequenceHashSet();
     private final static LowerCaseAsciiCharSequenceHashSet orderedGroupByFunctions;
+    // Test-only observability for the propagation of the columns of a query in kept-whole mode: the entries it adds to
+    // the sets of outputs of the columns and of the columns they reach, see takeKeptWholeWork(). Tests read it on the
+    // thread that ran the compile and assert on deltas.
+    private static long keptWholeOriginAddCount;
+    // Test-only observability for the release of the memory of the propagation of the columns of a query in
+    // kept-whole mode: when set, receives each container the propagation fills and each map and set it takes from its
+    // pools, see releaseKeptWholeMemory().
+    private static volatile Consumer<Object> keptWholePoolListener;
     protected final ObjList<CharSequence> literalCollectorANames = new ObjList<>();
     private final CharacterStore characterStore;
     private final IntList clausesToSteal = new IntList();
@@ -190,6 +221,7 @@ public class SqlOptimiser implements Mutable {
     private final CharSequenceObjHashMap<ExpressionNode> constNameToNode = new CharSequenceObjHashMap<>();
     private final CharSequenceObjHashMap<CharSequence> constNameToToken = new CharSequenceObjHashMap<>();
     private final ObjectPool<JoinContext> contextPool;
+    private final ObjectPool<SqlExecutionRequirements> deferredRequirementsPool = new ObjectPool<>(SqlExecutionRequirements::new, 4);
     private final IntHashSet deletedContexts = new IntHashSet();
     private final ObjectPool<ExpressionNode> expressionNodePool;
     private final FunctionParser functionParser;
@@ -198,11 +230,28 @@ public class SqlOptimiser implements Mutable {
     // we've to use it because group by is likely to contain rewritten/aliased expressions that make matching input expressions by pure AST unreliable
     private final ObjList<CharSequence> groupByAliases = new ObjList<>();
     private final ObjList<ExpressionNode> groupByNodes = new ObjList<>();
+    // Scratch state of rejectDuplicateGroupingSets()
+    private final ObjList<CharSequence> groupingSetBareKeyQualifiedForms = new ObjList<>();
+    private final CharSequenceHashSet groupingSetCanonicalForms = new CharSequenceHashSet();
+    private final IntList groupingSetClassIds = new IntList();
+    private final LowerCaseCharSequenceIntHashMap groupingSetKeyClassMap = new LowerCaseCharSequenceIntHashMap();
+    private final IntList groupingSetKeyClasses = new IntList();
+    private final StringSink groupingSetSink = new StringSink();
+    // Window literals that use an alias naming the column only in the inner virtual model, paired with
+    // the translating model name of the same column. See rewriteSelectClause0().
+    private final ObjList<CharSequence> innerAliasWindowLiteralNames = new ObjList<>();
+    private final ObjList<ExpressionNode> innerAliasWindowLiterals = new ObjList<>();
     // Collects inner window models for nested window functions (e.g., sum(row_number() OVER ()) OVER ())
     private final ObjList<IQueryModel> innerWindowModels = new ObjList<>();
     private final ObjectPool<IntHashSet> intHashSetPool = new ObjectPool<>(IntHashSet::new, 16);
     private final ObjList<JoinContext> joinClausesSwap1 = new ObjList<>();
     private final ObjList<JoinContext> joinClausesSwap2 = new ObjList<>();
+    private final ObjectPool<LowerCaseCharSequenceObjHashMap<IntHashSet>> keptWholeOriginMapPool = new ObjectPool<>(LowerCaseCharSequenceObjHashMap::new, 16);
+    // the sets of outputs recordKeptWholeOrigins() makes for a column of its own, see KeptWholeOrigins
+    private final ObjectPool<KeptWholeOrigins> keptWholeOriginsPool = new ObjectPool<>(KeptWholeOrigins::new, 16);
+    // the sets the propagation in kept-whole mode fills, see nextKeptWholeSet(): a pool of its own, of which no other
+    // code keeps a set, so that releaseKeptWholeMemory() frees them
+    private final ObjectPool<IntHashSet> keptWholeSetPool = new ObjectPool<>(IntHashSet::new, 16);
     private final LowerCaseCharSequenceIntHashMap lateralCountCarrierRefCounts = new LowerCaseCharSequenceIntHashMap(8, 0.4, 0);
     private final LowerCaseCharSequenceObjHashMap<ExpressionNode> lateralCountTemplateMap = new LowerCaseCharSequenceObjHashMap<>();
     private final LateralJoinRewriter lateralJoinRewriter;
@@ -224,6 +273,11 @@ public class SqlOptimiser implements Mutable {
     private final ObjList<ExpressionNode> orderByAdvice = new ObjList<>();
     private final IntSortedList orderingStack = new IntSortedList();
     private final Path path;
+    // Shared with SqlParser (wired by SqlCompilerImpl): for each table, the metadata version the parser read an
+    // EXPIRE ROWS policy at while a policy change was in flight. enumerateColumns rejects the compile when the
+    // reader opens a different version. Null when the optimiser has no paired parser (some unit tests); the
+    // check skips itself then.
+    private IntLongHashMap pendingExpiryReadVersions;
     private final LowerCaseCharSequenceHashSet pivotAliasMap = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceIntHashMap pivotAliasSequenceMap = new LowerCaseCharSequenceIntHashMap();
     private final IntHashSet postFilterRemoved = new IntHashSet();
@@ -243,6 +297,13 @@ public class SqlOptimiser implements Mutable {
     // lazily to the deepest wrapper nesting seen and is never shrunk.
     private final ObjList<SubsampleNameScope> subsampleNameScopes = new ObjList<>();
     private final ObjList<RecordCursorFactory> tableFactoriesInFlight = new ObjList<>();
+    // What the creation of each entry of tableFactoriesInFlight recorded instead of rejecting, at the same
+    // index, or null, see checkDeferredViewMetadataRequirements().
+    private final ObjList<SqlExecutionRequirements> tableFactoryDeferredRequirementsInFlight = new ObjList<>();
+    // The model each entry of tableFactoriesInFlight hangs on, at the same index. A factory that is
+    // still its model's table name function has no owner yet: code generation detaches the ones it
+    // takes over.
+    private final ObjList<IQueryModel> tableFactoryModelsInFlight = new ObjList<>();
     private final FlyweightCharSequence tableLookupSequence = new FlyweightCharSequence();
     private final IntHashSet tablesSoFar = new IntHashSet();
     private final LowerCaseCharSequenceObjHashMap<CharSequence> tempAliasRewriteMap = new LowerCaseCharSequenceObjHashMap<>();
@@ -258,6 +319,10 @@ public class SqlOptimiser implements Mutable {
     private final IntHashSet tempIntHashSet = new IntHashSet();
     private final IntList tempIntList = new IntList();
     private final ObjHashSet<IQueryModel> tempJoinTreeColumnModels = new ObjHashSet<>();
+    // the models hasSampleByFill() has visited
+    private final ObjHashSet<IQueryModel> tempSampleByFillModels = new ObjHashSet<>();
+    // the top-down columns of the first branch of a set operation by their position, see addSameModelOutputPositions()
+    private final ObjList<QueryColumn> tempTopDownColumns = new ObjList<>();
     private final StringSink tmpStringSink = new StringSink();
     private final PostOrderTreeTraversalAlgo traversalAlgo;
     private final ObjList<CharSequence> trivialExpressionCandidates = new ObjList<>();
@@ -267,6 +332,10 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<ObjList<QueryColumn>> windowColumnListPool = new ObjectPool<>(ObjList::new, 16);
     // Hash map for O(1) window function deduplication lookup: hash -> list of QueryColumns with that hash
     private final IntObjHashMap<ObjList<QueryColumn>> windowFunctionHashMap = new IntObjHashMap<>();
+    // While non-null, rewriteTopLevelLiteralsToFunctions() records the name and position of each bare name in
+    // the query's own text that it reads as a call to a zero-argument function; see setBareNoArgCallSink().
+    private ObjList<String> bareNoArgCallNames;
+    private IntList bareNoArgCallPositions;
     private int defaultAliasCount = 0;
     private ObjList<JoinContext> emittedJoinClauses;
     // Index of the SUBSAMPLE mirror scope currently reserving names; 0 outside a wrapper walk.
@@ -277,11 +346,84 @@ public class SqlOptimiser implements Mutable {
     // see the reorder, so analyseEquals defers single-table WHERE predicates to the exec-order-aware
     // assignFilters instead of pushing them down eagerly. Filled by precomputeHasNonEquiNullingJoin.
     private boolean hasNonEquiNullingJoin;
+    // True when moveWhereInsideSubQueries has pushed down at least one and_offset wrapper, so
+    // rebuildStrandedAndOffsets may find one in a post-join filter.
+    private boolean hasOptimiserAndOffsets;
+    // True when the order the outermost optimise() required of the result of the query changed its plan, see
+    // hasTopLevelOrderChangedPlan().
+    private boolean hasTopLevelOrderChangedPlan;
+    // True while emitKeptWholeProjection() collects the join models the columns of a projection reach, which
+    // addTopDownColumn() then records rather than gives a column.
+    private boolean isKeptWholeDryRun;
     // True when the execution-order anchors are valid (ordered join models are a full permutation).
     private boolean isNullingExecOrderValid;
+    // True once optimiseOrderBy() has dropped the ORDER BY of a model outside the sub-queries of expressions, see
+    // isOrderByCleared().
+    private boolean isOrderByCleared;
+    // True while optimiseOrderBy() keeps the ORDER BY of every model outside the sub-queries of expressions, see
+    // setOrderByKept().
+    private boolean isOrderByKept;
+    // True while the columns of a query propagate in kept-whole mode, see setSubQueryKeptWhole(), and, set by
+    // the caller, until optimise() starts.
+    private boolean isSubQueryKeptWhole;
+    // Whether the optimiser optimises a sub-query nested in a PIVOT IN subquery that derives an ordinary
+    // view's metadata, see optimiseExpressionModels()
+    private boolean isViewMetadataCheckDeferred;
+    // While the columns of a query propagate in kept-whole mode, see setSubQueryKeptWhole(): the index of each column
+    // of the projection of a VIRTUAL model, by alias, see addSameModelReaderOrigins(). This and the other containers
+    // the propagation fills grow with the projections it walks, and start over once it ends, see
+    // releaseKeptWholeMemory().
+    private LowerCaseCharSequenceIntHashMap keptWholeColumnIndexes = new LowerCaseCharSequenceIntHashMap();
+    // per column of the projection emitKeptWholeProjection() emits, the join models of its nested model the column
+    // reaches
+    private ObjList<IntHashSet> keptWholeColumnJoins = new ObjList<>();
+    // and the outputs of the view the column serves, null when every read of the view needs it
+    private ObjList<IntHashSet> keptWholeColumnOrigins = new ObjList<>();
+    // the outputs of the view the projection column emitKeptWholeProjection() emits serves, null otherwise
+    private IntHashSet keptWholeEmittedOrigins;
+    // the outputs of the view whose columns need a join model, see collectWithholdingOutputs(), a set of
+    // keptWholeSetPool while the columns of a query propagate in kept-whole mode, null otherwise
+    private IntHashSet keptWholeNeededBy;
+    // the sets of outputs collectWithholdingOutputs() has added to keptWholeNeededBy
+    private ObjHashSet<IntHashSet> keptWholeNeededOrigins = new ObjHashSet<>();
+    // per model, the outputs of the view each top-down column serves, see recordKeptWholeOrigins()
+    private ObjObjHashMap<IQueryModel, LowerCaseCharSequenceObjHashMap<IntHashSet>> keptWholeOrigins = new ObjObjHashMap<>();
+    // the number of outputs of the view while the columns of a query propagate in kept-whole mode
+    private int keptWholeOutputCount;
+    // the models whose columns are the outputs of the view: its SELECT and the branches of its set operation
+    private ObjHashSet<IQueryModel> keptWholeOutputLayers = new ObjHashSet<>();
+    // per column of the projection of a VIRTUAL model, the columns of the projection that read the nested model it
+    // reaches through the columns of the model it reads, see reachedNestedReaders()
+    private ObjList<IntHashSet> keptWholeReachedReaders = new ObjList<>();
+    // per column of the projection of a VIRTUAL model, its outputs with those of the columns that read it, see
+    // addSameModelReaderOrigins(): null when no column reads it, and EVERY_OUTPUT when every read needs it
+    private ObjList<IntHashSet> keptWholeReaderOrigins = new ObjList<>();
+    // the outputs of the view the columns of a projection serve, see collectWithholdingOutputs(), a set of
+    // keptWholeSetPool while the columns of a query propagate in kept-whole mode, null otherwise
+    private IntHashSet keptWholeServedBy;
+    // the sets of outputs collectWithholdingOutputs() has added to keptWholeServedBy
+    private ObjHashSet<IntHashSet> keptWholeServedOrigins = new ObjHashSet<>();
+    // the join models of projectionJoinHolder that addTopDownColumn() gives no column of the projection
+    private IntHashSet keptWholeWithheldJoins = new IntHashSet();
+    // the entries the propagation in kept-whole mode has added to its sets, see takeKeptWholeWork()
+    private long keptWholeWork;
     private OperatorExpression opAnd;
     private OperatorExpression opGeq;
     private OperatorExpression opLt;
+    // Number of optimise() calls in progress: optimiseExpressionModels() calls optimise() for each sub-query
+    // used in an expression.
+    private int optimiseDepth;
+    // True while optimise() runs on a sub-query that belongs to the SQL of a regular view inlined into the
+    // query, rather than to the query's own text; see optimiseExpressionModels().
+    private boolean optimisingViewText;
+    // While set, preparePivotForSelectSubquery() records the values each PIVOT IN sub-query returns.
+    private SqlUtil.ViewCompileRecord pivotInValueRecorder;
+    // While set, preparePivotForSelectSubquery() takes the values of the PIVOT IN sub-queries from it, in the
+    // order a compile of the same SELECT recorded them, instead of running the sub-queries again.
+    private SqlUtil.ViewCompileRecord pivotInValueSource;
+    // The nested model emitKeptWholeProjection() emits a projection to, and null otherwise. addTopDownColumn()
+    // gives no column of the projection to its join models in keptWholeWithheldJoins.
+    private IQueryModel projectionJoinHolder;
     private CharSequence tempColumnAlias;
     private IQueryModel tempQueryModel;
 
@@ -359,6 +501,18 @@ public class SqlOptimiser implements Mutable {
         return appearsInArgs;
     }
 
+    /**
+     * Returns the number of entries the propagation of the columns of a query in kept-whole mode has added to the sets
+     * of outputs of the columns, and of the columns they reach, since class load, see
+     * {@link #setSubQueryKeptWhole(boolean)}. Capture it before a compile and assert on the delta afterwards.
+     *
+     * @return count of entries added to the sets of the propagation
+     */
+    @TestOnly
+    public static long getKeptWholeOriginAddCountForTesting() {
+        return keptWholeOriginAddCount;
+    }
+
     public static boolean hasGroupByFunc(ArrayDeque<ExpressionNode> sqlNodeStack, FunctionFactoryCache functionFactoryCache, ExpressionNode node) {
         sqlNodeStack.clear();
 
@@ -399,6 +553,19 @@ public class SqlOptimiser implements Mutable {
         return replaceAndTransferDependents(oldModel, newModel);
     }
 
+    /**
+     * Sets the listener that receives each container the propagation of the columns of a query in kept-whole mode
+     * fills, as the propagation starts, and each map and set it takes from its pools, see
+     * {@link #setSubQueryKeptWhole(boolean)}, or clears it with null. Tests hold the objects weakly to check that no
+     * compiler keeps them once the propagation has ended, and make the listener throw to fail the propagation.
+     *
+     * @param listener the listener, called on the thread that compiles the query, or null
+     */
+    @TestOnly
+    public static void setKeptWholePoolListenerForTesting(@Nullable Consumer<Object> listener) {
+        keptWholePoolListener = listener;
+    }
+
     public void clear() {
         clearConstNameMaps();
         contextPool.clear();
@@ -411,7 +578,21 @@ public class SqlOptimiser implements Mutable {
         literalCollectorBNames.clear();
         defaultAliasCount = 0;
         hasNonEquiNullingJoin = false;
+        hasOptimiserAndOffsets = false;
+        hasTopLevelOrderChangedPlan = false;
         isNullingExecOrderValid = false;
+        isOrderByCleared = false;
+        isOrderByKept = false;
+        isViewMetadataCheckDeferred = false;
+        // optimise() drops the state and the containers of each propagation in kept-whole mode as it ends it, see
+        // endKeptWholePropagation(), so a statement finds no propagation to end and nothing of one to clear
+        assert keptWholeNeededBy == null : "propagation in kept-whole mode not ended";
+        isSubQueryKeptWhole = false;
+        keptWholeOriginMapPool.clear();
+        keptWholeOriginsPool.clear();
+        keptWholeSetPool.clear();
+        pivotInValueRecorder = null;
+        pivotInValueSource = null;
         nullingAnchorByExecPos.clear();
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
@@ -422,8 +603,19 @@ public class SqlOptimiser implements Mutable {
         tempCursorAliases.clear();
         tempCursorAliasSequenceMap.clear();
         tableFactoriesInFlight.clear();
+        tableFactoryDeferredRequirementsInFlight.clear();
+        tableFactoryModelsInFlight.clear();
+        deferredRequirementsPool.clear();
         groupByAliases.clear();
         groupByNodes.clear();
+        groupingSetBareKeyQualifiedForms.clear();
+        groupingSetCanonicalForms.clear();
+        groupingSetClassIds.clear();
+        groupingSetKeyClassMap.clear();
+        groupingSetKeyClasses.clear();
+        groupingSetSink.clear();
+        innerAliasWindowLiteralNames.clear();
+        innerAliasWindowLiterals.clear();
         innerWindowModels.clear();
         lateralCountCarrierRefCounts.clear();
         lateralCountTemplateMap.clear();
@@ -492,6 +684,19 @@ public class SqlOptimiser implements Mutable {
         return false;
     }
 
+    // Adds the bytes of each row of a column, more, to bytes, see scannedBytesPerRowOfLiterals(): -1 stands for no
+    // column, and the sum stops at Integer.MAX_VALUE, which stands for an array, a type the optimiser has not resolved,
+    // or more than one column whose values vary in size, see scannedBytesPerRow().
+    private static long addScannedBytes(long bytes, long more) {
+        if (more < 0) {
+            return bytes;
+        }
+        if (bytes < 0) {
+            return more;
+        }
+        return Math.min(bytes + more, Integer.MAX_VALUE);
+    }
+
     private static boolean allOrderByColumnsPresentIn(IQueryModel src, IQueryModel target) {
         final LowerCaseCharSequenceObjHashMap<QueryColumn> targetMap = target.getAliasToColumnMap();
         final ObjList<QueryColumn> projection = src.getColumns();
@@ -525,6 +730,45 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return true;
+    }
+
+    // Adds to positions the position in the SELECT of the model of each other output of it the expression of the column
+    // at columnPosition reads, a name of an output of the model that names no column of its nested model, as
+    // collectSameModelProjectionColumns() tells them apart, and returns whether it reads any. See
+    // addSameModelOutputPositions().
+    private static boolean collectSameModelOutputPositions(
+            @Nullable ExpressionNode node,
+            IQueryModel model,
+            int columnPosition,
+            IntList positions
+    ) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == LITERAL) {
+            final IQueryModel nested = model.getNestedModel();
+            if (nested != null && nested.getAliasToColumnMap().contains(node.token)) {
+                return false;
+            }
+            final int position = model.getColumnAliasIndex(node.token);
+            if (position < 0 || position == columnPosition) {
+                return false;
+            }
+            if (!positions.contains(position)) {
+                positions.add(position);
+            }
+            return true;
+        }
+        boolean isRead = false;
+        if (node.paramCount < 3) {
+            isRead = collectSameModelOutputPositions(node.lhs, model, columnPosition, positions);
+            isRead |= collectSameModelOutputPositions(node.rhs, model, columnPosition, positions);
+        } else {
+            for (int i = 0, n = node.paramCount; i < n; i++) {
+                isRead |= collectSameModelOutputPositions(node.args.getQuick(i), model, columnPosition, positions);
+            }
+        }
+        return isRead;
     }
 
     private static boolean columnNotExistsInJoinModels(IQueryModel baseModel, CharSequence columnName) {
@@ -564,6 +808,111 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // A SHOW that names an object reads it through the view the context reads table-name functions
+    // through, if any, see createShowFactory().
+    private static RecordCursorFactory generateShowFactory(
+            @NotNull IQueryModel model,
+            @NotNull SqlExecutionContext executionContext,
+            SqlParserCallback sqlParserCallback,
+            Path path
+    ) throws SqlException {
+        final SqlExecutionContext.TableFunctionView view = executionContext.getTableFunctionView();
+        final RecordCursorFactory tableFactory;
+        TableToken tableToken;
+        switch (model.getShowKind()) {
+            case IQueryModel.SHOW_TABLES:
+                tableFactory = new AllTablesFunctionFactory.AllTablesCursorFactory(executionContext.getCairoEngine().getConfiguration());
+                break;
+            case IQueryModel.SHOW_COLUMNS:
+                tableToken = executionContext.getTableTokenIfExists(model.getTableNameExpr().token);
+                if (executionContext.getTableStatus(path, tableToken) != TableUtils.TABLE_EXISTS
+                        || !executionContext.isTableFunctionVisibleAtCompile(tableToken, view)) {
+                    throw SqlException.tableDoesNotExist(model.getTableNameExpr().position, model.getTableNameExpr().token);
+                }
+                tableFactory = new ShowColumnsRecordCursorFactory(tableToken, model.getTableNameExpr().position, view);
+                break;
+            case IQueryModel.SHOW_PARTITIONS:
+                tableToken = executionContext.getTableTokenIfExists(model.getTableNameExpr().token);
+                if (executionContext.getTableStatus(path, tableToken) != TableUtils.TABLE_EXISTS
+                        || !executionContext.isTableFunctionVisibleAtCompile(tableToken, view)) {
+                    throw SqlException.tableDoesNotExist(model.getTableNameExpr().position, model.getTableNameExpr().token);
+                }
+
+                int timestampType;
+                try (TableMetadata metadata = executionContext.getCairoEngine().getTableMetadata(tableToken)) {
+                    timestampType = metadata.getTimestampType();
+                }
+                tableFactory = new ShowPartitionsRecordCursorFactory(tableToken, timestampType, model.getTableNameExpr().position, view);
+                break;
+            case IQueryModel.SHOW_TRANSACTION:
+            case IQueryModel.SHOW_TRANSACTION_ISOLATION_LEVEL:
+                tableFactory = new ShowTransactionIsolationLevelCursorFactory();
+                break;
+            case IQueryModel.SHOW_DEFAULT_TRANSACTION_READ_ONLY:
+                tableFactory = new ShowDefaultTransactionReadOnlyCursorFactory();
+                break;
+            case IQueryModel.SHOW_MAX_IDENTIFIER_LENGTH:
+                tableFactory = new ShowMaxIdentifierLengthCursorFactory();
+                break;
+            case IQueryModel.SHOW_STANDARD_CONFORMING_STRINGS:
+                tableFactory = new ShowStandardConformingStringsCursorFactory();
+                break;
+            case IQueryModel.SHOW_SEARCH_PATH:
+                tableFactory = new ShowSearchPathCursorFactory();
+                break;
+            case IQueryModel.SHOW_DATE_STYLE:
+                tableFactory = new ShowDateStyleCursorFactory();
+                break;
+            case IQueryModel.SHOW_TIME_ZONE:
+                tableFactory = new ShowTimeZoneFactory();
+                break;
+            case IQueryModel.SHOW_PARAMETERS:
+                tableFactory = new ShowParametersCursorFactory();
+                break;
+            case IQueryModel.SHOW_SERVER_VERSION:
+                tableFactory = new ShowServerVersionCursorFactory();
+                break;
+            case IQueryModel.SHOW_SERVER_VERSION_NUM:
+                tableFactory = new ShowServerVersionNumCursorFactory();
+                break;
+            case IQueryModel.SHOW_CREATE_DATABASE:
+                tableFactory = sqlParserCallback.generateShowCreateDatabaseFactory(model, executionContext, path);
+                break;
+            case IQueryModel.SHOW_CREATE_TABLE:
+                tableFactory = sqlParserCallback.generateShowCreateTableFactory(model, executionContext, path);
+                break;
+            case IQueryModel.SHOW_CREATE_LIVE_VIEW:
+                tableFactory = sqlParserCallback.generateShowCreateLiveViewFactory(model, executionContext, path);
+                break;
+            case IQueryModel.SHOW_CREATE_MAT_VIEW:
+                tableFactory = sqlParserCallback.generateShowCreateMatViewFactory(model, executionContext, path);
+                break;
+            case IQueryModel.SHOW_CREATE_VIEW:
+                tableFactory = sqlParserCallback.generateShowCreateViewFactory(model, executionContext, path);
+                break;
+            default:
+                tableFactory = sqlParserCallback.generateShowSqlFactory(model);
+                break;
+        }
+        return tableFactory;
+    }
+
+    // The SHOW statements that list objects or read their metadata, like the functions that declare
+    // SqlExecutionRequirements.DISCLOSES_OBJECTS do. Returns null for one that lists no objects.
+    private static @Nullable String getObjectDisclosingStatement(int showKind) {
+        return switch (showKind) {
+            case IQueryModel.SHOW_TABLES -> "SHOW TABLES";
+            case IQueryModel.SHOW_COLUMNS -> "SHOW COLUMNS";
+            case IQueryModel.SHOW_PARTITIONS -> "SHOW PARTITIONS";
+            case IQueryModel.SHOW_CREATE_TABLE -> "SHOW CREATE TABLE";
+            case IQueryModel.SHOW_CREATE_VIEW -> "SHOW CREATE VIEW";
+            case IQueryModel.SHOW_CREATE_MAT_VIEW -> "SHOW CREATE MATERIALIZED VIEW";
+            case IQueryModel.SHOW_CREATE_LIVE_VIEW -> "SHOW CREATE LIVE VIEW";
+            case IQueryModel.SHOW_CREATE_DATABASE -> "SHOW CREATE DATABASE";
+            default -> null;
+        };
+    }
+
     private static boolean hasLinearFill(ObjList<ExpressionNode> fill) {
         for (int i = 0, n = fill.size(); i < n; i++) {
             if (isLinearKeyword(fill.getQuick(i).token)) {
@@ -601,17 +950,8 @@ public class SqlOptimiser implements Mutable {
         return false;
     }
 
-    /**
-     * Returns true when rewriteSampleBy moved a non-NONE FILL list onto
-     * baseModel.fillValues. Callers use this to detect SAMPLE BY FILL in the
-     * rewritten-by-rewriteSampleBy form, where groupByModel.sampleByFill is
-     * still empty because moveSampleByFrom has not run.
-     */
-    private static boolean hasNonNoneRewrittenFill(IQueryModel baseModel) {
-        if (baseModel.getFillStride() == null) {
-            return false;
-        }
-        final ObjList<ExpressionNode> fill = baseModel.getFillValues();
+    // Whether a FILL list holds a value other than NONE, which fills the empty buckets of a SAMPLE BY with rows.
+    private static boolean hasNonNoneFill(@Nullable ObjList<ExpressionNode> fill) {
         if (fill == null) {
             return false;
         }
@@ -621,6 +961,16 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return false;
+    }
+
+    /**
+     * Returns true when rewriteSampleBy moved a non-NONE FILL list onto
+     * baseModel.fillValues. Callers use this to detect SAMPLE BY FILL in the
+     * rewritten-by-rewriteSampleBy form, where groupByModel.sampleByFill is
+     * still empty because moveSampleByFrom has not run.
+     */
+    private static boolean hasNonNoneRewrittenFill(IQueryModel baseModel) {
+        return baseModel.getFillStride() != null && hasNonNoneFill(baseModel.getFillValues());
     }
 
     // Returns true when every leaf in the expression tree is a literal constant
@@ -636,6 +986,21 @@ public class SqlOptimiser implements Mutable {
             case ExpressionNode.OPERATION -> isCompileTimeConstant(node.lhs) && isCompileTimeConstant(node.rhs);
             default -> false;
         };
+    }
+
+    private static boolean hasTimeSeriesJoin(IQueryModel model) {
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            switch (joinModels.getQuick(i).getJoinType()) {
+                case IQueryModel.JOIN_ASOF:
+                case IQueryModel.JOIN_LT:
+                case IQueryModel.JOIN_SPLICE:
+                case IQueryModel.JOIN_WINDOW:
+                case IQueryModel.JOIN_HORIZON:
+                    return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -675,6 +1040,28 @@ public class SqlOptimiser implements Mutable {
         return model.getTimestamp() != null
                 && model.getOrderBy().size() == 1
                 && Chars.equals(model.getOrderBy().getQuick(0).token, model.getTimestamp().token);
+    }
+
+    private static boolean isPivotInSubquery(IQueryModel model, ExpressionNode node) {
+        final ObjList<PivotForColumn> columns = model.getPivotForColumns();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columns.getQuick(i).getSelectSubqueryExpr() == node) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the model reads the table through the view it was expanded from. The view lends its authority
+    // to the tables its definition names only, see SqlExecutionContext.TableFunctionView.isDependency(): a
+    // table a caller substitutes into the view, e.g. through an OVERRIDABLE variable, is read as the caller.
+    private static boolean isReadThroughView(
+            IQueryModel model,
+            TableToken tableToken,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ExpressionNode viewNameExpr = model.getViewNameExpr();
+        return viewNameExpr != null && TableUtils.getTableFunctionView(viewNameExpr, executionContext).isDependency(tableToken);
     }
 
     /**
@@ -733,6 +1120,21 @@ public class SqlOptimiser implements Mutable {
                 || isCurrentTimestampKeyword(token);
     }
 
+    /**
+     * Returns true when a WHERE predicate that reads only the table of a join model with this join
+     * type may filter that table before the join, as far as the table's own join goes: every join
+     * type outside {@link #joinBarriers}, and RIGHT OUTER, which preserves its right side. A row
+     * that such a predicate rejects then yields no output row whether the predicate runs before or
+     * after the join, as for the master of a LEFT join. A LEFT or FULL join NULL-extends its right
+     * side, and an ASOF, SPLICE or other barrier join picks its right rows by its own rules, so a
+     * predicate on that side stays after the join. An inner-join ON conjunct keeps its own routing.
+     * The caller still keeps the predicate above a later join that NULL-extends the table; see
+     * {@link #masterNullingJoinIndexInOrder}.
+     */
+    private static boolean isWherePushableBelowJoin(int joinType, ExpressionNode node) {
+        return joinBarriers.excludes(joinType) || (joinType == IQueryModel.JOIN_RIGHT_OUTER && !node.innerPredicate);
+    }
+
     private static void linkDependencies(IQueryModel model, int parent, int child) {
         model.getJoinModels().getQuick(parent).addDependency(child);
     }
@@ -746,6 +1148,16 @@ public class SqlOptimiser implements Mutable {
 
     private static boolean modelIsFlex(IQueryModel model) {
         return model != null && flexColumnModelTypes.contains(model.getSelectModelType());
+    }
+
+    // Hands an object the propagation in kept-whole mode fills or takes from its pools to the listener tests set, see
+    // setKeptWholePoolListenerForTesting().
+    private static <T> T notifyKeptWholePoolListener(T object) {
+        final Consumer<Object> listener = keptWholePoolListener;
+        if (listener != null) {
+            listener.accept(object);
+        }
+        return object;
     }
 
     /**
@@ -1010,6 +1422,57 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // The order optimiseOrderBy() requires of a model, given the order its parent requires of it.
+    private static int requiredOrderByMnemonic(IQueryModel model, int topLevelOrderByMnemonic) {
+        // limit x,y forces order materialization; we can't push order by past it and need to discover actual nested ordering
+        if (model.getLimitLo() != null) {
+            topLevelOrderByMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
+        }
+
+        // if model has explicit timestamp then we should detect and preserve actual order because it might be used for asof/lt/splice join
+        if (model.getTimestamp() != null) {
+            topLevelOrderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
+        }
+
+        // keep order by on model with window functions to speed up query (especially when it matches window order by)
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_WINDOW && model.getOrderBy().size() > 0) {
+            topLevelOrderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
+        }
+        return topLevelOrderByMnemonic;
+    }
+
+    // Returns the column a grouping set key names: the column behind a SELECT alias, as in
+    // "a x ... GROUPING SETS ((x))", or the key itself. Returns null for the alias of an
+    // expression, which names no column.
+    private static @Nullable CharSequence resolveGroupingSetKeyColumn(IQueryModel selectModel, CharSequence key) {
+        final QueryColumn column = selectModel.getAliasToColumnMap().get(key);
+        if (column == null) {
+            return key;
+        }
+        return column.getAst().type == LITERAL ? column.getAst().token : null;
+    }
+
+    // The bytes a scan reads for each row of a column of the type, see addRowColumnIfNoTopDownColumns(). A value of a
+    // type whose values vary in size can take any number of bytes, so such a type costs at least 2^30, more than any set
+    // of columns of a fixed size, and the types rank by what a value of each typically costs: a VARCHAR keeps a short
+    // value in its index entry, a STRING takes two bytes for each character, a BINARY value can be a blob of any size,
+    // and an array value holds any number of elements, which a parquet partition decodes one by one. An array costs
+    // Integer.MAX_VALUE, as a type the optimiser has not resolved does.
+    private static int scannedBytesPerRow(int columnType) {
+        if (columnType < 0) {
+            return Integer.MAX_VALUE;
+        }
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> 1 << 30;
+            case ColumnType.STRING -> (1 << 30) + (1 << 28);
+            case ColumnType.BINARY -> (1 << 30) + (1 << 29);
+            default -> {
+                final int bytes = ColumnType.isVarSize(columnType) ? 0 : ColumnType.sizeOf(columnType);
+                yield bytes > 0 ? bytes : Integer.MAX_VALUE;
+            }
+        };
+    }
+
     /**
      * Recurse down expression node tree looking for an alias.
      */
@@ -1077,6 +1540,15 @@ public class SqlOptimiser implements Mutable {
 
     private static void unlinkDependencies(IQueryModel model, int parent, int child) {
         model.getJoinModels().getQuick(parent).removeDependency(child);
+    }
+
+    private static int wildcardPosition(ExpressionNode ast) {
+        int position = ast.position;
+        int dot = Chars.indexOfLastUnquoted(ast.token, '.');
+        if (dot > -1) {
+            position += dot + 1;
+        }
+        return position;
     }
 
     private void addColumnToSelectModel(IQueryModel model, IntList insertColumnIndexes, ObjList<QueryColumn> insertColumnAliases, CharSequence timestampAlias) {
@@ -1147,6 +1619,52 @@ public class SqlOptimiser implements Mutable {
         translatingModel.addBottomUpColumn(column);
     }
 
+    // Gives a model that projects, selects no column as is and has no top-down columns the one column its rows need,
+    // see addRowColumnIfNoTopDownColumns(): the column it computes from the fewest bytes of each row of its source, the
+    // first of them when several read as few. An aggregate whose state grows with the values it reads, such as
+    // count_distinct(), costs more for each row than reading a wider column does, so it comes after every column that
+    // keeps a state of a fixed size, see hasFixedSizeState(). Every read computes the keys of a model that groups, see
+    // retainGroupByKeysAsTopDownColumns(), so the source reads what the keys read whichever column the model keeps, and
+    // a key adds nothing to it. A column, or the keys, computed from no column of a source that projects leaves that
+    // source every column, more than any column that names some of them reads, and of a table, which gives its rows
+    // with no column, none.
+    private void addComputedRowColumn(IQueryModel model, @Nullable IQueryModel source) {
+        final boolean isRowFree = source == null || (source.getNestedModel() == null && source.getTableNameExpr() != null);
+        // above what any set of columns of the source reads, see addScannedBytes()
+        final long everyColumnBytes = Integer.MAX_VALUE + 1L;
+        final ObjList<QueryColumn> columns = model.getBottomUpColumns();
+        long keyBytes = -1;
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            if (isGroupingKey(model, column)) {
+                keyBytes = addScannedBytes(keyBytes, scannedBytesPerRowOfColumn(column, source));
+            }
+        }
+        QueryColumn rowColumn = null;
+        long rowColumnBytes = Long.MAX_VALUE;
+        boolean isRowColumnFixedSize = false;
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            long bytes = isGroupingKey(model, column)
+                    ? keyBytes
+                    : addScannedBytes(keyBytes, scannedBytesPerRowOfColumn(column, source));
+            if (bytes < 0) {
+                bytes = isRowFree ? 0 : everyColumnBytes;
+            }
+            final boolean isFixedSize = hasFixedSizeState(column);
+            if (rowColumn == null
+                    || (isFixedSize && !isRowColumnFixedSize)
+                    || (isFixedSize == isRowColumnFixedSize && bytes < rowColumnBytes)) {
+                rowColumn = column;
+                rowColumnBytes = bytes;
+                isRowColumnFixedSize = isFixedSize;
+            }
+        }
+        if (rowColumn != null) {
+            addTopDownColumn(rowColumn.getAlias(), model);
+        }
+    }
+
     private QueryColumn addCursorFunctionAsCrossJoin(
             ExpressionNode node,
             @Nullable CharSequence alias,
@@ -1180,6 +1698,9 @@ public class SqlOptimiser implements Mutable {
 
             final IQueryModel crossInner = queryModelPool.next();
             crossInner.setTableNameExpr(node);
+            // A cursor function in a view's select list reads its table through the view, like one in the
+            // view's FROM clause. addJoinModel() below propagates the view only after the function is parsed.
+            crossInner.setViewNameExpr(baseModel.getViewNameExpr());
             parseFunctionAndEnumerateColumns(crossInner, sqlExecutionContext, sqlParserCallback);
             cross.setNestedModel(crossInner);
 
@@ -1288,9 +1809,11 @@ public class SqlOptimiser implements Mutable {
         // select a, b+c ...
         // it should translate to:
         // select a, x from (select a, b+c x from (select a,b,c ...))
-        final QueryColumn innerColumn = nextColumn(qc.getAlias(), virtualColumn.getAlias());
+        // Both references keep the wildcard visibility of qc: an ORDER BY expression
+        // that the select list does not output must stay out of SELECT * above them.
+        final QueryColumn innerColumn = nextColumn(qc.getAlias(), virtualColumn.getAlias(), qc.isIncludeIntoWildcard());
         // outer column's should use innerColumn alias
-        final QueryColumn outerColumn = nextColumn(qc.getAlias(), innerColumn.getAlias());
+        final QueryColumn outerColumn = nextColumn(qc.getAlias(), innerColumn.getAlias(), qc.isIncludeIntoWildcard());
 
         // pull literals only into a translating model
         emitLiterals(qc.getAst(), translatingModel, innerVirtualModel, baseModel, false, false, false);
@@ -1640,8 +2163,240 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Adds a value a PIVOT IN sub-query returned, as the token a plan of the value uses, to the values of its
+    // FOR column.
+    private void addPivotInValue(PivotForColumn pivotForColumn, CharSequence token, int position) {
+        final CharSequence alias = SqlUtil.createExprColumnAlias(
+                characterStore,
+                unquote(token),
+                pivotAliasMap,
+                pivotAliasSequenceMap,
+                configuration.getColumnAliasGeneratedMaxSize(),
+                true
+        );
+        pivotAliasMap.add(alias);
+        pivotForColumn.addValue(expressionNodePool.next().of(CONSTANT, token, 0, position), alias);
+    }
+
     private void addPostJoinWhereClause(IQueryModel model, ExpressionNode node) {
         model.setPostJoinWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, model.getPostJoinWhereClause(), node));
+    }
+
+    // Adds to reached the columns of the projection that read the nested model, which the columns of the model the
+    // expression reads reach, see reachedNestedReaders(), and returns whether the expression reads the nested model
+    // itself: a name that is not a column of the model alone, as collectSameModelProjectionColumns() tells them apart.
+    private boolean addReachedNestedReaders(
+            @Nullable ExpressionNode node,
+            IQueryModel model,
+            IQueryModel nested,
+            ObjList<QueryColumn> columns,
+            IntHashSet reached
+    ) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == LITERAL) {
+            final int index = keptWholeColumnIndexes.get(node.token);
+            if (index < 0
+                    || model.getAliasToColumnMap().get(node.token) == null
+                    || nested.getAliasToColumnMap().contains(node.token)) {
+                return true;
+            }
+            final IntHashSet nestedReaders = reachedNestedReaders(index, model, nested, columns);
+            // past the limit of the work, addSameModelReaderOrigins() gives up the outputs of the projection
+            if (takeKeptWholeWork(nestedReaders.size())) {
+                reached.addAll(nestedReaders);
+            }
+            return false;
+        }
+        boolean isNestedRead = false;
+        if (node.paramCount < 3) {
+            isNestedRead = addReachedNestedReaders(node.lhs, model, nested, columns, reached);
+            isNestedRead |= addReachedNestedReaders(node.rhs, model, nested, columns, reached);
+        } else {
+            for (int i = 0, n = node.paramCount; i < n; i++) {
+                isNestedRead |= addReachedNestedReaders(node.args.getQuick(i), model, nested, columns, reached);
+            }
+        }
+        return isNestedRead;
+    }
+
+    // Adds the outputs of the view a column of a projection serves, origins, to those of a column of the projection
+    // that column reads, see addSameModelReaderOrigins().
+    private void addReaderOrigins(int reader, @Nullable IntHashSet origins) {
+        IntHashSet readerOrigins = keptWholeReaderOrigins.getQuick(reader);
+        if (readerOrigins == EVERY_OUTPUT) {
+            return;
+        }
+        final IntHashSet ownOrigins = keptWholeColumnOrigins.getQuick(reader);
+        if (origins == null || ownOrigins == null
+                || !takeKeptWholeWork(readerOrigins == null ? ownOrigins.size() + origins.size() : origins.size())) {
+            keptWholeReaderOrigins.setQuick(reader, EVERY_OUTPUT);
+            return;
+        }
+        if (readerOrigins == null) {
+            readerOrigins = nextKeptWholeSet();
+            readerOrigins.addAll(ownOrigins);
+            keptWholeReaderOrigins.setQuick(reader, readerOrigins);
+        }
+        readerOrigins.addAll(origins);
+    }
+
+    // Gives a model that projects and has no top-down columns the one column its rows need, so that it keeps that
+    // column rather than every column, see QueryModel.getColumns(): the designated timestamp of its source if it
+    // selects that as is, or else the narrowest column it selects as is, see scannedBytesPerRow(), the first of them
+    // when several are as narrow. A column of a join counts as the designated timestamp only when it comes from the
+    // first table of the join, which holds that timestamp: another table of the join may have a column of the name. A
+    // model that selects no column as is keeps the column it computes from the fewest bytes of each row, see
+    // addComputedRowColumn(). A model that reads a SAMPLE BY whose FILL fills empty buckets keeps every column, see
+    // hasSampleByFill().
+    private void addRowColumnIfNoTopDownColumns(IQueryModel model) {
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_NONE
+                || model.getTopDownColumns().size() > 0
+                || hasSampleByFill(model)) {
+            return;
+        }
+        CharSequence timestampName = null;
+        for (IQueryModel m = model; m != null; m = m.getNestedModel()) {
+            if (m.getTimestamp() != null) {
+                timestampName = m.getTimestamp().token;
+                break;
+            }
+        }
+        final IQueryModel source = model.getNestedModel();
+        QueryColumn rowColumn = null;
+        int rowColumnBytes = Integer.MAX_VALUE;
+        final ObjList<QueryColumn> columns = model.getBottomUpColumns();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            final ExpressionNode ast = column.getAst();
+            if (ast.type == LITERAL) {
+                final CharSequence token = ast.token;
+                // the name of the column, which a column of a join qualifies with the alias of its table
+                final int nameLo = Chars.indexOfLastUnquoted(token, '.') + 1;
+                if (timestampName != null
+                        && Chars.equalsIgnoreCase(timestampName, token, nameLo, token.length())
+                        && (nameLo == 0 || source == null || source.getModelAliasIndex(token, 0, nameLo - 1) < 1)) {
+                    rowColumn = column;
+                    break;
+                }
+                // The scan reads every value of the column it keeps: one of an array or VARCHAR column can cost many
+                // times what a LONG does, most of all in a parquet partition, which the scan decodes.
+                int columnType = column.getColumnType();
+                if (columnType < 0 && source != null) {
+                    columnType = getSourceColumnType(source, token);
+                }
+                final int bytes = scannedBytesPerRow(columnType);
+                if (rowColumn == null || bytes < rowColumnBytes) {
+                    rowColumn = column;
+                    rowColumnBytes = bytes;
+                }
+            }
+        }
+        if (rowColumn != null) {
+            addTopDownColumn(rowColumn.getAlias(), model);
+        } else {
+            addComputedRowColumn(model, source);
+        }
+    }
+
+    // Adds to the positions every branch of the set operation whose first branch is model keeps, see
+    // propagateTopDownColumns0(), the positions of the outputs that the columns at those positions read of their own
+    // SELECT in any branch, such as that of a1 for a2 in SELECT i + 1 a1, a1 + 1 a2, and gives the first branch its
+    // columns at the positions this adds. Each branch keeps the columns at the same positions and no other, so a
+    // branch computes a column that reads another output of its SELECT only when every branch keeps that output too.
+    // A column reads only outputs its SELECT lists before it, and a branch computes the columns it keeps in the order
+    // it keeps them. The first branch keeps an output its column reads ahead of the column, see
+    // collectSameModelProjectionColumns(), but the other branches keep their columns in the order of the first one, so
+    // when one of them reads another output of its SELECT, every branch keeps the columns in the order of its SELECT.
+    private void addSameModelOutputPositions(IQueryModel model, IntList positions) {
+        final int keptCount = positions.size();
+        boolean isSelectOrderRequired = false;
+        // the list grows as the loop adds the outputs the columns at its positions read
+        for (int i = 0; i < positions.size(); i++) {
+            final int position = positions.getQuick(i);
+            for (IQueryModel branch = model; branch != null; branch = branch.getUnionModel()) {
+                // only a SELECT that computes its columns can read one of them in another, see addTopDownColumn()
+                if (branch.getSelectModelType() != IQueryModel.SELECT_MODEL_VIRTUAL) {
+                    continue;
+                }
+                final ObjList<QueryColumn> columns = branch.getBottomUpColumns();
+                if (position < columns.size()
+                        && collectSameModelOutputPositions(columns.getQuick(position).getAst(), branch, position, positions)
+                        && branch != model) {
+                    isSelectOrderRequired = true;
+                }
+            }
+        }
+        if (positions.size() == keptCount && !isSelectOrderRequired) {
+            return;
+        }
+        final ObjList<QueryColumn> columns = model.getBottomUpColumns();
+        for (int i = keptCount, n = positions.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(positions.getQuick(i));
+            model.addTopDownColumn(column, column.getAlias());
+            // every read needs the output, as it does the keys of a branch that groups
+            recordKeptWholeOrigins(model, column.getAlias(), null);
+        }
+        final ObjList<QueryColumn> topDownColumns = model.getTopDownColumns();
+        tempTopDownColumns.clear();
+        for (int i = 0, n = positions.size(); i < n; i++) {
+            tempTopDownColumns.extendAndSet(positions.getQuick(i), topDownColumns.getQuick(i));
+        }
+        positions.clear();
+        for (int i = 0, n = tempTopDownColumns.size(); i < n; i++) {
+            final QueryColumn column = tempTopDownColumns.getQuick(i);
+            if (column != null) {
+                topDownColumns.setQuick(positions.size(), column);
+                positions.add(i);
+            }
+        }
+        tempTopDownColumns.clear();
+    }
+
+    // Adds to the outputs of the view each column of the projection of a VIRTUAL model serves, see
+    // emitKeptWholeProjection(), those of the columns of the model that read it, directly or through other columns
+    // of the model: a read that names an output needs every column the columns of the output read. Only a column
+    // that reads the nested model needs them, as the projection gives the nested model the columns such a column
+    // reads, and the other columns read the nested model through it, see reachedNestedReaders(). This adds them once
+    // per projection: walking the columns a column reads as each column is emitted would walk a chain of columns,
+    // each of which reads the one before it, again for every column of the chain.
+    private void addSameModelReaderOrigins(IQueryModel model, IQueryModel nested, ObjList<QueryColumn> columns, int columnCount) {
+        if (model.getSelectModelType() != IQueryModel.SELECT_MODEL_VIRTUAL || columnCount < 2) {
+            return;
+        }
+        keptWholeColumnIndexes.clear();
+        keptWholeReachedReaders.clear();
+        keptWholeReaderOrigins.clear();
+        for (int i = 0; i < columnCount; i++) {
+            keptWholeColumnIndexes.put(columns.getQuick(i).getAlias(), i);
+            keptWholeReachedReaders.add(null);
+            keptWholeReaderOrigins.add(null);
+        }
+        for (int i = 0; i < columnCount; i++) {
+            final IntHashSet reached = reachedNestedReaders(i, model, nested, columns);
+            final IntHashSet origins = keptWholeColumnOrigins.getQuick(i);
+            for (int j = 0, n = reached.size(); j < n; j++) {
+                final int reader = reached.get(j);
+                if (reader != i) {
+                    addReaderOrigins(reader, origins);
+                }
+            }
+        }
+        if (isKeptWholeWorkExhausted()) {
+            // The sets of columns reached and of outputs may have stopped short of what the columns need, see
+            // takeKeptWholeWork(), so every column of the projection serves every output, as one every read needs.
+            for (int i = 0; i < columnCount; i++) {
+                keptWholeColumnOrigins.setQuick(i, null);
+            }
+            return;
+        }
+        for (int i = 0; i < columnCount; i++) {
+            final IntHashSet readerOrigins = keptWholeReaderOrigins.getQuick(i);
+            if (readerOrigins != null) {
+                keptWholeColumnOrigins.setQuick(i, readerOrigins == EVERY_OUTPUT ? null : readerOrigins);
+            }
+        }
     }
 
     private void addTimestampToProjection(
@@ -1702,6 +2457,12 @@ public class SqlOptimiser implements Mutable {
                     // in this context we do not have a model that is able to resolve table alias
                     return;
                 }
+                if (model == projectionJoinHolder && isWithheldFromProjection(modelIndex)) {
+                    if (!isKeptWholeDryRun) {
+                        recordWithheldColumn(model.getJoinModels().getQuick(modelIndex), node.token.subSequence(dotIndex + 1, node.token.length()));
+                    }
+                    return;
+                }
 
                 addTopDownColumn0(
                         node,
@@ -1719,6 +2480,12 @@ public class SqlOptimiser implements Mutable {
             final IQueryModel m = joinModels.getQuick(i);
             final QueryColumn column = m.getAliasToColumnMap().get(columnName);
             if (column != null) {
+                if (model == projectionJoinHolder && isWithheldFromProjection(i)) {
+                    if (!isKeptWholeDryRun) {
+                        recordWithheldColumn(m, columnName);
+                    }
+                    break;
+                }
                 switch (m.getSelectModelType()) {
                     case IQueryModel.SELECT_MODEL_NONE:
                         m.addTopDownColumn(queryColumnPool.next().of(columnName, nextLiteral(columnName)), columnName);
@@ -1731,8 +2498,18 @@ public class SqlOptimiser implements Mutable {
                     default:
                         m.addTopDownColumn(column, columnName);
                 }
+                recordKeptWholeOrigins(m, columnName, keptWholeEmittedOrigins);
                 break;
             }
+        }
+    }
+
+    // Adds the column the literal names to the top-down columns of the model, unless the literal names an output of the
+    // projection, if any, which gives the model what the output reads, see emitLiteralsTopDown(). The nodes of an
+    // expression a projection comes with, its WHERE clause, are not null.
+    private void addTopDownColumn(@Transient ExpressionNode node, IQueryModel model, @Nullable IQueryModel projection) {
+        if (projection == null || node.type != LITERAL || projection.getAliasToColumnMap().excludes(node.token)) {
+            addTopDownColumn(node, model);
         }
     }
 
@@ -1746,6 +2523,7 @@ public class SqlOptimiser implements Mutable {
                     name
             );
         }
+        recordKeptWholeOrigins(model, name, keptWholeEmittedOrigins);
     }
 
     /**
@@ -2014,8 +2792,8 @@ public class SqlOptimiser implements Mutable {
                                 // own join, below the nulling join, and leak.
                                 parent.addParsedWhereNode(node, innerPredicate);
                             } else if (jc.slaveIndex != joinIndex &&
-                                    joinBarriers.contains(parent.getJoinModels().get(jc.slaveIndex).getJoinType())) {
-                                // we can't push anything into another left/right join
+                                    !isWherePushableBelowJoin(parent.getJoinModels().get(jc.slaveIndex).getJoinType(), node)) {
+                                // we can't push anything into another barrier join, see isWherePushableBelowJoin()
                                 addPostJoinWhereClause(parent.getJoinModels().getQuick(jc.slaveIndex), node);
                             } else {
                                 addWhereNode(parent, lhi, node);
@@ -2216,8 +2994,8 @@ public class SqlOptimiser implements Mutable {
                     // condition has no table references
                     postFilterRemoved.add(k);
                     parent.setConstWhereClause(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, parent.getConstWhereClause(), node));
-                } else if (rs == 1 && // single table reference and this table is not joined via OUTER or ASOF
-                        joinBarriers.excludes(parent.getJoinModels().getQuick(refs.get(0)).getJoinType())) {
+                } else if (rs == 1 && // single table reference, and the table's own join lets it filter the table
+                        isWherePushableBelowJoin(parent.getJoinModels().getQuick(refs.get(0)).getJoinType(), node)) {
                     // Only a WHERE predicate is held back from a master-nulling join; an inner-join ON
                     // conjunct gates that inner join, which runs first, so it pushes down as usual.
                     final int nullingJoinIndex = node.innerPredicate ? -1 : masterNullingJoinIndexInOrder(refs.get(0));
@@ -2283,25 +3061,31 @@ public class SqlOptimiser implements Mutable {
         if (!model.isOptimisable()) {
             return model;
         }
-        IQueryModel m = model.getUnionModel();
-        IQueryModel nested = model.getNestedModel();
-        if (nested != null) {
-            IQueryModel _n = bubbleUpOrderByAndLimitFromUnion(nested);
-            if (_n != nested) {
-                model.setNestedModel(_n);
-            }
-        }
-
-        if (m != null) {
-            // find order by clauses
-            if (m.getNestedModel() != null) {
-                IQueryModel mNested = m.getNestedModel();
-                final IQueryModel m1 = bubbleUpOrderByAndLimitFromUnion(mNested);
-                if (m1 != mNested) {
-                    m.setNestedModel(m1);
+        // Every branch, not only the first two, can read a set operation of its own through its
+        // nested or join models, and that set operation's trailing ORDER BY and LIMIT apply to
+        // all of it, not to its last branch.
+        for (IQueryModel branch = model; branch != null; branch = branch.getUnionModel()) {
+            final IQueryModel nested = branch.getNestedModel();
+            if (nested != null) {
+                final IQueryModel bubbled = bubbleUpOrderByAndLimitFromUnion(nested);
+                if (bubbled != nested) {
+                    branch.setNestedModel(bubbled);
                 }
             }
 
+            final ObjList<IQueryModel> joinModels = branch.getJoinModels();
+            for (int i = 1, n = joinModels.size(); i < n; i++) {
+                final IQueryModel joinModel = joinModels.getQuick(i);
+                final IQueryModel bubbled = bubbleUpOrderByAndLimitFromUnion(joinModel);
+                // A join model reads a set operation through its nested model and never heads
+                // one, so the call rewrites the models below it and returns it.
+                assert bubbled == joinModel;
+            }
+        }
+
+        IQueryModel m = model.getUnionModel();
+        if (m != null) {
+            // find order by clauses
             do {
                 if (m.getUnionModel() == null) {
                     // last model in the linked list
@@ -2327,6 +3111,10 @@ public class SqlOptimiser implements Mutable {
                             _nested.setNestedModel(model);
                             IQueryModel _model = queryModelPool.next();
                             _model.setNestedModel(_nested);
+                            // the wrappers stand for the set operation, so they report errors at
+                            // the position of its first model
+                            _nested.setModelPosition(model.getModelPosition());
+                            _model.setModelPosition(model.getModelPosition());
                             SqlUtil.addSelectStar(_model, queryColumnPool, expressionNodePool);
                             _model.setLimit(limitLo, limitHi);
                             return replaceAndTransferDependents(model, _model);
@@ -2414,6 +3202,20 @@ public class SqlOptimiser implements Mutable {
             current = definition;
         }
         return current;
+    }
+
+    // The optimiser creates the cursor factories of a sub-query nested in a view's PIVOT IN subquery before it knows
+    // whether the subquery's plan keeps the sub-query, which it does not for one in a column that nothing reads. So
+    // it records what such a factory may not run instead of rejecting it, see optimiseExpressionModels(). Code
+    // generation detaches the factories it takes into the plan from their models, see tableFactoryModelsInFlight:
+    // once it has generated the subquery's plan, this rejects the ones the plan reads, before their cursors open.
+    private void checkDeferredViewMetadataRequirements() throws SqlException {
+        for (int i = 0, n = tableFactoryDeferredRequirementsInFlight.size(); i < n; i++) {
+            final SqlExecutionRequirements requirements = tableFactoryDeferredRequirementsInFlight.getQuick(i);
+            if (requirements != null && tableFactoryModelsInFlight.getQuick(i).getTableNameFunction() != tableFactoriesInFlight.getQuick(i)) {
+                requirements.checkViewMetadataSubquery();
+            }
+        }
     }
 
     private boolean checkForChildAggregates(ExpressionNode node) {
@@ -2615,6 +3417,19 @@ public class SqlOptimiser implements Mutable {
     }
 
     /**
+     * Returns a copy of a projection column's AST for use as an explicit GROUP BY
+     * key that names the column by alias or position. The GROUP BY loop in
+     * rewriteSelectClause0() hands the key to emitLiterals(), which rewrites its
+     * literals to translating model aliases in place. Without the copy, that
+     * rewrite would also strip the table prefixes from the projection column,
+     * and rewriteSelect0HandleOperation() would then fail to resolve an
+     * unqualified name that more than one joined table carries.
+     */
+    private ExpressionNode cloneProjectionAstForGroupBy(QueryColumn qc) {
+        return deepClone(expressionNodePool, qc.getAst());
+    }
+
+    /**
      * Choose models are required in 3 specific cases:
      * - Column duplicating.
      * - Column reordering.
@@ -2634,6 +3449,262 @@ public class SqlOptimiser implements Mutable {
      *
      * @param model the starting model.
      */
+    // Rewrites `LATEST ON` over the parser's scalar EXPIRE ROWS wrapper so it reads the physical
+    // table directly. It returns the same rows in the same column order. Ordinary sub-queries and
+    // views without scalar expiry keep their previous plans, even when structurally identical.
+    //
+    // The direct read reaches generateLatestByTableQuery, whose factories keep the table's DESIGNATED
+    // TIMESTAMP and emit in timestamp order. A sub-query base instead produces
+    // LatestByLightRecordCursorFactory, which emits one row per partition key in map-insertion order
+    // and therefore publishes no designated timestamp (see the comment on that class). SAMPLE BY and
+    // ASOF/LT/SPLICE JOIN above that output can fail with "TIMESTAMP column is required but not
+    // provided"; ORDER BY timestamp needs a real sort rather than elision. Adding scalar expiry must
+    // not break previously valid timestamp-dependent queries merely because the parser inserted a
+    // wrapper. The rewrite therefore covers every key type, not just indexed SYMBOLs.
+    //
+    // Deliberate tradeoff: direct latest-by evaluates residual filters row by row instead of using the
+    // sub-query's async/JIT filter. Selective full-scan expiry queries can be slower. Scoping the rewrite
+    // by parser provenance contains that cost to scalar-expiry reads; it also gives up the general
+    // indexed-subquery speedup. Do not widen this gate as a blanket performance optimisation, or disable
+    // the rewrite to recover JIT without preserving actual timestamp ordering. Follow-up: combine async/JIT
+    // residual filtering with ordered latest-by, retaining interval/index pruning and early exits.
+    // See "Latest-by rewrite scoped to scalar expiry" in docs/row-expiry-limitations.md for the scope,
+    // evidence and follow-up validation matrix.
+    //
+    // Applies only when the rewrite is provably equivalent:
+    //   - the LATEST ON model has no JOIN: with a join, LATEST ON applies to the join output, but the
+    //     rewritten form would apply it to the table before the join - a different result when the
+    //     join produces more than one row per key;
+    //   - the model nests a plain `SELECT * FROM t [WHERE ...]` and nothing else (no projection/rename,
+    //     join, aggregation, distinct, window, sampleBy, union, order by, limit, or its own LATEST ON);
+    //   - neither the LATEST ON model nor any layer under it declares its own timestamp(...): the direct
+    //     read publishes the table's designated timestamp, so a declared one would be dropped;
+    //   - LATEST ON is on the table's designated timestamp: the direct read always uses
+    //     metadata.getTimestampIndex(), so any other timestamp would give wrong results;
+    //   - every PARTITION BY column resolves to a column of the table.
+    // Every other query is left unchanged.
+    private void pushLatestByToTableModel(@Nullable IQueryModel model, SqlExecutionContext executionContext) {
+        if (model == null || !model.isOptimisable()) {
+            return;
+        }
+        if (model.getLatestByType() == IQueryModel.LATEST_BY_NEW
+                && model.getLatestBy().size() > 0
+                && model.getTableNameExpr() == null
+                && model.getJoinModels().size() < 2) {
+            final IQueryModel table = findHoistableTableModel(model.getNestedModel());
+            final ExpressionNode onTs = model.getTimestamp();
+            final ExpressionNode tableWhere = table != null ? table.getWhereClause() : null;
+            final ExpressionNode modelWhere = model.getWhereClause();
+            if (table != null
+                    && table.isScalarExpiryRead()
+                    && onTs != null
+                    // Skip if the table's WHERE has a qualified column like `x.v`: the rewrite drops the
+                    // sub-query that defined `x`, so the prefix no longer resolves and the query fails to
+                    // compile. (The LATEST ON model's own WHERE keeps its aliases, so it needs no such check.)
+                    && !hasDottedLiteral(tableWhere)
+                    // Skip a timestamp(...) the user wrote on the LATEST ON model itself, e.g.
+                    // `(SELECT * FROM t) x timestamp(ts2) LATEST ON ts PARTITION BY sym`. parseLatestByNew
+                    // overwrites the model's timestamp with the LATEST ON column, so the token here is the
+                    // designated one and condition (2) in isHoistValid - which walks the layers below this
+                    // model - never sees the override; only this flag still records it. The direct read
+                    // publishes the table's designated timestamp, so hoisting would let a SAMPLE BY or a
+                    // timestamp join above run on that column while the query asked for ts2. This is the
+                    // same shape condition (2) rejects one layer down.
+                    && !model.isExplicitTimestamp()
+                    && isHoistValid(model.getNestedModel(), table, onTs, model.getLatestBy(), executionContext)) {
+                // Move the table read into this model and drop the pass-through SELECT * layer(s) in
+                // between: LATEST ON now reads the table directly, keeping the table's designated
+                // timestamp, with the same output columns in the same order. The table's WHERE, if any,
+                // is ANDed with this model's WHERE.
+                model.setTableNameExpr(table.getTableNameExpr());
+                model.setTableId(table.getTableId());
+                model.setMetadataVersion(table.getMetadataVersion());
+                final ExpressionNode combinedWhere = tableWhere == null
+                        ? modelWhere
+                        : modelWhere == null
+                          ? tableWhere
+                          : concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, tableWhere, modelWhere);
+                model.setWhereClause(combinedWhere);
+                // The dropped layers include the one a view expanded into, and this model becomes the one
+                // reading the table. Carry the view names up with the table read, so the read still knows
+                // it goes through a view: AbstractPartitionFrameCursorFactory.authorizeSelect picks the
+                // view branch off viewNameExpr, and view-name collection walks originatingViewNameExpr.
+                final ExpressionNode originatingView = findOriginatingViewNameExpr(model.getNestedModel(), table);
+                model.setNestedModel(table.getNestedModel());
+                model.setSelectModelType(IQueryModel.SELECT_MODEL_NONE);
+                model.setOriginatingViewNameExpr(originatingView);
+                // setViewNameExpr also pushes the name down into the new nested model, the way the parser
+                // does when it expands a view.
+                model.setViewNameExpr(table.getViewNameExpr());
+            }
+        }
+        pushLatestByToTableModel(model.getNestedModel(), executionContext);
+        for (int i = 1, n = model.getJoinModels().size(); i < n; i++) {
+            pushLatestByToTableModel(model.getJoinModels().getQuick(i), executionContext);
+        }
+        pushLatestByToTableModel(model.getUnionModel(), executionContext);
+    }
+
+    // Finds the plain table read nested under a LATEST ON model, reachable only through pass-through
+    // SELECT * layers. Returns the `SELECT * FROM t [WHERE ...]` model, or null if any layer in between
+    // could change which rows are returned or their order. isHoistValid runs the stricter
+    // column-identity and column-count checks, which need the table metadata.
+    private IQueryModel findHoistableTableModel(IQueryModel m) {
+        while (m != null) {
+            if (!m.isOptimisable()
+                    || m.getJoinModels().size() > 1
+                    || m.getUnionModel() != null
+                    || m.getLatestBy().size() > 0
+                    || m.getGroupBy().size() > 0
+                    || m.getSampleBy() != null
+                    || m.getLimitLo() != null
+                    || m.getLimitHi() != null
+                    || m.getOrderBy().size() > 0
+                    || m.hasSharedRefs()) {
+                return null;
+            }
+            final int t = m.getSelectModelType();
+            if (t != IQueryModel.SELECT_MODEL_NONE && t != IQueryModel.SELECT_MODEL_CHOOSE) {
+                return null;
+            }
+            if (m.getTableNameExpr() != null) {
+                // the plain table read: no explicit projection, a real table (not a function)
+                if (m.getTableNameFunction() != null
+                        || m.getTableNameExpr().type == FUNCTION
+                        || m.getBottomUpColumns().size() != 0) {
+                    return null;
+                }
+                return m;
+            }
+            // a layer in between: must be a plain projection with no WHERE - a filter here would be
+            // lost when the layer is dropped. isHoistValid checks it is a full identity projection.
+            if (m.getWhereClause() != null) {
+                return null;
+            }
+            m = m.getNestedModel();
+        }
+        return null;
+    }
+
+    // Returns the view name expression of the outermost layer between `from` (inclusive) and `table`
+    // (inclusive) that a view expanded into, or null when no view is involved. Only the expansion root
+    // of a view carries originatingViewNameExpr, and the hoist drops the layers in between.
+    private ExpressionNode findOriginatingViewNameExpr(IQueryModel from, IQueryModel table) {
+        for (IQueryModel m = from; m != null; m = m.getNestedModel()) {
+            final ExpressionNode viewNameExpr = m.getOriginatingViewNameExpr();
+            if (viewNameExpr != null) {
+                return viewNameExpr;
+            }
+            if (m == table) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    // True if any column reference in the tree is qualified with a table/alias prefix, like `x.v`
+    // (an unquoted '.' in a LITERAL token). A null tree returns false.
+    private boolean hasDottedLiteral(ExpressionNode node) {
+        sqlNodeStack.clear();
+        // pre-order iterative tree traversal
+        while (!sqlNodeStack.isEmpty() || node != null) {
+            if (node != null) {
+                if (node.type == LITERAL && Chars.indexOfLastUnquoted(node.token, '.') != -1) {
+                    return true;
+                }
+                for (int i = 0, n = node.args.size(); i < n; i++) {
+                    sqlNodeStack.add(node.args.getQuick(i));
+                }
+                if (node.rhs != null) {
+                    sqlNodeStack.push(node.rhs);
+                }
+                node = node.lhs;
+            } else {
+                node = sqlNodeStack.poll();
+            }
+        }
+        return false;
+    }
+
+    // Opens the table's metadata once and checks the four conditions the rewrite needs:
+    //   1) LATEST ON is on the table's designated timestamp. This is checked against the metadata, not
+    //      the model's timestamp token: a sub-query can set a different timestamp (e.g.
+    //      `(SELECT * FROM t timestamp(ts2))`), which leaves the token as ts2 while the direct table
+    //      read still uses the metadata's designated timestamp - rewriting there would break a valid
+    //      query;
+    //   2) no layer down to the table specifies its own timestamp(...). Such a layer sets a different
+    //      timestamp column for all the levels above it. The rewrite reads the table directly, so the
+    //      query then uses the timestamp column of the table. This changes the column that a SAMPLE BY
+    //      clause or an ASOF JOIN clause uses;
+    //   3) every PARTITION BY column resolves to a column of the table, so the direct read can
+    //      partition by it;
+    //   4) every projection layer between the LATEST ON model and the table exposes exactly the table's
+    //      columns, each as a plain un-aliased reference, so dropping those layers cannot change which
+    //      columns the query returns.
+    // Returns false (no rewrite) if the table or its metadata cannot be resolved.
+    private boolean isHoistValid(IQueryModel nested, IQueryModel table, ExpressionNode onTs, ObjList<ExpressionNode> latestBy, SqlExecutionContext executionContext) {
+        final ExpressionNode tableNameExpr = table.getTableNameExpr();
+        if (tableNameExpr == null) {
+            return false;
+        }
+        final TableToken tableToken = executionContext.getTableTokenIfExists(tableNameExpr.token);
+        // Direct latest-by reads of live views use disk only, losing the published in-memory lead.
+        if (tableToken == null || tableToken.isLiveView()) {
+            return false;
+        }
+        try (TableMetadata metadata = executionContext.getCairoEngine().getTableMetadata(tableToken)) {
+            // (1) LATEST ON must be on the table's designated timestamp (per metadata, not model token)
+            final int tsIdx = metadata.getTimestampIndex();
+            if (tsIdx < 0 || !Chars.equalsIgnoreCase(onTs.token, metadata.getColumnName(tsIdx))) {
+                return false;
+            }
+            // (2) no layer changes the timestamp column
+            for (IQueryModel m = nested; m != null; m = m.getNestedModel()) {
+                final ExpressionNode modelTs = m.getTimestamp();
+                if (modelTs != null && !Chars.equalsIgnoreCase(modelTs.token, metadata.getColumnName(tsIdx))) {
+                    return false;
+                }
+                if (m == table) {
+                    break;
+                }
+            }
+            // (3) every PARTITION BY column resolves to a column of the table
+            for (int i = 0, n = latestBy.size(); i < n; i++) {
+                final ExpressionNode col = latestBy.getQuick(i);
+                if (col.type != ExpressionNode.LITERAL) {
+                    return false;
+                }
+                if (metadata.getColumnIndexQuiet(col.token) < 0) {
+                    return false;
+                }
+            }
+            // (4) each projection layer exposes exactly the table's columns, each a plain reference.
+            // A layer may list those columns in any order: the code generator builds the factory's
+            // metadata from the top-down columns of the model that survives (buildQueryMetadata), so
+            // the projected order reaches the result, not the table's storage order.
+            final int columnCount = metadata.getColumnCount();
+            for (IQueryModel m = nested; m != null && m != table; m = m.getNestedModel()) {
+                final ObjList<QueryColumn> cols = m.getBottomUpColumns();
+                if (cols.size() != columnCount) {
+                    return false;
+                }
+                for (int i = 0; i < columnCount; i++) {
+                    final QueryColumn qc = cols.getQuick(i);
+                    final ExpressionNode ast = qc.getAst();
+                    if (ast == null
+                            || ast.type != ExpressionNode.LITERAL
+                            || !Chars.equalsIgnoreCase(qc.getAlias(), ast.token)
+                            || metadata.getColumnIndexQuiet(ast.token) < 0) {
+                        return false;
+                    }
+                }
+            }
+        } catch (CairoException e) {
+            return false;
+        }
+        return true;
+    }
+
     private void collapseStackedChooseModels(@Nullable IQueryModel model) {
         if (model == null || !model.isOptimisable()) {
             return;
@@ -2761,6 +3832,10 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Adds the columns of the model the expression reads to the top-down columns of the model. In kept-whole mode, a
+    // column it adds serves the outputs of the view the column being emitted serves. A column the model has already
+    // gets them, and so do the columns it reads in turn, as the projection of the model is emitted to its nested
+    // model, see addSameModelReaderOrigins().
     private void collectSameModelProjectionColumns(ExpressionNode node, IQueryModel model) {
         if (node == null) {
             return;
@@ -2772,6 +3847,7 @@ public class SqlOptimiser implements Mutable {
             if (dep != null && (nested == null || !nested.getAliasToColumnMap().contains(node.token)) && model.isTopDownNameMissing(node.token) && tempCharSequenceHashSet.add(node.token)) {
                 collectSameModelProjectionColumns(dep.getAst(), model);
                 model.addTopDownColumn(dep, node.token);
+                recordKeptWholeOrigins(model, node.token, keptWholeEmittedOrigins);
             }
             return;
         }
@@ -2782,6 +3858,67 @@ public class SqlOptimiser implements Mutable {
         } else {
             for (int i = 0, k = node.paramCount; i < k; i++) {
                 collectSameModelProjectionColumns(node.args.getQuick(i), model);
+            }
+        }
+    }
+
+    // Collects the outputs of the view a read that names one of them alone gives the join model at index of
+    // projectionJoinHolder no column of the projection emitKeptWholeProjection() emits, so that its plan computes
+    // every column of the SELECT list of the join model. Such a read gets a column of the projection, one that serves
+    // the output or one every read needs, and none of those reaches the join model. A projection that gives the join
+    // model no column, or one every read needs, leaves it to the other columns of the plan.
+    private void collectWithholdingOutputs(int joinIndex, int columnCount, IntHashSet outputs) {
+        keptWholeNeededBy.clear();
+        keptWholeNeededOrigins.clear();
+        keptWholeServedBy.clear();
+        keptWholeServedOrigins.clear();
+        boolean hasColumnEveryReadNeeds = false;
+        boolean isReached = false;
+        for (int i = 0; i < columnCount; i++) {
+            final IntHashSet origins = keptWholeColumnOrigins.getQuick(i);
+            final boolean isReaching = keptWholeColumnJoins.getQuick(i).contains(joinIndex);
+            if (origins == null) {
+                if (isReaching) {
+                    return;
+                }
+                hasColumnEveryReadNeeds = true;
+            } else {
+                // The columns of a projection share the sets of outputs they serve, see recordKeptWholeOrigins(), so
+                // each set is added once, which keeps the work in proportion to the columns plus the outputs. Past
+                // the limit of the work, this collects no output, and emitKeptWholeProjection() keeps the join model
+                // whole all the same.
+                if (keptWholeServedOrigins.add(origins)) {
+                    if (!takeKeptWholeWork(origins.size())) {
+                        return;
+                    }
+                    keptWholeServedBy.addAll(origins);
+                }
+                if (isReaching) {
+                    if (keptWholeNeededOrigins.add(origins)) {
+                        if (!takeKeptWholeWork(origins.size())) {
+                            return;
+                        }
+                        keptWholeNeededBy.addAll(origins);
+                    }
+                    isReached = true;
+                }
+            }
+        }
+        if (!isReached || !takeKeptWholeWork(hasColumnEveryReadNeeds ? keptWholeOutputCount : keptWholeServedBy.size())) {
+            return;
+        }
+        if (hasColumnEveryReadNeeds) {
+            for (int output = 0; output < keptWholeOutputCount; output++) {
+                if (!keptWholeNeededBy.contains(output)) {
+                    outputs.add(output);
+                }
+            }
+        } else {
+            for (int i = 0, n = keptWholeServedBy.size(); i < n; i++) {
+                final int output = keptWholeServedBy.get(i);
+                if (!keptWholeNeededBy.contains(output)) {
+                    outputs.add(output);
+                }
             }
         }
     }
@@ -3042,6 +4179,15 @@ public class SqlOptimiser implements Mutable {
                 throw SqlException.$(timestamp.position, "not a TIMESTAMP");
             }
         }
+    }
+
+    private void copyTableScan(IQueryModel from, IQueryModel to) {
+        to.setTableNameExpr(from.getTableNameExpr());
+        to.setMetadataVersion(from.getMetadataVersion());
+        to.setModelType(from.getModelType());
+        to.setTimestamp(from.getTimestamp());
+        to.setWhereClause(from.getWhereClause());
+        to.copyColumnsFrom(from, queryColumnPool, expressionNodePool);
     }
 
     private CharSequence createColumnAlias(CharSequence name, IQueryModel model, boolean nonLiteral) {
@@ -3313,6 +4459,7 @@ public class SqlOptimiser implements Mutable {
             QueryColumn qc,
             boolean hasJoins,
             boolean isGroupBy,
+            boolean hasEmptyGroupingSet,
             IQueryModel baseModel,
             IQueryModel translatingModel,
             IQueryModel innerModel,
@@ -3334,7 +4481,8 @@ public class SqlOptimiser implements Mutable {
                     baseModel.getJoinModels().getQuick(index),
                     hasJoins,
                     isGroupBy,
-                    qc.getAst().position,
+                    wildcardPosition(qc.getAst()),
+                    hasEmptyGroupingSet,
                     translatingModel,
                     innerModel,
                     windowModel,
@@ -3362,6 +4510,7 @@ public class SqlOptimiser implements Mutable {
                         hasJoins,
                         isGroupBy,
                         qc.getAst().position,
+                        hasEmptyGroupingSet,
                         translatingModel,
                         innerModel,
                         windowModel,
@@ -3378,6 +4527,7 @@ public class SqlOptimiser implements Mutable {
             boolean hasJoins,
             boolean isGroupBy,
             int wildcardPosition,
+            boolean hasEmptyGroupingSet,
             IQueryModel translatingModel,
             IQueryModel innerModel,
             IQueryModel windowModel,
@@ -3391,6 +4541,9 @@ public class SqlOptimiser implements Mutable {
             // this is a check to see if a column has to be added to a wildcard list
             QueryColumn qc = srcModel.getAliasToColumnMap().get(name);
             if (qc.isIncludeIntoWildcard()) {
+                if (hasEmptyGroupingSet && isGroupBy && !groupByModel.getAliasToColumnMap().contains(name)) {
+                    throw SqlException.$(wildcardPosition, "column must appear in GROUP BY clause or aggregate function");
+                }
                 CharSequence token;
                 if (hasJoins) {
                     CharacterStoreEntry characterStoreEntry = characterStore.newEntry();
@@ -3968,8 +5121,16 @@ public class SqlOptimiser implements Mutable {
                     return n;
                 }
             } else {
-                // Column already referenced - return existing alias
-                return nextLiteral(columnNameToAliasMap.valueAt(index), node.position);
+                // Column already referenced - return existing alias. When the projection selects the column
+                // under another name, the alias names the column only in the inner virtual model; below it,
+                // the name may be missing or name another column. Remember the translating model name too,
+                // in case rewriteSelectClause0() cancels the inner virtual model.
+                final ExpressionNode aliasLiteral = nextLiteral(columnNameToAliasMap.valueAt(index), node.position);
+                if (!Chars.equalsIgnoreCase(aliasLiteral.token, n.token)) {
+                    innerAliasWindowLiterals.add(aliasLiteral);
+                    innerAliasWindowLiteralNames.add(n.token);
+                }
+                return aliasLiteral;
             }
         }
         return doReplaceLiteral0(node, translatingModel, innerVirtualModel, baseModel, addColumnToInnerVirtualModel, preserveQualifiedNames);
@@ -4177,13 +5338,16 @@ public class SqlOptimiser implements Mutable {
 
     private void emitColumnLiteralsTopDown(ObjList<QueryColumn> columns, IQueryModel target) {
         for (int i = 0, n = columns.size(); i < n; i++) {
-            final QueryColumn qc = columns.getQuick(i);
-            emitLiteralsTopDown(qc.getAst(), target);
-            if (qc.isWindowExpression()) {
-                final WindowExpression ac = (WindowExpression) qc;
-                emitLiteralsTopDown(ac.getPartitionBy(), target);
-                emitLiteralsTopDown(ac.getOrderBy(), target);
-            }
+            emitColumnLiteralsTopDown(columns.getQuick(i), target);
+        }
+    }
+
+    private void emitColumnLiteralsTopDown(QueryColumn qc, IQueryModel target) {
+        emitLiteralsTopDown(qc.getAst(), target);
+        if (qc.isWindowExpression()) {
+            final WindowExpression ac = (WindowExpression) qc;
+            emitLiteralsTopDown(ac.getPartitionBy(), target);
+            emitLiteralsTopDown(ac.getOrderBy(), target);
         }
     }
 
@@ -4240,6 +5404,85 @@ public class SqlOptimiser implements Mutable {
             } else {
                 node = sqlNodeStack.poll();
             }
+        }
+    }
+
+    // Emits the projection of a model to its nested model while the columns of a read of a view propagate in
+    // kept-whole mode, see setSubQueryKeptWhole(). A read of the view that names only outputs whose columns do not
+    // need a sub-query only the projection gives columns, see SqlUtil.isProjectionFedSubQuery(), gives that
+    // sub-query no column of the projection, and its plan computes every column of the sub-query. So the projection
+    // gives no column to such a sub-query when some read leaves it without one, and to every other join model the
+    // columns the outputs need, as the reads of the view do. Each column carries the outputs it serves to the columns
+    // it reaches, see recordKeptWholeOrigins().
+    private void emitKeptWholeProjection(IQueryModel model, IQueryModel nested) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        final int columnCount = columns.size();
+        final boolean isOutputLayer = keptWholeOutputLayers.contains(model);
+        if (columnCount == 0 && !isOutputLayer) {
+            passKeptWholeOriginsToNested(model, nested);
+        }
+        keptWholeColumnOrigins.clear();
+        for (int i = 0; i < columnCount; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            final IntHashSet origins;
+            if (isOutputLayer) {
+                origins = keptWholeOutputOrigins(model, column);
+            } else if (isGroupingKey(model, column)) {
+                // A read that gives the model no column keeps every column of it, so every read computes its keys,
+                // see retainGroupByKeysAsTopDownColumns().
+                origins = null;
+            } else {
+                origins = recordedKeptWholeOrigins(model, column.getAlias());
+            }
+            keptWholeColumnOrigins.add(origins);
+        }
+        addSameModelReaderOrigins(model, nested, columns, columnCount);
+        keptWholeWithheldJoins.clear();
+        projectionJoinHolder = nested;
+        try {
+            final ObjList<IQueryModel> joinModels = nested.getJoinModels();
+            final int joinCount = joinModels.size();
+            boolean hasProjectionFedSubQuery = false;
+            for (int j = 0; j < joinCount && !hasProjectionFedSubQuery; j++) {
+                hasProjectionFedSubQuery = SqlUtil.isProjectionFedSubQuery(nested, j);
+            }
+            if (hasProjectionFedSubQuery) {
+                // a dry run collects the join models each column reaches, see isWithheldFromProjection()
+                keptWholeColumnJoins.clear();
+                isKeptWholeDryRun = true;
+                try {
+                    for (int i = 0; i < columnCount; i++) {
+                        keptWholeColumnJoins.add(nextKeptWholeSet());
+                        emitColumnLiteralsTopDown(columns.getQuick(i), nested);
+                    }
+                } finally {
+                    isKeptWholeDryRun = false;
+                }
+                for (int j = 0; j < joinCount; j++) {
+                    if (SqlUtil.isProjectionFedSubQuery(nested, j)) {
+                        final IntHashSet outputs = nextKeptWholeSet();
+                        collectWithholdingOutputs(j, columnCount, outputs);
+                        if (outputs.size() > 0) {
+                            keptWholeWithheldJoins.add(j);
+                            recordWithheldJoinOrigins(joinModels.getQuick(j), outputs);
+                        } else if (isKeptWholeWorkExhausted()) {
+                            // Past the limit of the work, a column may serve every output in place of the ones it
+                            // serves, see takeKeptWholeWork(), so the propagation cannot tell whether some read leaves
+                            // the join model without columns. The plan of a read that keeps the join model whole
+                            // computes every column of it, the columns any read of it scans and more, so the
+                            // projection withholds it all the same.
+                            keptWholeWithheldJoins.add(j);
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < columnCount; i++) {
+                keptWholeEmittedOrigins = keptWholeColumnOrigins.getQuick(i);
+                emitColumnLiteralsTopDown(columns.getQuick(i), nested);
+            }
+        } finally {
+            keptWholeEmittedOrigins = null;
+            projectionJoinHolder = null;
         }
     }
 
@@ -4336,34 +5579,41 @@ public class SqlOptimiser implements Mutable {
     }
 
     private void emitLiteralsTopDown(@Transient ExpressionNode node, IQueryModel model) {
+        emitLiteralsTopDown(node, model, null);
+    }
+
+    // Emits the literals of the expression to the model as top-down columns. Given a projection, the expression is the
+    // WHERE clause of the projection and the model is its nested model, and a literal that names an output of the
+    // projection is not emitted, see propagateTopDownColumns0().
+    private void emitLiteralsTopDown(@Transient ExpressionNode node, IQueryModel model, @Nullable IQueryModel projection) {
         sqlNodeStack.clear();
 
         // pre-order iterative tree traversal
         // see: http://en.wikipedia.org/wiki/Tree_traversal
 
-        addTopDownColumn(node, model);
+        addTopDownColumn(node, model, projection);
 
         while (!sqlNodeStack.isEmpty() || node != null) {
             if (node != null) {
                 if (node.paramCount < 3) {
                     if (node.rhs != null) {
-                        addTopDownColumn(node.rhs, model);
+                        addTopDownColumn(node.rhs, model, projection);
                         sqlNodeStack.push(node.rhs);
                     }
 
                     if (node.lhs != null) {
-                        addTopDownColumn(node.lhs, model);
+                        addTopDownColumn(node.lhs, model, projection);
                     }
                     node = node.lhs;
                 } else {
                     for (int i = 1, k = node.paramCount; i < k; i++) {
                         ExpressionNode e = node.args.getQuick(i);
-                        addTopDownColumn(e, model);
+                        addTopDownColumn(e, model, projection);
                         sqlNodeStack.push(e);
                     }
 
                     final ExpressionNode e = node.args.getQuick(0);
-                    addTopDownColumn(e, model);
+                    addTopDownColumn(e, model, projection);
                     node = e;
                 }
             } else {
@@ -4443,6 +5693,21 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Ends the propagation of the columns of a query in kept-whole mode that startKeptWholePropagation() started, as it
+    // completes or fails: drops its state, and the memory of its containers and of the sets of its pools, see
+    // releaseKeptWholeMemory().
+    private void endKeptWholePropagation() {
+        isSubQueryKeptWhole = false;
+        isKeptWholeDryRun = false;
+        keptWholeWork = 0;
+        keptWholeEmittedOrigins = null;
+        keptWholeNeededBy = null;
+        keptWholeOutputCount = 0;
+        keptWholeServedBy = null;
+        projectionJoinHolder = null;
+        releaseKeptWholeMemory();
+    }
+
     private QueryColumn ensureAliasUniqueness(IQueryModel model, QueryColumn qc) {
         CharSequence alias = createColumnAlias(qc.getAlias(), model);
         if (alias != qc.getAlias()) {
@@ -4453,13 +5718,27 @@ public class SqlOptimiser implements Mutable {
                     qc.getColumnType()
             );
             renamed.setGenerated(qc.isGenerated());
+            renamed.setGroupingArgKeyPositions(qc.getGroupingArgKeyPositions());
             qc = renamed;
         }
         return qc;
     }
 
     private void enumerateColumns(IQueryModel model, TableRecordMetadata metadata) throws SqlException {
-        model.setMetadataVersion(metadata.getMetadataVersion());
+        final long boundMetadataVersion = metadata.getMetadataVersion();
+        // If the parser chose an EXPIRE ROWS keep-filter for this table from a metadata version that a racing
+        // policy change has already moved past, the reader here opens the newer version and that filter is
+        // stale. Reject the compile so it re-parses against the current policy. (The policy epoch counter can
+        // read the same value before and after the change, so it cannot catch this; the metadata version can.)
+        // The map is empty unless a policy change is running alongside this compile, so the size() check keeps
+        // the normal cost at zero.
+        if (pendingExpiryReadVersions != null && pendingExpiryReadVersions.size() > 0) {
+            final long parsedMetadataVersion = pendingExpiryReadVersions.get(metadata.getTableId());
+            if (parsedMetadataVersion != -1 && parsedMetadataVersion != boundMetadataVersion) {
+                throw ExpiryPolicyVersionChangedException.INSTANCE;
+            }
+        }
+        model.setMetadataVersion(boundMetadataVersion);
         model.setTableId(metadata.getTableId());
         copyColumnsFromMetadata(model, metadata);
         if (model.isUpdate()) {
@@ -5217,6 +6496,43 @@ public class SqlOptimiser implements Mutable {
         return -1;
     }
 
+    /**
+     * Returns the position of the leftmost window function, i.e. a function node carrying an
+     * OVER clause, anywhere in the expression tree, or -1 if there is none. Unlike
+     * {@link #findWindowFunctionOrNamePosition(ExpressionNode)}, a pure window function name
+     * without OVER doesn't count; function parsing reports that one with its own error.
+     */
+    private int findWindowFunctionPosition(ExpressionNode node) {
+        sqlNodeStack.clear();
+        // ExpressionNode.paramCount invariants (documented on the field):
+        // paramCount == 1: rhs only; paramCount == 2: lhs and rhs; paramCount > 2: args,
+        // stored in reverse order, so the stack pops the leftmost argument first.
+        while (node != null) {
+            if (node.windowExpression != null) {
+                return node.position;
+            }
+            if (node.paramCount < 3) {
+                if (node.rhs != null) {
+                    sqlNodeStack.push(node.rhs);
+                }
+                if (node.lhs != null) {
+                    node = node.lhs;
+                } else {
+                    node = sqlNodeStack.isEmpty() ? null : sqlNodeStack.poll();
+                }
+            } else {
+                for (int i = 0, k = node.paramCount; i < k; i++) {
+                    ExpressionNode arg = node.args.getQuick(i);
+                    if (arg != null) {
+                        sqlNodeStack.push(arg);
+                    }
+                }
+                node = sqlNodeStack.isEmpty() ? null : sqlNodeStack.poll();
+            }
+        }
+        return -1;
+    }
+
     private void fixTimestampAndCollectMissingTokens(
             ExpressionNode node,
             CharSequence timestampColumn,
@@ -5457,6 +6773,52 @@ public class SqlOptimiser implements Mutable {
         return column != null ? column.getColumnType() : -1;
     }
 
+    // The type of the column of the FROM clause of a model, source, that a column name names, resolved through the
+    // models under it like getQueryColumnType() does: of the join model a qualified name names, or else of the one join
+    // model that has a column of the name, or -1 when the optimiser has not resolved it. getQueryColumnType() looks a
+    // name up in the first model of a join only.
+    private int getSourceColumnType(IQueryModel source, CharSequence token) {
+        final ObjList<IQueryModel> joinModels = source.getJoinModels();
+        final int dot = Chars.indexOfLastUnquoted(token, '.');
+        final int joinIndex = dot > -1 ? source.getModelAliasIndex(token, 0, dot) : -1;
+        IQueryModel model = source;
+        QueryColumn column = null;
+        if (joinIndex > -1) {
+            model = joinModels.getQuick(joinIndex);
+            column = model.getAliasToColumnMap().get(token, dot + 1, token.length());
+        } else if (dot == -1 && joinModels.size() > 1) {
+            for (int i = 0, n = joinModels.size(); i < n; i++) {
+                final IQueryModel joinModel = joinModels.getQuick(i);
+                final QueryColumn joinColumn = joinModel.getAliasToColumnMap().get(token);
+                if (joinColumn != null) {
+                    if (column != null) {
+                        // ambiguous
+                        return -1;
+                    }
+                    model = joinModel;
+                    column = joinColumn;
+                }
+            }
+        } else {
+            column = findOutputColumn(source, token);
+            if (column == null) {
+                final CharSequence alias = source.getColumnNameToAliasMap().get(token);
+                if (alias != null) {
+                    column = source.getAliasToColumnMap().get(alias);
+                }
+            }
+        }
+        if (column == null) {
+            return -1;
+        }
+        if (column.getColumnType() > -1) {
+            return column.getColumnType();
+        }
+        final ExpressionNode ast = column.getAst();
+        final IQueryModel nested = model.getNestedModel();
+        return ast != null && ast.type == LITERAL && nested != null ? getSourceColumnType(nested, ast.token) : -1;
+    }
+
     /**
      * Gets the timestamp column name for pushdown validation.
      * Returns the timestamp alias or designated timestamp token.
@@ -5513,6 +6875,16 @@ public class SqlOptimiser implements Mutable {
         return caseNode;
     }
 
+    // Whether the column does work of a fixed size for each row it reads: any column but an aggregate, and an aggregate
+    // whose state keeps its size, unlike count_distinct(), which hashes every value into a set that grows with the
+    // values it counts, see addComputedRowColumn().
+    private boolean hasFixedSizeState(QueryColumn column) {
+        final ExpressionNode ast = column.getAst();
+        return ast.type != FUNCTION
+                || !functionParser.getFunctionFactoryCache().isGroupBy(ast.token)
+                || fixedSizeStateGroupByFunctions.contains(ast.token);
+    }
+
     private boolean hasLateralCountCompensatedRef(ExpressionNode node, IQueryModel translatingModel, IQueryModel baseModel) {
         if (node == null) {
             return false;
@@ -5551,6 +6923,40 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return true;
+    }
+
+    // Whether the model, or a model it reads, is a SAMPLE BY whose FILL fills its empty buckets. Code generation fills
+    // the empty buckets of a SAMPLE BY with the fill values of the aggregates the query keeps of it, see
+    // SqlCodeGenerator.generateSampleBy(), and keeps none of a list of fill values when the query keeps no aggregate,
+    // as with only the one column addRowColumnIfNoTopDownColumns() picks: the SAMPLE BY would return no filled bucket.
+    // A model that reads such a SAMPLE BY keeps every column instead, whatever the fill.
+    private boolean hasSampleByFill(IQueryModel model) {
+        try {
+            return hasSampleByFill0(model);
+        } finally {
+            tempSampleByFillModels.clear();
+        }
+    }
+
+    // The optimiser shares models, as it does the left side of a LATERAL join, so the walk visits each model once. A
+    // SAMPLE BY with no FILL, or with FILL(NONE), fills no bucket, also once rewriteSampleBy() has given it the stride of
+    // its buckets, so its rows do not depend on the aggregates the query keeps.
+    private boolean hasSampleByFill0(@Nullable IQueryModel model) {
+        for (IQueryModel m = model; m != null && tempSampleByFillModels.add(m); m = m.getNestedModel()) {
+            if (hasNonNoneFill(m.getSampleByFill()) || hasNonNoneRewrittenFill(m)) {
+                return true;
+            }
+            final ObjList<IQueryModel> joinModels = m.getJoinModels();
+            for (int i = 1, n = joinModels.size(); i < n; i++) {
+                if (hasSampleByFill0(joinModels.getQuick(i))) {
+                    return true;
+                }
+            }
+            if (hasSampleByFill0(m.getUnionModel())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasUnsupportedFunctionOrOperationInEquals(
@@ -5649,6 +7055,28 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // SAMPLE BY over a subquery leaves the designated timestamp unset until code generation, but
+    // the grouping sets rewrite needs it here. Find it the same way SUBSAMPLE does, so the query
+    // behaves as if the subquery carried an explicit TIMESTAMP(...). A union, or an ORDER BY other
+    // than ascending on the timestamp, loses the designated timestamp, as it does for SAMPLE BY
+    // without grouping sets.
+    private ExpressionNode inferGroupingSetsSampleByTimestamp(IQueryModel nested) throws SqlException {
+        final IQueryModel subquery = nested.getNestedModel();
+        boolean isOrdered = true;
+        for (IQueryModel m = subquery; m != null && isOrdered; m = m.getNestedModel()) {
+            isOrdered = m.getUnionModel() == null
+                    && (m.getOrderBy().size() == 0
+                    || (isOrderedByDesignatedTimestamp(m) && m.getOrderByDirection().getQuick(0) == IQueryModel.ORDER_DIRECTION_ASCENDING));
+        }
+        final CharSequence timestamp = isOrdered ? findVisibleSubsampleTimestamp(subquery) : null;
+        if (timestamp == null) {
+            throw SqlException.$(subquery.getModelPosition(), "base query does not provide designated TIMESTAMP column");
+        }
+        final ExpressionNode node = nextLiteral(timestamp, nested.getModelPosition());
+        nested.setTimestamp(node);
+        return node;
+    }
+
     private void initialiseOperatorExpressions() {
         final OperatorRegistry registry = OperatorExpression.getRegistry();
         opGeq = registry.map.get(">=");
@@ -5663,6 +7091,34 @@ public class SqlOptimiser implements Mutable {
             int index = -1;
             for (int i = 0, n = joinModels.size(); i < n; i++) {
                 if (joinModels.getQuick(i).getColumnNameToAliasMap().excludes(columnName)) {
+                    continue;
+                }
+                if (index != -1) {
+                    return true;
+                }
+                index = i;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true when more than one join model may expose the unqualified column
+     * name. Unlike isAmbiguousColumn(), it reads the alias-to-column maps, which
+     * validateColumnAndGetModelIndex() resolves names against and which are the only
+     * maps that rewriteSelectClause() fills for a sub-query join model. Before that
+     * rewrite, as in rewriteSampleBy(), a sub-query join model has no columns yet and
+     * counts as exposing every name.
+     */
+    private boolean isAmbiguousJoinColumn(IQueryModel model, CharSequence columnName) {
+        final int dot = Chars.indexOfLastUnquoted(columnName, '.');
+        if (dot == -1) {
+            final ObjList<IQueryModel> joinModels = model.getJoinModels();
+            int index = -1;
+            for (int i = 0, n = joinModels.size(); i < n; i++) {
+                final LowerCaseCharSequenceObjHashMap<QueryColumn> columns = joinModels.getQuick(i).getAliasToColumnMap();
+                final boolean isUnexpanded = joinModels.getQuick(i).getNestedModel() != null && columns.size() == 0;
+                if (!isUnexpanded && columns.excludes(columnName)) {
                     continue;
                 }
                 if (index != -1) {
@@ -5892,6 +7348,75 @@ public class SqlOptimiser implements Mutable {
         return false;
     }
 
+    // Whether the column is a key of a model that groups its rows: a column of a SELECT that groups other than an
+    // aggregate, or a grouping column of a HORIZON JOIN. Every read of the model needs the keys, see
+    // retainGroupByKeysAsTopDownColumns().
+    private boolean isGroupingKey(IQueryModel model, QueryColumn column) {
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY) {
+            return column.getAst().type != FUNCTION || !functionParser.getFunctionFactoryCache().isGroupBy(column.getAst().token);
+        }
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_HORIZON_JOIN) {
+            final ObjList<QueryColumn> groupingColumns = model.getHorizonJoinContext().getGroupingColumns();
+            for (int i = 0, n = groupingColumns.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(groupingColumns.getQuick(i).getAlias(), column.getAlias())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isGroupingSetsPushdownSafe(
+            IQueryModel model,
+            ExpressionNode node,
+            LowerCaseCharSequenceObjHashMap<CharSequence> aliases
+    ) {
+        if (node == null || !model.hasGroupingSets()) {
+            return true;
+        }
+        if (node.type == LITERAL) {
+            CharSequence token = node.token;
+            int dot = Chars.indexOfLastUnquoted(token, '.');
+            if (aliases != null) {
+                CharSequence translated = aliases.get(token, dot + 1, token.length());
+                if (translated != null) {
+                    token = translated;
+                    dot = Chars.indexOfLastUnquoted(token, '.');
+                }
+            }
+            QueryColumn column = model.getAliasToColumnMap().get(token, dot + 1, token.length());
+            if (column == null) {
+                return false;
+            }
+            // Map keys to columns as the code generator does. The column a filter names can be
+            // spelled like a key it does not read, as in SELECT b AS a ... GROUP BY ROLLUP(b), a,
+            // where a filter on a reads b. A column that several keys share is safe to filter
+            // only when none of them rolls up.
+            boolean isKey = false;
+            for (int k = 0, n = model.getGroupBy().size(); k < n; k++) {
+                int columnIndex = GroupByUtils.findGroupingKeyColumnIndex(model, k);
+                if (columnIndex > -1 && model.getColumns().getQuick(columnIndex) == column) {
+                    // A rolled key gains NULL rows, so filtering its input changes the result.
+                    ObjList<IntList> sets = model.getGroupingSets();
+                    for (int s = 0, sn = sets.size(); s < sn; s++) {
+                        if (!sets.getQuick(s).contains(k)) {
+                            return false;
+                        }
+                    }
+                    isKey = true;
+                }
+            }
+            return isKey;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (!isGroupingSetsPushdownSafe(model, node.args.getQuick(i), aliases)) {
+                return false;
+            }
+        }
+        return isGroupingSetsPushdownSafe(model, node.lhs, aliases)
+                && isGroupingSetsPushdownSafe(model, node.rhs, aliases);
+    }
+
     private boolean isIntegerConstant(@Nullable ExpressionNode n) {
         if (n == null || n.type != CONSTANT) {
             return false;
@@ -5903,6 +7428,11 @@ public class SqlOptimiser implements Mutable {
         } catch (NumericException ne) {
             return false;
         }
+    }
+
+    // whether the propagation in kept-whole mode has reached the limit of its work, see takeKeptWholeWork()
+    private boolean isKeptWholeWorkExhausted() {
+        return keptWholeWork >= KEPT_WHOLE_WORK_LIMIT;
     }
 
     private boolean isLateralCountTemplateResolvable(
@@ -5950,24 +7480,10 @@ public class SqlOptimiser implements Mutable {
         if (isLatestKeyLiteral(value)) {
             return true;
         }
-        if (!isBindAllowed || value == null || value.type != BIND_VARIABLE
-                || executionContext.getBindVariableService() == null) {
+        if (!isBindAllowed || value == null || value.type != BIND_VARIABLE) {
             return false;
         }
-        Function bind;
-        if (Chars.startsWith(value.token, ':')) {
-            bind = executionContext.getBindVariableService().getFunction(value.token);
-        } else {
-            try {
-                int index = Numbers.parseInt(value.token, 1, value.token.length());
-                if (index < 1) {
-                    return false;
-                }
-                bind = executionContext.getBindVariableService().getFunction(index - 1);
-            } catch (NumericException e) {
-                return false;
-            }
-        }
+        final Function bind = SqlUtil.getBindVariableFunction(executionContext.getBindVariableService(), value.token);
         if (bind == null || (bind.getType() != ColumnType.STRING && bind.getType() != ColumnType.VARCHAR)) {
             return false;
         }
@@ -6164,6 +7680,26 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    private boolean isRepeatableGroupingSetsPredicate(ExpressionNode node) {
+        if (node == null) {
+            return true;
+        }
+        if (node.type == ExpressionNode.QUERY
+                || (node.type == FUNCTION
+                && !isInKeyword(node.token)
+                && !isBetweenKeyword(node.token)
+                && !isCastKeyword(node.token)
+                && !functionParser.getFunctionFactoryCache().isRuntimeConstant(node.token))) {
+            return false;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (!isRepeatableGroupingSetsPredicate(node.args.getQuick(i))) {
+                return false;
+            }
+        }
+        return isRepeatableGroupingSetsPredicate(node.lhs) && isRepeatableGroupingSetsPredicate(node.rhs);
+    }
+
     private boolean isResolvableColumn(
             IQueryModel baseModel,
             IQueryModel innerVirtualModel,
@@ -6235,6 +7771,42 @@ public class SqlOptimiser implements Mutable {
         // Also check against the timestamp offset alias (for virtual models without timestamp designation)
         CharSequence alias = model.getTimestampOffsetAlias();
         return alias != null && referencesColumn(node, alias);
+    }
+
+    // Whether addTopDownColumn() gives the join model at index of projectionJoinHolder no column of the
+    // projection emitKeptWholeProjection() emits. A dry run gives no join model a column, and records the ones
+    // the column it emits reaches.
+    private boolean isWithheldFromProjection(int joinIndex) {
+        if (isKeptWholeDryRun) {
+            keptWholeColumnJoins.getLast().add(joinIndex);
+            return true;
+        }
+        return keptWholeWithheldJoins.contains(joinIndex);
+    }
+
+    // The outputs of the view a column of its SELECT, or of a branch of its set operation, serves: the one at
+    // its position, or null when every read of the view needs the column, as it needs every column of a SELECT
+    // DISTINCT and of a set operation other than UNION ALL, the keys of a SELECT that groups, and a column a
+    // clause of the SELECT itself names.
+    private @Nullable IntHashSet keptWholeOutputOrigins(IQueryModel model, QueryColumn column) {
+        if (!model.allowsColumnsChange()) {
+            return null;
+        }
+        if (keptWholeOrigins.keyIndex(model) < 0) {
+            // Only the clauses of the SELECT itself give it top-down columns: it keeps those alone, and every read
+            // needs them.
+            assert keptWholeOrigins.get(model).keyIndex(column.getAlias()) < 0;
+            return null;
+        }
+        // the columns of a SELECT, those its own clauses keep included, are the ones it selects
+        final int index = model.getColumnAliasIndex(column.getAlias());
+        assert index > -1;
+        if (isGroupingKey(model, column)) {
+            return null;
+        }
+        final IntHashSet origins = nextKeptWholeSet();
+        origins.add(index);
+        return origins;
     }
 
     /**
@@ -6799,6 +8371,7 @@ public class SqlOptimiser implements Mutable {
     }
 
     private void moveWhereInsideSubQueries(IQueryModel model, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        hasOptimiserAndOffsets = false;
         // Validate the original pipeline once, before this pass splits or moves any conjuncts.
         moveWhereInsideSubQueries(model, sqlExecutionContext, getLatestKeySelector(model, sqlExecutionContext));
     }
@@ -6810,6 +8383,9 @@ public class SqlOptimiser implements Mutable {
     ) throws SqlException {
         if (!model.isOptimisable()) {
             return;
+        }
+        if (model.isExpiryWindowBarrier()) {
+            pushExpiryPartitionFiltersBelowWindow(model);
         }
         if (
                 model.getSelectModelType() != IQueryModel.SELECT_MODEL_DISTINCT
@@ -6877,11 +8453,10 @@ public class SqlOptimiser implements Mutable {
                     final int tableIndex = literalCollectorAIndexes.get(0);
                     final IQueryModel parent = model.getJoinModels().getQuick(tableIndex);
 
-                    // Do not move where clauses inside outer join models because that'd change result
+                    // Do not move where clauses inside outer join models because that'd change result,
+                    // except into the preserved right side of a RIGHT OUTER join
                     int joinType = parent.getJoinType();
-                    if (tableIndex > 0
-                            && (joinBarriers.contains(joinType))
-                    ) {
+                    if (tableIndex > 0 && !isWherePushableBelowJoin(joinType, node)) {
                         // A WHERE predicate on a barrier-joined table must still stay above a LATER
                         // master-nulling join that NULL-extends that table; anchoring at the table's
                         // own barrier join would leak the downstream NULL-master rows. An ON conjunct
@@ -6924,6 +8499,8 @@ public class SqlOptimiser implements Mutable {
                             // Preserve the lone internal keep predicate for row-selecting fusion.
                             // Outer predicates filter the selected rows at the parent instead.
                             || isSubsampleKeepFilter(nested)
+                            || (nested.hasGroupingSets() && !isRepeatableGroupingSetsPredicate(node))
+                            || !isGroupingSetsPushdownSafe(nested, node, parent.getAliasToColumnNameMap())
                             || (nested.getSampleBy() != null && !canPushToSampleBy(nested, literalCollectorANames))
                     ) {
                         // there is no nested model for this table, keep where clause element with this model
@@ -6957,15 +8534,15 @@ public class SqlOptimiser implements Mutable {
 
                             // whenever nested model has explicitly defined columns it must also
                             // have its own nested model, where we assign new "where" clauses
-                            final ExpressionNode normalisedNode = isLatestKeyPushdown && isOrKeyword(pushedNode.token)
-                                    ? rewriteLatestKeyOr(pushedNode)
-                                    : pushedNode;
-                            normalisedNode.innerPredicate = false;
-                            addWhereNode(nested, normalisedNode);
+                            if (isLatestKeyPushdown && SqlUtil.getEqualsOrColumn(pushedNode, sqlNodeStack) != null) {
+                                SqlUtil.rewriteEqualsOrToIn(pushedNode, sqlNodeStack);
+                            }
+                            pushedNode.innerPredicate = false;
+                            addWhereNode(nested, pushedNode);
                             // the predicate just landed on a nested join sub-query whose join
                             // optimisation already ran, so re-derive transitive constant filters to
                             // let the constant reach the slave scans (e.g. a view wrapping LEFT JOINs)
-                            deriveTransitiveFiltersFromPushedPredicate(nested, normalisedNode, sqlExecutionContext);
+                            deriveTransitiveFiltersFromPushedPredicate(nested, pushedNode, sqlExecutionContext);
                             // we do not have to deal with "union" models here
                             // because "where" clause is made to apply to the result of the union
                         } catch (NonLiteralException ignore) {
@@ -7013,27 +8590,139 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    private ExpressionNode rewriteLatestKeyOr(ExpressionNode node) {
-        ExpressionNode in = expressionNodePool.next().of(FUNCTION, "in", node.precedence, node.position);
-        ExpressionNode column = null;
-        sqlNodeStack.clear();
-        sqlNodeStack.push(node);
-        while (!sqlNodeStack.isEmpty()) {
-            ExpressionNode leaf = sqlNodeStack.pop();
-            if (isOrKeyword(leaf.token)) {
-                sqlNodeStack.push(leaf.lhs);
-                sqlNodeStack.push(leaf.rhs);
-            } else if (leaf.lhs.type == LITERAL) {
-                column = leaf.lhs;
-                in.args.add(leaf.rhs);
-            } else {
-                column = leaf.rhs;
-                in.args.add(leaf.lhs);
+    private ExpressionNode cloneExpiryPartitionPredicate(ExpressionNode node, ExpressionNode semanticKey) {
+        final ExpressionNode clone = ExpressionNode.deepClone(expressionNodePool, node);
+        if (sameExpirySemanticExpression(node.lhs, semanticKey)) {
+            clone.lhs = ExpressionNode.deepClone(expressionNodePool, semanticKey);
+        } else {
+            clone.rhs = ExpressionNode.deepClone(expressionNodePool, semanticKey);
+        }
+        return clone;
+    }
+
+    private int expiryPartitionKeyIndex(ExpressionNode node, ObjList<ExpressionNode> semanticKeys) {
+        if (node.type != OPERATION || !Chars.equals(node.token, "=") || node.paramCount != 2) {
+            return -1;
+        }
+        final boolean isLhsValue = isExpiryPartitionValue(node.lhs);
+        final boolean isRhsValue = isExpiryPartitionValue(node.rhs);
+        if (isLhsValue == isRhsValue) {
+            return -1;
+        }
+        final ExpressionNode expression = isLhsValue ? node.rhs : node.lhs;
+        for (int i = 0, n = semanticKeys.size(); i < n; i++) {
+            if (sameExpirySemanticExpression(expression, semanticKeys.getQuick(i))) {
+                return i;
             }
         }
-        in.args.add(column);
-        in.paramCount = in.args.size();
-        return in;
+        return -1;
+    }
+
+    private IQueryModel findExpiryWindowInput(IQueryModel barrier) {
+        IQueryModel current = barrier;
+        IQueryModel tableModel = null;
+        while (current != null) {
+            if (current.getUnionModel() != null || current.getJoinModels().size() > 1) {
+                return null;
+            }
+            if (current.getTableNameExpr() != null) {
+                tableModel = current;
+            }
+            current = current.getNestedModel();
+        }
+        return tableModel;
+    }
+
+    private static boolean isExpiryPartitionValue(ExpressionNode node) {
+        return node != null && (node.type == CONSTANT || node.type == BIND_VARIABLE);
+    }
+
+    /**
+     * Clones a caller predicate below the synthetic expiry window only when every semantic partition key has
+     * an equality constraint to a constant (including NULL) or bind variable. The original predicates stay
+     * outside the window, preserving the public filter semantics. Exact expression trees qualify; a single
+     * table qualifier may be omitted or added by alias rewriting, but two different qualifiers never match.
+     *
+     * <p>OR predicates, ranges, IN lists, column-to-column/join predicates, partially constrained composite
+     * keys, global windows, shared CTE inputs, unions, and ambiguous nested joins stay whole-view. Raw policies
+     * expose semantic keys only when every window expression has the same non-empty PARTITION BY list.</p>
+     */
+    private void pushExpiryPartitionFiltersBelowWindow(IQueryModel model) {
+        final IQueryModel windowInput = findExpiryWindowInput(model);
+        final ObjList<ExpressionNode> semanticKeys = model.getExpiryWindowPartitionBy();
+        if (windowInput == null || windowInput.hasSharedRefs() || semanticKeys.size() == 0 || model.getWhereClause() == null) {
+            return;
+        }
+
+        final ObjList<ExpressionNode> predicates = model.parseWhereClause();
+        tempExprs.clear();
+        tempIntHashSet.clear();
+        for (int i = 0, n = predicates.size(); i < n; i++) {
+            final ExpressionNode predicate = predicates.getQuick(i);
+            final int keyIndex = expiryPartitionKeyIndex(predicate, semanticKeys);
+            if (keyIndex > -1) {
+                tempExprs.add(predicate);
+                tempIntHashSet.add(keyIndex);
+            }
+        }
+
+        if (tempIntHashSet.size() == semanticKeys.size()) {
+            for (int i = 0, n = tempExprs.size(); i < n; i++) {
+                final ExpressionNode predicate = tempExprs.getQuick(i);
+                final int keyIndex = expiryPartitionKeyIndex(predicate, semanticKeys);
+                addWhereNode(windowInput, cloneExpiryPartitionPredicate(predicate, semanticKeys.getQuick(keyIndex)));
+            }
+        }
+        predicates.clear();
+    }
+
+    private static boolean sameExpirySemanticExpression(ExpressionNode a, ExpressionNode b) {
+        if (a == null || b == null || a.type != b.type || a.paramCount != b.paramCount) {
+            return false;
+        }
+        if (a.type == LITERAL) {
+            if (!sameExpirySemanticLiteral(a.token, b.token)) {
+                return false;
+            }
+        } else if (a.type == FUNCTION) {
+            if (!Chars.equalsIgnoreCase(a.token, b.token)) {
+                return false;
+            }
+        } else if (!Chars.equals(a.token, b.token)) {
+            return false;
+        }
+        if (a.args.size() != b.args.size()) {
+            return false;
+        }
+        if (a.args.size() < 3) {
+            return sameExpirySemanticExpressionNullable(a.lhs, b.lhs)
+                    && sameExpirySemanticExpressionNullable(a.rhs, b.rhs);
+        }
+        for (int i = 0, n = a.args.size(); i < n; i++) {
+            if (!sameExpirySemanticExpression(a.args.getQuick(i), b.args.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean sameExpirySemanticExpressionNullable(ExpressionNode a, ExpressionNode b) {
+        return a == null ? b == null : b != null && sameExpirySemanticExpression(a, b);
+    }
+
+    private static boolean sameExpirySemanticLiteral(CharSequence a, CharSequence b) {
+        if (Chars.equalsIgnoreCase(a, b)) {
+            return true;
+        }
+        final int aDot = Chars.indexOfLastUnquoted(a, '.');
+        final int bDot = Chars.indexOfLastUnquoted(b, '.');
+        if (aDot > -1 && bDot > -1) {
+            return false;
+        }
+        if (aDot > -1) {
+            return Chars.equalsIgnoreCase(b, a, aDot + 1, a.length());
+        }
+        return bDot > -1 && Chars.equalsIgnoreCase(a, b, bDot + 1, b.length());
     }
 
     private ExpressionNode negate(ExpressionNode node) {
@@ -7043,6 +8732,64 @@ public class SqlOptimiser implements Mutable {
         n.rhs = node;
         n.type = OPERATION;
         return n;
+    }
+
+    // The order optimiseOrderBy() requires of the models a model reads, given the order required of the model, see
+    // requiredOrderByMnemonic(). It changes nothing: optimiseOrderBy() drops the ORDER BY of a model whose order
+    // nothing requires.
+    private int nestedOrderByMnemonic(IQueryModel model, int requiredOrderByMnemonic) {
+        final ObjList<QueryColumn> columns = model.getBottomUpColumns();
+        final int n = columns.size();
+        int orderByMnemonic;
+
+        // determine if ordering is required
+        switch (requiredOrderByMnemonic) {
+            case OrderByMnemonic.ORDER_BY_UNKNOWN:
+                // we have sample by, so expect sub-query has to be ordered
+                if (model.getOrderBy().size() > 0 && model.getSampleBy() == null) {
+                    orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
+                } else {
+                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
+                }
+                if (model.getSampleBy() == null && orderByMnemonic != OrderByMnemonic.ORDER_BY_INVARIANT) {
+                    for (int i = 0; i < n; i++) {
+                        QueryColumn col = columns.getQuick(i);
+                        if (hasGroupByFunc(sqlNodeStack, functionParser.getFunctionFactoryCache(), col.getAst())) {
+                            orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
+                            break;
+                        }
+                    }
+                }
+                break;
+            case OrderByMnemonic.ORDER_BY_REQUIRED:
+                // parent requires order
+                // if this model forces ordering - sub-query ordering is not needed
+                if (model.getOrderBy().size() > 0) {
+                    orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
+                } else {
+                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
+                }
+                break;
+            default:
+                // sub-query ordering is not needed, unless sample by needs it
+                if (model.getSampleBy() != null) {
+                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
+                } else {
+                    orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
+                }
+                break;
+        }
+
+        // some aggregate functions (e.g. first()) rely on the rows being properly ordered to return the correct result
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY) {
+            for (int i = 0; i < n && orderByMnemonic != OrderByMnemonic.ORDER_BY_REQUIRED; i++) {
+                if (hasOrderedGroupByFunc(columns.getQuick(i).getAst())) {
+                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
+                    break;
+                }
+            }
+        }
+        return orderByMnemonic;
     }
 
     private QueryColumn nextColumn(CharSequence name) {
@@ -7059,6 +8806,11 @@ public class SqlOptimiser implements Mutable {
 
     private QueryColumn nextColumn(CharSequence alias, CharSequence column, boolean includeIntoWildcard) {
         return SqlUtil.nextColumn(queryColumnPool, expressionNodePool, alias, column, includeIntoWildcard, 0);
+    }
+
+    // A set of keptWholeSetPool for the propagation in kept-whole mode to fill.
+    private IntHashSet nextKeptWholeSet() {
+        return notifyKeptWholePoolListener(keptWholeSetPool.next());
     }
 
     private ExpressionNode nextLiteral(CharSequence token, int position) {
@@ -7192,12 +8944,27 @@ public class SqlOptimiser implements Mutable {
 
         int status = executionContext.getTableStatus(path, tableToken);
 
+        // An object the principal may not see resolves exactly like a missing one, before any of
+        // its columns are read, so neither the error nor a column-resolution error that would
+        // follow can disclose it. The tables a view's definition names are exempt: they are
+        // accessed through the view, whose own visibility SqlParser checked when it expanded the
+        // view. A table a caller substitutes into the view is not, see isReadThroughView().
+        if (status == TableUtils.TABLE_EXISTS
+                && !isReadThroughView(model, tableToken, executionContext)
+                && !executionContext.getSecurityContext().isTableVisible(tableToken)) {
+            status = TableUtils.TABLE_DOES_NOT_EXIST;
+        }
+
         if (status == TableUtils.TABLE_DOES_NOT_EXIST) {
             try {
                 model.getTableNameExpr().type = FUNCTION;
                 parseFunctionAndEnumerateColumns(model, executionContext, sqlParserCallback);
                 return;
             } catch (SqlException e) {
+                if (e.isFunctionNotAllowed()) {
+                    // the name is a function, one the compile may not use here, e.g. in a materialized view
+                    throw e;
+                }
                 throw SqlException.tableDoesNotExist(tableNamePosition, tableName);
             }
         }
@@ -7216,17 +8983,15 @@ public class SqlOptimiser implements Mutable {
                 }
                 throw SqlException.position(tableNamePosition).put(e);
             }
-        } else if (tableToken.isLiveView()) {
-            // live views have _meta but no column data files — read metadata directly
-            try (TableReaderMetadata metadata = new TableReaderMetadata(executionContext.getCairoEngine().getConfiguration(), tableToken)) {
-                metadata.loadMetadata();
-                enumerateColumns(model, metadata);
-            }
         } else {
+            // Live views plan here too: SqlCodeGenerator reads their table through a pooled reader,
+            // and _meta read from disk can run a metadata version ahead of it (TableWriter swaps
+            // _meta before it rebuilds a SYMBOL column's capacity), failing every recompile.
             try (TableReader reader = executionContext.getReader(tableToken)) {
                 enumerateColumns(model, reader.getMetadata());
             } catch (EntryLockedException e) {
-                throw SqlException.position(tableNamePosition).put("table is locked: ").put(tableToken.getTableName());
+                // Keep the SQL error contract while letting the view compiler identify a table lock.
+                throw SqlException.position(tableNamePosition).put("table is locked: ").put(tableToken.getTableName()).setTableLocked(true);
             } catch (CairoException e) {
                 if (e.isOutOfMemory() || e.isTableDoesNotExist()) {
                     throw e;
@@ -7319,7 +9084,10 @@ public class SqlOptimiser implements Mutable {
             return;
         }
         ExpressionNode where = model.getWhereClause();
-        if (where != null) {
+        // A row-expiry keep-filter is written as NOT (<predicate>) and has to stay that way: the inversion
+        // below turns NOT (v < 2.0) into v >= 2.0, and both spellings are false for a NULL v, so the
+        // inverted filter hides rows the policy keeps. See SqlParser.keepFilterWhereText.
+        if (where != null && !model.isExpiryKeepFilter()) {
             model.setWhereClause(optimiseBooleanNot(where, false));
         }
 
@@ -7337,32 +9105,87 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // viewText is true when the model belongs to the SQL of a regular view inlined into the query: the
+    // model carries the view's originating name, or lies below one that does. The sub-queries optimised here
+    // inherit it through optimisingViewText.
     private void optimiseExpressionModels(
             IQueryModel model,
             SqlExecutionContext executionContext,
-            SqlParserCallback sqlParserCallback
+            SqlParserCallback sqlParserCallback,
+            boolean viewText
     ) throws SqlException {
         if (!model.isOptimisable()) {
             return;
         }
+        viewText = viewText || model.getOriginatingViewNameExpr() != null;
         ObjList<ExpressionNode> expressionModels = model.getExpressionModels();
         final int n = expressionModels.size();
         if (n > 0) {
-            for (int i = 0; i < n; i++) {
-                final ExpressionNode node = expressionModels.getQuick(i);
-                // for expression models that have been converted to
-                // the joins, the query model will be set to null.
-                if (node.queryModel != null) {
-                    IQueryModel optimised = optimise(node.queryModel, executionContext, sqlParserCallback);
-                    if (optimised != node.queryModel) {
-                        node.queryModel = optimised;
+            // A table-name function in a sub-query of a view reads its argument through that view, like
+            // one in the view's FROM clause, see SqlExecutionContext.isTableFunctionVisible(). The tables
+            // such a sub-query reads are not affected: they are still accessed as the caller. The view is
+            // decided here, where the sub-query is written, and kept on its node for later compiles.
+            final ExpressionNode viewNameExpr = model.getViewNameExpr();
+            final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
+            int previousRequirementPosition = -1;
+            if (viewNameExpr != null) {
+                executionContext.setTableFunctionView(TableUtils.getTableFunctionView(viewNameExpr, executionContext));
+                // and the functions of the sub-query surface their execution requirements at the view's name
+                previousRequirementPosition = functionParser.enterExecutionRequirementPosition(viewNameExpr.position);
+            }
+            try {
+                for (int i = 0; i < n; i++) {
+                    final ExpressionNode node = expressionModels.getQuick(i);
+                    // for expression models that have been converted to
+                    // the joins, the query model will be set to null.
+                    if (node.queryModel != null) {
+                        node.tableFunctionView = executionContext.getTableFunctionView();
+                        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+                        final boolean wasViewMetadataCheckDeferred = isViewMetadataCheckDeferred;
+                        if (executionContext.isViewCompile() && isPivotInSubquery(model, node)) {
+                            // Optimising instantiates functions too, before preparePivotForSelectSubquery
+                            // opens their cursors. Reject caller-dependent ones before either can run.
+                            executionContext.setViewMetadataSubquery(true);
+                            isViewMetadataCheckDeferred = false;
+                        } else if (wasViewMetadataSubquery) {
+                            // A sub-query nested in the PIVOT IN subquery runs only if the subquery's plan
+                            // keeps it, see checkDeferredViewMetadataRequirements()
+                            isViewMetadataCheckDeferred = true;
+                        }
+                        final boolean outerViewText = optimisingViewText;
+                        optimisingViewText = viewText;
+                        // An ORDER BY the sub-query drops changes no read of a view, which reads the tables of the
+                        // sub-query as the reader, see isOrderByCleared(). A read compiles the sub-query as a query of
+                        // its own, wherever it places the view, so the sub-query keeps only the ORDER BY it needs,
+                        // see setOrderByKept().
+                        final boolean wasOrderByCleared = isOrderByCleared;
+                        final boolean wasOrderByKept = isOrderByKept;
+                        isOrderByKept = false;
+                        final IQueryModel optimised;
+                        try {
+                            optimised = optimise(node.queryModel, executionContext, sqlParserCallback);
+                        } finally {
+                            optimisingViewText = outerViewText;
+                            isOrderByCleared = wasOrderByCleared;
+                            isOrderByKept = wasOrderByKept;
+                            executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
+                            isViewMetadataCheckDeferred = wasViewMetadataCheckDeferred;
+                        }
+                        if (optimised != node.queryModel) {
+                            node.queryModel = optimised;
+                        }
                     }
+                }
+            } finally {
+                if (viewNameExpr != null) {
+                    executionContext.setTableFunctionView(previousView);
+                    functionParser.restoreExecutionRequirementPosition(previousRequirementPosition);
                 }
             }
         }
 
         if (model.getNestedModel() != null) {
-            optimiseExpressionModels(model.getNestedModel(), executionContext, sqlParserCallback);
+            optimiseExpressionModels(model.getNestedModel(), executionContext, sqlParserCallback, viewText);
         }
 
         final ObjList<IQueryModel> joinModels = model.getJoinModels();
@@ -7370,13 +9193,13 @@ public class SqlOptimiser implements Mutable {
         // as usual, we already optimised self (index=0), now optimised others
         if (m > 1) {
             for (int i = 1; i < m; i++) {
-                optimiseExpressionModels(joinModels.getQuick(i), executionContext, sqlParserCallback);
+                optimiseExpressionModels(joinModels.getQuick(i), executionContext, sqlParserCallback, viewText);
             }
         }
 
         // call out to union models
         if (model.getUnionModel() != null) {
-            optimiseExpressionModels(model.getUnionModel(), executionContext, sqlParserCallback);
+            optimiseExpressionModels(model.getUnionModel(), executionContext, sqlParserCallback, viewText);
         }
     }
 
@@ -7459,75 +9282,18 @@ public class SqlOptimiser implements Mutable {
         if (!model.isOptimisable()) {
             return;
         }
-        ObjList<QueryColumn> columns = model.getBottomUpColumns();
-        int orderByMnemonic;
-        int n = columns.size();
-
-        // limit x,y forces order materialization; we can't push order by past it and need to discover actual nested ordering
-        if (model.getLimitLo() != null) {
-            topLevelOrderByMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
+        final int requiredOrderByMnemonic = requiredOrderByMnemonic(model, topLevelOrderByMnemonic);
+        // sub-query ordering is not needed, but we'd like to propagate order by advice (if possible)
+        if (
+                requiredOrderByMnemonic == OrderByMnemonic.ORDER_BY_INVARIANT
+                        && !model.hasSharedRefs()
+                        && !isOrderByKept
+                        && model.getOrderBy().size() > 0
+        ) {
+            model.getOrderBy().clear();
+            isOrderByCleared = true;
         }
-
-        // if model has explicit timestamp then we should detect and preserve actual order because it might be used for asof/lt/splice join
-        if (model.getTimestamp() != null) {
-            topLevelOrderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
-        }
-
-        // keep order by on model with window functions to speed up query (especially when it matches window order by)
-        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_WINDOW && model.getOrderBy().size() > 0) {
-            topLevelOrderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
-        }
-
-        // determine if ordering is required
-        switch (topLevelOrderByMnemonic) {
-            case OrderByMnemonic.ORDER_BY_UNKNOWN:
-                // we have sample by, so expect sub-query has to be ordered
-                if (model.getOrderBy().size() > 0 && model.getSampleBy() == null) {
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
-                } else {
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
-                }
-                if (model.getSampleBy() == null && orderByMnemonic != OrderByMnemonic.ORDER_BY_INVARIANT) {
-                    for (int i = 0; i < n; i++) {
-                        QueryColumn col = columns.getQuick(i);
-                        if (hasGroupByFunc(sqlNodeStack, functionParser.getFunctionFactoryCache(), col.getAst())) {
-                            orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
-                            break;
-                        }
-                    }
-                }
-                break;
-            case OrderByMnemonic.ORDER_BY_REQUIRED:
-                // parent requires order
-                // if this model forces ordering - sub-query ordering is not needed
-                if (model.getOrderBy().size() > 0) {
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
-                } else {
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
-                }
-                break;
-            default:
-                // sub-query ordering is not needed, but we'd like to propagate order by advice (if possible)
-                if (!model.hasSharedRefs()) {
-                    model.getOrderBy().clear();
-                }
-                if (model.getSampleBy() != null) {
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
-                } else {
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_INVARIANT;
-                }
-                break;
-        }
-
-        // some aggregate functions (e.g. first()) rely on the rows being properly ordered to return the correct result
-        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY) {
-            for (int i = 0; i < n && orderByMnemonic != OrderByMnemonic.ORDER_BY_REQUIRED; i++) {
-                if (hasOrderedGroupByFunc(columns.getQuick(i).getAst())) {
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_REQUIRED;
-                    break;
-                }
-            }
-        }
+        int orderByMnemonic = nestedOrderByMnemonic(model, requiredOrderByMnemonic);
 
         ObjList<ExpressionNode> orderByAdvice = getOrderByAdvice(model, orderByMnemonic);
         IntList orderByDirectionAdvice = getOrderByAdviceDirection(model, orderByMnemonic);
@@ -7604,100 +9370,79 @@ public class SqlOptimiser implements Mutable {
             @NotNull SqlExecutionContext executionContext,
             SqlParserCallback sqlParserCallback
     ) throws SqlException {
-        final RecordCursorFactory tableFactory;
-        TableToken tableToken;
-        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_SHOW) {
-            switch (model.getShowKind()) {
-                case IQueryModel.SHOW_TABLES:
-                    tableFactory = new AllTablesFunctionFactory.AllTablesCursorFactory(executionContext.getCairoEngine().getConfiguration());
-                    break;
-                case IQueryModel.SHOW_COLUMNS:
-                    tableToken = executionContext.getTableTokenIfExists(model.getTableNameExpr().token);
-                    if (executionContext.getTableStatus(path, tableToken) != TableUtils.TABLE_EXISTS) {
-                        throw SqlException.tableDoesNotExist(model.getTableNameExpr().position, model.getTableNameExpr().token);
-                    }
-                    tableFactory = new ShowColumnsRecordCursorFactory(tableToken, model.getTableNameExpr().position);
-                    break;
-                case IQueryModel.SHOW_PARTITIONS:
-                    tableToken = executionContext.getTableTokenIfExists(model.getTableNameExpr().token);
-                    if (executionContext.getTableStatus(path, tableToken) != TableUtils.TABLE_EXISTS) {
-                        throw SqlException.tableDoesNotExist(model.getTableNameExpr().position, model.getTableNameExpr().token);
-                    }
-
-                    int timestampType;
-                    try (TableMetadata metadata = executionContext.getCairoEngine().getTableMetadata(tableToken)) {
-                        timestampType = metadata.getTimestampType();
-                    }
-                    tableFactory = new ShowPartitionsRecordCursorFactory(tableToken, timestampType);
-                    break;
-                case IQueryModel.SHOW_TRANSACTION:
-                case IQueryModel.SHOW_TRANSACTION_ISOLATION_LEVEL:
-                    tableFactory = new ShowTransactionIsolationLevelCursorFactory();
-                    break;
-                case IQueryModel.SHOW_DEFAULT_TRANSACTION_READ_ONLY:
-                    tableFactory = new ShowDefaultTransactionReadOnlyCursorFactory();
-                    break;
-                case IQueryModel.SHOW_MAX_IDENTIFIER_LENGTH:
-                    tableFactory = new ShowMaxIdentifierLengthCursorFactory();
-                    break;
-                case IQueryModel.SHOW_STANDARD_CONFORMING_STRINGS:
-                    tableFactory = new ShowStandardConformingStringsCursorFactory();
-                    break;
-                case IQueryModel.SHOW_SEARCH_PATH:
-                    tableFactory = new ShowSearchPathCursorFactory();
-                    break;
-                case IQueryModel.SHOW_DATE_STYLE:
-                    tableFactory = new ShowDateStyleCursorFactory();
-                    break;
-                case IQueryModel.SHOW_TIME_ZONE:
-                    tableFactory = new ShowTimeZoneFactory();
-                    break;
-                case IQueryModel.SHOW_PARAMETERS:
-                    tableFactory = new ShowParametersCursorFactory();
-                    break;
-                case IQueryModel.SHOW_SERVER_VERSION:
-                    tableFactory = new ShowServerVersionCursorFactory();
-                    break;
-                case IQueryModel.SHOW_SERVER_VERSION_NUM:
-                    tableFactory = new ShowServerVersionNumCursorFactory();
-                    break;
-                case IQueryModel.SHOW_CREATE_DATABASE:
-                    tableFactory = sqlParserCallback.generateShowCreateDatabaseFactory(model, executionContext, path);
-                    break;
-                case IQueryModel.SHOW_CREATE_TABLE:
-                    tableFactory = sqlParserCallback.generateShowCreateTableFactory(model, executionContext, path);
-                    break;
-                case IQueryModel.SHOW_CREATE_LIVE_VIEW:
-                    tableFactory = sqlParserCallback.generateShowCreateLiveViewFactory(model, executionContext, path);
-                    break;
-                case IQueryModel.SHOW_CREATE_MAT_VIEW:
-                    tableFactory = sqlParserCallback.generateShowCreateMatViewFactory(model, executionContext, path);
-                    break;
-                case IQueryModel.SHOW_CREATE_VIEW:
-                    tableFactory = sqlParserCallback.generateShowCreateViewFactory(model, executionContext, path);
-                    break;
-                default:
-                    tableFactory = sqlParserCallback.generateShowSqlFactory(model);
-                    break;
+        // A function or SHOW written in a view surfaces its execution requirements at the name of the
+        // view, like the functions code generation creates from the view, see SqlCodeGenerator.
+        final ExpressionNode viewNameExpr = model.getViewNameExpr();
+        final int previousRequirementPosition = viewNameExpr != null
+                ? functionParser.enterExecutionRequirementPosition(viewNameExpr.position)
+                : -1;
+        // a factory created for a sub-query nested in a view's PIVOT IN subquery records what the subquery may not
+        // run, rather than rejecting it, see checkDeferredViewMetadataRequirements()
+        final SqlExecutionRequirements deferredRequirements = isViewMetadataCheckDeferred ? deferredRequirementsPool.next() : null;
+        final SqlExecutionRequirements previousDeferredRequirements = functionParser.deferViewMetadataChecks(deferredRequirements);
+        try {
+            if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_SHOW) {
+                final RecordCursorFactory showFactory = createShowFactory(functionParser, model, executionContext, sqlParserCallback, path);
+                model.setTableNameFunction(showFactory);
+                // like a table function's, owned by nothing until code generation takes it over
+                tableFactoriesInFlight.add(showFactory);
+                tableFactoryDeferredRequirementsInFlight.add(deferredRequirements);
+                tableFactoryModelsInFlight.add(model);
+            } else {
+                // if we haven't initialised the model, initialise it
+                if (model.getTableNameFunction() == null) {
+                    final RecordCursorFactory tableFactory = TableUtils.createCursorFunction(functionParser, model, executionContext).getRecordCursorFactory();
+                    model.setTableNameFunction(tableFactory);
+                    tableFactoriesInFlight.add(tableFactory);
+                    tableFactoryDeferredRequirementsInFlight.add(deferredRequirements);
+                    tableFactoryModelsInFlight.add(model);
+                }
             }
-            model.setTableNameFunction(tableFactory);
-            // Every branch above builds its cursor here rather than through the function parser, so
-            // nothing else records that this statement reads one. A WAL UPDATE may not read a cursor
-            // at all - it is replicated as SQL and re-executed per node, and a SHOW returns
-            // node-local state (the tables this process knows, this node's partition sizes on disk,
-            // this node's configuration, this node's ACL) that nothing keeps aligned across nodes.
-            // Several SHOW kinds set no table name expression at all, so the model's table-name walk
-            // cannot see them either.
-            functionParser.markCursorFunctionInstantiated();
-        } else {
-            // if we haven't initialised the model, initialise it
-            if (model.getTableNameFunction() == null) {
-                tableFactory = TableUtils.createCursorFunction(functionParser, model, executionContext).getRecordCursorFactory();
-                model.setTableNameFunction(tableFactory);
-                tableFactoriesInFlight.add(tableFactory);
+        } finally {
+            functionParser.deferViewMetadataChecks(previousDeferredRequirements);
+            if (viewNameExpr != null) {
+                functionParser.restoreExecutionRequirementPosition(previousRequirementPosition);
             }
         }
         copyColumnsFromMetadata(model, model.getTableNameFunction().getMetadata());
+    }
+
+    // A model with no columns of its own, such as a join model that holds a sub-query, a CTE or a view, gives its
+    // nested model no column when its projection is emitted, so the nested model computes every column, see
+    // emitKeptWholeProjection(). The outputs of the view a column of the model serves are those the column of the
+    // same name of the nested model serves. A model no column of a projection reached serves every output, as does
+    // each column of its nested model then.
+    private void passKeptWholeOriginsToNested(IQueryModel model, IQueryModel nested) {
+        final int index = keptWholeOrigins.keyIndex(model);
+        if (index > -1) {
+            return;
+        }
+        final ObjList<CharSequence> aliases = keptWholeOrigins.valueAt(index).keys();
+        final LowerCaseCharSequenceObjHashMap<QueryColumn> nestedColumns = nested.getAliasToColumnMap();
+        for (int i = 0, n = aliases.size(); i < n; i++) {
+            final CharSequence alias = aliases.getQuick(i);
+            if (nestedColumns.contains(alias)) {
+                recordKeptWholeOrigins(nested, alias, recordedKeptWholeOrigins(model, alias));
+            }
+        }
+    }
+
+    // The first branch of a set operation the projection above it gives no column keeps every column of its SELECT,
+    // see emitKeptWholeProjection(), and so does every other branch. A read that gives the first branch a column gives
+    // every other branch the column at the same position, see propagateTopDownColumns0(), so the column of a branch
+    // serves the outputs its counterpart in the first branch does.
+    private void passKeptWholeOriginsToUnionBranches(IQueryModel nested) {
+        if (keptWholeOrigins.keyIndex(nested) > -1) {
+            // no projection gave the first branch outputs to serve, so every read needs each of its columns
+            return;
+        }
+        final ObjList<QueryColumn> nestedColumns = nested.getBottomUpColumns();
+        for (IQueryModel branch = nested.getUnionModel(); branch != null; branch = branch.getUnionModel()) {
+            final ObjList<QueryColumn> branchColumns = branch.getBottomUpColumns();
+            for (int i = 0, n = Math.min(nestedColumns.size(), branchColumns.size()); i < n; i++) {
+                recordKeptWholeOrigins(branch, branchColumns.getQuick(i).getAlias(), recordedKeptWholeOrigins(nested, nestedColumns.getQuick(i).getAlias()));
+            }
+        }
     }
 
     /**
@@ -7784,79 +9529,48 @@ public class SqlOptimiser implements Mutable {
         int maxPivotProducedColumns = engine.getConfiguration().getSqlPivotMaxProducedColumns();
         SqlCompiler compiler = null;
         try {
-            for (int i = 0, n = pivotForColumns.size(); i < n; i++) {
-                if (!pivotForColumns.getQuick(i).isValueList()) {
-                    compiler = engine.getSqlCompiler();
-                    break;
-                }
-            }
+            // A function written in a view surfaces its execution requirements at the name of the outermost view in
+            // the compiled SQL, see FunctionParser.enterExecutionRequirementPosition(). optimiseExpressionModels()
+            // enters that name while it optimises a sub-query of a view; otherwise this PIVOT carries the name of
+            // the view it is expanded from, if any.
+            final ExpressionNode viewNameExpr = model.getViewNameExpr();
+            final int enteredRequirementPosition = functionParser.getExecutionRequirementPosition();
+            final int requirementPosition = enteredRequirementPosition > -1
+                    ? enteredRequirementPosition
+                    : viewNameExpr != null ? viewNameExpr.position : -1;
 
             for (int i = 0, n = pivotForColumns.size(); i < n; i++) {
                 PivotForColumn pivotForColumn = pivotForColumns.getQuick(i);
                 if (!pivotForColumn.isValueList()) {
                     ExpressionNode subQueryNode = pivotForColumn.getSelectSubqueryExpr();
                     assert subQueryNode != null;
-                    assert compiler != null;
-                    try (RecordCursorFactory inListFactory = compiler.generateSelectWithRetries(subQueryNode.queryModel, null, sqlExecutionContext, true)) {
-                        final RecordMetadata inListMetadata = inListFactory.getMetadata();
-                        final int columnCount = inListMetadata.getColumnCount();
-                        if (columnCount != 1) {
-                            throw SqlException
-                                    .$(subQueryNode.position, "PIVOT IN subquery must return exactly one column, got ")
-                                    .put(columnCount);
-                        }
-                        final int columnType = inListMetadata.getColumnMetadata(0).getColumnType();
-                        final boolean quote = switch (ColumnType.tagOf(columnType)) {
-                            case ColumnType.SYMBOL, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.TIMESTAMP,
-                                 ColumnType.DATE, ColumnType.CHAR, ColumnType.UUID, ColumnType.IPv4, ColumnType.ARRAY,
-                                 ColumnType.LONG128, ColumnType.LONG256 -> true;
-                            default -> false;
-                        };
-                        int valueCount = 0;
-                        tempCharSequenceHashSet.clear();
+                    final int valueLo = pivotForColumn.getValueList().size();
+                    if (pivotInValueSource != null) {
+                        // a compile of the same SELECT ran the sub-query, see setPivotInValueSource()
+                        final int recordedIndex = pivotInValueSource.takePivotIn(subQueryNode.position);
                         pivotAliasMap.clear();
                         pivotAliasSequenceMap.clear();
-
-                        try (RecordCursor cursor = inListFactory.getCursor(sqlExecutionContext)) {
-                            while (cursor.hasNext()) {
-                                final Record record = cursor.getRecord();
-                                boolean isNull = printRecordColumnOrNull(record, inListMetadata, tmpStringSink, subQueryNode.position);
-                                if (!tempCharSequenceHashSet.add(tmpStringSink)) {
-                                    continue;
-                                }
-                                CharacterStoreEntry quotedCse = characterStore.newEntry();
-                                if (quote && !isNull) {
-                                    quotedCse.put('\'');
-                                }
-                                quotedCse.put(tmpStringSink);
-                                if (quote && !isNull) {
-                                    quotedCse.put('\'');
-                                }
-
-                                CharSequence token = quotedCse.toImmutable();
-                                CharSequence alias = SqlUtil.createExprColumnAlias(
-                                        characterStore,
-                                        unquote(token),
-                                        pivotAliasMap,
-                                        pivotAliasSequenceMap,
-                                        configuration.getColumnAliasGeneratedMaxSize(),
-                                        true
-                                );
-                                pivotAliasMap.add(alias);
-                                pivotForColumn.addValue(expressionNodePool.next().of(CONSTANT, token, 0, subQueryNode.position), alias);
-                                valueCount++;
-                                if (forValueCombinations * valueCount > maxPivotProducedColumns) {
-                                    throw SqlException
-                                            .$(subQueryNode.position, "PIVOT produces too many columns: ")
-                                            .put(forValueCombinations * valueCount)
-                                            .put(", limit is ")
-                                            .put(maxPivotProducedColumns);
-                                }
-                            }
+                        for (int v = pivotInValueSource.getPivotInValueLo(recordedIndex), hi = pivotInValueSource.getPivotInValueHi(recordedIndex); v < hi; v++) {
+                            final CharacterStoreEntry tokenCse = characterStore.newEntry();
+                            tokenCse.put(pivotInValueSource.getPivotInValue(v));
+                            addPivotInValue(pivotForColumn, tokenCse.toImmutable(), subQueryNode.position);
                         }
-                        if (valueCount == 0) {
-                            throw SqlException.$(subQueryNode.position, "PIVOT IN subquery returned empty result set");
+                    } else {
+                        if (compiler == null) {
+                            compiler = engine.getSqlCompiler();
                         }
+                        runPivotInSubquery(
+                                pivotForColumn,
+                                subQueryNode,
+                                compiler,
+                                forValueCombinations,
+                                maxPivotProducedColumns,
+                                requirementPosition,
+                                sqlExecutionContext
+                        );
+                    }
+                    if (pivotInValueRecorder != null) {
+                        pivotInValueRecorder.recordPivotIn(subQueryNode.position, pivotForColumn.getValueList(), valueLo, pivotForColumn.getValueList().size());
                     }
                     pivotForColumn.setSelectSubqueryExpr(null);
                     pivotForColumn.setIsValueList(true);
@@ -7918,6 +9632,18 @@ public class SqlOptimiser implements Mutable {
                 final boolean isMovableInnerPredicate = joinOp != JOIN_OP_AND
                         && innerPredicate
                         && joinBarriers.excludes(joinModel.getJoinType());
+                if (joinOp != JOIN_OP_AND && innerPredicate && joinIndex > 0
+                        && joinModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
+                    tempIntHashSet.clear();
+                    literalCollector.withModel(parent);
+                    literalCollector.resetCounts();
+                    traversalAlgo.traverse(n, literalCollector.to(tempIntHashSet));
+                    if (tempIntHashSet.size() == 0 || (tempIntHashSet.size() == 1 && tempIntHashSet.get(0) == joinIndex)) {
+                        addWhereNode(parent, joinIndex, n);
+                        n = null;
+                        continue;
+                    }
+                }
                 switch (joinOp) {
                     case JOIN_OP_EQUAL:
                         analyseEquals(parent, n, innerPredicate, joinModel, joinIndex);
@@ -8066,8 +9792,10 @@ public class SqlOptimiser implements Mutable {
                     // resolved within the join model's own scope (e.g. v2 internally
                     // uses aliases like "v1", "t0"). Using the plain column name
                     // allows the column to be found in the join model's alias map.
+                    // alignJoinClauses() puts the join model's own column on the "a"
+                    // side, so the "b" name belongs to another model: emitting it would
+                    // add a same-named join model column that nothing references.
                     addTopDownColumn(jc.aNames.getQuick(k), jm);
-                    addTopDownColumn(jc.bNames.getQuick(k), jm);
 
                     if (papaModel != null) {
                         emitLiteralsTopDown(jc.aNodes.getQuick(k), papaModel);
@@ -8140,7 +9868,15 @@ public class SqlOptimiser implements Mutable {
                 emitLiteralsTopDown(model.getWhereClause(), model);
             }
             if (nestedAllowsColumnChange) {
-                emitLiteralsTopDown(model.getWhereClause(), nested);
+                // A model that projects applies its WHERE clause to the output of its projection, see
+                // SqlCodeGenerator.generateQuery0Inner(), so a literal of the clause that names an output reads that
+                // output, and the projection gives the nested model what the output reads, see
+                // emitColumnLiteralsTopDown() below: b for a in SELECT b a, which a filter that stays above LATEST ON
+                // names, a for b in SELECT a * 10 b, and a of t2 for a in SELECT t2.a a over a join of t1 and t2. A
+                // column of the nested model named like the output, such as a of t1, is one the query does not read,
+                // so the clause gives the nested model none of the outputs it names.
+                final IQueryModel projection = model.getSelectModelType() != IQueryModel.SELECT_MODEL_NONE ? model : null;
+                emitLiteralsTopDown(model.getWhereClause(), nested, projection);
                 // Don't emit to nested union models by name here. In UNION, columns are matched
                 // by position, not name. Name-based resolution can map to a wrong column index
                 // in union branches. The indexed propagation below (emitColumnLiteralsTopDown loop)
@@ -8162,7 +9898,11 @@ public class SqlOptimiser implements Mutable {
         retainGroupByKeysAsTopDownColumns(model);
 
         if (nestedIsFlex && nestedAllowsColumnChange) {
-            emitColumnLiteralsTopDown(model.getColumns(), nested);
+            if (isSubQueryKeptWhole) {
+                emitKeptWholeProjection(model, nested);
+            } else {
+                emitColumnLiteralsTopDown(model.getColumns(), nested);
+            }
 
             // Propagate the explicit timestamp declaration. This runs *after* the projection so
             // that a timestamp the projection already selects keeps its position in the select
@@ -8177,12 +9917,20 @@ public class SqlOptimiser implements Mutable {
                 emitLiteralsTopDown(model.getTimestamp(), nested);
             }
 
-            // If any UNION branch is GROUP BY, pre-add its key column positions
-            // to nested's topDownColumns. GROUP BY branches need all key columns
-            // for correct grouping, even if the outer query doesn't select them.
+            // The outputs a filter of this model keeps may read no column of the nested model, as a constant does, see
+            // the WHERE clause above, and so may the outputs the parent asks for. Given no column, the nested model
+            // would keep every column, and its scan would read every column. Its rows need one column. This runs
+            // before the propagation to the branches of a set operation below, which gives them the column too.
+            if (model.getWhereClause() != null && model.getSelectModelType() != IQueryModel.SELECT_MODEL_NONE) {
+                addRowColumnIfNoTopDownColumns(nested);
+            }
+
+            // If any UNION branch is GROUP BY or an aggregating HORIZON JOIN, pre-add its
+            // key column positions to nested's topDownColumns. Such branches need all key
+            // columns for correct grouping, even if the outer query doesn't select them.
             // By adding them here (before the indexed propagation below), the
             // indexed loop will propagate them to ALL branches uniformly,
-            // regardless of where the GROUP BY branch sits in the UNION chain.
+            // regardless of where the keyed branch sits in the UNION chain.
             if (nested.getUnionModel() != null && nested.getTopDownColumns().size() > 0) {
                 final ObjList<QueryColumn> nestedBu = nested.getBottomUpColumns();
                 IQueryModel groupByScan = nested;
@@ -8193,6 +9941,18 @@ public class SqlOptimiser implements Mutable {
                             QueryColumn qc = groupByBu.getQuick(i);
                             if (qc.getAst().type != FUNCTION || !functionParser.getFunctionFactoryCache().isGroupBy(qc.getAst().token)) {
                                 nested.addTopDownColumn(nestedBu.getQuick(i), nestedBu.getQuick(i).getAlias());
+                                recordKeptWholeOrigins(nested, nestedBu.getQuick(i).getAlias(), null);
+                            }
+                        }
+                    } else if (groupByScan.getSelectModelType() == IQueryModel.SELECT_MODEL_HORIZON_JOIN) {
+                        // retainGroupByKeysAsTopDownColumns() keeps these columns in the horizon
+                        // branch. A projection has no grouping columns, so it adds nothing here.
+                        final ObjList<QueryColumn> groupingColumns = groupByScan.getHorizonJoinContext().getGroupingColumns();
+                        for (int i = 0, n = groupingColumns.size(); i < n; i++) {
+                            final int index = groupByScan.getColumnAliasIndex(groupingColumns.getQuick(i).getAlias());
+                            if (index > -1 && index < nestedBu.size()) {
+                                nested.addTopDownColumn(nestedBu.getQuick(index), nestedBu.getQuick(index).getAlias());
+                                recordKeptWholeOrigins(nested, nestedBu.getQuick(index).getAlias(), null);
                             }
                         }
                     }
@@ -8206,6 +9966,10 @@ public class SqlOptimiser implements Mutable {
             for (int i = 0, n = nestedTopDownColumns.size(); i < n; i++) {
                 unionColumnIndexes.add(nested.getColumnAliasIndex(nestedTopDownColumns.getQuick(i).getAlias()));
             }
+            if (nested.getUnionModel() != null) {
+                // a column of a branch can read another output of its SELECT, which every branch then keeps too
+                addSameModelOutputPositions(nested, unionColumnIndexes);
+            }
 
             IQueryModel unionModel = nested.getUnionModel();
             while (unionModel != null) {
@@ -8215,8 +9979,15 @@ public class SqlOptimiser implements Mutable {
                 for (int i = 0, n = unionColumnIndexes.size(); i < n; i++) {
                     QueryColumn qc = cols.getQuick(unionColumnIndexes.getQuick(i));
                     unionModel.addTopDownColumn(qc, qc.getAlias());
+                    // the column of a branch serves the outputs its counterpart in the first branch does
+                    recordKeptWholeOrigins(unionModel, qc.getAlias(), recordedKeptWholeOrigins(nested, nestedTopDownColumns.getQuick(i).getAlias()));
                 }
                 unionModel = unionModel.getUnionModel();
+            }
+            // The branches of the set operation of the view itself serve the outputs at their positions, see
+            // keptWholeOutputOrigins().
+            if (isSubQueryKeptWhole && nestedTopDownColumns.size() == 0 && !keptWholeOutputLayers.contains(nested)) {
+                passKeptWholeOriginsToUnionBranches(nested);
             }
         }
 
@@ -8271,6 +10042,24 @@ public class SqlOptimiser implements Mutable {
                 jm2.setAllowPropagationOfOrderByAdvice(false);
             }
         }
+        // time series joins require ascending timestamp order, external advice must not
+        // influence them, especially passing INVARIANT mnemonic is dangerous,
+        // because existing ordering might be omitted
+        if (hasTimeSeriesJoin(jm1)) {
+            optimiseOrderBy(jm1, OrderByMnemonic.ORDER_BY_UNKNOWN);
+            return;
+        }
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY) {
+            if (jm1.getAllowPropagationOfOrderByAdvice()) {
+                jm1.setOrderByAdviceMnemonic(orderByMnemonic);
+                jm1.getOrderByAdvice().clear();
+                jm1.getOrderByDirectionAdvice().clear();
+            } else {
+                orderByMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
+            }
+            optimiseOrderBy(jm1, orderByMnemonic);
+            return;
+        }
         // placeholder for prefix-stripped advice
         ObjList<ExpressionNode> advice;
         // Check if the orderByAdvice has names qualified by table names i.e 't1.ts' versus 'ts'
@@ -8297,24 +10086,7 @@ public class SqlOptimiser implements Mutable {
         }
         // order by advice is pushable, so now we copy it and strip the table prefix
         advice = duplicateAdviceAndTakeSuffix();
-        // if there's a join, we need to handle it differently.
-        if (jm2 != null) {
-            final int joinType = jm2.getJoinType();
-            switch (joinType) {
-                case IQueryModel.JOIN_ASOF:
-                case IQueryModel.JOIN_LT:
-                    // asof joins required ascending timestamp order, external advice must not
-                    // influence them, especially passing INVARIANT mnemonic is dangerous,
-                    // because existing ordering might be omitted
-                    orderByMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
-                    break;
-                default:
-                    orderByMnemonic = setAndCopyAdvice(jm1, advice, orderByMnemonic, orderByDirectionAdvice);
-            }
-        } else {
-            // fallback to copy the advice to primary
-            orderByMnemonic = setAndCopyAdvice(jm1, advice, orderByMnemonic, orderByDirectionAdvice);
-        }
+        orderByMnemonic = setAndCopyAdvice(jm1, advice, orderByMnemonic, orderByDirectionAdvice);
         // recursive call
         optimiseOrderBy(jm1, orderByMnemonic);
     }
@@ -8367,11 +10139,7 @@ public class SqlOptimiser implements Mutable {
             if (nested.hasSharedRefs()) {
                 // nested is shared — create new model referencing same table
                 target = queryModelPool.next();
-                target.setTableNameExpr(nested.getTableNameExpr());
-                target.setModelType(nested.getModelType());
-                target.setTimestamp(nested.getTimestamp());
-                target.setWhereClause(nested.getWhereClause());
-                target.copyColumnsFrom(nested, queryColumnPool, expressionNodePool);
+                copyTableScan(nested, target);
                 for (int i = 0, n = nested.getOrderBy().size(); i < n; i++) {
                     target.addOrderBy(nested.getOrderBy().get(i), nested.getOrderByDirection().get(i));
                 }
@@ -8513,6 +10281,105 @@ public class SqlOptimiser implements Mutable {
         return true;
     }
 
+    // The columns of the projection of a VIRTUAL model, see addSameModelReaderOrigins(), that read the nested model
+    // and that the column at index reaches through the columns of the model it reads, itself included when it reads
+    // the nested model. Collected once per column.
+    private IntHashSet reachedNestedReaders(int index, IQueryModel model, IQueryModel nested, ObjList<QueryColumn> columns) {
+        final IntHashSet known = keptWholeReachedReaders.getQuick(index);
+        if (known != null) {
+            // A column that the columns it reads read in turn is no column of a SELECT; the pending mark is empty.
+            return known;
+        }
+        keptWholeReachedReaders.setQuick(index, REACHED_NESTED_READERS_PENDING);
+        final IntHashSet reached = nextKeptWholeSet();
+        if (addReachedNestedReaders(columns.getQuick(index).getAst(), model, nested, columns, reached)) {
+            reached.add(index);
+        }
+        keptWholeReachedReaders.setQuick(index, reached);
+        return reached;
+    }
+
+    /**
+     * Rebuilds every {@code and_offset} wrapper that {@link #moveWhereInsideSubQueries} pushed into a
+     * post-join filter into its {@code dateadd()} residual.
+     * <p>
+     * The pushdown wraps a predicate on a {@code dateadd()} column and moves the wrapper down one model
+     * at a time, renaming the column at each hop. The optimiser tags the column by name only (see
+     * {@link #detectTimestampOffset}), so the wrapper can stop above a table scan: when the column turns
+     * into an aggregate or a SAMPLE BY bucket ({@code max(ts) ts}), or when a LIMIT, an outer join or a
+     * union branch that can't take it blocks the path. Only a table scan's own filter goes through
+     * interval extraction, which turns the wrapper into an interval, or rebuilds it when the column isn't
+     * the designated timestamp ({@code ts2 AS ts}). Anywhere else the wrapper would reach the function
+     * compiler, which has no {@code and_offset} function.
+     * <p>
+     * {@code SqlCodeGenerator#generateFilter0} rebuilds the wrappers left in any other model's WHERE
+     * clause just before it compiles that filter. The join code compiles a post-join filter without
+     * {@code generateFilter0}, so this pass rebuilds the wrappers there.
+     * <p>
+     * Each hop renamed the column literal for literal, so {@code dateadd(unit, stride, column)} where the
+     * wrapper stopped is the original {@code dateadd()} column, and the rebuilt predicate filters the
+     * rows the query asked for.
+     */
+    private void rebuildStrandedAndOffsets(IQueryModel model) {
+        if (model == null || !model.isOptimisable()) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 0, n = joinModels.size(); i < n; i++) {
+            final IQueryModel m = joinModels.getQuick(i);
+            WhereClauseParser.rebuildStrandedAndOffsets(expressionNodePool, m.getPostJoinWhereClause(), null);
+            rebuildStrandedAndOffsets(m.getNestedModel());
+            rebuildStrandedAndOffsets(m.getUnionModel());
+        }
+    }
+
+    // Records that the outputs of the view in origins, or every output when it is null, need the top-down
+    // column alias of the model, while the columns of a query propagate in kept-whole mode. A column serves
+    // the outputs of every projection column and clause that reaches it: a read that names only the other
+    // outputs gives the column nothing, and every read needs one that a clause reaches.
+    private void recordKeptWholeOrigins(IQueryModel model, CharSequence alias, @Nullable IntHashSet origins) {
+        if (!isSubQueryKeptWhole) {
+            return;
+        }
+        // a dry run withholds every column from the join models, see isWithheldFromProjection()
+        assert !isKeptWholeDryRun;
+        final int modelIndex = keptWholeOrigins.keyIndex(model);
+        final LowerCaseCharSequenceObjHashMap<IntHashSet> columnOrigins;
+        if (modelIndex > -1) {
+            columnOrigins = notifyKeptWholePoolListener(keptWholeOriginMapPool.next());
+            keptWholeOrigins.putAt(modelIndex, model, columnOrigins);
+        } else {
+            columnOrigins = keptWholeOrigins.valueAt(modelIndex);
+        }
+        final int index = columnOrigins.keyIndex(alias);
+        if (index > -1) {
+            // Shared rather than copied: a projection gives every column of a model it withholds the same outputs, and
+            // a copy for each column would take time in proportion to the columns times the outputs.
+            columnOrigins.putAt(index, alias, origins);
+            return;
+        }
+        final IntHashSet recorded = columnOrigins.valueAtQuick(index);
+        if (recorded == null) {
+            return;
+        }
+        final boolean isOwned = recorded instanceof KeptWholeOrigins columnSet && columnSet.isOwned;
+        if (origins == null || !takeKeptWholeWork(isOwned ? origins.size() : recorded.size() + origins.size())) {
+            // past the limit of the work, the column serves every output, as one every read needs
+            columnOrigins.putAt(index, alias, null);
+        } else if (isOwned) {
+            // the column made the set for itself, and no other column shares it yet
+            recorded.addAll(origins);
+        } else {
+            // The set may serve other columns too: a projection shares the set of its column with the columns the
+            // column reads. So the column takes a copy of its own.
+            final KeptWholeOrigins union = notifyKeptWholePoolListener(keptWholeOriginsPool.next());
+            union.isOwned = true;
+            union.addAll(recorded);
+            union.addAll(origins);
+            columnOrigins.putAt(index, alias, union);
+        }
+    }
+
     // A non-equi outer join consumes the complete logical prefix as its master, so every prefix
     // model must execute before the boundary. tempIntHashSet marks a boundary whose prefix is
     // already recorded, so each boundary materializes its prefix only once.
@@ -8528,6 +10395,53 @@ public class SqlOptimiser implements Mutable {
         tempIntList.add(parentIndex);
         tempIntList.add(childIndex);
         addOrderingConstraint(parent, parentIndex, childIndex);
+    }
+
+    // Records the outputs of the view a column of a join model the projection withholds serves, see
+    // isWithheldFromProjection(), without giving the model the column: a read that names one of those outputs gives
+    // the model the column. The columns of the model the column reads serve them too, which they get as the
+    // projection of the model is emitted to its nested model, see addSameModelReaderOrigins().
+    private void recordWithheldColumn(IQueryModel joinModel, CharSequence columnName) {
+        recordKeptWholeOrigins(joinModel, columnName, keptWholeEmittedOrigins);
+    }
+
+    // Records the outputs of the view that the columns of a join model of projectionJoinHolder serve, when a read that
+    // names one of the outputs alone gives the join model no column of the projection, see emitKeptWholeProjection().
+    // Such a read keeps the join model whole, so every column of it serves the outputs, and the columns the projection
+    // gives it serve their own outputs too, see recordWithheldColumn(). A read that filters on an output gives the join
+    // model what the projection column of the output reaches, as a read that names the output does: the projection
+    // applies the filter to its own output, see propagateTopDownColumns0(). A join model that holds a sub-query, a CTE
+    // or a view has no columns of its own, only the names of the columns of its nested model, see
+    // passKeptWholeOriginsToNested().
+    private void recordWithheldJoinOrigins(IQueryModel joinModel, IntHashSet outputs) {
+        final ObjList<QueryColumn> joinColumns = joinModel.getBottomUpColumns();
+        if (joinColumns.size() > 0) {
+            for (int i = 0, n = joinColumns.size(); i < n; i++) {
+                recordKeptWholeOrigins(joinModel, joinColumns.getQuick(i).getAlias(), outputs);
+            }
+        } else {
+            final ObjList<CharSequence> joinColumnNames = joinModel.getAliasToColumnMap().keys();
+            for (int i = 0, n = joinColumnNames.size(); i < n; i++) {
+                recordKeptWholeOrigins(joinModel, joinColumnNames.getQuick(i), outputs);
+            }
+        }
+    }
+
+    // The outputs of the view the top-down column alias of the model serves, null for every output, see
+    // recordKeptWholeOrigins(). A column no projection column or clause reached is one every read needs. Every column
+    // of a model a projection withholds serves the outputs of the reads that keep the model whole, see
+    // emitKeptWholeProjection().
+    private @Nullable IntHashSet recordedKeptWholeOrigins(IQueryModel model, CharSequence alias) {
+        if (!isSubQueryKeptWhole) {
+            return null;
+        }
+        final LowerCaseCharSequenceObjHashMap<IntHashSet> columnOrigins = keptWholeOrigins.get(model);
+        final IntHashSet origins = columnOrigins != null ? columnOrigins.get(alias) : null;
+        if (origins instanceof KeptWholeOrigins columnSet) {
+            // whoever takes the set shares it, so the column copies it before it adds to it, see recordKeptWholeOrigins()
+            columnSet.isOwned = false;
+        }
+        return origins;
     }
 
     /**
@@ -8633,6 +10547,100 @@ public class SqlOptimiser implements Mutable {
     private void registerWindowFunction(QueryColumn column, int hash) {
         ObjList<QueryColumn> list = getOrCreateColumnListForHash(hash);
         list.add(column);
+    }
+
+    // SAMPLE BY FILL cannot tell apart the rows of two grouping sets that hold the same keys, so it
+    // rejects them. Two keys are the same when they name one column. SqlParser drops repeated key
+    // tokens and rejects "t.a" next to "a", so two keys name one column only through a SELECT alias,
+    // as in "a x ... GROUPING SETS ((a), (x))" or "t.a x ... GROUPING SETS ((a), (x))". This method
+    // gives each key a class id, shared by the keys that name one column, and compares the sets by
+    // their sorted, distinct class ids in a hash set. A 12-key CUBE thus checks 4,096 short strings
+    // rather than 8 million pairs of sets.
+    private void rejectDuplicateGroupingSets(IQueryModel selectModel, IQueryModel model, int fillPosition) throws SqlException {
+        final ObjList<ExpressionNode> groupBy = model.getGroupBy();
+        final int keyCount = groupBy.size();
+        groupingSetKeyClassMap.clear();
+        // A bare column name is the same key as every qualified form of it, so its class comes first.
+        for (int i = 0; i < keyCount; i++) {
+            final CharSequence column = resolveGroupingSetKeyColumn(selectModel, groupBy.getQuick(i).token);
+            if (column != null && Chars.indexOfLastUnquoted(column, '.') < 0) {
+                groupingSetKeyClassMap.putIfAbsent(column, groupingSetKeyClassMap.size());
+            }
+        }
+        groupingSetBareKeyQualifiedForms.clear();
+        groupingSetKeyClasses.clear();
+        for (int i = 0; i < keyCount; i++) {
+            final CharSequence column = resolveGroupingSetKeyColumn(selectModel, groupBy.getQuick(i).token);
+            if (column == null) {
+                // The alias of an expression is a key of its own. Class ids from the map stay
+                // below keyCount, so this one is distinct from all of them.
+                groupingSetKeyClasses.add(keyCount + i);
+                continue;
+            }
+            final int dotPos = Chars.indexOfLastUnquoted(column, '.');
+            if (dotPos >= 0) {
+                final int bareIndex = groupingSetKeyClassMap.keyIndex(column, dotPos + 1, column.length());
+                if (bareIndex < 0) {
+                    final int classId = groupingSetKeyClassMap.valueAt(bareIndex);
+                    final CharSequence qualifiedForm = groupingSetBareKeyQualifiedForms.getQuiet(classId);
+                    if (qualifiedForm == null) {
+                        groupingSetBareKeyQualifiedForms.extendAndSet(classId, column);
+                    } else if (!Chars.equalsIgnoreCase(qualifiedForm, column)) {
+                        // A table has one name in a query, so "p.a" and "q.a" name two tables. Then
+                        // "a" is ambiguous, or one of the qualified names is invalid, and the query
+                        // fails when the optimiser resolves its columns. Leave the error to that.
+                        return;
+                    }
+                    groupingSetKeyClasses.add(classId);
+                    continue;
+                }
+                groupingSetKeyClassMap.putIfAbsent(column, groupingSetKeyClassMap.size());
+            }
+            groupingSetKeyClasses.add(groupingSetKeyClassMap.get(column));
+        }
+
+        final ObjList<IntList> groupingSets = model.getGroupingSets();
+        groupingSetCanonicalForms.clear();
+        for (int i = 0, n = groupingSets.size(); i < n; i++) {
+            final IntList set = groupingSets.getQuick(i);
+            groupingSetClassIds.clear();
+            for (int k = 0, m = set.size(); k < m; k++) {
+                groupingSetClassIds.add(groupingSetKeyClasses.getQuick(set.getQuick(k)));
+            }
+            groupingSetClassIds.sortGroups(1);
+            groupingSetSink.clear();
+            for (int k = 0, m = groupingSetClassIds.size(); k < m; k++) {
+                final int classId = groupingSetClassIds.getQuick(k);
+                // A key listed twice in a set, as in "(a, a)", leaves the set unchanged.
+                if (k == 0 || classId != groupingSetClassIds.getQuick(k - 1)) {
+                    groupingSetSink.put(classId).put(',');
+                }
+            }
+            if (!groupingSetCanonicalForms.add(groupingSetSink)) {
+                throw SqlException.$(fillPosition, "SAMPLE BY FILL is not supported with duplicate grouping sets");
+            }
+        }
+    }
+
+    // The propagation in kept-whole mode fills containers, and sets it takes from pools of its own, which grow with the
+    // projections it walks, up to KEPT_WHOLE_WORK_LIMIT entries. Kept, they would hold that capacity for the life of
+    // the compiler, and a later statement that cleared them would pay for it. The containers and the pools start over
+    // instead, as the next statements of the compiler rarely propagate in kept-whole mode. endKeptWholePropagation(),
+    // which calls this, drops every other reference the optimiser holds to their objects, so the objects go with them.
+    private void releaseKeptWholeMemory() {
+        keptWholeColumnIndexes = new LowerCaseCharSequenceIntHashMap();
+        keptWholeColumnJoins = new ObjList<>();
+        keptWholeColumnOrigins = new ObjList<>();
+        keptWholeNeededOrigins = new ObjHashSet<>();
+        keptWholeOrigins = new ObjObjHashMap<>();
+        keptWholeOutputLayers = new ObjHashSet<>();
+        keptWholeReachedReaders = new ObjList<>();
+        keptWholeReaderOrigins = new ObjList<>();
+        keptWholeServedOrigins = new ObjHashSet<>();
+        keptWholeWithheldJoins = new IntHashSet();
+        keptWholeOriginMapPool.resetCapacity();
+        keptWholeOriginsPool.resetCapacity();
+        keptWholeSetPool.resetCapacity();
     }
 
     /**
@@ -9397,13 +11405,64 @@ public class SqlOptimiser implements Mutable {
     // already has top-down columns, i.e. when it is a sub-query whose projection will be pruned; for a
     // top level model the top-down list is empty and the bottom-up projection is used verbatim, so there
     // is nothing to protect. addTopDownColumn() dedupes by alias, making repeated calls idempotent.
+    // A HORIZON JOIN model with aggregates groups by its non-aggregate columns as well. For it, the
+    // method retains the grouping columns that retainHorizonGroupingColumns() recorded: every
+    // non-aggregate column that the projection above the model references. They include hidden keys,
+    // such as those that moveOrderByFunctionsIntoOuterSelect() adds for an ORDER BY expression over a
+    // column that the select list does not output. Once a parent query drops the ORDER BY, nothing
+    // references such a key, and pruning it would merge the groups that it splits. A HORIZON JOIN
+    // without aggregates has no grouping columns, so the method retains nothing for it.
     private void retainGroupByKeysAsTopDownColumns(IQueryModel model) {
-        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY && model.getTopDownColumns().size() > 0) {
+        if (model.getTopDownColumns().size() == 0) {
+            return;
+        }
+        if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY) {
             final ObjList<QueryColumn> bottomUpColumns = model.getBottomUpColumns();
             for (int i = 0, n = bottomUpColumns.size(); i < n; i++) {
                 QueryColumn qc = bottomUpColumns.getQuick(i);
                 if (qc.getAst().type != FUNCTION || !functionParser.getFunctionFactoryCache().isGroupBy(qc.getAst().token)) {
                     model.addTopDownColumn(qc, qc.getAlias());
+                    // every read needs the keys
+                    recordKeptWholeOrigins(model, qc.getAlias(), null);
+                }
+            }
+        } else if (model.getSelectModelType() == IQueryModel.SELECT_MODEL_HORIZON_JOIN) {
+            final ObjList<QueryColumn> groupingColumns = model.getHorizonJoinContext().getGroupingColumns();
+            for (int i = 0, n = groupingColumns.size(); i < n; i++) {
+                QueryColumn qc = groupingColumns.getQuick(i);
+                model.addTopDownColumn(qc, qc.getAlias());
+                recordKeptWholeOrigins(model, qc.getAlias(), null);
+            }
+        }
+    }
+
+    private void retainHorizonGroupingColumns(IQueryModel horizonModel, IQueryModel projectionModel) {
+        // The horizon model also holds temporary input columns for expression validation. Only
+        // columns the output references are grouping keys: retaining the inputs of a key such as
+        // qty + offset would split groups that the expression intentionally combines.
+        final ObjList<QueryColumn> groupingColumns = horizonModel.getHorizonJoinContext().getGroupingColumns();
+        final ObjList<QueryColumn> projection = projectionModel.getBottomUpColumns();
+        sqlNodeStack.clear();
+        for (int i = 0, n = projection.size(); i < n; i++) {
+            sqlNodeStack.push(projection.getQuick(i).getAst());
+        }
+        while (!sqlNodeStack.isEmpty()) {
+            ExpressionNode node = sqlNodeStack.pop();
+            if (node.type == LITERAL) {
+                QueryColumn qc = horizonModel.getAliasToColumnMap().get(node.token);
+                if (qc != null && (qc.getAst().type != FUNCTION || !functionParser.getFunctionFactoryCache().isGroupBy(qc.getAst().token))) {
+                    groupingColumns.add(qc);
+                }
+            } else if (node.paramCount > 2) {
+                for (int i = 0; i < node.paramCount; i++) {
+                    sqlNodeStack.push(node.args.getQuick(i));
+                }
+            } else {
+                if (node.lhs != null) {
+                    sqlNodeStack.push(node.lhs);
+                }
+                if (node.rhs != null) {
+                    sqlNodeStack.push(node.rhs);
                 }
             }
         }
@@ -9627,7 +11686,10 @@ public class SqlOptimiser implements Mutable {
             return model;
         }
 
-        if (model.isDistinct() && configuration.isSqlDistinctGroupByRewriteEnabled()) {
+        if (model.isDistinct()
+                && !model.hasGroupingSets()
+                && (model.getNestedModel() == null || !model.getNestedModel().hasGroupingSets())
+                && configuration.isSqlDistinctGroupByRewriteEnabled()) {
             // bingo
             // create wrapper models
             final IQueryModel wrapperNested = queryModelPool.next();
@@ -9905,11 +11967,7 @@ public class SqlOptimiser implements Mutable {
                 // nested is shared — create a new model with reversed ORDER BY
                 // referencing the same table, leave nested untouched
                 IQueryModel reversedNested = queryModelPool.next();
-                reversedNested.setTableNameExpr(nested.getTableNameExpr());
-                reversedNested.setModelType(nested.getModelType());
-                reversedNested.setTimestamp(nested.getTimestamp());
-                reversedNested.setWhereClause(nested.getWhereClause());
-                reversedNested.copyColumnsFrom(nested, queryColumnPool, expressionNodePool);
+                copyTableScan(nested, reversedNested);
 
                 for (int i = 0, n = nested.getOrderBy().size(); i < n; i++) {
                     int orderDirection = nested.getOrderByDirection().get(i) == IQueryModel.ORDER_DIRECTION_DESCENDING
@@ -10048,9 +12106,14 @@ public class SqlOptimiser implements Mutable {
                 limitModel = base;
             }
             final int selectModelType = baseParent.getSelectModelType();
+            // A HORIZON JOIN with aggregates groups by its non-aggregate columns, so a hidden
+            // ORDER BY column would become an extra grouping key. A HORIZON JOIN without
+            // aggregates rejects the column too: generateSelectChoose() can't find it in the
+            // metadata of the projection.
             groupByOrDistinct = groupByOrDistinct
                     || selectModelType == IQueryModel.SELECT_MODEL_GROUP_BY
-                    || selectModelType == IQueryModel.SELECT_MODEL_DISTINCT;
+                    || selectModelType == IQueryModel.SELECT_MODEL_DISTINCT
+                    || selectModelType == IQueryModel.SELECT_MODEL_HORIZON_JOIN;
         }
 
         // find out how "order by" columns are referenced
@@ -10378,14 +12441,18 @@ public class SqlOptimiser implements Mutable {
             doRewriteOrderByPositionForUnionModels(model, model, next);
         }
 
-        next = model.getNestedModel();
-        if (next != null) {
-            rewriteOrderByPositionForUnionModels(next);
-        }
+        // Every branch, not only the first, can read a set operation of its own through its
+        // nested or join models.
+        for (IQueryModel branch = model; branch != null; branch = branch.getUnionModel()) {
+            next = branch.getNestedModel();
+            if (next != null) {
+                rewriteOrderByPositionForUnionModels(next);
+            }
 
-        ObjList<IQueryModel> joinModels = model.getJoinModels();
-        for (int i = 1, n = joinModels.size(); i < n; i++) {
-            rewriteOrderByPositionForUnionModels(joinModels.getQuick(i));
+            ObjList<IQueryModel> joinModels = branch.getJoinModels();
+            for (int i = 1, n = joinModels.size(); i < n; i++) {
+                rewriteOrderByPositionForUnionModels(joinModels.getQuick(i));
+            }
         }
     }
 
@@ -10509,14 +12576,50 @@ public class SqlOptimiser implements Mutable {
                     ? nested.getSampleByTimezoneName()
                     : null;
             final ExpressionNode sampleByUnit = nested.getSampleByUnit();
-            final ExpressionNode timestamp = nested.getTimestamp();
+            ExpressionNode timestamp = nested.getTimestamp();
             final int sampleByFillSize = sampleByFill.size();
             final ExpressionNode sampleByFrom = nested.getSampleByFrom();
             final ExpressionNode sampleByTo = nested.getSampleByTo();
 
-            final ObjList<ExpressionNode> groupBy = nested.getGroupBy();
-            if (sampleBy != null && groupBy != null && groupBy.size() > 0) {
-                throw SqlException.$(groupBy.getQuick(0).position, "SELECT query must not contain both GROUP BY and SAMPLE BY");
+            if (sampleBy != null && nested.hasGroupingSets() && sampleByOffset == null) {
+                throw SqlException.$(sampleBy.position, "SAMPLE BY with grouping sets requires calendar alignment");
+            }
+            // An interval with a separate unit, such as "$1 d", keeps the query on the legacy SAMPLE BY
+            // path, which does not support grouping sets.
+            if (sampleBy != null && nested.hasGroupingSets() && sampleByUnit != null) {
+                throw SqlException.$(sampleBy.position, "SAMPLE BY with grouping sets requires a constant interval");
+            }
+            if (sampleBy != null && nested.hasGroupingSets()
+                    && sampleByFrom != null && sampleByFrom.type != CONSTANT) {
+                throw SqlException.$(sampleByFrom.position, "non-literal FROM bounds are not supported with SAMPLE BY grouping sets");
+            }
+
+            boolean isFillNone = true;
+            for (int i = 0; i < sampleByFillSize; i++) {
+                if (!isNoneKeyword(sampleByFill.getQuick(i).token)) {
+                    isFillNone = false;
+                    break;
+                }
+            }
+            if (sampleBy != null && nested.hasGroupingSets() && !isFillNone) {
+                rejectDuplicateGroupingSets(model, nested, sampleByFill.getQuick(0).position);
+            }
+
+            if (sampleBy != null && nested.getGroupByPosition() > 0) {
+                // The error points at the first key when the key follows GROUP BY in the same text,
+                // and at GROUP BY otherwise. The variables a client declares outside the text read
+                // as a DECLARE block ahead of it, though their positions lie past it, see
+                // SqlParser.isInQueryVariables(). So a key that one of them supplies to the
+                // statement points at GROUP BY, and one that follows GROUP BY in a sub-query a
+                // variable holds points at the key.
+                final int groupByPosition = nested.getGroupByPosition();
+                final int keyPosition = nested.getGroupBy().size() > 0 ? nested.getGroupBy().getQuick(0).position : -1;
+                final boolean isKeyInVariables = SqlParser.isInQueryVariables(keyPosition);
+                final boolean isGroupByInVariables = SqlParser.isInQueryVariables(groupByPosition);
+                final int errorPosition = keyPosition > groupByPosition && isKeyInVariables == isGroupByInVariables
+                        ? keyPosition
+                        : groupByPosition;
+                throw SqlException.$(errorPosition, "SELECT query must not contain both GROUP BY and SAMPLE BY");
             }
 
             if (sampleBy != null && isWindowJoin(nested)) {
@@ -10525,6 +12628,19 @@ public class SqlOptimiser implements Mutable {
 
             if (sampleBy != null && isHorizonJoin(nested)) {
                 throw SqlException.$(sampleBy.position, "SAMPLE BY cannot be used with HORIZON JOIN");
+            }
+
+            if (sampleBy != null && nested.hasGroupingSets() && timestamp == null && nested.getTableName() == null && nested.getNestedModel() != null) {
+                timestamp = inferGroupingSetsSampleByTimestamp(nested);
+            }
+            // Only this rewrite runs SAMPLE BY with grouping sets, and it needs the designated
+            // timestamp. Without the check, the projection check fails later with an unrelated error.
+            if (sampleBy != null && nested.hasGroupingSets() && timestamp == null) {
+                final ExpressionNode tableNameExpr = nested.getTableNameExpr();
+                throw SqlException.$(
+                        tableNameExpr != null ? tableNameExpr.position : nested.getModelPosition(),
+                        "base query does not provide designated TIMESTAMP column"
+                );
             }
 
             // Day-or-larger stride + non-UTC TIME ZONE: DST makes UTC bucket widths
@@ -10550,7 +12666,10 @@ public class SqlOptimiser implements Mutable {
                             && timestamp != null
                             // null offset means ALIGN TO FIRST OBSERVATION, and we only support ALIGN TO CALENDAR
                             && sampleByOffset != null
-                            && !hasLinearFill(sampleByFill)
+                            // LINEAR normally stays on the dedicated SAMPLE BY path. GROUPING SETS
+                            // always need the GROUP BY rewrite so generateFill can reject unsupported
+                            // FILL(PREV/LINEAR) modes with the grouping-sets-specific diagnostic.
+                            && (nested.hasGroupingSets() || !hasLinearFill(sampleByFill))
                             && sampleByUnit == null
                             && (sampleByFrom == null || ((sampleByFrom.type != BIND_VARIABLE) && (sampleByFrom.type != FUNCTION) && (sampleByFrom.type != OPERATION)))
             ) {
@@ -10634,7 +12753,7 @@ public class SqlOptimiser implements Mutable {
                     }
                 }
 
-                if (timestampAlias == null && nested.getJoinModels().size() > 1 && isAmbiguousColumn(nested, timestampColumn)) {
+                if (timestampAlias == null && nested.getJoinModels().size() > 1 && isAmbiguousJoinColumn(nested, timestampColumn)) {
                     // We're dealing with a join, let's check if the timestamp needs a prefix.
                     final CharSequence tableAlias = nested.getAlias() != null ? nested.getAlias().token : nested.getTableName();
                     final CharacterStoreEntry e = characterStore.newEntry();
@@ -10643,6 +12762,7 @@ public class SqlOptimiser implements Mutable {
                 }
 
                 if (maybeKeyed.size() > 0
+                        && !nested.hasGroupingSets()
                         && nested.getTableName() == null
                         && ((sampleByFrom != null || sampleByTo != null) || (sampleByFillSize > 0 && !isNoneKeyword(sampleByFill.getQuick(0).token)))) {
                     // Down-sampling of sub-queries yields a null table name; the nested
@@ -10737,6 +12857,7 @@ public class SqlOptimiser implements Mutable {
                 tsFloorFunc.token = TimestampFloorFromOffsetUtcFunctionFactory.NAME;
                 tsFloorFunc.type = FUNCTION;
                 tsFloorFunc.paramCount = 5;
+                tsFloorFunc.position = sampleBy.position;
 
                 CharacterStoreEntry characterStoreEntry = characterStore.newEntry();
                 characterStoreEntry.put('\'').put(sampleBy.token).put('\'');
@@ -10795,8 +12916,27 @@ public class SqlOptimiser implements Mutable {
                         queryColumnPool.next().of(timestampAlias, tsFloorFunc)
                 );
 
-                if (timestampOnly || nested.getGroupBy().size() > 0) {
-                    nested.addGroupBy(tsFloorFunc);
+                // The node that becomes the bucket column of the group-by model.
+                ExpressionNode fillBucketKey = tsFloorFunc;
+                if (timestampOnly || nested.getGroupBy().size() > 0 || nested.hasGroupingSets()) {
+                    // The GROUP BY gets its own copy, as an explicit GROUP BY gets a clone of the
+                    // projection it names. Over a join, rewriteSelectClause0 qualifies and
+                    // translates the GROUP BY keys in place, so a node shared with the projection
+                    // would be rewritten twice and lose the column it reads. The group-by model
+                    // then carries the copy as its bucket column.
+                    fillBucketKey = ExpressionNode.deepClone(expressionNodePool, tsFloorFunc);
+                    nested.addGroupBy(fillBucketKey);
+                }
+
+                // For SAMPLE BY with GROUPING SETS, add the timestamp column index
+                // to every grouping set. The timestamp is always an active key -
+                // it is never rolled up, since each time bucket must be preserved.
+                if (nested.hasGroupingSets()) {
+                    int tsGroupByIndex = nested.getGroupBy().size() - 1;
+                    ObjList<IntList> sets = nested.getGroupingSets();
+                    for (int s = 0, n = sets.size(); s < n; s++) {
+                        sets.getQuick(s).add(tsGroupByIndex);
+                    }
                 }
 
                 // Sub-day SAMPLE BY with a TIME ZONE: tsFloor's FROM argument is
@@ -10808,6 +12948,11 @@ public class SqlOptimiser implements Mutable {
                 nested.setFillTo(hasSubDayTimezoneWrap && sampleByTo != null
                         ? createToUtcCall(sampleByTo, sampleByTimezoneName) : sampleByTo);
                 nested.setFillStride(sampleBy);
+                // SqlCodeGenerator.generateFill locates the bucket key by this node's identity
+                // instead of guessing from column names: a user column such as first(ts) AS ts
+                // carries the timestamp's name but is not the bucket, and rewriteSelectClause0
+                // may rename the bucket's alias when an aggregate claims it first (#7838).
+                nested.setFillBucketKey(fillBucketKey);
                 nested.setFillTimezoneName(hasFillFastPathTz ? sampleByTimezoneName : null);
                 nested.setFillValues(sampleByFill);
                 // Propagate offset to the fill cursor only when the sampler grid
@@ -10897,6 +13042,12 @@ public class SqlOptimiser implements Mutable {
                         orderByModel.addOrderBy(orderBy.getQuick(i), orderByDirection.getQuick(i));
                     }
                     nested.clearOrderBy();
+                    // LIMIT must apply to the sorted rows, so move it to the wrapper along with ORDER BY.
+                    // Left on the original model, it would cut the rows in hash order, before the sort (#7746).
+                    if (originalSbModel.getLimitLo() != null || originalSbModel.getLimitHi() != null) {
+                        model.setLimitPosition(originalSbModel.getLimitPosition());
+                        model.moveLimitFrom(originalSbModel);
+                    }
                 }
             }
 
@@ -12024,8 +14175,13 @@ public class SqlOptimiser implements Mutable {
                 // this is to handle cases where we use system tables, which are prefixed
                 // downstream code cannot handle `"sys.telemetry.wal".created`
                 // it will break in `where` optimization and later metadata lookups
-                final CharSequence tableName = toAddWhereClause.getTableName();
+                CharSequence tableName = toAddWhereClause.getTableName();
                 if (tableName != null) {
+                    // an aliased table is visible under its alias only, which a join requires
+                    final ExpressionNode tableAlias = toAddWhereClause.getAlias();
+                    if (tableAlias != null) {
+                        tableName = tableAlias.token;
+                    }
                     CharacterStoreEntry e = characterStore.newEntry();
                     if (Chars.indexOf(tableName, '.') != -1) {
                         // Table name has . in the name, quote it
@@ -12097,6 +14253,7 @@ public class SqlOptimiser implements Mutable {
             SqlExecutionContext sqlExecutionContext,
             SqlParserCallback sqlParserCallback,
             QueryColumn qc,
+            IQueryModel selectModel,
             IQueryModel windowModel,
             IQueryModel outerVirtualModel,
             IQueryModel distinctModel,
@@ -12105,6 +14262,7 @@ public class SqlOptimiser implements Mutable {
             IQueryModel baseModel,
             boolean useOuterModel,
             IQueryModel groupByModel,
+            LowerCaseCharSequenceObjHashMap<ExpressionNode> groupingAliasExpressions,
             ExpressionNode sampleBy,
             IQueryModel cursorModel,
             IQueryModel windowJoinModel,
@@ -12148,9 +14306,24 @@ public class SqlOptimiser implements Mutable {
         } else if (functionParser.getFunctionFactoryCache().isGroupBy(qc.getAst().token)) {
             ExpressionNode ast = qc.getAst();
 
+            IntList groupingArgKeyPositions = null;
+            if (Chars.equalsIgnoreCase(ast.token, "grouping_id") || Chars.equalsIgnoreCase(ast.token, "grouping")) {
+                groupingArgKeyPositions = resolveGroupingAliases(
+                        ast,
+                        baseModel,
+                        groupByModel,
+                        groupByNodes,
+                        groupByAliases,
+                        groupingAliasExpressions
+                );
+            }
+
             // Add missing table prefixes BEFORE extracting nested windows
             // because addMissingTablePrefixesForGroupByQueries validates columns against baseModel
             addMissingTablePrefixesForGroupByQueries(ast, baseModel, innerVirtualModel);
+            if (groupingArgKeyPositions != null) {
+                qc.setGroupingArgKeyPositions(groupingArgKeyPositions);
+            }
 
             // Extract any nested window functions from arguments to inner window model
             extractAndRegisterNestedWindowFunctions(ast, translatingModel, innerVirtualModel, baseModel, 0);
@@ -12206,6 +14379,177 @@ public class SqlOptimiser implements Mutable {
         return qc;
     }
 
+    private boolean baseModelHasColumn(IQueryModel baseModel, CharSequence columnName) {
+        if (baseModel.getAliasToColumnMap().contains(columnName)) {
+            return true;
+        }
+        ObjList<IQueryModel> joinModels = baseModel.getJoinModels();
+        for (int i = 0, n = joinModels.size(); i < n; i++) {
+            if (joinModels.getQuick(i).getAliasToColumnMap().contains(columnName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean containsGroupingFunction(ObjList<QueryColumn> columns) {
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (containsGroupingFunction(columns.getQuick(i).getAst())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean containsGroupingFunction(ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == FUNCTION
+                && (Chars.equalsIgnoreCase(node.token, "grouping")
+                || Chars.equalsIgnoreCase(node.token, "grouping_id"))) {
+            return true;
+        }
+        if (node.args != null) {
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                if (containsGroupingFunction(node.args.getQuick(i))) {
+                    return true;
+                }
+            }
+        }
+        return containsGroupingFunction(node.lhs) || containsGroupingFunction(node.rhs);
+    }
+
+    private int findGroupingKeyPosition(
+            ExpressionNode argument,
+            IQueryModel baseModel,
+            LowerCaseCharSequenceObjHashMap<ExpressionNode> groupingAliasExpressions,
+            ObjList<ExpressionNode> groupByNodes,
+            ObjList<CharSequence> groupByAliases
+    ) {
+        if (argument.type == LITERAL) {
+            for (int i = 0, n = groupByAliases.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(groupByAliases.getQuick(i), argument.token)) {
+                    return i;
+                }
+            }
+            ExpressionNode aliasExpression = groupingAliasExpressions.get(argument.token);
+            if (aliasExpression != null
+                    && (aliasExpression.type != LITERAL || !Chars.equalsIgnoreCase(aliasExpression.token, argument.token))) {
+                int keyPosition = findColumnIdxByAst(groupByNodes, aliasExpression);
+                if (keyPosition >= 0) {
+                    return keyPosition;
+                }
+            }
+        }
+        return findColumnIdxByAst(groupByNodes, argument);
+    }
+
+    private boolean isGroupingKeyAlwaysPresent(IQueryModel groupByModel, int keyPosition) {
+        if (groupByModel.hasGroupingSets()) {
+            ObjList<IntList> groupingSets = groupByModel.getGroupingSets();
+            for (int i = 0, n = groupingSets.size(); i < n; i++) {
+                if (!groupingSets.getQuick(i).contains(keyPosition)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private ExpressionNode resolveGroupingAlias(
+            ExpressionNode argument,
+            IQueryModel baseModel,
+            IQueryModel groupByModel,
+            ObjList<ExpressionNode> groupByNodes,
+            ObjList<CharSequence> groupByAliases,
+            LowerCaseCharSequenceObjHashMap<ExpressionNode> groupingAliasExpressions
+    ) {
+        if (argument != null && argument.type == LITERAL) {
+            for (int i = 0, n = groupByAliases.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(groupByAliases.getQuick(i), argument.token)) {
+                    ExpressionNode resolved = deepClone(expressionNodePool, groupByNodes.getQuick(i));
+                    resolved.position = argument.position;
+                    return resolved;
+                }
+            }
+            ExpressionNode aliasExpression = groupingAliasExpressions.get(argument.token);
+            if (aliasExpression != null
+                    && (aliasExpression.type != LITERAL || !baseModelHasColumn(baseModel, argument.token))) {
+                int keyPosition = findColumnIdxByAst(groupByNodes, aliasExpression);
+                // An expression key can be rolled up only through an ordinal or an alias, and
+                // the GROUP BY alias match above resolves both, so this key is in every set.
+                assert keyPosition < 0 || aliasExpression.type == LITERAL || isGroupingKeyAlwaysPresent(groupByModel, keyPosition);
+                if (keyPosition >= 0) {
+                    ExpressionNode resolved = deepClone(expressionNodePool, aliasExpression);
+                    resolved.position = argument.position;
+                    return resolved;
+                }
+            }
+
+        }
+        return argument;
+    }
+
+    private IntList resolveGroupingAliases(
+            ExpressionNode ast,
+            IQueryModel baseModel,
+            IQueryModel groupByModel,
+            ObjList<ExpressionNode> groupByNodes,
+            ObjList<CharSequence> groupByAliases,
+            LowerCaseCharSequenceObjHashMap<ExpressionNode> groupingAliasExpressions
+    ) throws SqlException {
+        IntList keyPositions = new IntList(ast.paramCount);
+        if (ast.paramCount == 1) {
+            keyPositions.add(findGroupingKeyPosition(ast.rhs, baseModel, groupingAliasExpressions, groupByNodes, groupByAliases));
+            ast.rhs = resolveGroupingAlias(ast.rhs, baseModel, groupByModel, groupByNodes, groupByAliases, groupingAliasExpressions);
+        } else if (ast.paramCount == 2) {
+            keyPositions.add(findGroupingKeyPosition(ast.lhs, baseModel, groupingAliasExpressions, groupByNodes, groupByAliases));
+            keyPositions.add(findGroupingKeyPosition(ast.rhs, baseModel, groupingAliasExpressions, groupByNodes, groupByAliases));
+            ast.lhs = resolveGroupingAlias(ast.lhs, baseModel, groupByModel, groupByNodes, groupByAliases, groupingAliasExpressions);
+            ast.rhs = resolveGroupingAlias(ast.rhs, baseModel, groupByModel, groupByNodes, groupByAliases, groupingAliasExpressions);
+        } else {
+            for (int i = ast.paramCount - 1; i >= 0; i--) {
+                keyPositions.add(findGroupingKeyPosition(
+                        ast.args.getQuick(i),
+                        baseModel,
+                        groupingAliasExpressions,
+                        groupByNodes,
+                        groupByAliases
+                ));
+            }
+            for (int i = 0, n = ast.paramCount; i < n; i++) {
+                ast.args.setQuick(i, resolveGroupingAlias(ast.args.getQuick(i), baseModel, groupByModel, groupByNodes, groupByAliases, groupingAliasExpressions));
+            }
+        }
+        return keyPositions;
+    }
+
+    // A GROUPING() nested in an expression resolves its SELECT alias arguments before the
+    // table prefixes are added, as a top-level one does in rewriteSelect0HandleFunction().
+    // Its key positions are left to GroupingFunction, which matches arguments to keys by
+    // column; an alias key is the same column as the key it names.
+    private void resolveNestedGroupingFunctions(
+            ExpressionNode node,
+            IQueryModel baseModel,
+            IQueryModel groupByModel,
+            LowerCaseCharSequenceObjHashMap<ExpressionNode> groupingAliasExpressions
+    ) throws SqlException {
+        if (node == null) {
+            return;
+        }
+        if (node.type == FUNCTION
+                && (Chars.equalsIgnoreCase(node.token, "grouping") || Chars.equalsIgnoreCase(node.token, "grouping_id"))) {
+            resolveGroupingAliases(node, baseModel, groupByModel, groupByNodes, groupByAliases, groupingAliasExpressions);
+            return;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            resolveNestedGroupingFunctions(node.args.getQuick(i), baseModel, groupByModel, groupingAliasExpressions);
+        }
+        resolveNestedGroupingFunctions(node.lhs, baseModel, groupByModel, groupingAliasExpressions);
+        resolveNestedGroupingFunctions(node.rhs, baseModel, groupByModel, groupingAliasExpressions);
+    }
+
     private int rewriteSelect0HandleOperation(
             SqlExecutionContext sqlExecutionContext,
             SqlParserCallback sqlParserCallback,
@@ -12226,8 +14570,12 @@ public class SqlOptimiser implements Mutable {
             ExpressionNode sampleBy,
             IQueryModel windowModel,
             boolean isWindowJoin,
-            boolean isHorizonJoin
+            boolean isHorizonJoin,
+            @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> groupingAliasExpressions
     ) throws SqlException {
+        if (groupingAliasExpressions != null) {
+            resolveNestedGroupingFunctions(qc.getAst(), baseModel, groupByModel, groupingAliasExpressions);
+        }
         // dealing with OPERATIONs here (and FUNCTIONS that have not bailed out yet)
         if (explicitGroupBy) {
             nonAggSelectCount.incrementAndGet();
@@ -12242,19 +14590,14 @@ public class SqlOptimiser implements Mutable {
             final int beforeSplit = groupByModel.getBottomUpColumns().size();
 
             final ExpressionNode originalNode = qc.getAst();
-            // if the alias is in groupByAliases, it means that we've already seen
-            // the column in the GROUP BY clause and emitted literals for it to
-            // the inner models; in this case, if we add a missing table prefix to
-            // column's nodes, it may break the references; to avoid that, clone the node
-            ExpressionNode node = groupByAliases.indexOf(qc.getAlias()) != -1
-                    ? deepClone(expressionNodePool, originalNode)
-                    : originalNode;
-
-            // add table or alias prefix to the literal arguments of this function or operator
-            addMissingTablePrefixesForGroupByQueries(node, baseModel, innerVirtualModel);
+            // add table or alias prefix to the literal arguments of this function or operator;
+            // a GROUP BY key that names this column by alias or position has its own copy of
+            // the AST (see cloneProjectionAstForGroupBy()), so the prefixes cannot break the
+            // key's inner model references
+            addMissingTablePrefixesForGroupByQueries(originalNode, baseModel, innerVirtualModel);
 
             // if there is explicit GROUP BY clause then we've to replace matching expressions with aliases in outer virtual model
-            node = rewriteGroupBySelectExpression(node, groupByModel, groupByNodes, groupByAliases);
+            final ExpressionNode node = rewriteGroupBySelectExpression(originalNode, groupByModel, groupByNodes, groupByAliases);
             if (originalNode == node) {
                 rewriteStatus |= REWRITE_STATUS_USE_OUTER_MODEL;
             } else {
@@ -12281,7 +14624,7 @@ public class SqlOptimiser implements Mutable {
             );
             qc = ensureAliasUniqueness(outerVirtualModel, qc);
             outerVirtualModel.addBottomUpColumn(qc);
-            distinctModel.addBottomUpColumn(nextColumn(qc.getAlias()));
+            distinctModel.addBottomUpColumn(nextColumn(qc.getAlias(), qc.isIncludeIntoWildcard(), 0));
 
             // group-by column could have spit out a function call, e.g.
             // select sum(f(x)) from t -> select sum(col) from (select f(x) col) from t)
@@ -12319,7 +14662,7 @@ public class SqlOptimiser implements Mutable {
             );
             qc = ensureAliasUniqueness(outerVirtualModel, qc);
             outerVirtualModel.addBottomUpColumn(qc);
-            distinctModel.addBottomUpColumn(nextColumn(qc.getAlias()));
+            distinctModel.addBottomUpColumn(nextColumn(qc.getAlias(), qc.isIncludeIntoWildcard(), 0));
             rewriteStatus |= REWRITE_STATUS_USE_OUTER_MODEL;
             rewriteStatus |= REWRITE_STATUS_USE_WINDOW_MODEL;
             return rewriteStatus;
@@ -12350,7 +14693,7 @@ public class SqlOptimiser implements Mutable {
 
             qc = ensureAliasUniqueness(outerVirtualModel, qc);
             outerVirtualModel.addBottomUpColumn(qc);
-            distinctModel.addBottomUpColumn(nextColumn(qc.getAlias()));
+            distinctModel.addBottomUpColumn(nextColumn(qc.getAlias(), qc.isIncludeIntoWildcard(), 0));
             if (!isWindowJoin && !isHorizonJoin) {
                 for (int j = beforeSplit, n = groupByModel.getBottomUpColumns().size(); j < n; j++) {
                     emitLiterals(
@@ -12395,7 +14738,9 @@ public class SqlOptimiser implements Mutable {
                 // group-by column references might be needed when we have
                 // outer model supporting arithmetic such as:
                 // select sum(a)+sum(b) ...
-                QueryColumn ref = nextColumn(qc.getAlias());
+                // The reference keeps the wildcard visibility of qc: an ORDER BY expression
+                // that the select list does not output is a hidden group-by key.
+                QueryColumn ref = nextColumn(qc.getAlias(), qc.isIncludeIntoWildcard(), 0);
                 outerVirtualModel.addBottomUpColumn(ref);
                 distinctModel.addBottomUpColumn(ref);
                 emitLiterals(
@@ -12417,7 +14762,7 @@ public class SqlOptimiser implements Mutable {
             } else if ((rewriteStatus & REWRITE_STATUS_USE_WINDOW_JOIN_MODE) != 0) {
                 qc = ensureAliasUniqueness(outerVirtualModel, qc);
                 outerVirtualModel.addBottomUpColumn(qc);
-                QueryColumn ref = nextColumn(qc.getAlias());
+                QueryColumn ref = nextColumn(qc.getAlias(), qc.isIncludeIntoWildcard(), 0);
                 distinctModel.addBottomUpColumn(ref);
                 emitLiterals(
                         qc.getAst(),
@@ -12438,7 +14783,8 @@ public class SqlOptimiser implements Mutable {
                 // these qualified names in the AST by using preserveQualifiedNames=true.
                 qc = ensureAliasUniqueness(horizonJoinModel, qc);
                 horizonJoinModel.addBottomUpColumn(qc);
-                QueryColumn ref = nextColumn(qc.getAlias());
+                // the reference keeps the wildcard visibility of qc, as in the GROUP BY branch above
+                QueryColumn ref = nextColumn(qc.getAlias(), qc.isIncludeIntoWildcard(), 0);
                 outerVirtualModel.addBottomUpColumn(ref);
                 distinctModel.addBottomUpColumn(ref);
                 emitLiterals(
@@ -12544,6 +14890,8 @@ public class SqlOptimiser implements Mutable {
 
         groupByAliases.clear();
         groupByNodes.clear();
+        innerAliasWindowLiteralNames.clear();
+        innerAliasWindowLiterals.clear();
         innerWindowModels.clear();
         clearWindowFunctionHashMap();
 
@@ -12573,8 +14921,30 @@ public class SqlOptimiser implements Mutable {
             rewriteStatus |= REWRITE_STATUS_USE_DISTINCT_MODEL;
         }
         final ObjList<QueryColumn> columns = model.getBottomUpColumns();
+        final LowerCaseCharSequenceObjHashMap<ExpressionNode> groupingAliasExpressions;
+        if (containsGroupingFunction(columns)) {
+            groupingAliasExpressions = new LowerCaseCharSequenceObjHashMap<>();
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                QueryColumn column = columns.getQuick(i);
+                groupingAliasExpressions.put(column.getAlias(), deepClone(expressionNodePool, column.getAst()));
+            }
+        } else {
+            groupingAliasExpressions = null;
+        }
         final IQueryModel baseModel = model.getNestedModel();
         final boolean hasJoins = baseModel.getJoinModels().size() > 1;
+
+        IQueryModel groupingSetsModel = model.hasGroupingSets() ? model : baseModel;
+        boolean hasEmptyGroupingSet = false;
+        if (groupingSetsModel.hasGroupingSets()) {
+            ObjList<IntList> groupingSets = groupingSetsModel.getGroupingSets();
+            for (int i = 0, n = groupingSets.size(); i < n; i++) {
+                if (groupingSets.getQuick(i).size() == 0) {
+                    hasEmptyGroupingSet = true;
+                    break;
+                }
+            }
+        }
 
         final boolean isWindowJoin = isWindowJoin(baseModel);
         if (isWindowJoin) {
@@ -12591,9 +14961,18 @@ public class SqlOptimiser implements Mutable {
             groupByModel.moveSampleByFrom(baseModel);
         }
 
-        if (baseModel.getGroupBy().size() > 0) {
+        boolean hasHorizonAggregation = baseModel.getGroupBy().size() > 0 || baseModel.hasGroupingSets();
+        if (hasHorizonAggregation) {
             if (isWindowJoin) {
-                throw SqlException.$(baseModel.getGroupBy().getQuick(0).position, "GROUP BY cannot be used with WINDOW JOIN");
+                final int groupByPosition = baseModel.getGroupBy().size() > 0
+                        ? baseModel.getGroupBy().getQuick(0).position
+                        : baseModel.getGroupByPosition();
+                throw SqlException.$(groupByPosition, "GROUP BY cannot be used with WINDOW JOIN");
+            }
+            if (isHorizonJoin && baseModel.hasGroupingSets()) {
+                // The HORIZON JOIN factories aggregate by the plain GROUP BY keys and have no
+                // per-set maps, so they would silently drop every rolled-up row.
+                throw SqlException.$(baseModel.getGroupByPosition(), "ROLLUP, CUBE and GROUPING SETS are not supported with HORIZON JOIN");
             }
             groupByModel.moveGroupByFrom(baseModel);
             // group by should be implemented even if there are no aggregate functions
@@ -12628,11 +15007,20 @@ public class SqlOptimiser implements Mutable {
             if (isWindowExpr && qc.getAst().type != FUNCTION) {
                 throw SqlException.$(qc.getAst().position, "Window function expected");
             }
-            if (isWindowExpr && isWindowJoin) {
-                throw SqlException.$(qc.getAst().position, "WINDOW functions are not allowed in WINDOW JOIN queries");
-            }
-            if (isWindowExpr && isHorizonJoin) {
-                throw SqlException.$(qc.getAst().position, "WINDOW functions are not allowed in HORIZON JOIN queries");
+            if (isWindowJoin || isHorizonJoin) {
+                // Look for a window function anywhere in the column, not only at its root. A nested one,
+                // as in row_number() OVER () + 1, routes the column to a window model that pre-empts the
+                // join model. Next to or inside an aggregate, as in sum(x) - sum(x) OVER (), it takes the
+                // aggregate path, and the join model gets it as a plain aggregate without its OVER clause.
+                final int windowFnPos = isWindowExpr ? qc.getAst().position : findWindowFunctionPosition(qc.getAst());
+                if (windowFnPos >= 0) {
+                    throw SqlException.$(
+                            windowFnPos,
+                            isWindowJoin
+                                    ? "WINDOW functions are not allowed in WINDOW JOIN queries"
+                                    : "WINDOW functions are not allowed in HORIZON JOIN queries"
+                    );
+                }
             }
 
             if (qc.getAst().type == BIND_VARIABLE) {
@@ -12643,6 +15031,7 @@ public class SqlOptimiser implements Mutable {
                         rewriteStatus |= REWRITE_STATUS_USE_WINDOW_MODEL;
                         continue;
                     } else if (functionParser.getFunctionFactoryCache().isGroupBy(qc.getAst().token)) {
+                        hasHorizonAggregation = true;
                         if (!isWindowJoin && !isHorizonJoin) {
                             rewriteStatus |= REWRITE_STATUS_USE_GROUP_BY_MODEL;
                         }
@@ -12682,6 +15071,7 @@ public class SqlOptimiser implements Mutable {
                 }
 
                 if (checkForChildAggregates(qc.getAst())) {
+                    hasHorizonAggregation = true;
                     if (!isWindowJoin && !isHorizonJoin) {
                         rewriteStatus |= REWRITE_STATUS_USE_GROUP_BY_MODEL;
                     }
@@ -12721,7 +15111,7 @@ public class SqlOptimiser implements Mutable {
         // if there are explicit group by columns then nothing else should go to group by model
         // select columns should either match group by columns exactly or go to outer virtual model
         final ObjList<ExpressionNode> groupBy = groupByModel.getGroupBy();
-        final boolean hasGroupByClause = groupBy.size() > 0;
+        final boolean hasGroupByClause = groupBy.size() > 0 || groupByModel.hasGroupingSets();
         // For HORIZON JOIN, GROUP BY is validation-only (no-op); skip GROUP BY column processing
         // since HORIZON JOIN handles aggregation internally
         final boolean explicitGroupBy = hasGroupByClause && !isHorizonJoin;
@@ -12732,6 +15122,7 @@ public class SqlOptimiser implements Mutable {
                 ExpressionNode node = groupBy.getQuick(i);
                 CharSequence alias = null;
                 int originalNodePosition = -1;
+                boolean isGroupByPosition = false;
 
                 // group by select clause alias
                 if (node.type == LITERAL) {
@@ -12744,7 +15135,8 @@ public class SqlOptimiser implements Mutable {
                     QueryColumn qc = model.getAliasToColumnMap().get(node.token);
                     if (qc != null && (qc.getAst().type != LITERAL || !Chars.equals(node.token, qc.getAst().token))) {
                         originalNodePosition = node.position;
-                        node = qc.getAst();
+                        isGroupByPosition = true;
+                        node = cloneProjectionAstForGroupBy(qc);
                         alias = qc.getAlias();
                     }
                 } else if (node.type == CONSTANT) { // group by column index
@@ -12759,7 +15151,8 @@ public class SqlOptimiser implements Mutable {
                         QueryColumn qc = columns.getQuick(columnIdx);
 
                         originalNodePosition = node.position;
-                        node = qc.getAst();
+                        isGroupByPosition = true;
+                        node = cloneProjectionAstForGroupBy(qc);
                         alias = qc.getAlias();
                     } catch (NumericException e) {
                         // ignore
@@ -12773,8 +15166,33 @@ public class SqlOptimiser implements Mutable {
                 // this loop is processing group-by columns that can only reference
                 // the columns from the underlying table(s). They cannot reference the projection itself
                 addMissingTablePrefixesForGroupByQueries(node, baseModel, innerVirtualModel);
+                if (isGroupByPosition && groupByModel.hasGroupingSets()) {
+                    // Grouping-set membership indexes refer to this list, so keep the resolved ordinal expression.
+                    ExpressionNode resolvedNode = deepClone(expressionNodePool, node);
+                    if (originalNodePosition > -1) {
+                        resolvedNode.position = originalNodePosition;
+                    }
+                    groupBy.setQuick(i, resolvedNode);
+                }
                 // ignore duplicates in group by
-                if (findColumnByAst(groupByNodes, groupByAliases, node) != null) {
+                final int existingKeyIndex = findColumnIdxByAst(groupByNodes, node);
+                if (existingKeyIndex >= 0) {
+                    if (groupByModel.hasGroupingSets()) {
+                        // Keep set membership attached to the surviving key and
+                        // shift later indexes with the GROUP BY list.
+                        ObjList<IntList> groupingSets = groupByModel.getGroupingSets();
+                        for (int s = 0, sn = groupingSets.size(); s < sn; s++) {
+                            IntList set = groupingSets.getQuick(s);
+                            for (int j = 0, jn = set.size(); j < jn; j++) {
+                                int keyIndex = set.getQuick(j);
+                                if (keyIndex == i) {
+                                    set.setQuick(j, existingKeyIndex);
+                                } else if (keyIndex > i) {
+                                    set.setQuick(j, keyIndex - 1);
+                                }
+                            }
+                        }
+                    }
                     groupBy.remove(i--);
                     n--;
                     continue;
@@ -12806,7 +15224,9 @@ public class SqlOptimiser implements Mutable {
                 // select count(*) from t  returns 0  but
                 // select count(*) from t group by 12+3 returns empty result
                 // if we removed 12+3 then we'd affect result
-                else if (!(isEffectivelyConstantExpression(node) && n > 1)) {
+                // A grouping-set prefix also retains its constant key in every
+                // set, including when all other keys roll up.
+                else if (groupByModel.hasGroupingSets() || !(isEffectivelyConstantExpression(node) && n > 1)) {
                     alias = createColumnAlias(alias != null ? alias : node.token, groupByModel, true);
                     final QueryColumn qc = queryColumnPool.next().of(alias, node);
                     groupByModel.addBottomUpColumn(qc);
@@ -12821,6 +15241,12 @@ public class SqlOptimiser implements Mutable {
                     groupBy.remove(i--);
                     n--;
                 }
+            }
+            if (groupByModel.hasGroupingSets()) {
+                // The loop above adds one alias per surviving key, in key order.
+                assert groupByAliases.size() == groupBy.size();
+                groupByModel.getGroupingKeyAliases().clear();
+                groupByModel.getGroupingKeyAliases().addAll(groupByAliases);
             }
         }
 
@@ -12871,6 +15297,7 @@ public class SqlOptimiser implements Mutable {
                                 qc,
                                 hasJoins,
                                 (rewriteStatus & REWRITE_STATUS_USE_GROUP_BY_MODEL) != 0,
+                                hasEmptyGroupingSet,
                                 baseModel,
                                 translatingModel0,
                                 innerVirtualModel,
@@ -12959,7 +15386,11 @@ public class SqlOptimiser implements Mutable {
                     // outer projection both when the user wrote GROUP BY
                     // explicitly and when an aggregate elsewhere in the SELECT
                     // forces a GROUP BY model implicitly.
-                    if (explicitGroupBy || (rewriteStatus & REWRITE_STATUS_USE_GROUP_BY_MODEL) != 0) {
+                    // WINDOW JOIN and HORIZON JOIN take the same path: they have
+                    // no inner virtual model, and one added for the bind variable
+                    // would sit between the join model and the join, hiding the
+                    // columns the join model reads.
+                    if (explicitGroupBy || (rewriteStatus & REWRITE_STATUS_USE_GROUP_BY_MODEL) != 0 || isWindowJoin || isHorizonJoin) {
                         rewriteStatus |= REWRITE_STATUS_USE_OUTER_MODEL;
                         rewriteStatus &= ~REWRITE_STATUS_OUTER_VIRTUAL_IS_SELECT_CHOOSE;
                         outerVirtualModel.addBottomUpColumn(qc);
@@ -12984,6 +15415,7 @@ public class SqlOptimiser implements Mutable {
                             sqlExecutionContext,
                             sqlParserCallback,
                             qc,
+                            model,
                             windowModel,
                             outerVirtualModel,
                             distinctModel,
@@ -12992,6 +15424,7 @@ public class SqlOptimiser implements Mutable {
                             baseModel,
                             (rewriteStatus & REWRITE_STATUS_USE_OUTER_MODEL) != 0,
                             groupByModel,
+                            groupingAliasExpressions,
                             sampleBy,
                             cursorModel,
                             windowJoinModel,
@@ -13022,7 +15455,8 @@ public class SqlOptimiser implements Mutable {
                             sampleBy,
                             windowModel,
                             isWindowJoin,
-                            isHorizonJoin
+                            isHorizonJoin,
+                            groupingAliasExpressions
                     );
                     break;
             }
@@ -13074,6 +15508,19 @@ public class SqlOptimiser implements Mutable {
                 }
             }
         }
+
+        // The window model reads the translating model when the inner virtual model is cancelled, so a window
+        // literal that names a column by an inner virtual model alias must use the translating model name.
+        // A kept inner virtual model exposes both names, and the literal keeps the alias: renaming it would
+        // order the window by another copy of the timestamp than the one the code generator designates,
+        // which forces a sort and rejects a RANGE frame.
+        if ((rewriteStatus & REWRITE_STATUS_USE_INNER_MODEL) == 0) {
+            for (int i = 0, n = innerAliasWindowLiterals.size(); i < n; i++) {
+                innerAliasWindowLiterals.getQuick(i).token = innerAliasWindowLiteralNames.getQuick(i);
+            }
+        }
+        innerAliasWindowLiteralNames.clear();
+        innerAliasWindowLiterals.clear();
 
         // When innerVirtualModel is not used but we have innerWindowModels,
         // copy renamed aliases from innerVirtualModel to translatingModel.
@@ -13178,6 +15625,11 @@ public class SqlOptimiser implements Mutable {
             CharSequence timestamp = baseModel.getTimestamp().token;
             // does model already select timestamp column?
             if (innerVirtualModel.getColumnNameToAliasMap().excludes(timestamp)) {
+                // An ambiguous name resolves only when qualified with the master's alias,
+                // and the translating model then renames it, so it is no longer redundant.
+                if (translationIsRedundant && isAmbiguousJoinColumn(baseModel, timestamp)) {
+                    translationIsRedundant = false;
+                }
                 // no, do we rename columns? does model select timestamp under a new name?
                 if (translationIsRedundant) {
                     // columns were not renamed
@@ -13197,7 +15649,8 @@ public class SqlOptimiser implements Mutable {
                         e.put(baseModel.getName()).put('.').put(timestamp);
                         final CharSequence prefixedTimestampName = e.toImmutable();
                         if (translatingModel.getColumnNameToAliasMap().excludes(prefixedTimestampName)) {
-                            if (baseModel.getJoinModels().size() > 0 && isAmbiguousColumn(baseModel, baseModel.getTimestamp().token)) {
+                            final boolean isTimestampAmbiguous = isAmbiguousJoinColumn(baseModel, timestamp);
+                            if (isTimestampAmbiguous) {
                                 // add prefixed column since the name is ambiguous
                                 addTimestampToProjection(
                                         prefixedTimestampName,
@@ -13216,6 +15669,17 @@ public class SqlOptimiser implements Mutable {
                                         innerVirtualModel,
                                         windowModel
                                 );
+                            }
+                            if (baseModel.getJoinModels().size() > 1) {
+                                // The SAMPLE BY model reads only its aggregate arguments from the
+                                // translating model, so top-down column pruning would drop the
+                                // timestamp, and with it the master's timestamp from the join.
+                                // A declared timestamp keeps both in the projection. It declares no
+                                // order: code generation takes the designated timestamp from the join,
+                                // which has none when the join does not keep the master's order, as
+                                // with a RIGHT, FULL or SPLICE join.
+                                translatingModel.setTimestamp(nextLiteral(isTimestampAmbiguous ? prefixedTimestampName : timestamp));
+                                translatingModel.getTimestamp().isTimestampOrderInherited = true;
                             }
                         }
                     }
@@ -13427,6 +15891,12 @@ public class SqlOptimiser implements Mutable {
             root = windowJoinModel;
             limitSource = windowJoinModel;
         } else if ((rewriteStatus & REWRITE_STATUS_USE_HORIZON_JOIN_MODE) != 0) {
+            // Classify before top-down pruning: a parent can discard every aggregate without
+            // changing an aggregate sub-query into a row-preserving projection.
+            horizonJoinModel.getHorizonJoinContext().setProjection(!hasHorizonAggregation);
+            if (hasHorizonAggregation) {
+                retainHorizonGroupingColumns(horizonJoinModel, outerVirtualModel);
+            }
             // Set parent model on HorizonJoinContext for the code generator to access GROUP BY columns
             // The synthetic offset model with MODE_RANGE/MODE_LIST is in baseModel's join models
             // Note: The synthetic offset model has JOIN_CROSS type, not JOIN_HORIZON
@@ -13437,6 +15907,7 @@ public class SqlOptimiser implements Mutable {
                 HorizonJoinContext ctx = jm.getHorizonJoinContext();
                 if (ctx.getMode() != HorizonJoinContext.MODE_NONE) {
                     ctx.setParentModel(horizonJoinModel);
+                    ctx.setProjection(!hasHorizonAggregation);
                 }
             }
             // Horizon join model wraps root so columns propagate to nested join models
@@ -13528,6 +15999,7 @@ public class SqlOptimiser implements Mutable {
                         && nested.getNestedModel() == null
                         && nested.getTableName() != null
                         && model.getSampleBy() == null
+                        && !model.hasGroupingSets()
                         && model.getGroupBy().size() == 0
         ) {
             final ObjList<QueryColumn> queryColumns = model.getBottomUpColumns();
@@ -13582,11 +16054,7 @@ public class SqlOptimiser implements Mutable {
                 if (nested.hasSharedRefs()) {
                     newNested.setNestedModel(nested);
                 } else {
-                    newNested.setTableNameExpr(nested.getTableNameExpr());
-                    newNested.setModelType(nested.getModelType());
-                    newNested.setTimestamp(nested.getTimestamp());
-                    newNested.setWhereClause(nested.getWhereClause());
-                    newNested.copyColumnsFrom(nested, queryColumnPool, expressionNodePool);
+                    copyTableScan(nested, newNested);
                 }
                 model.setNestedModel(newNested);
             }
@@ -13677,14 +16145,21 @@ public class SqlOptimiser implements Mutable {
     }
 
     // the intent is to either validate top-level columns in select columns or replace them with function calls
-    // if columns do not exist
-    private void rewriteTopLevelLiteralsToFunctions(IQueryModel model) {
+    // if columns do not exist. ownText is false for a model from the SQL of a regular view inlined into the
+    // query, which always reads such a name as a function call, so the view means the same wherever it is read.
+    // In the query's own text a bare name becomes a function call only while allowBareNoArgCalls is true;
+    // otherwise it stays a column reference and fails to resolve when the column does not exist.
+    private void rewriteTopLevelLiteralsToFunctions(IQueryModel model, boolean ownText, boolean allowBareNoArgCalls) {
         if (!model.isOptimisable()) {
             return;
         }
         final IQueryModel nested = model.getNestedModel();
         if (nested != null) {
-            rewriteTopLevelLiteralsToFunctions(nested);
+            rewriteTopLevelLiteralsToFunctions(
+                    nested,
+                    ownText && nested.getOriginatingViewNameExpr() == null,
+                    allowBareNoArgCalls
+            );
             final ObjList<QueryColumn> columns = model.getColumns();
             final int n = columns.size();
             if (n > 0) {
@@ -13696,8 +16171,13 @@ public class SqlOptimiser implements Mutable {
                             continue;
                         }
 
-                        if (functionParser.getFunctionFactoryCache().isValidNoArgFunction(node)) {
+                        if ((!ownText || allowBareNoArgCalls)
+                                && functionParser.getFunctionFactoryCache().isValidNoArgFunction(node)) {
                             node.type = FUNCTION;
+                            if (ownText && bareNoArgCallPositions != null) {
+                                bareNoArgCallNames.add(Chars.toString(node.token));
+                                bareNoArgCallPositions.add(node.position);
+                            }
                         }
                     } else {
                         model.addField(qc);
@@ -13753,13 +16233,16 @@ public class SqlOptimiser implements Mutable {
         }
 
         // First we want to see if this is an appropriate model to make this transformation.
+        // Grouping sets reference their keys by GROUP BY node, so lifting a key out of the
+        // GROUP BY would leave the sets pointing at a key the factory no longer has.
         final IQueryModel nestedModel = model.getNestedModel();
         if (nestedModel != null
                 && model.getSelectModelType() == IQueryModel.SELECT_MODEL_VIRTUAL
                 && nestedModel.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY
                 && nestedModel.getJoinModels().size() == 1
                 && nestedModel.getUnionModel() == null
-                && nestedModel.getSampleBy() == null) {
+                && nestedModel.getSampleBy() == null
+                && !nestedModel.hasGroupingSets()) {
             trivialExpressions.clear();
             trivialExpressionCandidates.clear();
 
@@ -13891,6 +16374,132 @@ public class SqlOptimiser implements Mutable {
         return node;
     }
 
+    // Runs a PIVOT IN sub-query and adds the distinct values it returns to the values of its FOR column.
+    // requirementPosition is where a function the sub-query may not run surfaces in the compiled SQL, or -1 for
+    // its own position, see preparePivotForSelectSubquery().
+    private void runPivotInSubquery(
+            PivotForColumn pivotForColumn,
+            ExpressionNode subQueryNode,
+            SqlCompiler compiler,
+            int forValueCombinations,
+            int maxPivotProducedColumns,
+            int requirementPosition,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        // Code generation creates the sub-query's scalar functions after optimiseExpressionModels()
+        // has left the sub-query, so a view compile flags the sub-query again for them.
+        final boolean wasViewMetadataSubquery = sqlExecutionContext.isViewMetadataSubquery();
+        sqlExecutionContext.setViewMetadataSubquery(wasViewMetadataSubquery || sqlExecutionContext.isViewCompile());
+        // The borrowed compiler did not parse this model, so it must not retry: a retry
+        // re-parses its lexer, which holds the statement it compiled last. When a table
+        // the sub-query reads goes out of date, the exception propagates to whatever
+        // compiles this statement, which holds the statement's text and can retry it.
+        try (RecordCursorFactory inListFactory = compiler.generateSelectWithoutRetries(subQueryNode.queryModel, sqlExecutionContext, true)) {
+            checkDeferredViewMetadataRequirements();
+            final RecordMetadata inListMetadata = inListFactory.getMetadata();
+            final int columnCount = inListMetadata.getColumnCount();
+            if (columnCount != 1) {
+                throw SqlException
+                        .$(subQueryNode.position, "PIVOT IN subquery must return exactly one column, got ")
+                        .put(columnCount);
+            }
+            final int columnType = inListMetadata.getColumnMetadata(0).getColumnType();
+            final boolean quote = switch (ColumnType.tagOf(columnType)) {
+                case ColumnType.SYMBOL, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.TIMESTAMP,
+                     ColumnType.DATE, ColumnType.CHAR, ColumnType.UUID, ColumnType.IPv4, ColumnType.ARRAY,
+                     ColumnType.LONG128, ColumnType.LONG256 -> true;
+                default -> false;
+            };
+            int valueCount = 0;
+            tempCharSequenceHashSet.clear();
+            pivotAliasMap.clear();
+            pivotAliasSequenceMap.clear();
+
+            try (RecordCursor cursor = inListFactory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    final Record record = cursor.getRecord();
+                    boolean isNull = printRecordColumnOrNull(record, inListMetadata, tmpStringSink, subQueryNode.position);
+                    if (!tempCharSequenceHashSet.add(tmpStringSink)) {
+                        continue;
+                    }
+                    CharacterStoreEntry quotedCse = characterStore.newEntry();
+                    if (quote && !isNull) {
+                        quotedCse.put('\'');
+                    }
+                    quotedCse.put(tmpStringSink);
+                    if (quote && !isNull) {
+                        quotedCse.put('\'');
+                    }
+
+                    addPivotInValue(pivotForColumn, quotedCse.toImmutable(), subQueryNode.position);
+                    valueCount++;
+                    if (forValueCombinations * valueCount > maxPivotProducedColumns) {
+                        throw SqlException
+                                .$(subQueryNode.position, "PIVOT produces too many columns: ")
+                                .put(forValueCombinations * valueCount)
+                                .put(", limit is ")
+                                .put(maxPivotProducedColumns);
+                    }
+                }
+            }
+            if (valueCount == 0) {
+                throw SqlException.$(subQueryNode.position, "PIVOT IN subquery returned empty result set");
+            }
+        } catch (SqlException e) {
+            // The borrowed compiler sees the sub-query only, so it reports a function that a view's
+            // definition writes at its position in that definition, not in the compiled SQL.
+            if (e.isFunctionNotAllowed() && requirementPosition > -1) {
+                e.setPosition(requirementPosition);
+            }
+            throw e;
+        } finally {
+            sqlExecutionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
+        }
+    }
+
+    // The bytes a scan of source reads for each row to compute a column of the model over it, see
+    // addComputedRowColumn(): those of the columns of source its expression, and the window of a window function,
+    // name, see scannedBytesPerRow(), or -1 when they name none.
+    private long scannedBytesPerRowOfColumn(QueryColumn column, @Nullable IQueryModel source) {
+        if (source == null) {
+            return -1;
+        }
+        long bytes = scannedBytesPerRowOfLiterals(column.getAst(), source);
+        if (column.isWindowExpression()) {
+            final WindowExpression windowExpression = (WindowExpression) column;
+            final ObjList<ExpressionNode> partitionBy = windowExpression.getPartitionBy();
+            for (int i = 0, n = partitionBy.size(); i < n; i++) {
+                bytes = addScannedBytes(bytes, scannedBytesPerRowOfLiterals(partitionBy.getQuick(i), source));
+            }
+            final ObjList<ExpressionNode> orderBy = windowExpression.getOrderBy();
+            for (int i = 0, n = orderBy.size(); i < n; i++) {
+                bytes = addScannedBytes(bytes, scannedBytesPerRowOfLiterals(orderBy.getQuick(i), source));
+            }
+        }
+        return bytes;
+    }
+
+    // The bytes a scan of source reads for each row of the columns of source the expression names, or -1 when it names
+    // none. A sub-query of the expression reads the columns of its own FROM clause.
+    private long scannedBytesPerRowOfLiterals(@Nullable ExpressionNode node, IQueryModel source) {
+        if (node == null || node.queryModel != null) {
+            return -1;
+        }
+        if (node.type == LITERAL) {
+            return scannedBytesPerRow(getSourceColumnType(source, node.token));
+        }
+        long bytes = -1;
+        if (node.paramCount < 3) {
+            bytes = addScannedBytes(bytes, scannedBytesPerRowOfLiterals(node.lhs, source));
+            bytes = addScannedBytes(bytes, scannedBytesPerRowOfLiterals(node.rhs, source));
+        } else {
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                bytes = addScannedBytes(bytes, scannedBytesPerRowOfLiterals(node.args.getQuick(i), source));
+            }
+        }
+        return bytes;
+    }
+
     /**
      * Copies the provided order by advice into the given model.
      *
@@ -14007,10 +16616,41 @@ public class SqlOptimiser implements Mutable {
                         && model.getJoinModels().size() == 1
                         && model.getWhereClause() == null
                         && model.getLatestBy().size() == 0
+                        // rewriteSampleBy keeps SAMPLE BY FILL on this model, which has no table
+                        // when grouping sets sample a sub-query, and generateFill looks for it here.
+                        && !hasNonNoneRewrittenFill(model)
         ) {
             model = model.getNestedModel();
         }
         return model;
+    }
+
+    // Starts the propagation of the columns of a read of a view in kept-whole mode, see setSubQueryKeptWhole().
+    // The read counts the rows of the SELECT of the view: the columns of that SELECT, and of each branch of its
+    // set operation, are the outputs a read of the view can name.
+    private void startKeptWholePropagation(IQueryModel root) {
+        isSubQueryKeptWhole = true;
+        keptWholeWork = 0;
+        notifyKeptWholePoolListener(keptWholeColumnIndexes);
+        notifyKeptWholePoolListener(keptWholeColumnJoins);
+        notifyKeptWholePoolListener(keptWholeColumnOrigins);
+        notifyKeptWholePoolListener(keptWholeNeededOrigins);
+        notifyKeptWholePoolListener(keptWholeOrigins);
+        notifyKeptWholePoolListener(keptWholeOutputLayers);
+        notifyKeptWholePoolListener(keptWholeReachedReaders);
+        notifyKeptWholePoolListener(keptWholeReaderOrigins);
+        notifyKeptWholePoolListener(keptWholeServedOrigins);
+        notifyKeptWholePoolListener(keptWholeWithheldJoins);
+        // The sets grow with the outputs of the view. Taken from the pool, they go with the rest of the memory of the
+        // propagation once it ends, see releaseKeptWholeMemory().
+        keptWholeNeededBy = nextKeptWholeSet();
+        keptWholeServedBy = nextKeptWholeSet();
+        final IQueryModel view = skipNoneTypeModels(root.getNestedModel());
+        assert view != null : "a read of a view counts the rows of a SELECT";
+        keptWholeOutputCount = view.getColumns().size();
+        for (IQueryModel branch = view; branch != null; branch = branch.getUnionModel()) {
+            keptWholeOutputLayers.add(branch);
+        }
     }
 
     private ExpressionNode substituteLateralCountPlaceholder(ExpressionNode node, ExpressionNode replacement) {
@@ -14077,6 +16717,20 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Takes the work of adding count entries to the sets of the propagation in kept-whole mode, and returns whether the
+    // propagation may do it. Past KEPT_WHOLE_WORK_LIMIT it may not, and the caller gives the column every output, or
+    // collects no output whose reads keep a join model whole. Either way, emitKeptWholeProjection() keeps whole every
+    // sub-query it decides on from then on, see isKeptWholeWorkExhausted().
+    private boolean takeKeptWholeWork(long count) {
+        if (count > KEPT_WHOLE_WORK_LIMIT - keptWholeWork) {
+            keptWholeWork = KEPT_WHOLE_WORK_LIMIT;
+            return false;
+        }
+        keptWholeWork += count;
+        keptWholeOriginAddCount += count;
+        return true;
+    }
+
     private void traverseNamesAndIndices(IQueryModel parent, ExpressionNode node) throws SqlException {
         literalCollectorAIndexes.clear();
         literalCollectorBIndexes.clear();
@@ -14134,7 +16788,7 @@ public class SqlOptimiser implements Mutable {
                 if (!(func instanceof CharConstant)) {
                     value = func.getLong(null);
                 } else {
-                    long tmp = (byte) (func.getChar(null) - '0');
+                    long tmp = func.getChar(null) - '0';
                     value = tmp > -1 && tmp < 10 ? tmp : Numbers.LONG_NULL;
                 }
 
@@ -14183,6 +16837,16 @@ public class SqlOptimiser implements Mutable {
             return false;
         }
 
+        if (!isRepeatableGroupingSetsPredicate(node)) {
+            for (IQueryModel b = nested; b != null; b = b.getUnionModel()) {
+                if (b.hasGroupingSets()) {
+                    // A grouping-set barrier can retain the parent filter after partial pushdown.
+                    // Keep volatile or unknown functions there so no branch evaluates them twice.
+                    return false;
+                }
+            }
+        }
+
         boolean allPushed = true;
         IQueryModel branch = nested;
         while (branch != null) {
@@ -14210,7 +16874,8 @@ public class SqlOptimiser implements Mutable {
                         traversalAlgo.traverse(clone, literalRewritingVisitor.of(tempAliasRewriteMap));
                     }
                 }
-                if (allLiteralsMatchBranch(clone, branch.getAliasToColumnMap())) {
+                if (allLiteralsMatchBranch(clone, branch.getAliasToColumnMap())
+                        && isGroupingSetsPushdownSafe(branch, clone, null)) {
                     addWhereNode(branch, clone);
                 } else {
                     allPushed = false;
@@ -14827,6 +17492,8 @@ public class SqlOptimiser implements Mutable {
                 predicate.position
         );
         wrapper.paramCount = 3;
+        wrapper.isOptimiserAndOffset = true;
+        hasOptimiserAndOffsets = true;
 
         // Unit as constant char (quoted to match dateadd format)
         CharacterStoreEntry unitEntry = characterStore.newEntry();
@@ -14948,6 +17615,58 @@ public class SqlOptimiser implements Mutable {
         return false;
     }
 
+    /**
+     * Creates the cursor of a SHOW statement. The optimiser creates the first, to read the columns
+     * of the statement, and code generation creates one for each further read of the statement, see
+     * {@code SqlCodeGenerator#generateShowQuery}. Like {@link TableUtils#createCursorFunction} for a
+     * table function, this creates every cursor of the statement alike: a SHOW written in a view
+     * reads the object it names through that view, like a table-name function in the view does, and
+     * a SHOW in a sub-query of a view's expression reads it through the view the context reads the
+     * sub-query through, see {@link ExpressionNode#tableFunctionView}.
+     */
+    static RecordCursorFactory createShowFactory(
+            @NotNull FunctionParser functionParser,
+            @NotNull IQueryModel model,
+            @NotNull SqlExecutionContext executionContext,
+            SqlParserCallback sqlParserCallback,
+            Path path
+    ) throws SqlException {
+        final ExpressionNode viewNameExpr = model.getViewNameExpr();
+        final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
+        if (viewNameExpr != null) {
+            executionContext.setTableFunctionView(TableUtils.getTableFunctionView(viewNameExpr, executionContext));
+        }
+        final RecordCursorFactory showFactory;
+        try {
+            final CharSequence objectDisclosingStatement = getObjectDisclosingStatement(model.getShowKind());
+            if (objectDisclosingStatement != null) {
+                // a materialized or live view may store what the statement lists only on the terms
+                // of a function that does so, see SqlExecutionRequirements.DISCLOSES_OBJECTS, and
+                // the parser callback adds what its own factory for the statement requires
+                functionParser.addStatementRequirements(
+                        model.getModelPosition(),
+                        objectDisclosingStatement,
+                        SqlExecutionRequirements.DISCLOSES_OBJECTS | sqlParserCallback.getShowExecutionRequirements(model),
+                        executionContext
+                );
+            }
+            showFactory = generateShowFactory(model, executionContext, sqlParserCallback, path);
+        } finally {
+            if (viewNameExpr != null) {
+                executionContext.setTableFunctionView(previousView);
+            }
+        }
+        // generateShowFactory() builds every SHOW cursor directly rather than through the function
+        // parser, so nothing else records that this statement reads one. A WAL UPDATE may not read a cursor
+        // at all - it is replicated as SQL and re-executed per node, and a SHOW returns
+        // node-local state (the tables this process knows, this node's partition sizes on disk,
+        // this node's configuration, this node's ACL) that nothing keeps aligned across nodes.
+        // Several SHOW kinds set no table name expression at all, so the model's table-name walk
+        // cannot see them either.
+        functionParser.markCursorFunctionInstantiated();
+        return showFactory;
+    }
+
     static long evalNonNegativeLongConstantOrDie(FunctionParser functionParser, ExpressionNode expr, SqlExecutionContext sqlExecutionContext) throws SqlException {
         if (expr != null) {
             // Unlike tryEvalNonNegativeLongConstant, we don't catch SqlException here.
@@ -14963,7 +17682,7 @@ public class SqlOptimiser implements Mutable {
                 if (!(func instanceof CharConstant)) {
                     value = func.getLong(null);
                 } else {
-                    long tmp = (byte) (func.getChar(null) - '0');
+                    long tmp = func.getChar(null) - '0';
                     value = tmp > -1 && tmp < 10 ? tmp : Numbers.LONG_NULL;
                 }
 
@@ -15211,17 +17930,77 @@ public class SqlOptimiser implements Mutable {
 
     /**
      * Closes the cursor-function factories {@link #parseFunctionAndEnumerateColumns} instantiated for
-     * FROM/JOIN table functions and that nothing else owns yet, folding close failures into
-     * {@code failure} as suppressed exceptions.
+     * FROM/JOIN table functions and SHOW statements and that nothing else owns yet, folding close
+     * failures into {@code failure} as suppressed exceptions.
      * <p>
-     * Only compile paths that throw before code generation starts may call this: generation transfers
-     * ownership of each factory to the tree it returns ({@code SqlCodeGenerator#generateFunctionQuery}),
-     * and it detaches the model field it took the factory from, so a call made after a generation
-     * attempt would free a factory its new owner still uses.
+     * Compile paths that fail before they generate the statement's plan call this. A factory can
+     * change hands before that point too: {@link #preparePivotForSelectSubquery} has a borrowed
+     * compiler generate the plan of a PIVOT IN sub-query while the optimiser runs, and that plan
+     * takes over the factories of the sub-query's models, and closes them when the optimiser
+     * closes the plan. So this method closes only the factories still attached to their model, as
+     * {@link #freeUnclaimedTableFactories} does.
      */
     void freeTableFactoriesInFlight(@NotNull Throwable failure) {
-        Misc.freeObjList(tableFactoriesInFlight, failure);
+        freeUnclaimedTableFactories(failure);
+    }
+
+    /**
+     * Closes the cursor-function factories {@link #parseFunctionAndEnumerateColumns} instantiated
+     * and code generation did not take over, and detaches each from its model.
+     * <p>
+     * The optimiser instantiates the factory of every model it optimises, and generation reaches
+     * only the models the plan reads. A sub-query in a column the outer query does not select, in
+     * a window column the optimiser dropped as a duplicate, or in a declared variable nothing
+     * reads is optimised and never generated, so its factory stays open on a compile that
+     * succeeds.
+     * <p>
+     * A caller may run this after a generation attempt, whether it returned or threw.
+     * Generation detaches the model field it takes a factory from
+     * ({@code SqlCodeGenerator#generateFunctionQuery}, {@code SqlCodeGenerator#generateShowQuery}),
+     * and so does the generator's cleanup of a failed attempt
+     * ({@code SqlCodeGenerator#freeTableNameFunctions}), so only a factory that is still its
+     * model's table name function has no owner. A later generation of such a model instantiates
+     * its factory again, as generation does for every read of a model after the first.
+     *
+     * @param failure the failure in flight, which takes every close failure as suppressed, or
+     *                null on a path that has not failed
+     * @return {@code failure}, or the first close failure when {@code failure} is null
+     */
+    @Nullable Throwable freeUnclaimedTableFactories(@Nullable Throwable failure) {
+        for (int i = 0, n = tableFactoriesInFlight.size(); i < n; i++) {
+            final RecordCursorFactory tableFactory = tableFactoriesInFlight.getQuick(i);
+            final IQueryModel model = tableFactoryModelsInFlight.getQuick(i);
+            if (model.getTableNameFunction() == tableFactory) {
+                failure = Misc.freeBestEffort(failure, model.takeTableNameFunction());
+            }
+        }
         tableFactoriesInFlight.clear();
+        tableFactoryDeferredRequirementsInFlight.clear();
+        tableFactoryModelsInFlight.clear();
+        return failure;
+    }
+
+    /**
+     * Returns whether the order the last optimise() that is not nested in another required of the result of the
+     * query, its {@code topLevelOrderByMnemonic}, changed the plan of the query. The query then plans otherwise as a
+     * query of its own, which requires no order of its result, and the metadata of that plan may differ, such as by
+     * the designated timestamp that the plan keeps when it drops the ORDER BY of a sub-query, see
+     * {@code SqlCompilerImpl.optimiseViewQuery()}.
+     */
+    boolean hasTopLevelOrderChangedPlan() {
+        return hasTopLevelOrderChangedPlan;
+    }
+
+    /**
+     * Returns whether an optimise() since the last {@link #setOrderByKept} dropped the ORDER BY of a model whose
+     * parent does not need its rows ordered, such as the ORDER BY of a sub-query the parent orders again. The plan
+     * of a read that places the query on a side of a join other than the first keeps such an ORDER BY, see
+     * {@code SqlCompilerImpl.optimiseViewQuery()}. The ORDER BY of a sub-query of an expression does not count: a
+     * read of a view reads the tables of such a sub-query as the reader, see
+     * {@code SqlUtil.collectTableColumnReads()}.
+     */
+    boolean isOrderByCleared() {
+        return isOrderByCleared;
     }
 
     IQueryModel optimise(
@@ -15229,16 +18008,42 @@ public class SqlOptimiser implements Mutable {
             @Transient SqlExecutionContext sqlExecutionContext,
             SqlParserCallback sqlParserCallback
     ) throws SqlException {
+        return optimise(model, sqlExecutionContext, sqlParserCallback, OrderByMnemonic.ORDER_BY_UNKNOWN);
+    }
+
+    IQueryModel optimise(
+            @Transient final IQueryModel model,
+            @Transient SqlExecutionContext sqlExecutionContext,
+            SqlParserCallback sqlParserCallback,
+            int topLevelOrderByMnemonic
+    ) throws SqlException {
+        if (optimiseDepth == 0) {
+            hasTopLevelOrderChangedPlan = false;
+            if (bareNoArgCallPositions != null) {
+                bareNoArgCallNames.clear();
+                bareNoArgCallPositions.clear();
+            }
+        }
         if (!model.isOptimisable()) {
             return model;
         }
+        // Kept-whole mode applies to the propagation of the columns of this query only. The sub-queries optimise()
+        // compiles on the way, those of expressions and PIVOT IN lists included, compile as any query does, and
+        // the latter run, see setSubQueryKeptWhole().
+        final boolean isKeptWhole = isSubQueryKeptWhole;
+        isSubQueryKeptWhole = false;
         IQueryModel rewrittenModel = model;
+        optimiseDepth++;
         try {
             rewrittenModel = bubbleUpOrderByAndLimitFromUnion(rewrittenModel);
-            optimiseExpressionModels(rewrittenModel, sqlExecutionContext, sqlParserCallback);
+            optimiseExpressionModels(rewrittenModel, sqlExecutionContext, sqlParserCallback, optimisingViewText);
             enumerateTableColumns(rewrittenModel, sqlExecutionContext, sqlParserCallback);
             rewrittenModel = rewritePivot(rewrittenModel, sqlExecutionContext);
-            rewriteTopLevelLiteralsToFunctions(rewrittenModel);
+            rewriteTopLevelLiteralsToFunctions(
+                    rewrittenModel,
+                    !optimisingViewText,
+                    sqlExecutionContext.allowBareNoArgFunctionCalls()
+            );
             rewriteSampleByFromTo(rewrittenModel);
             propagateHintsTo(rewrittenModel, rewrittenModel.getHints());
             rewrittenModel = rewriteSampleBy(rewrittenModel, sqlExecutionContext);
@@ -15263,6 +18068,9 @@ public class SqlOptimiser implements Mutable {
             rewriteTrivialGroupByExpressions(rewrittenModel);
             optimiseJoins(rewrittenModel, sqlExecutionContext);
             collapseStackedChooseModels(rewrittenModel);
+            if (configuration.isSqlLatestOnHoistEnabled()) {
+                pushLatestByToTableModel(rewrittenModel, sqlExecutionContext);
+            }
             rewriteCountDistinct(rewrittenModel);
             rewriteMultipleTermLimitedOrderByPart1(rewrittenModel);
             pushLimitFromChooseToNone(rewrittenModel, sqlExecutionContext);
@@ -15271,23 +18079,56 @@ public class SqlOptimiser implements Mutable {
             rewriteOrderByPosition(rewrittenModel);
             rewriteOrderByPositionForUnionModels(rewrittenModel);
             rewrittenModel = rewriteOrderBy(rewrittenModel);
-            optimiseOrderBy(rewrittenModel, OrderByMnemonic.ORDER_BY_UNKNOWN);
+            if (topLevelOrderByMnemonic != OrderByMnemonic.ORDER_BY_UNKNOWN) {
+                // optimiseOrderBy() changes no ORDER BY of the top-level model, whose order either way is required
+                // or unknown, so the order the model requires of the models it reads decides the rest of the plan.
+                // An optimise() nested in this one requires no order of its query.
+                hasTopLevelOrderChangedPlan = nestedOrderByMnemonic(
+                        rewrittenModel,
+                        requiredOrderByMnemonic(rewrittenModel, topLevelOrderByMnemonic)
+                ) != nestedOrderByMnemonic(
+                        rewrittenModel,
+                        requiredOrderByMnemonic(rewrittenModel, OrderByMnemonic.ORDER_BY_UNKNOWN)
+                );
+            }
+            optimiseOrderBy(rewrittenModel, topLevelOrderByMnemonic);
             createOrderHash(rewrittenModel);
             moveWhereInsideSubQueries(rewrittenModel, sqlExecutionContext);
             eraseColumnPrefixInWhereClauses(rewrittenModel);
+            if (hasOptimiserAndOffsets) {
+                rebuildStrandedAndOffsets(rewrittenModel);
+            }
             moveTimestampToChooseModel(rewrittenModel);
-            propagateTopDownColumns(rewrittenModel, rewrittenModel.allowsColumnsChange());
+            try {
+                if (isKeptWhole) {
+                    startKeptWholePropagation(rewrittenModel);
+                }
+                propagateTopDownColumns(rewrittenModel, rewrittenModel.allowsColumnsChange());
+            } finally {
+                if (isKeptWhole) {
+                    endKeptWholePropagation();
+                }
+            }
             rewriteMultipleTermLimitedOrderByPart2(rewrittenModel);
             rewrittenModel.recordViews(model.getReferencedViews());
+            rewrittenModel.recordViewAudits(model.getViewAudits());
             authorizeColumnAccess(sqlExecutionContext, rewrittenModel);
             if (ALLOW_FUNCTION_MEMOIZATION) {
                 collectColumnRefCount(null, rewrittenModel);
             }
             return rewrittenModel;
         } catch (Throwable th) {
-            // at this point, models may have functions that need to be freed
+            // The attempt is over, so close every factory it left on a model. Sweeping the model pool
+            // covers each one from the moment it lands on a model, including a factory sitting on a
+            // model that one of the rewrites above disconnected from the graph. The in-flight list
+            // names the factories the optimiser opened: freeTableFactoriesInFlight() closes any the
+            // sweep did not reach and empties the list.
+            SqlCompilerImpl.freePooledTableNameFunctions(queryModelPool, th);
             freeTableFactoriesInFlight(th);
             throw th;
+        } finally {
+            isSubQueryKeptWhole = isKeptWhole;
+            optimiseDepth--;
         }
     }
 
@@ -15301,10 +18142,75 @@ public class SqlOptimiser implements Mutable {
         selectQueryModel.setIsUpdate(true);
         IQueryModel optimisedNested = optimise(selectQueryModel, sqlExecutionContext, sqlParserCallback);
         assert optimisedNested.isUpdate();
+        // The parser hands a statement's views and view audits to its top model, which for an
+        // UPDATE is this one. Code generation compiles the nested model into the cursor that reads
+        // the rows, so they have to be on that one, or an UPDATE that reads an audited view records
+        // nothing, and its plan never notices the view was redefined.
+        optimisedNested.recordViews(updateQueryModel.getReferencedViews());
+        optimisedNested.recordViewAudits(updateQueryModel.getViewAudits());
         updateQueryModel.setNestedModel(optimisedNested);
 
         // And then generate plan for UPDATE top level QueryModel
         validateUpdateColumns(updateQueryModel, metadata, sqlExecutionContext);
+    }
+
+    // Makes rewriteTopLevelLiteralsToFunctions() record each bare name in the query's own text that it reads as a
+    // function call, as the name and its position in the text, until called again with nulls. The outermost
+    // optimise() call clears both lists on entry, so they describe the last query optimised. clear() leaves
+    // the sink as it is: the caller that arms it disarms it.
+    void setBareNoArgCallSink(@Nullable ObjList<String> names, @Nullable IntList positions) {
+        this.bareNoArgCallNames = names;
+        this.bareNoArgCallPositions = positions;
+    }
+
+    /**
+     * Makes the next optimise() keep the ORDER BY of every model outside the sub-queries of expressions, or not, and
+     * forgets whether an earlier one dropped one, see {@link #isOrderByCleared()}. A query that places a SELECT on a
+     * side of a join other than the first gets such a plan of the SELECT: only the first side has its order optimised,
+     * see pushDownOrderByAdviceToJoinModels(). It compiles a sub-query of an expression as a query of its own, which
+     * keeps only the ORDER BY the sub-query needs.
+     */
+    void setOrderByKept(boolean isOrderByKept) {
+        this.isOrderByKept = isOrderByKept;
+        this.isOrderByCleared = false;
+    }
+
+    void setPendingExpiryReadVersions(IntLongHashMap pendingExpiryReadVersions) {
+        this.pendingExpiryReadVersions = pendingExpiryReadVersions;
+    }
+
+    /**
+     * Sets where preparePivotForSelectSubquery() records the values each PIVOT IN sub-query of the next
+     * optimise() returns, or null to record none.
+     */
+    void setPivotInValueRecorder(@Nullable SqlUtil.ViewCompileRecord pivotInValueRecorder) {
+        this.pivotInValueRecorder = pivotInValueRecorder;
+    }
+
+    /**
+     * Sets where preparePivotForSelectSubquery() takes the values of the PIVOT IN sub-queries of the next
+     * optimise() from, in the order a compile of the same SELECT recorded them, see
+     * {@link #setPivotInValueRecorder}, instead of running them again, or null to run them.
+     */
+    void setPivotInValueSource(@Nullable SqlUtil.ViewCompileRecord pivotInValueSource) {
+        this.pivotInValueSource = pivotInValueSource;
+    }
+
+    /**
+     * Makes the next optimise() of a query that counts the rows of the SELECT of a view give no column of a
+     * projection to a sub-query, CTE or view only the projection gives columns, the only source of a FROM clause
+     * or one it joins without a key, such as with a CROSS JOIN, or an ASOF, LT or SPLICE JOIN without ON, when a
+     * read of the view can leave the sub-query without columns: the read names only outputs whose columns do not
+     * need it, see recordWithheldJoinOrigins(). A join condition, a filter of the view or an ORDER BY still gives it
+     * the columns they name. Such a read gets a
+     * plan that computes every column of the sub-query, so the dependencies of the view collect the columns of
+     * such a plan too, see {@code SqlCompilerImpl.collectOtherReadDependencies()}. A sub-query every read
+     * of the view gives columns keeps only the columns the outputs name, as in every read of the view. The mode
+     * applies to the propagation of the columns of the query: the sub-queries optimise() compiles on the way
+     * compile as any query does. Nothing generates the model.
+     */
+    void setSubQueryKeptWhole(boolean isSubQueryKeptWhole) {
+        this.isSubQueryKeptWhole = isSubQueryKeptWhole;
     }
 
     void validateUpdateColumns(
@@ -15368,6 +18274,14 @@ public class SqlOptimiser implements Mutable {
             }
             throw SqlException.position(updateQueryModel.getModelPosition()).put(e);
         }
+    }
+
+    // A set of the outputs of the view a column serves, made for that column by recordKeptWholeOrigins(), which adds
+    // to it in place.
+    private static final class KeptWholeOrigins extends IntHashSet {
+        // Whether the set serves only the column it was made for. Whoever takes the set from the column shares it, see
+        // recordedKeptWholeOrigins().
+        private boolean isOwned;
     }
 
     private static class LiteralCheckingVisitor implements PostOrderTreeTraversalAlgo.Visitor {
@@ -15537,7 +18451,7 @@ public class SqlOptimiser implements Mutable {
             if (node != null && node.type == LITERAL) {
                 final int dot = Chars.indexOfLastUnquoted(node.token, '.');
                 if (dot != -1) {
-                    return nextLiteral(node.token.subSequence(dot + 1, node.token.length()));
+                    return nextLiteral(node.token.subSequence(dot + 1, node.token.length()), node.position);
                 }
             }
             return node;
@@ -15660,6 +18574,20 @@ public class SqlOptimiser implements Mutable {
         limitTypes.add(ColumnType.BYTE);
         limitTypes.add(ColumnType.SHORT);
         limitTypes.add(ColumnType.INT);
+    }
+
+    static {
+        fixedSizeStateGroupByFunctions.add("avg");
+        fixedSizeStateGroupByFunctions.add("count");
+        fixedSizeStateGroupByFunctions.add("first");
+        fixedSizeStateGroupByFunctions.add("first_not_null");
+        fixedSizeStateGroupByFunctions.add("ksum");
+        fixedSizeStateGroupByFunctions.add("last");
+        fixedSizeStateGroupByFunctions.add("last_not_null");
+        fixedSizeStateGroupByFunctions.add("max");
+        fixedSizeStateGroupByFunctions.add("min");
+        fixedSizeStateGroupByFunctions.add("nsum");
+        fixedSizeStateGroupByFunctions.add("sum");
     }
 
     static {

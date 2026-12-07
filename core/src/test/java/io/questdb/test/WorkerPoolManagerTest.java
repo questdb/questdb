@@ -39,7 +39,11 @@ import io.questdb.cutlass.line.udp.LineUdpReceiverConfiguration;
 import io.questdb.cutlass.pgwire.PGConfiguration;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.metrics.MetricSnapshotVisitor;
+import io.questdb.metrics.MetricType;
 import io.questdb.metrics.MetricsConfiguration;
+import io.questdb.metrics.MetricsRegistryImpl;
+import io.questdb.metrics.Target;
 import io.questdb.metrics.WorkerMetrics;
 import io.questdb.mp.Job;
 import io.questdb.mp.SOCountDownLatch;
@@ -47,12 +51,14 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -64,8 +70,10 @@ import java.lang.invoke.MethodType;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 public class WorkerPoolManagerTest {
     private static final Log LOG = LogFactory.getLog(WorkerPoolManagerTest.class);
@@ -204,13 +212,67 @@ public class WorkerPoolManagerTest {
     }
 
     @Test
+    public void testClearDropsWorkerMetricsSnapshotUpdater() {
+        final Metrics metrics = new Metrics(true, new MetricsRegistryImpl());
+        final AtomicInteger metricUpdates = new AtomicInteger();
+        final WorkerPoolManager workerPoolManager = createMetricsWorkerPoolManager(metrics, metricUpdates);
+        try {
+            metrics.snapshot(new MetricSnapshotVisitor() {
+            });
+            Assert.assertEquals(3, metricUpdates.get());
+
+            metrics.clear();
+            metrics.snapshot(new MetricSnapshotVisitor() {
+            });
+            Assert.assertEquals(3, metricUpdates.get());
+        } finally {
+            workerPoolManager.halt();
+        }
+    }
+
+    @Test
     public void testConstructor() {
         final int workerCount = 2;
         final AtomicInteger counter = new AtomicInteger(0);
         final WorkerPoolManager workerPoolManager = createWorkerPoolManager(workerCount, sharedPool -> counter.incrementAndGet());
-        Assert.assertEquals(1, counter.get());
-        Assert.assertNotNull(workerPoolManager.getSharedPoolNetwork());
-        Assert.assertEquals(workerCount, workerPoolManager.getSharedQueryWorkerCount());
+        try {
+            Assert.assertEquals(1, counter.get());
+            Assert.assertNotNull(workerPoolManager.getSharedPoolNetwork());
+            Assert.assertEquals(workerCount, workerPoolManager.getSharedQueryWorkerCount());
+        } finally {
+            workerPoolManager.halt();
+        }
+    }
+
+    @Test
+    public void testConstructorFailureDoesNotRetainMetricsUpdater() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final AtomicBoolean failAdd = new AtomicBoolean();
+            final RuntimeException failure = new RuntimeException("add target");
+            final MetricsRegistryImpl registry = new MetricsRegistryImpl() {
+                @Override
+                public void addTarget(Target target) {
+                    if (failAdd.get()) {
+                        throw failure;
+                    }
+                    super.addTarget(target);
+                }
+            };
+            final Metrics metrics = new Metrics(true, registry);
+            final AtomicInteger metricUpdates = new AtomicInteger();
+            failAdd.set(true);
+
+            try {
+                createMetricsWorkerPoolManager(metrics, metricUpdates);
+                Assert.fail();
+            } catch (RuntimeException e) {
+                Assert.assertSame(failure, e);
+            }
+
+            metrics.snapshot(new MetricSnapshotVisitor() {
+            });
+            Assert.assertEquals(0, metricUpdates.get());
+        });
     }
 
     @Test
@@ -243,24 +305,214 @@ public class WorkerPoolManagerTest {
     }
 
     @Test
+    public void testConstructorRejectsPoolWithoutConfiguredCpus() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final int[][] cpus = {{0, 1}, {2, 3}};
+            final WorkerPoolConfiguration pinned = new WorkerPoolConfiguration() {
+                @Override
+                public int getGroupCount() {
+                    return 2;
+                }
+
+                @Override
+                public int[][] getGroupCpus() {
+                    return cpus;
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 4;
+                }
+            };
+            // the factory builds the pool from a configuration that forwards the group count but
+            // not the CPU sets, so the group count alone doesn't tell the pools apart
+            final ServerConfiguration droppingCpus = createServerConfig(1, Metrics.ENABLED, null, pinned, c -> new WorkerPool(new WorkerPoolConfiguration() {
+                @Override
+                public int getGroupCount() {
+                    return c.getGroupCount();
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return c.getWorkerCount();
+                }
+            }));
+            try {
+                new WorkerPoolManager(droppingCpus) {
+                    @Override
+                    protected void configureWorkerPools(WorkerPool sharedPoolQuery, WorkerPool sharedPoolWrite) {
+                    }
+                };
+                Assert.fail();
+            } catch (IllegalStateException e) {
+                Assert.assertEquals(
+                        "pool does not have the configured worker groups [pool=worker, configured=2, actual=2,"
+                                + " configuredCpus=[[0, 1], [2, 3]], actualCpus=null]",
+                        e.getMessage()
+                );
+            }
+
+            // a pool built from the configuration itself keeps the CPU sets
+            final WorkerPoolManager workerPoolManager = new WorkerPoolManager(createServerConfig(1, Metrics.ENABLED, null, pinned, WorkerPool::new)) {
+                @Override
+                protected void configureWorkerPools(WorkerPool sharedPoolQuery, WorkerPool sharedPoolWrite) {
+                }
+            };
+            try {
+                Assert.assertSame(cpus, workerPoolManager.getSharedPoolNetwork().getGroupCpus());
+            } finally {
+                workerPoolManager.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testConstructorRejectsPoolWithoutConfiguredGroups() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final WorkerPoolConfiguration grouped = new WorkerPoolConfiguration() {
+                @Override
+                public int getGroupCount() {
+                    return 2;
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 4;
+                }
+            };
+            // the factory builds the pool from a configuration that doesn't forward the group methods
+            try {
+                new WorkerPoolManager(createServerConfig(1, Metrics.ENABLED, null, grouped, c -> new WorkerPool(c::getWorkerCount))) {
+                    @Override
+                    protected void configureWorkerPools(WorkerPool sharedPoolQuery, WorkerPool sharedPoolWrite) {
+                    }
+                };
+                Assert.fail();
+            } catch (IllegalStateException e) {
+                Assert.assertEquals(
+                        "pool does not have the configured worker groups [pool=worker, configured=2, actual=1,"
+                                + " configuredCpus=null, actualCpus=null]",
+                        e.getMessage()
+                );
+            }
+
+            // a pool built from the configuration itself keeps the groups
+            final WorkerPoolManager workerPoolManager = new WorkerPoolManager(createServerConfig(1, Metrics.ENABLED, null, grouped, WorkerPool::new)) {
+                @Override
+                protected void configureWorkerPools(WorkerPool sharedPoolQuery, WorkerPool sharedPoolWrite) {
+                }
+            };
+            try {
+                Assert.assertEquals(2, workerPoolManager.getSharedPoolNetwork().getGroupCount());
+            } finally {
+                workerPoolManager.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testDisabledMetricsDoesNotRetainSnapshotUpdater() {
+        final Metrics metrics = new Metrics(false, new MetricsRegistryImpl());
+        final AtomicInteger metricUpdates = new AtomicInteger();
+        final WorkerPoolManager workerPoolManager = createMetricsWorkerPoolManager(metrics, metricUpdates);
+        try {
+            metrics.snapshot(new MetricSnapshotVisitor() {
+            });
+            metrics.clear();
+            metrics.snapshot(new MetricSnapshotVisitor() {
+            });
+            Assert.assertEquals(0, metricUpdates.get());
+        } finally {
+            workerPoolManager.halt();
+        }
+    }
+
+    @Test
     public void testGetInstanceDedicatedPool() {
         final int workerCount = 2;
         final String poolName = "pool";
         final WorkerPoolManager workerPoolManager = createWorkerPoolManager(workerCount);
-        WorkerPool networkSharedPool = workerPoolManager.getSharedPoolNetwork(new WorkerPoolConfiguration() {
-            @Override
-            public String getPoolName() {
-                return poolName;
+        try {
+            WorkerPool networkSharedPool = workerPoolManager.getSharedPoolNetwork(new WorkerPoolConfiguration() {
+                @Override
+                public String getPoolName() {
+                    return poolName;
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return workerCount;
+                }
+            }, WorkerPoolManager.Requester.OTHER);
+            Assert.assertNotSame(workerPoolManager.getSharedPoolNetwork(), networkSharedPool);
+            Assert.assertEquals(workerCount, networkSharedPool.getWorkerCount());
+            Assert.assertEquals(poolName, networkSharedPool.getPoolName());
+        } finally {
+            workerPoolManager.halt();
+        }
+    }
+
+    @Test
+    public void testGetInstanceDedicatedPoolChecksGroups() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final int[][] cpus = {{0, 1}, {2, 3}};
+            final WorkerPoolConfiguration pinned = new WorkerPoolConfiguration() {
+                @Override
+                public int getGroupCount() {
+                    return 2;
+                }
+
+                @Override
+                public int[][] getGroupCpus() {
+                    return cpus;
+                }
+
+                @Override
+                public String getPoolName() {
+                    return "pinned";
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 4;
+                }
+            };
+            // the factory builds every pool from a configuration that doesn't forward the group methods,
+            // which the shared pools don't notice because they have no groups
+            final WorkerPoolManager dropping = new WorkerPoolManager(createServerConfig(1, Metrics.ENABLED, null, null, c -> new WorkerPool(c::getWorkerCount))) {
+                @Override
+                protected void configureWorkerPools(WorkerPool sharedPoolQuery, WorkerPool sharedPoolWrite) {
+                }
+            };
+            try {
+                try {
+                    dropping.getSharedPoolNetwork(pinned, WorkerPoolManager.Requester.HTTP_SERVER);
+                    Assert.fail();
+                } catch (IllegalStateException e) {
+                    // the dropping factory's pool has the default name
+                    Assert.assertEquals(
+                            "pool does not have the configured worker groups [pool=worker, configured=2, actual=1,"
+                                    + " configuredCpus=[[0, 1], [2, 3]], actualCpus=null]",
+                            e.getMessage()
+                    );
+                }
+            } finally {
+                dropping.halt();
             }
 
-            @Override
-            public int getWorkerCount() {
-                return workerCount;
+            final WorkerPoolManager keeping = new WorkerPoolManager(createServerConfig(1, Metrics.ENABLED, null, null, WorkerPool::new)) {
+                @Override
+                protected void configureWorkerPools(WorkerPool sharedPoolQuery, WorkerPool sharedPoolWrite) {
+                }
+            };
+            try {
+                final WorkerPool pool = keeping.getSharedPoolNetwork(pinned, WorkerPoolManager.Requester.HTTP_SERVER);
+                Assert.assertEquals(2, pool.getGroupCount());
+                Assert.assertSame(cpus, pool.getGroupCpus());
+            } finally {
+                keeping.halt();
             }
-        }, WorkerPoolManager.Requester.OTHER);
-        Assert.assertNotSame(workerPoolManager.getSharedPoolNetwork(), networkSharedPool);
-        Assert.assertEquals(workerCount, networkSharedPool.getWorkerCount());
-        Assert.assertEquals(poolName, networkSharedPool.getPoolName());
+        });
     }
 
     @Test
@@ -279,34 +531,42 @@ public class WorkerPoolManagerTest {
                 return workerCount;
             }
         };
-        WorkerPool networkSharedPool0 = workerPoolManager.getSharedPoolNetwork(workerPoolConfiguration, WorkerPoolManager.Requester.OTHER);
-        Assert.assertNotSame(workerPoolManager.getSharedPoolNetwork(), networkSharedPool0);
-        WorkerPool networkSharedPool1 = workerPoolManager.getSharedPoolNetwork(workerPoolConfiguration, WorkerPoolManager.Requester.OTHER);
-        Assert.assertSame(networkSharedPool0, networkSharedPool1);
-        Assert.assertEquals(workerCount, networkSharedPool0.getWorkerCount());
-        Assert.assertEquals(poolName, networkSharedPool0.getPoolName());
-        Assert.assertEquals(workerCount, networkSharedPool1.getWorkerCount());
-        Assert.assertEquals(poolName, networkSharedPool1.getPoolName());
+        try {
+            WorkerPool networkSharedPool0 = workerPoolManager.getSharedPoolNetwork(workerPoolConfiguration, WorkerPoolManager.Requester.OTHER);
+            Assert.assertNotSame(workerPoolManager.getSharedPoolNetwork(), networkSharedPool0);
+            WorkerPool networkSharedPool1 = workerPoolManager.getSharedPoolNetwork(workerPoolConfiguration, WorkerPoolManager.Requester.OTHER);
+            Assert.assertSame(networkSharedPool0, networkSharedPool1);
+            Assert.assertEquals(workerCount, networkSharedPool0.getWorkerCount());
+            Assert.assertEquals(poolName, networkSharedPool0.getPoolName());
+            Assert.assertEquals(workerCount, networkSharedPool1.getWorkerCount());
+            Assert.assertEquals(poolName, networkSharedPool1.getPoolName());
+        } finally {
+            workerPoolManager.halt();
+        }
     }
 
     @Test
     public void testGetInstanceDefaultPool() {
         final int workerCount = 2;
         final WorkerPoolManager workerPoolManager = createWorkerPoolManager(workerCount);
-        WorkerPool networkSharedPool = workerPoolManager.getSharedPoolNetwork(new WorkerPoolConfiguration() {
-            @Override
-            public String getPoolName() {
-                return "pool";
-            }
+        try {
+            WorkerPool networkSharedPool = workerPoolManager.getSharedPoolNetwork(new WorkerPoolConfiguration() {
+                @Override
+                public String getPoolName() {
+                    return "pool";
+                }
 
-            @Override
-            public int getWorkerCount() {
-                return 0; // No workers, will result in returning the shared pool
-            }
-        }, WorkerPoolManager.Requester.OTHER);
-        Assert.assertSame(workerPoolManager.getSharedPoolNetwork(), networkSharedPool);
-        Assert.assertEquals(workerCount, networkSharedPool.getWorkerCount());
-        Assert.assertEquals("worker", networkSharedPool.getPoolName());
+                @Override
+                public int getWorkerCount() {
+                    return 0; // No workers, will result in returning the shared pool
+                }
+            }, WorkerPoolManager.Requester.OTHER);
+            Assert.assertSame(workerPoolManager.getSharedPoolNetwork(), networkSharedPool);
+            Assert.assertEquals(workerCount, networkSharedPool.getWorkerCount());
+            Assert.assertEquals("worker", networkSharedPool.getPoolName());
+        } finally {
+            workerPoolManager.halt();
+        }
     }
 
     @Test
@@ -493,6 +753,27 @@ public class WorkerPoolManagerTest {
     }
 
     @Test
+    public void testScrapeBeforeWorkersStartExportsNaNJobStartMetrics() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final Metrics metrics = new Metrics(true, new MetricsRegistryImpl());
+            final WorkerPoolManager workerPoolManager = createMetricsWorkerPoolManager(metrics, null);
+            try (DirectUtf8Sink sink = new DirectUtf8Sink(1024)) {
+                // the registry renders gauges before the manager target updates them, so the second scrape sees the update
+                metrics.scrapeIntoPrometheus(sink);
+                sink.clear();
+                metrics.scrapeIntoPrometheus(sink);
+                final String scraped = sink.toString();
+                TestUtils.assertContains(scraped, "questdb_workers_job_start_micros_min NaN\n");
+                TestUtils.assertContains(scraped, "questdb_workers_job_start_micros_max NaN\n");
+                Assert.assertEquals(Numbers.LONG_NULL, metrics.workerMetrics().getMinElapsedMicros());
+                Assert.assertEquals(Numbers.LONG_NULL, metrics.workerMetrics().getMaxElapsedMicros());
+            } finally {
+                workerPoolManager.halt();
+            }
+        });
+    }
+
+    @Test
     public void testScrapeWorkerMetrics() {
         int events = 20;
         AtomicInteger count = new AtomicInteger();
@@ -541,6 +822,18 @@ public class WorkerPoolManagerTest {
     }
 
     @Test
+    public void testSnapshotRefreshesWorkerMetricsBeforeVisitingGauges() {
+        final Metrics metrics = new Metrics(true, new MetricsRegistryImpl());
+        final AtomicInteger metricUpdates = new AtomicInteger();
+        final WorkerPoolManager workerPoolManager = createMetricsWorkerPoolManager(metrics, metricUpdates);
+        try {
+            assertSnapshotRefreshesWorkerMetrics(metrics);
+        } finally {
+            workerPoolManager.halt();
+        }
+    }
+
+    @Test
     public void testStartHaltAreOneOff() {
         final WorkerPoolManager workerPoolManager = createWorkerPoolManager(1);
         workerPoolManager.start(null);
@@ -566,9 +859,77 @@ public class WorkerPoolManagerTest {
         Assert.assertEquals(2, closeOrder.get());
     }
 
+    private static void assertSnapshotRefreshesWorkerMetrics(Metrics metrics) {
+        final AtomicLong max = new AtomicLong();
+        final AtomicLong min = new AtomicLong();
+        final MetricSnapshotVisitor visitor = new MetricSnapshotVisitor() {
+            @Override
+            public void visitLong(CharSequence name, MetricType type, long value) {
+                if ("workers_job_start_micros_max".contentEquals(name)) {
+                    max.set(value);
+                } else if ("workers_job_start_micros_min".contentEquals(name)) {
+                    min.set(value);
+                }
+            }
+        };
+
+        metrics.snapshot(visitor);
+        Assert.assertEquals(997, min.get());
+        Assert.assertEquals(1003, max.get());
+
+        metrics.snapshot(visitor);
+        Assert.assertEquals(994, min.get());
+        Assert.assertEquals(1006, max.get());
+    }
+
+    private static WorkerPoolManager createMetricsWorkerPoolManager(Metrics metrics, AtomicInteger metricUpdates) {
+        return new WorkerPoolManager(createServerConfig(1, metrics, metricUpdates)) {
+            @Override
+            protected void configureWorkerPools(WorkerPool sharedPoolQuery, WorkerPool sharedPoolWrite) {
+            }
+        };
+    }
+
     private static ServerConfiguration createServerConfig(int workerCount) {
+        return createServerConfig(workerCount, Metrics.ENABLED, null);
+    }
+
+    private static ServerConfiguration createServerConfig(
+            int workerCount,
+            Metrics metrics,
+            AtomicInteger metricUpdates
+    ) {
+        return createServerConfig(workerCount, metrics, metricUpdates, null, null);
+    }
+
+    // A null networkConfiguration gives the network pool workerCount workers, like the other shared
+    // pools, and a null poolFactory builds every pool from its configuration.
+    private static ServerConfiguration createServerConfig(
+            int workerCount,
+            Metrics metrics,
+            AtomicInteger metricUpdates,
+            @Nullable WorkerPoolConfiguration networkConfiguration,
+            @Nullable Function<WorkerPoolConfiguration, WorkerPool> poolFactory
+    ) {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         return new ServerConfiguration() {
+            @Override
+            public WorkerPool createWorkerPool(WorkerPoolConfiguration configuration) {
+                if (poolFactory != null) {
+                    return poolFactory.apply(configuration);
+                }
+                if (metricUpdates == null) {
+                    return ServerConfiguration.super.createWorkerPool(configuration);
+                }
+                return new WorkerPool(configuration) {
+                    @Override
+                    public void updateWorkerMetrics() {
+                        final int update = metricUpdates.incrementAndGet();
+                        metrics.workerMetrics().update(1000 - update, 1000 + update);
+                    }
+                };
+            }
+
             @Override
             public CairoConfiguration getCairoConfiguration() {
                 return null;
@@ -621,7 +982,7 @@ public class WorkerPoolManagerTest {
 
             @Override
             public Metrics getMetrics() {
-                return Metrics.ENABLED;
+                return metrics;
             }
 
             @Override
@@ -641,17 +1002,19 @@ public class WorkerPoolManagerTest {
 
             @Override
             public WorkerPoolConfiguration getSharedWorkerPoolNetworkConfiguration() {
-                return TestWorkerPool.withRandomMode(rnd, () -> workerCount);
+                return networkConfiguration != null
+                        ? networkConfiguration
+                        : TestWorkerPool.withRandomMode(rnd, poolConfiguration(workerCount, metrics));
             }
 
             @Override
             public WorkerPoolConfiguration getSharedWorkerPoolQueryConfiguration() {
-                return TestWorkerPool.withRandomMode(rnd, () -> workerCount);
+                return TestWorkerPool.withRandomMode(rnd, poolConfiguration(workerCount, metrics));
             }
 
             @Override
             public WorkerPoolConfiguration getSharedWorkerPoolWriteConfiguration() {
-                return TestWorkerPool.withRandomMode(rnd, () -> workerCount);
+                return TestWorkerPool.withRandomMode(rnd, poolConfiguration(workerCount, metrics));
             }
 
             @Override
@@ -711,6 +1074,20 @@ public class WorkerPoolManagerTest {
                 throw new RuntimeException(END_MESSAGE);
             }
             return false; // not eager
+        };
+    }
+
+    private static WorkerPoolConfiguration poolConfiguration(int workerCount, Metrics metrics) {
+        return new WorkerPoolConfiguration() {
+            @Override
+            public Metrics getMetrics() {
+                return metrics;
+            }
+
+            @Override
+            public int getWorkerCount() {
+                return workerCount;
+            }
         };
     }
 

@@ -180,7 +180,6 @@ class AsyncMultiHorizonJoinNotKeyedRecordCursor implements NoRandomAccessRecordC
                         cursor,
                         slaveFactories.getQuick(s).getMetadata(),
                         cursor.getColumnMapping(),
-                        cursor.isExternal(),
                         executionContext.getPageFrameMinRows(),
                         executionContext.getPageFrameMaxRows(),
                         executionContext.getSharedQueryWorkerCount(),
@@ -188,6 +187,7 @@ class AsyncMultiHorizonJoinNotKeyedRecordCursor implements NoRandomAccessRecordC
                 );
                 try {
                     atom.initSlaveTimeFrameCursors(
+                            executionContext,
                             s,
                             masterSource,
                             cursor,

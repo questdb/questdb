@@ -45,8 +45,8 @@ JNIEXPORT jdouble JNICALL Java_io_questdb_std_Vect_sumDoubleKahan(JNIEnv *env, j
     return sumDoubleKahan_Vanilla((double *) pDouble, count);
 }
 
-JNIEXPORT jdouble JNICALL Java_io_questdb_std_Vect_sumDoubleNeumaier(JNIEnv *env, jclass cl, jlong pDouble, jlong count) {
-    return sumDoubleNeumaier_Vanilla((double *) pDouble, count);
+JNIEXPORT jdouble JNICALL Java_io_questdb_std_Vect_sumDoubleNeumaier(JNIEnv *env, jclass cl, jlong pDouble, jlong count, jlong pC) {
+    return sumDoubleNeumaier_Vanilla((double *) pDouble, count, (double *) pC);
 }
 
 JNIEXPORT jdouble JNICALL Java_io_questdb_std_Vect_minDouble(JNIEnv *env, jclass cl, jlong pDouble, jlong count) {
@@ -77,6 +77,10 @@ JNIEXPORT jint JNICALL Java_io_questdb_std_Vect_minInt(JNIEnv *env, jclass cl, j
 
 JNIEXPORT jint JNICALL Java_io_questdb_std_Vect_maxInt(JNIEnv *env, jclass cl, jlong pInt, jlong count) {
     return maxInt_Vanilla((int *) pInt, count);
+}
+
+JNIEXPORT jlong JNICALL Java_io_questdb_std_Vect_minMaxCountInt(JNIEnv *env, jclass cl, jlong pInt, jlong count, jlong pMinMax) {
+    return minMaxCountInt_Vanilla((int32_t *) pInt, count, (int32_t *) pMinMax);
 }
 
 // LONG

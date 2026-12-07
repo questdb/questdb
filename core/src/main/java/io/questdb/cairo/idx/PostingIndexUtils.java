@@ -25,8 +25,13 @@
 package io.questdb.cairo.idx;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.vm.api.MemoryMA;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.FindVisitor;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -354,7 +359,10 @@ public final class PostingIndexUtils {
     private static final int EF_RANK_TRAILER_HEADER_SIZE = 16;
     private static final int EF_RANK_TRAILER_MAGIC = 0x32465245; // "EFR2" in little-endian bytes
     private static final int EF_RANK_TRAILER_VERSION = 2;
-    private static final long PARSE_FAIL = Long.MIN_VALUE;
+    /**
+     * Returned by {@link #sealedFileColumnNameTxn} for a name that is not a sealed posting file name.
+     */
+    public static final long PARSE_FAIL = Long.MIN_VALUE;
     /**
      * Tri-state sentinel returned by {@link #readSealTxnFromKeyFdTriState} to
      * mark a read-or-corruption failure. Distinct from {@link #V2_NO_HEAD},
@@ -367,6 +375,8 @@ public final class PostingIndexUtils {
     // Eight attempts gives ample slack under heavy seal contention before the
     // function gives up and returns -1.
     private static final int SEAL_TXN_READ_ATTEMPTS = 8;
+    // scanSealedFiles() lists partition directories on the ingestion path, so it reuses one visitor per thread
+    private static final FiberLocal<SealedDirScanner> tlSealedDirScanner = new FiberLocal<>(SealedDirScanner::new);
 
     private PostingIndexUtils() {
     }
@@ -422,12 +432,21 @@ public final class PostingIndexUtils {
             long sealTxn
     ) {
         path.concat(name).put(".pc").put(includeIdx);
-        path.put('.').put(postingColumnNameTxn == COLUMN_NAME_TXN_NONE ? 0 : postingColumnNameTxn);
+        path.put('.').put(coverFileHostTxn(postingColumnNameTxn));
         if (coveredColumnNameTxn > COLUMN_NAME_TXN_NONE) {
             path.put('.').put(coveredColumnNameTxn);
         }
         path.put('.').put(sealTxn);
         return path.$();
+    }
+
+    /**
+     * The posting column name txn segment of a {@code .pc} file name. The segment is always present,
+     * so that the optional covered column name txn segment after it parses unambiguously, which
+     * makes {@code COLUMN_NAME_TXN_NONE} and txn 0 share the token 0.
+     */
+    public static long coverFileHostTxn(long postingColumnNameTxn) {
+        return postingColumnNameTxn == COLUMN_NAME_TXN_NONE ? 0 : postingColumnNameTxn;
     }
 
     public static LPSZ coverInfoFileName(Path path, CharSequence name, long postingColumnNameTxn) {
@@ -436,6 +455,19 @@ public final class PostingIndexUtils {
             path.put('.').put(postingColumnNameTxn);
         }
         return path.$();
+    }
+
+    /**
+     * The column top a covering index uses for a covered column: every row below it reads as NULL.
+     * {@code columnTop} is the column's top in the partition as
+     * {@link io.questdb.cairo.ColumnVersionReader#getColumnTop(long, int)} returns it, -1 for a column the
+     * partition holds no rows of. Such a column is NULL in every row, whatever files the partition directory
+     * holds under its name: a checkpoint copy taken during an in-place write can hold the file that write
+     * created there, which the restored column versions know nothing of. The returned top lies above every
+     * row, so the index never reads that file.
+     */
+    public static long coveredColumnTop(long columnTop) {
+        return columnTop > -1 ? columnTop : Long.MAX_VALUE;
     }
 
     /**
@@ -1376,6 +1408,74 @@ public final class PostingIndexUtils {
     }
 
     /**
+     * The sealTxn a new chain of the posting column instance starts at. A seal purge may still be queued for a file
+     * of an earlier chain, so the new chain starts past every sealTxn its key file counted and every sealed file of
+     * the instance. A file at sealTxn 0 does not count: only a new chain starts there, and a seal past it counts a
+     * later sealTxn or leaves a later file. Collects the sealTxns of the sealed files below the returned one into
+     * {@code earlierSealTxns}, ascending and once each.
+     */
+    public static long newChainSealTxn(
+            FilesFacade ff,
+            Path path,
+            int pathTrimTo,
+            CharSequence columnName,
+            long postingColumnNameTxn,
+            SealedFileTxns earlierSealTxns
+    ) {
+        try {
+            earlierSealTxns.clear();
+            scanSealedFiles(ff, path, pathTrimTo, columnName, postingColumnNameTxn, earlierSealTxns);
+            earlierSealTxns.sort();
+            final long highestFileSealTxn = earlierSealTxns.size() > 0 ? earlierSealTxns.get(earlierSealTxns.size() - 1) : 0;
+            final long sealTxn = Math.max(
+                    readKeyFileGenCounter(ff, path, pathTrimTo, columnName, postingColumnNameTxn, false) + 1,
+                    highestFileSealTxn > 0 ? highestFileSealTxn + 1 : 0
+            );
+            if (sealTxn == 0) {
+                earlierSealTxns.clear();
+            }
+            return sealTxn;
+        } finally {
+            path.trimTo(pathTrimTo);
+        }
+    }
+
+    /**
+     * The highest sealTxn that a stable header page of the instance's key file counted, or -1.
+     */
+    private static long readKeyFileGenCounter(
+            FilesFacade ff,
+            Path path,
+            int pathTrimTo,
+            CharSequence columnName,
+            long postingColumnNameTxn,
+            boolean failOnOpenError
+    ) {
+        long genCounter = -1;
+        final LPSZ keyFile = keyFileName(path.trimTo(pathTrimTo), columnName, postingColumnNameTxn);
+        final long fd = ff.openRO(keyFile);
+        if (fd > -1) {
+            try {
+                for (long page = PAGE_A_OFFSET; page <= PAGE_B_OFFSET; page += PAGE_SIZE) {
+                    final long sequence = ff.readNonNegativeLong(fd, page + V2_HEADER_OFFSET_SEQUENCE_START);
+                    if (sequence > 0 && (sequence & 1L) == 0
+                            && sequence == ff.readNonNegativeLong(fd, page + V2_HEADER_OFFSET_SEQUENCE_END)) {
+                        genCounter = Math.max(genCounter, ff.readNonNegativeLong(fd, page + V2_HEADER_OFFSET_GEN_COUNTER));
+                    }
+                }
+            } finally {
+                ff.close(fd);
+            }
+        } else if (failOnOpenError) {
+            final int errno = ff.errno();
+            if (ff.exists(keyFile)) {
+                throw CairoException.critical(errno).put("could not read posting index key file [path=").put(keyFile).put(']');
+            }
+        }
+        return genCounter;
+    }
+
+    /**
      * Walks the v2 chain via fd-based reads and returns the head entry's
      * {@code SEAL_TXN}. Useful when the caller has just opened the .pk file
      * (e.g. snapshot restore, seal-purge job) and would otherwise pay an
@@ -1636,16 +1736,14 @@ public final class PostingIndexUtils {
             return -1;
         }
         final boolean[] hasPv = {false};
-        scanSealedFiles(ff, path, pathTrimTo, columnName, new SealedFileVisitor() {
+        scanSealedFiles(ff, path, pathTrimTo, columnName, postingColumnNameTxn, new SealedFileVisitor() {
             @Override
-            public void onCoverDataFile(int includeIdx, long filePostingColumnNameTxn, long coveredColumnNameTxn, long fileSealTxn) {
+            public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long fileSealTxn) {
             }
 
             @Override
-            public void onValueFile(long filePostingColumnNameTxn, long fileSealTxn) {
-                if (filePostingColumnNameTxn == postingColumnNameTxn) {
-                    hasPv[0] = true;
-                }
+            public void onValueFile(long fileSealTxn) {
+                hasPv[0] = true;
             }
         });
         if (hasPv[0]) {
@@ -1662,7 +1760,9 @@ public final class PostingIndexUtils {
 
     /**
      * Removes the .pci file plus every sealed .pv.* and .pc&lt;N&gt;.*.* file that
-     * belongs to the given posting-column-name txn.
+     * belongs to the given posting-column-name txn. For {@code COLUMN_NAME_TXN_NONE} it keeps the
+     * {@code .pc} files when the directory holds {@code <columnName>.d.0}: they belong to instance 0,
+     * which shares their host token 0, see {@link #coverFileHostTxn(long)}.
      *
      * @return {@code true} when at least one file failed to remove and is
      * still on disk afterwards. The caller must treat this as "purge could
@@ -1676,66 +1776,154 @@ public final class PostingIndexUtils {
             CharSequence columnName,
             long postingColumnNameTxn
     ) {
-        final boolean[] anyFailed = {false};
-        LPSZ pciFile = coverInfoFileName(path.trimTo(pathTrimTo), columnName, postingColumnNameTxn);
-        if (ff.exists(pciFile) && !ff.removeQuiet(pciFile) && ff.exists(pciFile)) {
-            anyFailed[0] = true;
-        }
-        path.trimTo(pathTrimTo);
-        scanSealedFiles(ff, path, pathTrimTo, columnName, new SealedFileVisitor() {
-            @Override
-            public void onCoverDataFile(int includeIdx, long filePostingColumnNameTxn, long coveredColumnNameTxn, long sealTxn) {
-                if (filePostingColumnNameTxn != postingColumnNameTxn) {
-                    return;
-                }
-                LPSZ p = coverDataFileName(path.trimTo(pathTrimTo), columnName, includeIdx, filePostingColumnNameTxn, coveredColumnNameTxn, sealTxn);
-                if (!ff.removeQuiet(p) && ff.exists(p)) {
-                    anyFailed[0] = true;
-                }
-                path.trimTo(pathTrimTo);
-            }
-
-            @Override
-            public void onValueFile(long fileColumnNameTxn, long sealTxn) {
-                if (fileColumnNameTxn != postingColumnNameTxn) {
-                    return;
-                }
-                LPSZ p = valueFileName(path.trimTo(pathTrimTo), columnName, fileColumnNameTxn, sealTxn);
-                if (!ff.removeQuiet(p) && ff.exists(p)) {
-                    anyFailed[0] = true;
-                }
-                path.trimTo(pathTrimTo);
-            }
-        });
-        path.trimTo(pathTrimTo);
-        return anyFailed[0];
+        return new SealedFileRemover().remove(ff, path, pathTrimTo, columnName, postingColumnNameTxn);
     }
 
+    /**
+     * Resets the posting index of one column instance in a partition directory to an empty chain, for an index that is
+     * not committed: ADD INDEX does it before it builds the index, and checkpoint restore for every chain the restored
+     * metadata does not commit. Nothing reads what an earlier attempt left in the directory, and a crash or a copy can
+     * leave its chain torn, so the chain is never opened: the key file and every sealed file of the instance go. The
+     * new chain starts past every sealTxn the old one counted or left a file for, so a seal purge queued for one of
+     * those files cannot reach a file of the new chain. One listing of the directory finds the sealed files and the
+     * highest sealTxn they carry.
+     *
+     * @return {@code false} when the directory holds no key file of the instance, so there was nothing to reset
+     */
+    public static boolean resetIndex(
+            FilesFacade ff,
+            Path path,
+            int pathTrimTo,
+            CharSequence columnName,
+            long postingColumnNameTxn,
+            MemoryMA keyMem
+    ) {
+        try {
+            if (!ff.exists(keyFileName(path.trimTo(pathTrimTo), columnName, postingColumnNameTxn))) {
+                return false;
+            }
+            final long keyFileGenCounter = readKeyFileGenCounter(ff, path, pathTrimTo, columnName, postingColumnNameTxn, false);
+            final SealedFileRemover remover = new SealedFileRemover();
+            if (remover.remove(ff, path, pathTrimTo, columnName, postingColumnNameTxn)) {
+                throw CairoException.critical(ff.errno()).put("could not remove posting index files [path=")
+                        .put(path.trimTo(pathTrimTo)).put(", column=").put(columnName).put(']');
+            }
+            // A new key file rather than a rewrite: an older partition version may share the old one through a hard link.
+            final LPSZ keyFile = keyFileName(path.trimTo(pathTrimTo), columnName, postingColumnNameTxn);
+            if (!ff.removeQuiet(keyFile) && ff.exists(keyFile)) {
+                throw CairoException.critical(ff.errno()).put("could not remove posting index key file [path=")
+                        .put(keyFile).put(']');
+            }
+            keyMem.smallFile(ff, keyFile, MemoryTag.MMAP_INDEX_WRITER);
+            try {
+                // The new chain starts past both the key file's counter and the highest sealTxn of the files the
+                // remover visited.
+                PostingIndexWriter.initKeyMemory(keyMem, Math.max(keyFileGenCounter, remover.getLastSealTxn()) + 1);
+            } finally {
+                keyMem.close();
+            }
+            return true;
+        } finally {
+            path.trimTo(pathTrimTo);
+        }
+    }
+
+    /**
+     * Reports to {@code visitor} every sealed {@code .pv} and {@code .pc} file of the posting column
+     * instance {@code columnName} with column name txn {@code postingColumnNameTxn} in the directory
+     * {@code path}, trimmed to {@code pathTrimTo}. Files of other instances of the same column name
+     * are not reported.
+     */
     public static void scanSealedFiles(
             FilesFacade ff,
             Path path,
             int pathTrimTo,
             CharSequence columnName,
+            long postingColumnNameTxn,
             SealedFileVisitor visitor
     ) {
         path.trimTo(pathTrimTo);
-        StringSink fileName = Misc.getThreadLocalSink();
-        ff.iterateDir(path.$(), (pUtf8NameZ, type) -> {
-            if (type != Files.DT_FILE && type != Files.DT_LNK && type != Files.DT_UNKNOWN) {
-                return;
-            }
-            fileName.clear();
-            Utf8s.utf8ToUtf16Z(pUtf8NameZ, fileName);
-            parseSealedFileName(fileName, columnName, visitor);
-        });
+        tlSealedDirScanner.get().scan(ff, path.$(), columnName, postingColumnNameTxn, visitor);
         path.trimTo(pathTrimTo);
+    }
+
+    /**
+     * The posting column name txn segment of a sealed posting file name, given the index {@code lo} of
+     * the first character after {@code <columnName>.}:
+     * <ul>
+     *   <li>{@code pv.<sealTxn>} gives {@code COLUMN_NAME_TXN_NONE}</li>
+     *   <li>{@code pv.<postingColumnNameTxn>.<sealTxn>} gives the posting column name txn</li>
+     *   <li>{@code pc<includeIdx>.<coverFileHostTxn>[.<coveredColumnNameTxn>].<sealTxn>} gives the
+     *   {@link #coverFileHostTxn(long)} token, 0 for both {@code COLUMN_NAME_TXN_NONE} and txn 0</li>
+     * </ul>
+     * Any other name, including {@code .pk} and {@code .pci}, gives {@link #PARSE_FAIL}.
+     */
+    public static long sealedFileColumnNameTxn(CharSequence fileName, int lo) {
+        final int fileLen = fileName.length();
+        if (lo + 2 >= fileLen || fileName.charAt(lo) != 'p') {
+            return PARSE_FAIL;
+        }
+        final char kind = fileName.charAt(lo + 1);
+        int pos = lo + 2;
+        if (kind == 'v') {
+            if (fileName.charAt(pos) != '.') {
+                return PARSE_FAIL;
+            }
+            pos++;
+            final int dot = nextDot(fileName, pos, fileLen);
+            if (dot < 0) {
+                return parseTxnSegment(fileName, pos, fileLen) == PARSE_FAIL ? PARSE_FAIL : COLUMN_NAME_TXN_NONE;
+            }
+            final long columnNameTxn = parseTxnSegment(fileName, pos, dot);
+            return parseTxnSegment(fileName, dot + 1, fileLen) == PARSE_FAIL ? PARSE_FAIL : columnNameTxn;
+        }
+        if (kind != 'c') {
+            return PARSE_FAIL;
+        }
+        final int includeIdxLo = pos;
+        while (pos < fileLen && fileName.charAt(pos) >= '0' && fileName.charAt(pos) <= '9') {
+            pos++;
+        }
+        if (pos == includeIdxLo || pos == fileLen || fileName.charAt(pos) != '.') {
+            return PARSE_FAIL;
+        }
+        pos++;
+        final int hostDot = nextDot(fileName, pos, fileLen);
+        if (hostDot < 0) {
+            return PARSE_FAIL;
+        }
+        final long hostTxn = parseTxnSegment(fileName, pos, hostDot);
+        final int secondDot = nextDot(fileName, hostDot + 1, fileLen);
+        final boolean isTailValid = secondDot < 0
+                ? parseTxnSegment(fileName, hostDot + 1, fileLen) != PARSE_FAIL
+                : parseTxnSegment(fileName, hostDot + 1, secondDot) != PARSE_FAIL
+                  && parseTxnSegment(fileName, secondDot + 1, fileLen) != PARSE_FAIL;
+        return isTailValid ? hostTxn : PARSE_FAIL;
+    }
+
+    /**
+     * Returns the preferred FLAT width, or zero for DELTA. FLAT uses int-sized
+     * counts and buffers; DELTA has long stride offsets and can exceed that limit.
+     */
+    public static int selectFlatBitWidth(long valueCount, int naturalBitWidth, int alignedBitWidth, int flatHeaderSize, long deltaSize) {
+        if (valueCount > Integer.MAX_VALUE) {
+            return 0;
+        }
+        // Prefer aligned FLAT when it fits and beats DELTA, even if natural
+        // FLAT is smaller. Include the header before checking the int limit.
+        long alignedFlatSize = flatHeaderSize + (valueCount * alignedBitWidth + 7) / 8;
+        if (alignedFlatSize <= Integer.MAX_VALUE && alignedFlatSize < deltaSize) {
+            return alignedBitWidth;
+        }
+        long naturalFlatSize = flatHeaderSize + (valueCount * naturalBitWidth + 7) / 8;
+        return naturalFlatSize <= Integer.MAX_VALUE && naturalFlatSize < deltaSize ? naturalBitWidth : 0;
     }
 
     /**
      * Number of stride blocks for the given key count.
      */
     public static int strideCount(int keyCount) {
-        return (keyCount + DENSE_STRIDE - 1) / DENSE_STRIDE;
+        return (int) (((long) keyCount + DENSE_STRIDE - 1) / DENSE_STRIDE);
     }
 
     /**
@@ -1891,19 +2079,43 @@ public final class PostingIndexUtils {
         return -1;
     }
 
+    private static void parseSealedDirEntry(
+            long pUtf8NameZ,
+            int type,
+            StringSink fileName,
+            CharSequence columnName,
+            long postingColumnNameTxn,
+            SealedFileVisitor visitor
+    ) {
+        if (type != Files.DT_FILE && type != Files.DT_LNK && type != Files.DT_UNKNOWN) {
+            return;
+        }
+        fileName.clear();
+        Utf8s.utf8ToUtf16Z(pUtf8NameZ, fileName);
+        parseSealedFileName(fileName, columnName, postingColumnNameTxn, visitor);
+    }
+
     /**
      * Parses a directory entry name and dispatches to the visitor if it matches
-     * a sealed-file pattern for {@code columnName}.
+     * a sealed-file pattern of the posting column instance {@code columnName},
+     * {@code postingColumnNameTxn}.
      * <p>
      * Recognised patterns (segment indices use 0-based dot splits):
      * <ul>
-     *   <li>{@code <columnName>.pv.<postingColumnNameTxn>.<sealTxn>} — value file</li>
-     *   <li>{@code <columnName>.pc<includeIdx>.<coveredColumnNameTxn>.<sealTxn>} — cover data file</li>
+     *   <li>{@code <columnName>.pv[.<postingColumnNameTxn>].<sealTxn>} — value file,
+     *   no txn segment for {@code COLUMN_NAME_TXN_NONE}</li>
+     *   <li>{@code <columnName>.pc<includeIdx>.<coverFileHostTxn>[.<coveredColumnNameTxn>].<sealTxn>}
+     *   — cover data file, see {@link #coverFileHostTxn(long)}</li>
      * </ul>
-     * Files that do not match (different column, .pk, .pci, partition data, etc.)
+     * Files that do not match (different column or instance, .pk, .pci, partition data, etc.)
      * are silently ignored.
      */
-    private static void parseSealedFileName(CharSequence fileName, CharSequence columnName, SealedFileVisitor visitor) {
+    private static void parseSealedFileName(
+            CharSequence fileName,
+            CharSequence columnName,
+            long postingColumnNameTxn,
+            SealedFileVisitor visitor
+    ) {
         int nameLen = columnName.length();
         int fileLen = fileName.length();
         if (fileLen < nameLen + 4) {
@@ -1961,10 +2173,10 @@ public final class PostingIndexUtils {
                 columnNameTxn = parseTxnSegment(fileName, pos, dot);
                 sealTxn = parseTxnSegment(fileName, dot + 1, fileLen);
             }
-            if (columnNameTxn == PARSE_FAIL || sealTxn == PARSE_FAIL) {
+            if (columnNameTxn != postingColumnNameTxn || sealTxn == PARSE_FAIL) {
                 return;
             }
-            visitor.onValueFile(columnNameTxn, sealTxn);
+            visitor.onValueFile(sealTxn);
             return;
         }
 
@@ -1972,11 +2184,9 @@ public final class PostingIndexUtils {
         if (hostDot < 0) {
             return;
         }
-        long rawHost = parseTxnSegment(fileName, pos, hostDot);
-        if (rawHost == PARSE_FAIL) {
+        if (parseTxnSegment(fileName, pos, hostDot) != coverFileHostTxn(postingColumnNameTxn)) {
             return;
         }
-        long postingColumnNameTxn = rawHost == 0 ? COLUMN_NAME_TXN_NONE : rawHost;
         long coveredColumnNameTxn;
         long sealTxn;
         int secondDot = nextDot(fileName, hostDot + 1, fileLen);
@@ -1990,7 +2200,7 @@ public final class PostingIndexUtils {
         if (coveredColumnNameTxn == PARSE_FAIL || sealTxn == PARSE_FAIL) {
             return;
         }
-        visitor.onCoverDataFile(includeIdx, postingColumnNameTxn, coveredColumnNameTxn, sealTxn);
+        visitor.onCoverDataFile(includeIdx, coveredColumnNameTxn, sealTxn);
     }
 
     private static long parseTxnSegment(CharSequence s, int from, int end) {
@@ -2205,21 +2415,200 @@ public final class PostingIndexUtils {
     }
 
     /**
-     * Receives one callback per sealed file discovered by {@link #scanSealedFiles}.
-     * Implementations are typically used to enumerate orphan files for purge or
-     * crash recovery.
+     * Receives one callback per sealed file of the scanned posting column instance
+     * that {@link #scanSealedFiles} discovers. Implementations are typically used to
+     * enumerate orphan files for purge or crash recovery.
      */
     public interface SealedFileVisitor {
 
         /**
-         * Called for each {@code .pc<includeIdx>.<postingColumnNameTxn>.<coveredColumnNameTxn>.<sealTxn>} file.
+         * Called for each {@code .pc<includeIdx>.<postingColumnNameTxn>[.<coveredColumnNameTxn>].<sealTxn>} file.
          */
-        void onCoverDataFile(int includeIdx, long postingColumnNameTxn, long coveredColumnNameTxn, long sealTxn);
+        void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn);
 
         /**
-         * Called for each {@code .pv.<postingColumnNameTxn>.<sealTxn>} file.
+         * Called for each {@code .pv[.<postingColumnNameTxn>].<sealTxn>} file.
          */
-        void onValueFile(long postingColumnNameTxn, long sealTxn);
+        void onValueFile(long sealTxn);
+    }
+
+    /**
+     * Finds a replacement chain's first unused generation without retaining the old filenames.
+     */
+    public static final class RebuildSealTxn implements SealedFileVisitor {
+        private long highestSealTxn;
+
+        public long next(FilesFacade ff, Path path, int plen, CharSequence columnName, long columnNameTxn) {
+            highestSealTxn = readKeyFileGenCounter(ff, path, plen, columnName, columnNameTxn, true);
+            scanSealedFiles(ff, path, plen, columnName, columnNameTxn, this);
+            // The rebuild uses one generation for its first entry and another to seal it.
+            if (highestSealTxn >= Long.MAX_VALUE - 1) {
+                throw CairoException.critical(0).put("posting index sealTxn exhausted [path=").put(path)
+                        .put(", column=").put(columnName).put(']');
+            }
+            return highestSealTxn + 1;
+        }
+
+        @Override
+        public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn) {
+            highestSealTxn = Math.max(highestSealTxn, sealTxn);
+        }
+
+        @Override
+        public void onValueFile(long sealTxn) {
+            highestSealTxn = Math.max(highestSealTxn, sealTxn);
+        }
+    }
+
+    /**
+     * Reusable, allocation-free form of {@link #removeAllSealedFiles}. Owners on
+     * zero-GC paths, such as the writer's synchronous purge, hold one instance
+     * and call {@link #remove} repeatedly. Not thread-safe; one instance per owner.
+     */
+    public static final class SealedFileRemover implements SealedFileVisitor {
+        private final FindVisitor dirEntryVisitor = this::onDirEntry;
+        private CharSequence columnName;
+        private FilesFacade ff;
+        private StringSink fileName;
+        private boolean isAnyFailed;
+        // the .pc files of the host token 0 belong to instance 0, see removeAllSealedFiles()
+        private boolean isCoverDataOfInstanceZero;
+        private long keepSealTxn;
+        private long lastSealTxn;
+        private Path path;
+        private int pathTrimTo;
+        private long postingColumnNameTxn;
+
+        /**
+         * The highest sealTxn among the sealed files the last {@link #remove} call visited, the ones it kept
+         * included, or -1 when it visited none.
+         */
+        public long getLastSealTxn() {
+            return lastSealTxn;
+        }
+
+        @Override
+        public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn) {
+            lastSealTxn = Math.max(lastSealTxn, sealTxn);
+            if (isCoverDataOfInstanceZero || sealTxn == keepSealTxn) {
+                return;
+            }
+            LPSZ p = coverDataFileName(path.trimTo(pathTrimTo), columnName, includeIdx, postingColumnNameTxn, coveredColumnNameTxn, sealTxn);
+            if (!ff.removeQuiet(p) && ff.exists(p)) {
+                isAnyFailed = true;
+            }
+            path.trimTo(pathTrimTo);
+        }
+
+        @Override
+        public void onValueFile(long sealTxn) {
+            lastSealTxn = Math.max(lastSealTxn, sealTxn);
+            if (sealTxn == keepSealTxn) {
+                return;
+            }
+            LPSZ p = valueFileName(path.trimTo(pathTrimTo), columnName, postingColumnNameTxn, sealTxn);
+            if (!ff.removeQuiet(p) && ff.exists(p)) {
+                isAnyFailed = true;
+            }
+            path.trimTo(pathTrimTo);
+        }
+
+        /**
+         * Same contract as {@link #removeAllSealedFiles}.
+         */
+        public boolean remove(
+                FilesFacade ff,
+                Path path,
+                int pathTrimTo,
+                CharSequence columnName,
+                long postingColumnNameTxn
+        ) {
+            return removeExcept(ff, path, pathTrimTo, columnName, postingColumnNameTxn, -1);
+        }
+
+        /**
+         * Keeps the published generation and its cover descriptor, or removes everything for -1.
+         */
+        public boolean removeExcept(
+                FilesFacade ff, Path path, int pathTrimTo, CharSequence columnName, long postingColumnNameTxn, long keepSealTxn
+        ) {
+            this.keepSealTxn = keepSealTxn;
+            this.ff = ff;
+            this.path = path;
+            this.pathTrimTo = pathTrimTo;
+            this.columnName = columnName;
+            this.postingColumnNameTxn = postingColumnNameTxn;
+            this.isAnyFailed = false;
+            this.lastSealTxn = -1;
+            try {
+                if (keepSealTxn < 0) {
+                    LPSZ pciFile = coverInfoFileName(path.trimTo(pathTrimTo), columnName, postingColumnNameTxn);
+                    if (ff.exists(pciFile) && !ff.removeQuiet(pciFile) && ff.exists(pciFile)) {
+                        isAnyFailed = true;
+                    }
+                }
+                // A .pc name writes instance NONE and instance 0 with the same host token 0. Both share a
+                // directory only after a change at table txn 0 in the default partition of a table that is not
+                // partitioned (DROP INDEX, ALTER COLUMN TYPE). Instance NONE committed no rows there and sealed
+                // no .pc file, so every .pc file of the token 0 belongs to instance 0. The change writes
+                // <columnName>.d.0 before it queues the purge of NONE, and only the purge of instance 0, which
+                // takes its .pc files too, removes it.
+                isCoverDataOfInstanceZero = postingColumnNameTxn == COLUMN_NAME_TXN_NONE
+                        && ff.exists(TableUtils.dFile(path.trimTo(pathTrimTo), columnName, 0));
+                fileName = Misc.getThreadLocalSink();
+                ff.iterateDir(path.trimTo(pathTrimTo).$(), dirEntryVisitor);
+                return isAnyFailed;
+            } finally {
+                path.trimTo(pathTrimTo);
+                this.ff = null;
+                this.path = null;
+                this.columnName = null;
+                this.fileName = null;
+            }
+        }
+
+        private void onDirEntry(long pUtf8NameZ, int type) {
+            parseSealedDirEntry(pUtf8NameZ, type, fileName, columnName, postingColumnNameTxn, this);
+        }
+    }
+
+    /**
+     * The sealTxns of the sealed files of a posting column instance, ascending and once each after {@link #sort()}.
+     */
+    public static final class SealedFileTxns implements SealedFileVisitor {
+        private final LongList sealTxns = new LongList();
+
+        public void clear() {
+            sealTxns.clear();
+        }
+
+        public long get(int index) {
+            return sealTxns.getQuick(index);
+        }
+
+        @Override
+        public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn) {
+            add(sealTxn);
+        }
+
+        @Override
+        public void onValueFile(long sealTxn) {
+            add(sealTxn);
+        }
+
+        public int size() {
+            return sealTxns.size();
+        }
+
+        public void sort() {
+            sealTxns.sort();
+        }
+
+        private void add(long sealTxn) {
+            if (sealTxns.indexOf(sealTxn) < 0) {
+                sealTxns.add(sealTxn);
+            }
+        }
     }
 
     /**
@@ -2441,6 +2830,32 @@ public final class PostingIndexUtils {
                         (long) newCap * Long.BYTES,
                         MemoryTag.NATIVE_INDEX_READER);
                 efLowMaskedCapacity = newCap;
+            }
+        }
+    }
+
+    private static final class SealedDirScanner implements FindVisitor {
+        private final StringSink fileName = new StringSink();
+        private CharSequence columnName;
+        private long postingColumnNameTxn;
+        private SealedFileVisitor visitor;
+
+        @Override
+        public void onFind(long pUtf8NameZ, int type) {
+            parseSealedDirEntry(pUtf8NameZ, type, fileName, columnName, postingColumnNameTxn, visitor);
+        }
+
+        void scan(FilesFacade ff, LPSZ dir, CharSequence columnName, long postingColumnNameTxn, SealedFileVisitor visitor) {
+            // No visitor scans again from its callbacks, which would overwrite the scan in progress
+            assert this.visitor == null : "nested sealed file scan";
+            this.columnName = columnName;
+            this.postingColumnNameTxn = postingColumnNameTxn;
+            this.visitor = visitor;
+            try {
+                ff.iterateDir(dir, this);
+            } finally {
+                this.columnName = null;
+                this.visitor = null;
             }
         }
     }

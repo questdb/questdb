@@ -31,6 +31,8 @@ import io.questdb.FactoryProvider;
 import io.questdb.Metrics;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
+import io.questdb.cairo.sql.PartitionFrameDecoder;
+import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.text.TextConfiguration;
@@ -44,11 +46,13 @@ import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.CharSink;
+import io.questdb.tasks.ColumnPurgeTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import java.util.function.ObjIntConsumer;
 
 public class CairoConfigurationWrapper implements CairoConfiguration {
     private final AtomicReference<CairoConfiguration> delegate = new AtomicReference<>();
@@ -102,6 +106,31 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean getAllowTableRegistrySharedWrite() {
         return getDelegate().getAllowTableRegistrySharedWrite();
+    }
+
+    @Override
+    public long getAdaptiveCommitGroupWindowUs() {
+        return getDelegate().getAdaptiveCommitGroupWindowUs();
+    }
+
+    @Override
+    public long getAdaptiveEpochIntervalMs() {
+        return getDelegate().getAdaptiveEpochIntervalMs();
+    }
+
+    @Override
+    public long getAdaptiveEpochMaxRows() {
+        return getDelegate().getAdaptiveEpochMaxRows();
+    }
+
+    @Override
+    public boolean isAdaptiveEpochFlushOnClose() {
+        return getDelegate().isAdaptiveEpochFlushOnClose();
+    }
+
+    @Override
+    public boolean isAdaptiveRecoveryRollForwardEnabled() {
+        return getDelegate().isAdaptiveRecoveryRollForwardEnabled();
     }
 
     @Override
@@ -197,6 +226,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getColumnPurgeTaskPoolCapacity() {
         return getDelegate().getColumnPurgeTaskPoolCapacity();
+    }
+
+    @Override
+    public @Nullable ObjIntConsumer<ColumnPurgeTask> getColumnPurgeTruncateRefusalListener() {
+        return getDelegate().getColumnPurgeTruncateRefusalListener();
     }
 
     @Override
@@ -302,6 +336,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean getDebugWalApplyBlockFailureNoRetry() {
         return getDelegate().getDebugWalApplyBlockFailureNoRetry();
+    }
+
+    @Override
+    public int getDebugWalApplyMaxTxnBlockSize() {
+        return getDelegate().getDebugWalApplyMaxTxnBlockSize();
     }
 
     @Override
@@ -500,6 +539,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getLiveViewCheckpointRepairKeyedScanIndexOpenRows() {
+        return getDelegate().getLiveViewCheckpointRepairKeyedScanIndexOpenRows();
+    }
+
+    @Override
+    public int getLiveViewCheckpointRepairMaxChainedBoundaries() {
+        return getDelegate().getLiveViewCheckpointRepairMaxChainedBoundaries();
+    }
+
+    @Override
     public long getLiveViewCheckpointRepairReplayMaxRows() {
         return getDelegate().getLiveViewCheckpointRepairReplayMaxRows();
     }
@@ -542,6 +591,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public long getLiveViewInMemoryMaxMicros() {
         return getDelegate().getLiveViewInMemoryMaxMicros();
+    }
+
+    @Override
+    public int getLiveViewPartitionCompactStalePercent() {
+        return getDelegate().getLiveViewPartitionCompactStalePercent();
     }
 
     @Override
@@ -645,6 +699,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getMatViewRowExpiryCleanupMaxCachedPartitions() {
+        return getDelegate().getMatViewRowExpiryCleanupMaxCachedPartitions();
+    }
+
+    @Override
+    public double getMatViewRowExpiryCleanupMinExpiredFraction() {
+        return getDelegate().getMatViewRowExpiryCleanupMinExpiredFraction();
+    }
+
+    @Override
     public long getMatViewRowsPerQueryEstimate() {
         return getDelegate().getMatViewRowsPerQueryEstimate();
     }
@@ -719,6 +783,7 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
         return getDelegate().getO3ColumnMemorySize();
     }
 
+
     @Override
     public int getO3CopyQueueCapacity() {
         return getDelegate().getO3CopyQueueCapacity();
@@ -732,6 +797,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getO3LastPartitionMaxSplits() {
         return getDelegate().getO3LastPartitionMaxSplits();
+    }
+
+    @Override
+    public int getO3PartitionMergeAppendFrameCacheSize() {
+        return getDelegate().getO3PartitionMergeAppendFrameCacheSize();
     }
 
     @Override
@@ -750,13 +820,38 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getO3PartitionClusterBinWidth() {
+        return getDelegate().getO3PartitionClusterBinWidth();
+    }
+
+    @Override
+    public int getO3PartitionClusterMaxBins() {
+        return getDelegate().getO3PartitionClusterMaxBins();
+    }
+
+    @Override
+    public int getO3PartitionMaxSplits() {
+        return getDelegate().getO3PartitionMaxSplits();
+    }
+
+    @Override
     public long getO3MinLag() {
         return getDelegate().getO3MinLag();
     }
 
     @Override
+    public int getO3PartitionPreSplitMaxCuts() {
+        return getDelegate().getO3PartitionPreSplitMaxCuts();
+    }
+
+    @Override
     public int getO3OpenColumnQueueCapacity() {
         return getDelegate().getO3OpenColumnQueueCapacity();
+    }
+
+    @Override
+    public int getO3PartitionPreSplitMinPieceMultiple() {
+        return getDelegate().getO3PartitionPreSplitMinPieceMultiple();
     }
 
     @Override
@@ -840,6 +935,131 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getPartitionCompactionAvgRowsPieceLim() {
+        return getDelegate().getPartitionCompactionAvgRowsPieceLim();
+    }
+
+    @Override
+    public long getPartitionCompactionCheckInterval() {
+        return getDelegate().getPartitionCompactionCheckInterval();
+    }
+
+    @Override
+    public long getPartitionCompactionDeadMinSize() {
+        return getDelegate().getPartitionCompactionDeadMinSize();
+    }
+
+    @Override
+    public double getPartitionCompactionDeadRowsRatio() {
+        return getDelegate().getPartitionCompactionDeadRowsRatio();
+    }
+
+    @Override
+    public long getPartitionCompactionDeclineBackoffMax() {
+        return getDelegate().getPartitionCompactionDeclineBackoffMax();
+    }
+
+    @Override
+    public long getPartitionCompactionIdleTimeout() {
+        return getDelegate().getPartitionCompactionIdleTimeout();
+    }
+
+    @Override
+    public long getPartitionCompactionIoBudget() {
+        return getDelegate().getPartitionCompactionIoBudget();
+    }
+
+    @Override
+    public long getPartitionCompactionDeclineBackoffMin() {
+        return getDelegate().getPartitionCompactionDeclineBackoffMin();
+    }
+
+    @Override
+    public int getPartitionCompactionDeclineBackoffMultiplier() {
+        return getDelegate().getPartitionCompactionDeclineBackoffMultiplier();
+    }
+
+    @Override
+    public int getPartitionCompactionHotCommits() {
+        return getDelegate().getPartitionCompactionHotCommits();
+    }
+
+    @Override
+    public int getPartitionCompactionIoCostMultiplier() {
+        return getDelegate().getPartitionCompactionIoCostMultiplier();
+    }
+
+    @Override
+    public int getPartitionCompactionMoveTailDeadRowsPercent() {
+        return getDelegate().getPartitionCompactionMoveTailDeadRowsPercent();
+    }
+
+    @Override
+    public int getPartitionCompactionMoveTailPieceThreshold() {
+        return getDelegate().getPartitionCompactionMoveTailPieceThreshold();
+    }
+
+    @Override
+    public int getPartitionCompactionMoveTailPrefixMultiple() {
+        return getDelegate().getPartitionCompactionMoveTailPrefixMultiple();
+    }
+
+    @Override
+    public int getPartitionCompactionPieceThreshold() {
+        return getDelegate().getPartitionCompactionPieceThreshold();
+    }
+
+    @Override
+    public long getPartitionCompactionSquashIdleTimeout() {
+        return getDelegate().getPartitionCompactionSquashIdleTimeout();
+    }
+
+    @Override
+    public int getPartitionCompactionSquashTargetSizeMultiple() {
+        return getDelegate().getPartitionCompactionSquashTargetSizeMultiple();
+    }
+
+    @Override
+    public long getPartitionCompactionSwapTimeout() {
+        return getDelegate().getPartitionCompactionSwapTimeout();
+    }
+
+    @Override
+    public int getPartitionCompactionTableDeadStopPercent() {
+        return getDelegate().getPartitionCompactionTableDeadStopPercent();
+    }
+
+    @Override
+    public int getPartitionCompactionTableDeadStopTriggerPercent() {
+        return getDelegate().getPartitionCompactionTableDeadStopTriggerPercent();
+    }
+
+    @Override
+    public long getPartitionCompactionTableDeadThreshold() {
+        return getDelegate().getPartitionCompactionTableDeadThreshold();
+    }
+
+    @Override
+    public int getPartitionCompactionTableDeadThresholdPercent() {
+        return getDelegate().getPartitionCompactionTableDeadThresholdPercent();
+    }
+
+    @Override
+    public long getPartitionCompactionTableDeadTrigger() {
+        return getDelegate().getPartitionCompactionTableDeadTrigger();
+    }
+
+    @Override
+    public double getPartitionCompactionTablePressureDeadRatio() {
+        return getDelegate().getPartitionCompactionTablePressureDeadRatio();
+    }
+
+    @Override
+    public long getPartitionCompactionTimeBudgetMs() {
+        return getDelegate().getPartitionCompactionTimeBudgetMs();
+    }
+
+    @Override
     public double getPartitionEncoderParquetBloomFilterFpp() {
         return getDelegate().getPartitionEncoderParquetBloomFilterFpp();
     }
@@ -907,6 +1127,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getPostingIndexAdaptiveDeltaAtOrAbove() {
         return getDelegate().getPostingIndexAdaptiveDeltaAtOrAbove();
+    }
+
+    @Override
+    public int getPostingIndexDirectKeyFloor() {
+        return getDelegate().getPostingIndexDirectKeyFloor();
     }
 
     @Override
@@ -1012,6 +1237,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public long getSequencerCheckInterval() {
         return getDelegate().getSequencerCheckInterval();
+    }
+
+    @Override
+    public long getSequencerCheckMinInterval() {
+        return getDelegate().getSequencerCheckMinInterval();
     }
 
     @Override
@@ -1220,6 +1450,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlJoinSymbolTranslationCacheCapacity() {
+        return getDelegate().getSqlJoinSymbolTranslationCacheCapacity();
+    }
+
+    @Override
     public long getSqlLatestByRowCount() {
         return getDelegate().getSqlLatestByRowCount();
     }
@@ -1237,6 +1472,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getSqlMapMaxResizes() {
         return getDelegate().getSqlMapMaxResizes();
+    }
+
+    @Override
+    public int getSqlMaxGroupingSets() {
+        return getDelegate().getSqlMaxGroupingSets();
     }
 
     @Override
@@ -1267,6 +1507,31 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public double getSqlParallelFilterPreTouchThreshold() {
         return getDelegate().getSqlParallelFilterPreTouchThreshold();
+    }
+
+    @Override
+    public long getSqlParallelHashJoinGroupByBuildParallelMinRows() {
+        return getDelegate().getSqlParallelHashJoinGroupByBuildParallelMinRows();
+    }
+
+    @Override
+    public long getSqlParallelHashJoinGroupByBuildRowsPerPartition() {
+        return getDelegate().getSqlParallelHashJoinGroupByBuildRowsPerPartition();
+    }
+
+    @Override
+    public long getSqlParallelHashJoinGroupByPayloadCopyMaxSize() {
+        return getDelegate().getSqlParallelHashJoinGroupByPayloadCopyMaxSize();
+    }
+
+    @Override
+    public double getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio() {
+        return getDelegate().getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio();
+    }
+
+    @Override
+    public double getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio() {
+        return getDelegate().getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio();
     }
 
     @Override
@@ -1420,6 +1685,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getSymbolCacheMaxSize() {
+        return getDelegate().getSymbolCacheMaxSize();
+    }
+
+    @Override
     public int getSymbolPatternIndexThreshold() {
         return getDelegate().getSymbolPatternIndexThreshold();
     }
@@ -1470,6 +1740,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getTableStorageCacheTTL() {
+        return getDelegate().getTableStorageCacheTTL();
+    }
+
+    @Override
     public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
         return getDelegate().getTelemetryConfiguration();
     }
@@ -1505,6 +1780,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getViewCompileBusyRetryTimeout() {
+        return getDelegate().getViewCompileBusyRetryTimeout();
+    }
+
+    @Override
     public int getViewLexerPoolCapacity() {
         return getDelegate().getViewLexerPoolCapacity();
     }
@@ -1517,6 +1797,21 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public @NotNull VolumeDefinitions getVolumeDefinitions() {
         return getDelegate().getVolumeDefinitions();
+    }
+
+    @Override
+    public long getWalApplyBlockMaxRows() {
+        return getDelegate().getWalApplyBlockMaxRows();
+    }
+
+    @Override
+    public int getWalApplyBlockMemoryPercent() {
+        return getDelegate().getWalApplyBlockMemoryPercent();
+    }
+
+    @Override
+    public long getWalApplyBlockSize() {
+        return getDelegate().getWalApplyBlockSize();
     }
 
     @Override
@@ -1542,6 +1837,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public long getWalApplyTableTimeQuota() {
         return getDelegate().getWalApplyTableTimeQuota();
+    }
+
+    @Override
+    public int getWalApplyWorkerCount() {
+        return getDelegate().getWalApplyWorkerCount();
     }
 
     @Override
@@ -1670,8 +1970,18 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isAdaptiveEpochColumnSyncBatched() {
+        return getDelegate().isAdaptiveEpochColumnSyncBatched();
+    }
+
+    @Override
     public boolean isAllPartitionOperationsAllowed() {
         return getDelegate().isAllPartitionOperationsAllowed();
+    }
+
+    @Override
+    public boolean isWalCommitWritebackDrainEnabled() {
+        return getDelegate().isWalCommitWritebackDrainEnabled();
     }
 
     @Override
@@ -1695,8 +2005,18 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isCommitModeAdaptiveDowngrade() {
+        return getDelegate().isCommitModeAdaptiveDowngrade();
+    }
+
+    @Override
     public boolean isCopierChunkedEnabled() {
         return getDelegate().isCopierChunkedEnabled();
+    }
+
+    @Override
+    public boolean isDebugWriterInvariantCheckEnabled() {
+        return getDelegate().isDebugWriterInvariantCheckEnabled();
     }
 
     @Override
@@ -1715,8 +2035,48 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isLiveViewCheckpointAdaptiveCadenceEnabled() {
+        return getDelegate().isLiveViewCheckpointAdaptiveCadenceEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairIsolatedRuntimeEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairIsolatedRuntimeEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairKeyedReplayEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairKeyedReplayEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairPerSegmentEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairPerSegmentEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSegmentYieldEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairSegmentYieldEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSparsePublicationEnabled() {
+        return getDelegate().isLiveViewCheckpointRepairSparsePublicationEnabled();
+    }
+
+    @Override
     public boolean isLiveViewEnabled() {
         return getDelegate().isLiveViewEnabled();
+    }
+
+    @Override
+    public boolean isLiveViewRebuildRestatementGuardEnabled() {
+        return getDelegate().isLiveViewRebuildRestatementGuardEnabled();
     }
 
     @Override
@@ -1745,8 +2105,18 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isMatViewRowExpiryCleanupEnabled() {
+        return getDelegate().isMatViewRowExpiryCleanupEnabled();
+    }
+
+    @Override
     public boolean isMultiKeyDedupEnabled() {
         return getDelegate().isMultiKeyDedupEnabled();
+    }
+
+    @Override
+    public boolean isO3PartitionMergeAppendEnabled() {
+        return getDelegate().isO3PartitionMergeAppendEnabled();
     }
 
     @Override
@@ -1805,8 +2175,18 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isSqlLatestOnHoistEnabled() {
+        return getDelegate().isSqlLatestOnHoistEnabled();
+    }
+
+    @Override
     public boolean isSqlJitDebugEnabled() {
         return getDelegate().isSqlJitDebugEnabled();
+    }
+
+    @Override
+    public boolean isSqlLatestByJitEnabled() {
+        return getDelegate().isSqlLatestByJitEnabled();
     }
 
     @Override
@@ -1822,6 +2202,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isSqlParallelGroupByEnabled() {
         return getDelegate().isSqlParallelGroupByEnabled();
+    }
+
+    @Override
+    public boolean isSqlParallelHashJoinGroupByEnabled() {
+        return getDelegate().isSqlParallelHashJoinGroupByEnabled();
     }
 
     @Override
@@ -1847,6 +2232,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isSqlParquetRowGroupPruningEnabled() {
         return getDelegate().isSqlParquetRowGroupPruningEnabled();
+    }
+
+    @Override
+    public boolean isSqlStreamGroupByEnabled() {
+        return getDelegate().isSqlStreamGroupByEnabled();
     }
 
     @Override
@@ -1904,8 +2294,33 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public DeltaCheckpoint newDeltaCheckpoint() {
+        return getDelegate().newDeltaCheckpoint();
+    }
+
+    @Override
     public ParquetPartitionDecoder newParquetPartitionDecoder() {
         return getDelegate().newParquetPartitionDecoder();
+    }
+
+    @Override
+    public PartitionDeltaWriter newPartitionDeltaWriter() {
+        return getDelegate().newPartitionDeltaWriter();
+    }
+
+    @Override
+    public PartitionFrameDecoder newPartitionFrameDecoder() {
+        return getDelegate().newPartitionFrameDecoder();
+    }
+
+    @Override
+    public PartitionFrameStateFactory newPartitionFrameStateFactory(TableToken tableToken) {
+        return getDelegate().newPartitionFrameStateFactory(tableToken);
+    }
+
+    @Override
+    public AbstractTimestampFinder newTimestampFinder() {
+        return getDelegate().newTimestampFinder();
     }
 
     public void setDelegate(CairoConfiguration delegate) {

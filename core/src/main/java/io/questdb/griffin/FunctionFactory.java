@@ -118,12 +118,37 @@ public interface FunctionFactory {
         return false;
     }
 
+    /**
+     * Returns true if the first argument of the function names a table, view, materialized view or
+     * live view, whose metadata the function reads, e.g. table_columns(). In a view, such a function
+     * reads the object through the view only when the view's definition names it, which is why
+     * CREATE VIEW and ALTER VIEW record a constant argument among the dependencies of the view, see
+     * {@link SqlExecutionContext.TableFunctionView#isDependency(io.questdb.cairo.TableToken)}.
+     *
+     * @return true if the first argument of the function names a table
+     */
+    default boolean isTableNameFunction() {
+        return false;
+    }
+
     default boolean isWindow() {
         return false;
     }
 
     /**
-     * Creates a new instance of the function.
+     * Creates a new instance of the function. In the process of doing so, it must
+     * carefully manage the lifecycle of the functions supplied in the {@code args}
+     * list. These are the rules:
+     * <ol>
+     *   <li>Every function is closed exactly once.
+     *   <li>When a function's {@link Function#close()} runs, it transitively closes
+     *     all the functions it has retained.
+     *   <li>If this method returns {@code null} or throws an exception, the caller closes
+     *     all the functions in the {@code args} list.
+     *   <li>If this method returns a function, the caller eventually closes that function
+     *     and nothing else.
+     *   <li>This method may modify the {@code args} list.
+     * </ol>
      *
      * @param position            the position in the SQL statement
      * @param args                the list of function arguments

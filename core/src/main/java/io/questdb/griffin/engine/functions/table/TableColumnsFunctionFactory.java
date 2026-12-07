@@ -30,12 +30,20 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.table.ShowColumnsRecordCursorFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class TableColumnsFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getExecutionRequirements() {
+        // resolves the table against the caller or its enclosing view, see SqlExecutionRequirements
+        return SqlExecutionRequirements.DISCLOSES_OBJECTS;
+    }
 
     @Override
     public String getSignature() {
@@ -43,12 +51,22 @@ public class TableColumnsFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isTableNameFunction() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final CharSequence tableName = args.getQuick(0).getStrA(null);
+        final SqlExecutionContext.TableFunctionView view = sqlExecutionContext.getTableFunctionView();
         final TableToken token = sqlExecutionContext.getCairoEngine().getTableTokenIfExists(tableName);
-        if (token == null) {
+        // Outside a view, or when the view's definition does not name the table, an invisible table
+        // fails like a missing one.
+        if (token == null || !sqlExecutionContext.isTableFunctionVisibleAtCompile(token, view)) {
             throw SqlException.$(argPositions.getQuick(0), "table does not exist [table=").put(tableName).put(']');
         }
-        return new CursorFunction(new ShowColumnsRecordCursorFactory(token, argPositions.get(0)));
+        final Function result = new CursorFunction(new ShowColumnsRecordCursorFactory(token, argPositions.get(0), view));
+        Misc.free(args.getQuick(0));
+        return result;
     }
 }

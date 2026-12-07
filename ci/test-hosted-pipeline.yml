@@ -1,6 +1,13 @@
 # macOS/Windows test pipeline.
 # On demand on a PR via `/azp run macwin`, and automatically in the GitHub merge
-# queue via the CI trigger on the ephemeral merge-queue branches.
+# queue via the CI trigger on the ephemeral merge-queue branches. It also starts the
+# full Enterprise run for the PR (stage TriggerEnterpriseCI); that run reports the
+# enterprise-ci check. For a PR with an open same-named Enterprise PR, that run skips its
+# tests; see templates/trigger-enterprise-job.yml.
+#
+# PR builds (test-pipeline.yml) do not run these platforms. Master CI
+# (test-master-pipeline.yml) runs them on master every two hours; this pipeline is the way
+# to run them on a PR before it merges.
 #
 # The macOS legs run on the macOS-15-arm64 image: the plain macOS-14/15/26 Azure
 # images are Intel (x86-64), and x86-64 macOS is no longer a supported platform --
@@ -75,6 +82,10 @@ variables:
   # job timeout.
   - name: MAVEN_RUN_OPTS
     value: "-Dmaven.repo.local=$(MAVEN_CACHE_FOLDER) -Daether.connector.http.retryHandler.count=8 -Daether.connector.http.retryHandler.interval=7500 -Daether.connector.http.retryHandler.intervalMax=120000"
+  # Numbers this branch's runs for templates/select-test-commit-mode.yml, which swaps every test
+  # job's commit mode from one run to the next. A rerun of failed jobs keeps the number.
+  - name: TEST_COMMIT_MODE_RUN
+    value: $[counter(variables['Build.SourceBranch'], 0)]
   - name: MAVEN_VERSION
     value: "version"
   - name: MAVEN_VERSION_OPTION
@@ -92,9 +103,38 @@ stages:
     jobs:
       - template: templates/check-changes-job.yml
 
+  # The full enterprise run: every platform and replication store, Windows included.
+  - stage: TriggerEnterpriseCI
+    displayName: "Trigger Enterprise CI"
+    # An explicit condition drops the implicit succeeded(), so restore it: a queue build
+    # whose CheckChanges stage failed must not post a real enterprise run.
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
+    dependsOn:
+      - CheckChanges
+    jobs:
+      - template: templates/trigger-enterprise-job.yml
+
   - stage: HostedRunTestsBranches
     displayName: "Hosted Running tests"
     dependsOn:
       - CheckChanges
     jobs:
       - template: templates/hosted-jobs.yml
+
+  # Binary smoke test (self-hosted Linux, x86-64 and aarch64).
+  #
+  # Intent: this is deliberately NOT a per-push check. Now that the native
+  # libraries are built from source instead of committed, we want one
+  # end-to-end verification that the packaged distribution builds, starts,
+  # and answers a query. It lives in this pipeline, which runs when a PR
+  # author asks for it (/azp run macwin), in the merge queue, and on the
+  # weekly master schedule declared at the top of this file, so it runs at
+  # most once per PR rather than on every push. Master CI
+  # (test-master-pipeline.yml) runs the same stage on master every two hours.
+  # The self-hosted boxes carry the Rust toolchain, a C compiler, and Docker;
+  # the stage is independent of the hosted macOS/Windows test jobs above.
+  - stage: BinarySmokeTest
+    displayName: "Binary smoke test"
+    dependsOn: []
+    jobs:
+      - template: templates/binary-smoke-test-jobs.yml

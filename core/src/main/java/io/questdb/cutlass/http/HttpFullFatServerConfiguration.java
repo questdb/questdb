@@ -132,6 +132,13 @@ public interface HttpFullFatServerConfiguration extends HttpServerConfiguration 
 
     String getPassword();
 
+    /**
+     * The current QWP WebSocket browser allowlist; custom configurations default to same-origin only.
+     */
+    default BrowserAllowedOrigins getQwpBrowserAllowedOrigins() {
+        return BrowserAllowedOrigins.EMPTY;
+    }
+
     StaticContentProcessorConfiguration getStaticContentProcessorConfiguration();
 
     String getUsername();
@@ -144,8 +151,6 @@ public interface HttpFullFatServerConfiguration extends HttpServerConfiguration 
     }
 
     boolean isQueryCacheEnabled();
-
-    boolean isQwpBrowserTlsTerminationEnabled();
 
     boolean isSettingsReadOnly();
 }

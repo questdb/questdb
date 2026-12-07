@@ -122,6 +122,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             this.queryExecutors.extendAndSet(CompiledQuery.REPAIR, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.UPDATE, this::executeUpdate);
             this.queryExecutors.extendAndSet(CompiledQuery.VACUUM, sendConfirmation);
+            this.queryExecutors.extendAndSet(CompiledQuery.COMPACT, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.BEGIN, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.COMMIT, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.ROLLBACK, sendConfirmation);
@@ -195,7 +196,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 return;
             }
 
-            final RecordCursorFactory factory = context.getSelectCache().poll(state.getQuery());
+            final RecordCursorFactory factory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext.getSecurityContext()));
             if (factory != null) {
                 // queries with sensitive info are not cached, doLog = true
                 if (!state.isSqlExecutionOwnerStarted()) {
@@ -509,7 +510,15 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             for (int retries = 0; ; retries++) {
                 final long compilationStart = nanosecondClock.getTicks();
-                final CompiledQuery cc = compiler.compile(state.getQuery(), sqlExecutionContext);
+                final CompiledQuery cc;
+                // The variables reach this statement's compile and nothing else: an operation
+                // that parses SQL when it executes, such as CREATE TABLE AS, reads the text alone.
+                sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.getQuery());
+                try {
+                    cc = compiler.compile(state.getQuery(), sqlExecutionContext);
+                } finally {
+                    sqlExecutionContext.setQueryVariables(null, null);
+                }
                 state.setQueryType(cc.getType());
                 if (!state.isSqlExecutionOwnerStarted()) {
                     try {
@@ -815,6 +824,9 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         OperationFuture fut = null;
         boolean isAsyncWait = false;
         try {
+            // closeOnDone hands the update operation over. execute() closes it when the statement
+            // completes or fails, a cancelled query and an OOM included, and the future closes
+            // the one it holds.
             fut = cq.execute(sqlExecutionContext, state.getEventSubSequence(), true);
             int waitResult = fut.await(getAsyncWriterStartTimeout(state));
             if (waitResult != OperationFuture.QUERY_COMPLETE) {
@@ -826,12 +838,6 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             final long updatedCount = fut.getAffectedRowsCount();
             metrics.jsonQueryMetrics().markComplete();
             sendUpdateConfirmation(state, keepAliveHeader, updatedCount);
-        } catch (CairoException e) {
-            // close e.g., when the query has been canceled, or we got an OOM
-            if (e.isInterruption() || e.isOutOfMemory()) {
-                Misc.free(cq.getUpdateOperation());
-            }
-            throw e;
         } finally {
             if (!isAsyncWait && fut != null) {
                 fut.close();
@@ -936,6 +942,18 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             state.onResumeBadUtf8(response);
             return false;
         }
+
+        try {
+            state.parseQueryVariables(header);
+        } catch (SqlException e) {
+            state.info().$("invalid variables [msg=").$safe(e.getFlyweightMessage()).I$();
+            state.storeVariablesError(e.getPosition(), e.getFlyweightMessage());
+            header(context.getChunkedResponse(), context, keepAliveHeader, HTTP_BAD_REQUEST);
+            state.onResumeError(context.getChunkedResponse());
+            return false;
+        }
+        // for the log lines of the statements the request runs; the connection clears them
+        context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         return true;
     }
 

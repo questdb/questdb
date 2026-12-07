@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
@@ -59,10 +60,12 @@ public class SplitPartCharFunctionFactory implements FunctionFactory {
         if (delimiterFunc.isConstant()) {
             char delimiter = delimiterFunc.getChar(null);
             if (delimiter == CharConstant.ZERO.getChar(null)) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             } else if (indexFunc.isConstant()) {
                 int index = indexFunc.getInt(null);
                 if (index == Numbers.INT_NULL) {
+                    Misc.freeObjList(args);
                     return StrConstant.NULL;
                 } else if (index == 0) {
                     throw SqlException.$(indexPosition, "field position must not be zero");
@@ -76,6 +79,7 @@ public class SplitPartCharFunctionFactory implements FunctionFactory {
         if (indexFunc.isConstant()) {
             int index = indexFunc.getInt(null);
             if (index == Numbers.INT_NULL) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             } else if (index == 0) {
                 throw SqlException.$(indexPosition, "field position must not be zero");

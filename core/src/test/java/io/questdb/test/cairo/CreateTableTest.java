@@ -33,6 +33,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
@@ -41,6 +42,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.CreateTableOperationFuture;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
@@ -58,6 +61,7 @@ import org.junit.Test;
 import java.io.File;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
@@ -985,6 +989,17 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableNoSyncSkipsPerSymbolColumnMsync() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        final AtomicInteger msyncs = new AtomicInteger();
+        assertMemoryLeak(msyncCountingFacade(msyncs), () -> {
+            final int narrow = createTableCountingMsyncs(msyncs, "narrow", 0);
+            final int wide = createTableCountingMsyncs(msyncs, "wide", 64);
+            assertEquals("NOSYNC must not msync per symbol column", narrow, wide);
+        });
+    }
+
+    @Test
     public void testCreateTableOutOfLinePostingCapacityFails() throws Exception {
         assertException(
                 "CREATE TABLE tab (s SYMBOL, ts TIMESTAMP), INDEX(s TYPE POSTING CAPACITY 64) TIMESTAMP(ts) PARTITION BY DAY",
@@ -1159,6 +1174,18 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableSyncMsyncsEverySymbolColumn() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicInteger msyncs = new AtomicInteger();
+        assertMemoryLeak(msyncCountingFacade(msyncs), () -> {
+            final int narrow = createTableCountingMsyncs(msyncs, "narrow", 0);
+            final int wide = createTableCountingMsyncs(msyncs, "wide", 64);
+            // the symbol offset (.o) and index key (.k) files of each symbol column
+            assertEquals(narrow + 2 * 64, wide);
+        });
+    }
+
+    @Test
     public void testCreateTableUnknownIndexTypeFails() throws Exception {
         assertException(
                 "CREATE TABLE tab (s SYMBOL INDEX TYPE FOOBAR, ts TIMESTAMP) TIMESTAMP(ts)",
@@ -1280,6 +1307,33 @@ public class CreateTableTest extends AbstractCairoTest {
                 int colIndex = metadata.getColumnIndex("s");
                 assertTrue(metadata.isColumnIndexed(colIndex));
                 assertEquals(IndexType.BITMAP, metadata.getColumnIndexType(colIndex));
+            }
+        });
+    }
+
+    @Test
+    public void testCreateTableWithSymbolSectionBeyondOnePage() throws Exception {
+        // Files.PAGE_SIZE is 64KB on Windows and 16KB on macOS arm64, so the table needs 8192 / 2048
+        // symbol columns there. Creating that many column files takes minutes on CI runners.
+        Assume.assumeFalse(Os.isWindows() || Os.isOSX());
+        assertMemoryLeak(() -> {
+            final int symbolCount = (int) (Files.PAGE_SIZE / Long.BYTES);
+            for (String walMode : new String[]{"BYPASS WAL", "WAL"}) {
+                final String table = walMode.equals("WAL") ? "wide_wal" : "wide_bypass";
+                final StringBuilder ddl = new StringBuilder("CREATE TABLE ").append(table).append(" (ts TIMESTAMP");
+                for (int i = 0; i < symbolCount; i++) {
+                    ddl.append(", s").append(i).append(" SYMBOL");
+                }
+                execute(ddl.append(") TIMESTAMP(ts) PARTITION BY DAY ").append(walMode).toString());
+                try (
+                        Path path = new Path().of(configuration.getDbRoot()).concat(engine.verifyTableName(table)).concat(TableUtils.TXN_FILE_NAME);
+                        TxReader txReader = new TxReader(configuration.getFilesFacade()).ofRO(path.$(), ColumnType.TIMESTAMP, PartitionBy.DAY)
+                ) {
+                    assertTrue(configuration.getFilesFacade().length(path.$())
+                            >= TableUtils.TX_BASE_HEADER_SIZE + TableUtils.calculateTxRecordSize(symbolCount * Long.BYTES, 0));
+                    assertTrue(txReader.unsafeLoadAll());
+                    assertEquals(symbolCount, txReader.getSymbolColumnCount());
+                }
             }
         });
     }
@@ -1415,6 +1469,50 @@ public class CreateTableTest extends AbstractCairoTest {
             if (ref.get() != null) {
                 throw new RuntimeException(ref.get());
             }
+        });
+    }
+
+    @Test
+    public void testCtasCopiesAllNullCaseCast() throws Exception {
+        // The cast an all-NULL CASE takes is the follow-up the NULL-column refusal suggests. The copy
+        // read the CASE as an INT, which threw before the CASE folded to the NULL literal.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                      ('2026-04-01T00:00:00.000000Z', 1),
+                      ('2026-04-01T00:30:00.000000Z', -1),
+                      ('2026-04-01T01:00:00.000000Z', NULL)""");
+            drainWalQueue();
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                execute("CREATE TABLE t2 AS (SELECT ts, (CASE WHEN x > 0 THEN NULL END)::int c FROM t) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                drainWalQueue();
+                assertQuery("SELECT \"column\", type FROM table_columns('t2')")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                column\ttype
+                                ts\tTIMESTAMP
+                                c\tINT
+                                """);
+                assertQuery("SELECT ts, c FROM t2")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tc
+                                2026-04-01T00:00:00.000000Z\tnull
+                                2026-04-01T00:30:00.000000Z\tnull
+                                2026-04-01T01:00:00.000000Z\tnull
+                                """);
+                execute("DROP TABLE t2");
+            }
+            // without the cast the CASE stays of the NULL type, which no column can store
+            assertExceptionNoLeakCheck(
+                    "CREATE TABLE t4 AS (SELECT ts, (CASE WHEN x > 0 THEN NULL END) c FROM t)",
+                    0,
+                    "cannot create NULL-type column, please use type cast, e.g. c::type"
+            );
         });
     }
 
@@ -1616,10 +1714,31 @@ public class CreateTableTest extends AbstractCairoTest {
         });
     }
 
+    private static int createTableCountingMsyncs(AtomicInteger msyncs, String table, int symbolCount) throws SqlException {
+        final StringBuilder ddl = new StringBuilder("CREATE TABLE ").append(table).append(" (ts TIMESTAMP");
+        for (int i = 0; i < symbolCount; i++) {
+            ddl.append(", s").append(i).append(" SYMBOL");
+        }
+        ddl.append(") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        msyncs.set(0);
+        execute(ddl);
+        return msyncs.get();
+    }
+
     private static int getTablesInRegistrySize() {
         ObjHashSet<TableToken> bucket = new ObjHashSet<>();
         engine.getTableTokens(bucket, true);
         return bucket.size();
+    }
+
+    private static FilesFacade msyncCountingFacade(AtomicInteger msyncs) {
+        return new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                msyncs.incrementAndGet();
+                super.msync(addr, len, async);
+            }
+        };
     }
 
     private void assertColumnTypes(String[][] columnTypes) throws Exception {

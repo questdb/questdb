@@ -25,18 +25,24 @@
 package io.questdb.test;
 
 import io.questdb.Bootstrap;
+import io.questdb.DynamicPropServerConfiguration;
+import io.questdb.FactoryProviderFactoryImpl;
 import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
+import io.questdb.ServerConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -52,6 +58,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static io.questdb.PropertyKey.*;
 
@@ -90,7 +97,35 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
         return startWithEnvVariables(root, envs);
     }
 
+    /**
+     * As {@link #startWithEnvVariables(String...)}, on the given files facade.
+     */
+    public static TestServerMain startWithEnvVariables(FilesFacade ff, String... envs) {
+        return startWithEnvVariables(root, ff, TestServerMain::new, envs);
+    }
+
     public static TestServerMain startWithEnvVariables(CharSequence root, String... envs) {
+        return startWithEnvVariables(root, null, TestServerMain::new, envs);
+    }
+
+    /**
+     * As {@link #startWithEnvVariables(CharSequence, String...)}, with {@code factory} building the
+     * server from its bootstrap, so a test can start a {@link TestServerMain} subclass.
+     */
+    public static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
+        return startWithEnvVariables(root, null, factory, envs);
+    }
+
+    private static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            @Nullable FilesFacade ff,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
         assert envs.length % 2 == 0;
 
         Map<String, String> envMap = new HashMap<>();
@@ -101,7 +136,7 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
                     : "QuestDB property path passed as env var; use PropertyKey.getEnvVarName(): " + envs[i];
             envMap.put(envs[i], envs[i + 1]);
         }
-        TestServerMain serverMain = new TestServerMain(newBootstrapWithEnvVariables(root, envMap));
+        TestServerMain serverMain = factory.apply(newBootstrapWithEnvVariables(root, envMap, ff));
         try {
             serverMain.start();
             return serverMain;
@@ -227,7 +262,17 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             writer.println(PG_INSERT_CACHE_ENABLED + "=false");
             writer.println(CAIRO_WAL_ENABLED_DEFAULT + "=false");
             writer.println(METRICS_ENABLED + "=false");
+            // The metrics job creates sys.metrics in the background at an arbitrary point after
+            // start(), which makes any test that lists tables, takes a backup or injects file
+            // faults nondeterministic. Tests that exercise persistence opt in explicitly.
+            writer.println(METRICS_PERSIST_ENABLED + "=false");
             writer.println(MEMORY_USAGE_LOG_ENABLED + "=false");
+            // The suite's commit mode, or a fuzz test class's own, so the end-to-end suites exercise the same
+            // path as everything else. These classes extend AbstractTest rather than AbstractCairoTest, so they
+            // never pass through Overrides and would otherwise follow the shipped default.
+            // A caller that wants a different mode passes it in `extra`, which is written after this and
+            // wins on a repeated key.
+            writer.println(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=" + Overrides.getTestCommitMode());
             writer.println(TELEMETRY_ENABLED + "=" + telemetryEnable);
             writer.println(TELEMETRY_DISABLE_COMPLETELY + "=" + !telemetryEnable);
 
@@ -239,6 +284,8 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             writer.println(LINE_UDP_BIND_TO + "=0.0.0.0:" + ilpPort);
             writer.println(LINE_UDP_RECEIVE_BUFFER_SIZE + "=" + ILP_BUFFER_SIZE);
             writer.println(HTTP_FROZEN_CLOCK + "=true");
+            // TESTS ONLY: writer invariant checks, see Overrides
+            writer.println(DEBUG_CAIRO_WRITER_INVARIANT_CHECK_ENABLED + "=true");
 
             // Do not configure worker pools, use default values, e.g. 3 shared pools
             writer.println(SHARED_WORKER_COUNT + "=2");
@@ -318,6 +365,14 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
 
     @NotNull
     protected static Bootstrap newBootstrapWithEnvVariables(CharSequence root, Map<String, String> envs) {
+        return newBootstrapWithEnvVariables(root, envs, null);
+    }
+
+    /**
+     * As {@link #newBootstrapWithEnvVariables(CharSequence, Map)}, on the given files facade,
+     * or on the default one when {@code ff} is null.
+     */
+    protected static Bootstrap newBootstrapWithEnvVariables(CharSequence root, Map<String, String> envs, @Nullable FilesFacade ff) {
         Map<String, String> env = new HashMap<>(System.getenv());
         env.putAll(envs);
         env.put(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED.getEnvVarName(), "false");
@@ -326,6 +381,24 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
                     @Override
                     public Map<String, String> getEnv() {
                         return env;
+                    }
+
+                    @Override
+                    public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
+                        if (ff == null) {
+                            return super.getServerConfiguration(bootstrap);
+                        }
+                        // as PropBootstrapConfiguration, on the given facade
+                        return new DynamicPropServerConfiguration(
+                                bootstrap.getRootDirectory(),
+                                bootstrap.loadProperties(),
+                                getEnv(),
+                                bootstrap.getLog(),
+                                bootstrap.getBuildInformation(),
+                                ff,
+                                bootstrap.getMicrosecondClock(),
+                                FactoryProviderFactoryImpl.INSTANCE
+                        );
                     }
                 },
                 getServerMainArgs(root)

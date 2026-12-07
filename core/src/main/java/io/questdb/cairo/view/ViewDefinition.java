@@ -46,7 +46,19 @@ import org.jetbrains.annotations.NotNull;
  * tables and columns a view references for dependency management and schema validation.
  */
 public class ViewDefinition implements Mutable {
+    /**
+     * Marks a column of {@link #getDependencies()} that the view lends only to a read that sets none of its
+     * OVERRIDABLE variables: a column that only a read whose plan differs from the plan of the view's own SELECT
+     * scans, such as one that keeps a sub-query whole and returns none of its columns, and a column the view's own
+     * SELECT reads through another view that lends it only to such reads, when that SELECT sets none of the other
+     * view's variables. A read that sets a variable can make the view read any column the variable's position sees,
+     * so it reads such a column as the reader. Column names cannot hold the marker.
+     */
+    public static final char OTHER_READ_COLUMN_PREFIX = '?';
+    // every column of the table, lent as the columns OTHER_READ_COLUMN_PREFIX marks
+    public static final String OTHER_READ_WILDCARD = "?*";
     public static final String VIEW_DEFINITION_FILE_NAME = "_view";
+    public static final int VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE = 1;
     public static final int VIEW_DEFINITION_FORMAT_MSG_TYPE = 0;
     /**
      * Maps table names to the set of column names referenced from each table.
@@ -59,9 +71,13 @@ public class ViewDefinition implements Mutable {
      *   <li>"table2" → {"b", "y"}</li>
      * </ul>
      * Used for tracking view invalidation when underlying tables change,
-     * cycle detection, and schema validation.
+     * cycle detection, and schema validation. A reader of the view needs no permission on the columns
+     * listed for a table, {@code *} standing for every column of it. A column marked with
+     * {@link #OTHER_READ_COLUMN_PREFIX}, and {@link #OTHER_READ_WILDCARD}, are lent only to a read
+     * that sets none of the view's OVERRIDABLE variables.
      */
     private final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
+    private boolean isAudited;
     private long seqTxn = -1L;
     private String viewSql;
     private TableToken viewToken;
@@ -88,11 +104,32 @@ public class ViewDefinition implements Mutable {
         }
     }
 
+    /**
+     * Writes the definition block, and the extra block only for a view that is actually audited.
+     * <p>
+     * Emitting the extra block unconditionally would change the on-disk shape of every view for a
+     * flag that is false on all but the few that opted in. Writing it only when set keeps a
+     * non-audited view's file byte-identical to what a build without auditing writes, so rolling
+     * back to such a build is a non-event for it. An audited view does carry the extra block; an
+     * older build reads the definition block and stops, so it still loads the view, but if it then
+     * rewrites the definition - an ALTER VIEW, a CREATE OR REPLACE VIEW, or a checkpoint it
+     * takes - the flag is dropped, and rolling forward again reads the view as not audited. That is
+     * the one thing a downgrade costs, and it costs it only for views that opted in.
+     */
     public static void append(@NotNull ViewDefinition viewDefinition, @NotNull BlockFileWriter writer) {
         final AppendableBlock block = writer.append();
         append(viewDefinition, block);
         block.commit(VIEW_DEFINITION_FORMAT_MSG_TYPE);
+        if (viewDefinition.isAudited()) {
+            final AppendableBlock extra = writer.append();
+            appendExtra(viewDefinition, extra);
+            extra.commit(VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE);
+        }
         writer.commit();
+    }
+
+    public static void appendExtra(@NotNull ViewDefinition viewDefinition, @NotNull AppendableBlock block) {
+        block.putBool(viewDefinition.isAudited());
     }
 
     public static void readFrom(
@@ -104,17 +141,40 @@ public class ViewDefinition implements Mutable {
     ) {
         path.trimTo(rootLen).concat(viewToken.getDirName()).concat(VIEW_DEFINITION_FILE_NAME);
         reader.of(path.$());
+        boolean hasDefinitionBlock = false;
+        // Collected rather than applied as it is read: readDefinitionBlock() ends in init(), which
+        // resets the flag, so an extra block read before the definition block would be silently
+        // undone by it. The loop is written to walk blocks in any order, and the flag has to
+        // survive that - a compliance marking that fails open on a reordered file is worse than
+        // one that fails loudly.
+        boolean isAudited = false;
         final BlockFileReader.BlockCursor cursor = reader.getCursor();
         while (cursor.hasNext()) {
             final ReadableBlock block = cursor.next();
             if (block.type() == VIEW_DEFINITION_FORMAT_MSG_TYPE) {
+                hasDefinitionBlock = true;
                 readDefinitionBlock(destDefinition, block, viewToken);
-                return;
+                // keep going, the extra block may follow
+                continue;
+            }
+            if (block.type() == VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE) {
+                isAudited = readExtraBlock(block);
+                // Keep going rather than return: a file carrying the extra block but no definition
+                // block has no view SQL to build from, and returning here would hand back an empty
+                // definition instead of reaching the check below.
+                continue;
             }
         }
-        throw CairoException.critical(0)
-                .put("cannot read view definition, block not found [path=").put(path)
-                .put(']');
+
+        if (!hasDefinitionBlock) {
+            throw CairoException.critical(0)
+                    .put("cannot read view definition, block not found [path=").put(path)
+                    .put(']');
+        }
+        // A file with no extra block is either a view created before auditing existed or one
+        // that never opted in - append() writes the block only when the flag is set. Both read
+        // back as not audited, which is the local's initial value.
+        destDefinition.isAudited = isAudited;
     }
 
     @Override
@@ -122,6 +182,7 @@ public class ViewDefinition implements Mutable {
         viewToken = null;
         viewSql = null;
         seqTxn = -1L;
+        isAudited = false;
         dependencies.clear();
     }
 
@@ -144,23 +205,37 @@ public class ViewDefinition implements Mutable {
     public void init(
             @NotNull TableToken viewToken,
             @NotNull String viewSql,
-            long seqTxn
+            long seqTxn,
+            boolean isAudited
     ) {
         this.viewToken = viewToken;
         this.viewSql = viewSql;
         this.seqTxn = seqTxn;
+        this.isAudited = isAudited;
     }
 
     public void init(
             @NotNull TableToken viewToken,
             @NotNull String viewSql,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
-            long seqTxn
+            long seqTxn,
+            boolean isAudited
     ) {
-        init(viewToken, viewSql, seqTxn);
+        init(viewToken, viewSql, seqTxn, isAudited);
 
         // shallow copy, all table and column names should be string objects in the dependencies map
         this.dependencies.putAll(dependencies);
+    }
+
+    /**
+     * Reports whether queries reading this view emit a row into the view audit table.
+     * {@code CREATE VIEW ... WITH AUDIT} sets the flag, and the definition's extra block carries
+     * it. {@link #append(ViewDefinition, BlockFileWriter)} writes that block only when the flag is
+     * set, so a view that never opted in - including any view created before auditing existed -
+     * has no extra block and reads back as not audited.
+     */
+    public boolean isAudited() {
+        return isAudited;
     }
 
     private static void readDefinitionBlock(
@@ -206,6 +281,15 @@ public class ViewDefinition implements Mutable {
             dependencies.put(tableName, columns);
         }
 
-        destDefinition.init(viewToken, viewSqlStr, seqTxn);
+        destDefinition.init(viewToken, viewSqlStr, seqTxn, false);
+    }
+
+    /**
+     * Returns the flag rather than writing it, so that {@link #readFrom} owns when it is applied -
+     * see the comment there on block order.
+     */
+    private static boolean readExtraBlock(ReadableBlock block) {
+        assert block.type() == VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE;
+        return block.getBool(0);
     }
 }

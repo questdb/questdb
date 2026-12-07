@@ -36,8 +36,10 @@ import io.questdb.std.ObjectStackPool;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.tasks.PostingSealPurgeTask;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.function.BooleanSupplier;
 
 /**
  * Interface for column index writers.
@@ -46,6 +48,15 @@ import java.io.Closeable;
  * implementations that all conform to this interface.
  */
 public interface IndexWriter extends Closeable, Mutable {
+
+    /**
+     * Releases this writer's resources because the files it has open were rewritten, out from under it, by a different
+     * writer instance - this writer's own view of them (cached sizes, pending generations, anything still unsealed) is
+     * entirely superseded and must not be persisted in any form: no truncate, and - unlike {@link #closeNoTruncate()}.
+     */
+    default void abandon() {
+        closeNoTruncate();
+    }
 
     /**
      * Adds a key-value pair to the index.
@@ -65,12 +76,24 @@ public interface IndexWriter extends Closeable, Mutable {
     void closeNoTruncate();
 
     /**
-     * Commits the index to disk based on the configuration's commit mode.
+     * Publishes buffered index writes and flushes them according to the owning writer's commit mode
+     * (see {@link #setCommitMode(int)}).
      */
     void commit();
 
     default void commitDense() {
         commit();
+    }
+
+    /**
+     * Passes the owning writer's commit mode to this indexer, so {@link #commit()} flushes at the grade that
+     * writer commits under: a table not yet enrolled in adaptive runs at SYNC while the instance runs
+     * ADAPTIVE. Under {@link io.questdb.cairo.CommitMode#ADAPTIVE}, {@link #commit()} publishes buffered
+     * writes but does not flush, same as {@code CommitMode.appliesColumnSync} for columns.
+     *
+     * @param commitMode the mode the owning writer commits under
+     */
+    default void setCommitMode(int commitMode) {
     }
 
     default void configureCovering(
@@ -208,6 +231,18 @@ public interface IndexWriter extends Closeable, Mutable {
 
     default void of(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn) {
         of(path, name, columnNameTxn);
+    }
+
+    /**
+     * Same as {@link #of(Path, CharSequence, long, long, long)}, but for a caller that has already established the
+     * column had no data before the writer session now reopening it began - so any file really sitting under this path
+     * is that same session's own earlier, already-committed-to-disk write, not something an older commit left behind.
+     *
+     * @param allowFreshIfMissing true to skip the key-file existence probe in favor of a weaker validity check when
+     *                            reopening; false preserves {@link #of(Path, CharSequence, long, long, long)}
+     */
+    default void of(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn, boolean allowFreshIfMissing) {
+        of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn);
     }
 
     /**
@@ -350,6 +385,17 @@ public interface IndexWriter extends Closeable, Mutable {
     }
 
     /**
+     * As {@link #setNextTxnAtSeal(long)}, for a seal of the owner's commit in progress. Before such a seal waits
+     * for a value or cover file it wrote, it asks {@code isCoveredBySavePoint}. True means that the owner's next
+     * save point makes the file durable, and that a power loss before that save point makes recovery drop the
+     * seal's chain entry and delete its files, so the seal leaves the file to the save point. The key file is
+     * flushed either way. The writer asks until the next call of either overload, or until it is closed.
+     */
+    default void setNextTxnAtSeal(long txnAtSeal, BooleanSupplier isCoveredBySavePoint) {
+        setNextTxnAtSeal(txnAtSeal);
+    }
+
+    /**
      * Installs partition path, column name, columnNameTxn and the upcoming
      * table txn that the next {@link #openFromO3Context} call will consume.
      * Lets the O3 copy path defer the actual {@code of(...)} to the worker
@@ -358,17 +404,22 @@ public interface IndexWriter extends Closeable, Mutable {
      * Default is no-op: BitmapIndexWriter still uses fd-based of() in the
      * O3 path. POSTING overrides to stash these for the path-based open
      * that follows in {@link #openFromO3Context}.
+     *
+     * @param hasNoFiles true when the caller has just removed every file of the column instance from the directory:
+     *                   a new index then needs no directory listing to start past what was there
      */
-    default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn) {
+    default void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn, boolean hasNoFiles) {
     }
 
     /**
-     * Records the partition timestamp and name-txn on the writer so a deferred
-     * seal-purge task can reconstruct the value-file directory after the writer
-     * is freed. The path-based of(...) overloads used by the parquet rebuild do
-     * not carry these. No-op for writers without a seal-purge outbox (e.g. BITMAP).
+     * Addresses the seal purges the writer records to the value-file directory of the partition at
+     * {@code partitionTimestamp} and {@code partitionNameTxn}, which the path-based of(...) overloads do not carry,
+     * and has every commit hand them to {@code purgeSink}: the owner may free the writer before the table commit lands,
+     * and {@link #close()} drops an outbox it still holds. A null sink leaves them for the owner to publish. The
+     * context outlives of() and close(), so an owner sets it whenever it points the writer at a directory. No-op for
+     * writers without a seal-purge outbox (e.g. BITMAP).
      */
-    default void setPartitionContext(long partitionTimestamp, long partitionNameTxn) {
+    default void setPartitionContext(long partitionTimestamp, long partitionNameTxn, @Nullable PostingSealPurgeSink purgeSink) {
     }
 
     /**

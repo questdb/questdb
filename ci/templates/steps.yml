@@ -5,6 +5,31 @@ parameters:
   - name: isHetznerAptMirrorEnabled
     type: boolean
     default: true
+  # Name of a pipeline artifact holding this platform's prebuilt Rust library
+  # (rust-build-job.yml). Empty: Maven compiles the crate in this job.
+  - name: prebuiltRustArtifact
+    type: string
+    default: ''
+  - name: testTimeoutInMinutes
+    type: number
+    default: 55
+  - name: artifactNameSuffix
+    type: string
+    default: ""
+  # Master CI and the macwin pipeline run every test shard on several jobs at once (the Linux
+  # legs of one stage, or the macOS and Windows halves of the hosted jobs). Name those jobs
+  # here, space-separated, and select-test-commit-mode.yml puts half of them on NOSYNC and half
+  # on ADAPTIVE, swapping them on the branch's next run. Empty leaves the suite default
+  # (ADAPTIVE) in place, as in the fuzz and adaptive-soak pipelines. The coverage legs
+  # of a PR build name no group either: they run each shard once, always on NOSYNC (see
+  # TEST_COMMIT_MODE_OPT below).
+  - name: testCommitModeGroup
+    type: string
+    default: ""
+  # This job's name within testCommitModeGroup.
+  - name: testCommitModeMember
+    type: string
+    default: ""
 
 steps:
   - ${{ if eq(parameters.isCheckoutEnabled, true) }}:
@@ -38,6 +63,22 @@ steps:
         # Direct-to-Central path: keep historical behaviour (no connection reuse).
         echo "##vso[task.setvariable variable=MAVEN_KEEPALIVE_OPT]-Dhttp.keepAlive=false"
       fi
+      # The test commit mode. Defined here because this step runs in every job, and the test
+      # tasks would otherwise pass the undefined macro to Maven as literal text.
+      #   - The coverage and plain-* legs of a PR build run NOSYNC, the mode a table commits in unless it
+      #     is configured otherwise. ADAPTIVE is tested on master, where the platform legs
+      #     alternate the two modes. Fuzz test classes ignore this setting and draw their own
+      #     mode in every run.
+      #   - Empty everywhere else, which leaves the suite default (ADAPTIVE) in place.
+      # select-test-commit-mode.yml runs later and overrides this for a job in a group.
+      if [ "$(Build.Reason)" = "PullRequest" ] && [[ "$(testset)" == coverage* || "$(testset)" == plain* ]]; then
+        echo "##vso[task.setvariable variable=TEST_COMMIT_MODE_OPT]-Dquestdb.test.commit.mode=nosync"
+      else
+        echo "##vso[task.setvariable variable=TEST_COMMIT_MODE_OPT]"
+      fi
+      # Empty unless the Windows-only step before the tests moves the test root. Defined here for the
+      # same reason.
+      echo "##vso[task.setvariable variable=TEST_TMPDIR_OPT]"
     displayName: "Select Maven settings (local proxy vs default)"
   - bash: |
       rm -rf /tmp/junit* /tmp/surefire-agent /tmp/libquestdbr* /tmp/libqdbsqllogic*
@@ -91,6 +132,9 @@ steps:
         ne(variables['poolName'], 'hetzner-incus-arm'),
         ne(variables['poolName'], 'hetzner-incus-zfs')
       )
+  # System.PhaseName, not System.JobName: for a job without a matrix,
+  # System.JobName is "__default", so a JobName check never matches the graal
+  # job and this step silently replaced GraalVM with OpenJDK on that leg.
   - bash: |
       JAVA_PATH="/usr/lib/jvm/java-25-openjdk-amd64"
       echo "##vso[task.setvariable variable=JAVA_HOME]$JAVA_PATH"
@@ -99,7 +143,7 @@ steps:
     displayName: "Activate JDK 25 (openjdk amd64)"
     condition: |
       and(
-        ne(variables['System.JobName'], 'linux_x64_graal'),
+        ne(variables['System.PhaseName'], 'linux_x64_graal'),
         or(
           eq(variables['poolName'], 'hetzner-incus'),
           eq(variables['poolName'], 'hetzner-incus-zfs')
@@ -120,7 +164,7 @@ steps:
       echo "JAVA_HOME will be set to: $JAVA_PATH"
     displayName: "Activate GraalVM 25"
     condition: |
-      eq(variables['System.JobName'], 'linux_x64_graal')
+      eq(variables['System.PhaseName'], 'linux_x64_graal')
   # Compile the client's native library from source when building it as a
   # -SNAPSHOT (local-client). A Maven-Central client ships the binaries in its
   # jar, so this is a no-op there. Runs after JDK activation so $JAVA_HOME points
@@ -206,9 +250,57 @@ steps:
       destinationFolder: "$(build.sourcesdirectory)/maven"
     condition: and(ne(variables['MAVEN_VERSION_OPTION'], 'Default'), ne(variables.MVN_CACHE_RESTORED, 'true'))
 
-  - script: python3 .github/prepare_rust_env.py --export-cargo-install-env --match core/rust/qdbr/rust-toolchain.toml
-    displayName: "Ensure Rust is installed"
-    # Note, the `prepare_rust_env.py` script exports a number of variables.
+  # Where the Rust library comes from. With prebuiltRustArtifact, the leg tests against the
+  # library a rust-build-job.yml job published instead of compiling the crate; RUST_NATIVE_ARGS
+  # carries the Maven flags for that. It is set on every agent, empty where Maven compiles the
+  # crate itself, because an undefined $(VAR) would reach Maven as literal text. Coverage legs
+  # never pass an artifact: they need the library instrumented for coverage (qdbr-coverage).
+  - ${{ if ne(parameters.prebuiltRustArtifact, '') }}:
+      - task: DownloadPipelineArtifact@2
+        displayName: "Download prebuilt Rust library"
+        inputs:
+          buildType: current
+          artifactName: ${{ parameters.prebuiltRustArtifact }}
+          targetPath: $(Pipeline.Workspace)/qdbr-native
+      - bash: echo "##vso[task.setvariable variable=RUST_NATIVE_ARGS]-DskipNative -Dqdbr.prebuilt.dir=$(Pipeline.Workspace)/qdbr-native"
+        displayName: "Use prebuilt Rust library"
+  - ${{ else }}:
+      - bash: echo "##vso[task.setvariable variable=RUST_NATIVE_ARGS]"
+        displayName: "Use Maven-built Rust library"
+      - script: python3 .github/prepare_rust_env.py --export-cargo-install-env --match core/rust/qdbr/rust-toolchain.toml
+        displayName: "Ensure Rust is installed"
+        # Note, the `prepare_rust_env.py` script exports a number of variables.
+      # A PR that changes no Rust file tests against the cached release library (qdbr-cache.yml).
+      # A PR that changes Rust neither reads nor writes the cache: its legs compile the library
+      # instrumented for coverage (qdbr-coverage).
+      - template: qdbr-cache.yml
+        parameters:
+          condition: |
+            and(
+              succeeded(),
+              eq(variables['os'], 'Linux'),
+              eq(variables['SOURCE_CODE_CHANGED'], 'true'),
+              ne(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+              ne(variables['System.PullRequest.IsFork'], 'true'),
+              or(startsWith(variables['testset'], 'coverage'), startsWith(variables['testset'], 'plain'))
+            )
+      # The folder must exist when the job ends, or the cache task fails to save it. A restored
+      # folder without the library counts as a miss.
+      - bash: |
+          mkdir -p "$(Pipeline.Workspace)/qdbr-cache"
+          if [ -s "$(Pipeline.Workspace)/qdbr-cache/libquestdbr.so" ]; then
+            echo "##vso[task.setvariable variable=RUST_NATIVE_ARGS]-DskipNative -Dqdbr.prebuilt.dir=$(Pipeline.Workspace)/qdbr-cache"
+          fi
+        displayName: "Use cached Rust library"
+        condition: |
+          and(
+            succeeded(),
+            eq(variables['os'], 'Linux'),
+            eq(variables['SOURCE_CODE_CHANGED'], 'true'),
+            ne(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+            ne(variables['System.PullRequest.IsFork'], 'true'),
+            or(startsWith(variables['testset'], 'coverage'), startsWith(variables['testset'], 'plain'))
+          )
 
   - template: install-llvm.yml
     parameters:
@@ -219,6 +311,12 @@ steps:
           ne(variables['System.PullRequest.IsFork'], 'true')
         )
 
+  - ${{ if ne(parameters.testCommitModeGroup, '') }}:
+      - template: select-test-commit-mode.yml
+        parameters:
+          group: ${{ parameters.testCommitModeGroup }}
+          member: ${{ parameters.testCommitModeMember }}
+
   - task: Maven@3
     displayName: "Compile with Maven"
     inputs:
@@ -227,7 +325,7 @@ steps:
       mavenPomFile: "pom.xml"
       mavenOptions: "$(MAVEN_OPTS)"
       goals: "compile"
-      options: "-s $(MAVEN_SETTINGS_FILE) $(javadoc_step) -DskipTests -P build-web-console$(javadoc_profile) -P qdbr-release $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS)"
+      options: "-s $(MAVEN_SETTINGS_FILE) $(javadoc_step) -DskipTests -P build-web-console$(javadoc_profile) $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS)"
       jdkVersionOption: $(jdk)
     # succeeded() explicitly: a bare variable condition replaces Azure's implicit
     # succeeded() guard, so without it this step runs after an earlier step (e.g.
@@ -240,6 +338,45 @@ steps:
           eq(variables['testset'], 'none'),
           eq(variables['SOURCE_CODE_CHANGED'], 'false')
         )
+      )
+  # On Windows the test root goes to the agent temp directory, on D:. The default java.io.tmpdir is
+  # %TEMP% on C:, which takes about ten times longer to flush than D:, and adaptive commit mode flushes
+  # on every commit. Use $(Agent.TempDirectory), never a literal D:, because Microsoft may change the
+  # drive layout of the hosted agents. The JVM does not create java.io.tmpdir, so the directory must
+  # exist first.
+  - powershell: |
+      New-Item -ItemType Directory -Force "$(Agent.TempDirectory)/qdb-test" | Out-Null
+      Write-Host "##vso[task.setvariable variable=TEST_TMPDIR_OPT]-DtestTmpDirArg=-Djava.io.tmpdir=$(Agent.TempDirectory)/qdb-test"
+    displayName: "Create the test root on the agent temp drive"
+    condition: and(succeeded(), eq(variables['os'], 'Windows'))
+  - task: Maven@3
+    displayName: "Run tests (prebuilt Rust library)"
+    inputs:
+      mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
+      mavenDirectory: '$(build.sourcesdirectory)/maven/apache-maven-$(MAVEN_VERSION)'
+      mavenPomFile: "pom.xml"
+      mavenOptions: "-Xlog:gc -Dfile.encoding=UTF-8 $(MAVEN_OPTS)"
+      goals: "clean test"
+      options: "-s $(MAVEN_SETTINGS_FILE) --batch-mode --quiet $(TEST_REACTOR_ARGS) -Dtest.include=$(includeTests)
+        -Dtest.exclude=$(excludeTests)
+        -Dout=$(Build.SourcesDirectory)/ci/qlog.conf
+        -DfailIfNoTests=false
+        -Dsurefire.failIfNoSpecifiedTests=false
+        $(WEB_CONSOLE_PROFILE)
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_TMPDIR_OPT)"
+      jdkVersionOption: $(jdk)
+      ${{ if ne(parameters.testCommitModeGroup, '') }}:
+        testRunTitle: "$(TEST_RUN_TITLE)"
+    env:
+      QDB_TEST_WINDOWS_SYMLINKS: "1"
+    timeoutInMinutes: ${{ parameters.testTimeoutInMinutes }}
+    # succeeded() explicitly: see "Compile with Maven" above.
+    condition: |
+      and(
+        succeeded(),
+        eq(variables['testset'], 'all'),
+        eq(variables['SOURCE_CODE_CHANGED'], 'true'),
+        or(eq(variables['os'], 'Windows'), eq(variables['os'], 'macOS'))
       )
   - task: Maven@3
     displayName: "Run tests"
@@ -255,18 +392,42 @@ steps:
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
         $(WEB_CONSOLE_PROFILE)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT)"
       jdkVersionOption: $(jdk)
+      ${{ if ne(parameters.testCommitModeGroup, '') }}:
+        testRunTitle: "$(TEST_RUN_TITLE)"
     env:
       QDB_TEST_WINDOWS_SYMLINKS: "1"
-    timeoutInMinutes: 55
+    # Defaults to 55, matching master's previous hardcoded value; the adaptive
+    # nightly overrides it (165 / 315) for its long single-JVM passes.
+    timeoutInMinutes: ${{ parameters.testTimeoutInMinutes }}
     # succeeded() explicitly: see "Compile with Maven" above.
+    # A coverage leg takes this plain run when the change needs no coverage (no main Java
+    # and no Rust file changed, e.g. a test-only change): the coverage legs are the only
+    # test legs of a PR build, so they must run the tests either way. The plain-* legs of
+    # self-hosted-cover-jobs.yml (the fuzz tests) always take it.
     condition: |
       and(
         succeeded(),
-        eq(variables['testset'], 'all'),
-        eq(variables['SOURCE_CODE_CHANGED'], 'true')
+        eq(variables['SOURCE_CODE_CHANGED'], 'true'),
+        eq(variables['os'], 'Linux'),
+        or(
+          eq(variables['testset'], 'all'),
+          and(
+            startsWith(variables['testset'], 'coverage'),
+            ne(variables['System.PullRequest.IsFork'], 'true'),
+            ne(variables['CODE_COVERAGE_TOOL_OPTION'], 'JaCoCo'),
+            ne(variables['RUST_SOURCE_CODE_CHANGED'], 'true')
+          ),
+          and(
+            startsWith(variables['testset'], 'plain'),
+            ne(variables['System.PullRequest.IsFork'], 'true')
+          )
+        )
       )
+  - ${{ if ne(parameters.testCommitModeGroup, '') }}:
+      - template: verify-test-commit-mode.yml
+
   - bash: find . -name '*.profraw' -delete
     displayName: "Clean stale profraw files"
     condition: |
@@ -285,7 +446,7 @@ steps:
       goals: "install"
       options: "-s $(MAVEN_SETTINGS_FILE) --batch-mode -pl core -am -DskipTests
         -P build-web-console
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS)"
       jdkVersionOption: $(jdk)
     # succeeded() explicitly: see "Compile with Maven" above.
     condition: |
@@ -298,24 +459,57 @@ steps:
             eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true')
         )
       )
+  # qdbr-coverage builds the Rust library in debug mode with coverage instrumentation, which
+  # slows every test that works in Rust. Only a PR that changes Rust reads that coverage, so
+  # every other PR keeps the release library the pre-build compiled.
+  - bash: |
+      if [ "$(RUST_SOURCE_CODE_CHANGED)" = "true" ]; then
+        echo "##vso[task.setvariable variable=COVERAGE_PROFILES]jacoco,qdbr-coverage,build-web-console"
+      else
+        echo "##vso[task.setvariable variable=COVERAGE_PROFILES]jacoco,build-web-console"
+      fi
+      # JaCoCo instruments only the classes the PR changed; instrumenting every class makes
+      # the tests up to 2.6x slower. COVERAGE_DIFF (check-changes-job.yml) lists them as
+      # +:*.Foo,+:*.Bar; the agent takes *.Foo*:*.Bar*, where the trailing * adds nested
+      # classes. +:* means a build with no PR, which measures everything; -:* means a PR that
+      # changed no Java class, which runs here only for its Rust coverage.
+      case "$COVERAGE_DIFF" in
+        '+:*' | '') INCLUDES='*' ;;
+        '-:*') INCLUDES='no.java.class.changed' ;;
+        *) INCLUDES=$(echo "$COVERAGE_DIFF" | tr -cd 'A-Za-z0-9_*.,:+' | sed -e 's/+:\([^,]*\)/\1*/g' -e 's/,/:/g') ;;
+      esac
+      echo "##vso[task.setvariable variable=COVERAGE_INCLUDES]$INCLUDES"
+    displayName: "Select coverage profiles and classes"
+    condition: startsWith(variables['testset'], 'coverage')
+    env:
+      COVERAGE_DIFF: $(COVERAGE_DIFF)
   - task: Maven@3
     displayName: "Run tests with Coverage (jemalloc)"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
       mavenDirectory: "$(build.sourcesdirectory)/maven/apache-maven-$(MAVEN_VERSION)"
-      mavenPomFile: "core/pom.xml"
+      # The root pom, not core/pom.xml: the coverage legs are the only test legs of a PR
+      # build, so linux-other also runs the client, compat and utils tests; the other legs
+      # narrow the reactor to core with TEST_REACTOR_ARGS. Only core's coverage is read:
+      # compat and utils define no jacoco profile, and nothing collects the client's
+      # jacoco.exec.
+      mavenPomFile: "pom.xml"
       mavenOptions: "-Xlog:gc -Dfile.encoding=UTF-8 $(MAVEN_OPTS)"
       goals: "test"
-      options: "-s $(MAVEN_SETTINGS_FILE) --batch-mode -Dtest.include=$(includeTests)
+      options: "-s $(MAVEN_SETTINGS_FILE) --batch-mode $(TEST_REACTOR_ARGS) -Dtest.include=$(includeTests)
         -Dtest.exclude=$(excludeTests)
         -Dout=$(Build.SourcesDirectory)/ci/qlog.conf
-        -P jacoco,qdbr-coverage,build-web-console
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS)"
+        -DfailIfNoTests=false
+        -Dsurefire.failIfNoSpecifiedTests=false
+        -P $(COVERAGE_PROFILES)
+        -Dcoverage.includes=$(COVERAGE_INCLUDES)
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT)"
       jdkVersionOption: $(jdk)
     env:
       QDB_TEST_WINDOWS_SYMLINKS: "1"
       LD_PRELOAD: $(Build.SourcesDirectory)/core/src/main/bin/linux-x86-64/libjemalloc.so
-    timeoutInMinutes: 55
+    # Below the 80-minute job timeout of the coverage legs, less their setup and pre-build.
+    timeoutInMinutes: 70
     # succeeded() explicitly: see "Compile with Maven" above.
     condition: |
       and(
@@ -328,7 +522,31 @@ steps:
         )
       )
 
-  - bash: find . -type f -name 'hs_*.log' -exec sh -c 'x="{}"; mv "$x" "$(ARCHIVED_CRASH_LOG)"' \;
+  # On a cache miss Maven compiled the library; put it where the cache task saves it from when
+  # the job ends. The task saves only after a job that succeeded. A failed copy must not fail
+  # a leg whose tests passed: it leaves an empty entry, which reads as a miss.
+  - bash: |
+      if [ ! -e "$(Pipeline.Workspace)/qdbr-cache/libquestdbr.so" ]; then
+        cp core/target/classes/io/questdb/bin/linux-*/libquestdbr.so "$(Pipeline.Workspace)/qdbr-cache/" \
+          || echo "##vso[task.logissue type=warning]no Rust library to cache"
+      fi
+    displayName: "Hand the Rust library to the cache"
+    condition: |
+      and(
+        succeeded(),
+        eq(variables['os'], 'Linux'),
+        eq(variables['SOURCE_CODE_CHANGED'], 'true'),
+        ne(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+        ne(variables['System.PullRequest.IsFork'], 'true'),
+        or(startsWith(variables['testset'], 'coverage'), startsWith(variables['testset'], 'plain'))
+      )
+
+  - bash: |
+      echo "##vso[task.setvariable variable=HAS_CRASH_DUMP]false"
+      find . -type f -name 'hs_*.log' -exec sh -c 'mv "$1" "$2"' _ {} "$(ARCHIVED_CRASH_LOG)" \;
+      if [ -f "$(ARCHIVED_CRASH_LOG)" ]; then
+        echo "##vso[task.setvariable variable=HAS_CRASH_DUMP]true"
+      fi
     displayName: "Tests failed -- rename crash dump"
     workingDirectory: $(Build.SourcesDirectory)/core/
     condition: and(failed(), not(eq(variables['os'], 'Windows')))
@@ -336,18 +554,22 @@ steps:
     inputs:
       targetType: "inline"
       script: |
+        Write-Host "##vso[task.setvariable variable=HAS_CRASH_DUMP]false"
         Get-ChildItem -Path . -Filter "hs_*.log" -File | ForEach-Object {
             Move-Item -Path $_.FullName -Destination "$(ARCHIVED_CRASH_LOG)"
+        }
+        if (Test-Path -LiteralPath "$(ARCHIVED_CRASH_LOG)" -PathType Leaf) {
+            Write-Host "##vso[task.setvariable variable=HAS_CRASH_DUMP]true"
         }
       workingDirectory: $(Build.SourcesDirectory)\core\
     displayName: "Tests failed -- rename crash dump -- windows"
     condition: and(failed(), eq(variables['os'], 'Windows'))
   - task: PublishBuildArtifacts@1
     displayName: "Tests failed -- Upload crash logs"
-    condition: failed()
+    condition: and(failed(), eq(variables['HAS_CRASH_DUMP'], 'true'))
     inputs:
       pathToPublish: $(ARCHIVED_CRASH_LOG)
-      artifactName: CrashDump
+      artifactName: "CrashDump${{ parameters.artifactNameSuffix }}"
   - powershell: |
       $base = "$(QDB_LOG_W_FILE_LOCATION)"
       $dir = Split-Path -Parent $base
@@ -387,7 +609,7 @@ steps:
     condition: failed()
     inputs:
       pathToPublish: $(ARCHIVED_LOGS)
-      artifactName: MavenFailedTestsLogs
+      artifactName: "MavenFailedTestsLogs${{ parameters.artifactNameSuffix }}"
 
   - bash: |
       set -eux
