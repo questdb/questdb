@@ -14314,9 +14314,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // A parquet last partition has no native append columns. Resume writes through O3 so
             // the committed parquet body is merged instead of dereferencing the closed native
             // append columns. rowAction stays OPEN_PARTITION, so SWITCH_PARTITION is only ever
-            // entered with a native last partition.
+            // entered with a native last partition. The parquet partition was never opened, so
+            // lastOpenPartitionIsReadOnly describes whichever native partition was: read _txn instead.
             masterRef++;
-            if (timestamp >= txWriter.getMaxTimestamp() && lastOpenPartitionIsReadOnly) {
+            if (timestamp >= txWriter.getMaxTimestamp() && isLastPartitionReadOnly()) {
                 masterRef--;
                 noOpRowCount++;
                 return NOOP_ROW;
@@ -16015,6 +16016,34 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         return activePartitionFloor;
     }
 
+    private void prepareDataCommit(long commitMicros) {
+        if (maxTimestampSinceLastCommit == Long.MIN_VALUE || txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
+            return;
+        }
+        // The stamp holds whole seconds and only rises (TxWriter.setActivePartitionLastCommitMicros), so a commit no
+        // later than it cannot move it. Skip the floor work below, which searches the partition list: every commit
+        // after the first in a wall-clock second would pay for it.
+        if (commitMicros <= txWriter.getActivePartitionLastCommitMicros()) {
+            return;
+        }
+        // The live range starts at the partition holding the TTL reference timestamp, not the newest
+        // one: with future-dated rows present, the partition covering the current time is still live
+        // and its writes must restart the IDLE window. This is TableUtils.getStoragePolicyLiveFloor,
+        // through the live floor's own cache entry.
+        final long liveFloor = getCachedLiveFloor(TableUtils.getMaxTimestamp(
+                txWriter,
+                timestampDriver,
+                commitMicros,
+                configuration.isTtlWallClockEnabled()
+        ));
+        final long commitFloor = getCachedLogicalPartitionFloor(maxTimestampSinceLastCommit);
+        // A frozen live range took none of this commit's rows, so the commit is not activity there.
+        // Restamping it would restart the IDLE window of partitions that did not change.
+        if (commitFloor >= liveFloor && !isFloorRangeReadOnly(liveFloor, commitFloor)) {
+            txWriter.setActivePartitionLastCommitMicros(commitMicros);
+        }
+    }
+
     /**
      * Writes a new directory version of a parquet partition: normalises its column tops (see
      * {@link #normalizeParquetColumnTops}) and reindexes every indexed SYMBOL column of it from the parquet file. The
@@ -16109,28 +16138,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 .put(". Restore the table from a backup or checkpoint [table=").put(tableToken.getTableName())
                 .put(", txn=").put(txn)
                 .put(", previousTxn=").put(txn - 1);
-    }
-
-    private void prepareDataCommit(long commitMicros) {
-        if (maxTimestampSinceLastCommit == Long.MIN_VALUE || txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
-            return;
-        }
-        // The live range starts at the partition holding the TTL reference timestamp, not the newest
-        // one: with future-dated rows present, the partition covering the current time is still live
-        // and its writes must restart the IDLE window. This is TableUtils.getStoragePolicyLiveFloor,
-        // through the live floor's own cache entry.
-        final long liveFloor = getCachedLiveFloor(TableUtils.getMaxTimestamp(
-                txWriter,
-                timestampDriver,
-                commitMicros,
-                configuration.isTtlWallClockEnabled()
-        ));
-        final long commitFloor = getCachedLogicalPartitionFloor(maxTimestampSinceLastCommit);
-        // A frozen live range took none of this commit's rows, so the commit is not activity there.
-        // Restamping it would restart the IDLE window of partitions that did not change.
-        if (commitFloor >= liveFloor && !isFloorRangeReadOnly(liveFloor, commitFloor)) {
-            txWriter.setActivePartitionLastCommitMicros(commitMicros);
-        }
     }
 
     private void processAsyncWriterCommand(

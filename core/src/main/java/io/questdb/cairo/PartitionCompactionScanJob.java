@@ -327,7 +327,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
         final long partitionTimestamp = txFile.getPartitionTimestampByIndex(partitionIndex);
         final long logicalPartitionTimestamp = txFile.getLogicalPartitionTimestamp(partitionTimestamp);
         return partitionTimestamp == logicalPartitionTimestamp
-                && findLogicalPartitionRunEnd(txFile, partitionIndex, logicalPartitionTimestamp) == partitionIndex + 1;
+                && txFile.getLogicalPartitionRunEnd(partitionIndex) == partitionIndex + 1;
     }
 
     /**
@@ -351,18 +351,6 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             return Long.MAX_VALUE;
         }
         return liveRows * avgRecordSize * ioCostMultiplier;
-    }
-
-    /**
-     * The index one past the last folder of the logical partition {@code lo} starts.
-     */
-    private static int findLogicalPartitionRunEnd(TxReader txFile, int lo, long logicalPartitionTimestamp) {
-        int hi = lo + 1;
-        while (hi < txFile.getPartitionCount()
-                && txFile.getLogicalPartitionTimestamp(txFile.getPartitionTimestampByIndex(hi)) == logicalPartitionTimestamp) {
-            hi++;
-        }
-        return hi;
     }
 
     /**
@@ -1123,7 +1111,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             if (lo < 0 || txReader.isPartitionDeltaActive(lo)) {
                 return false;
             }
-            final int hi = findLogicalPartitionRunEnd(txReader, lo, logicalPartitionTimestamp);
+            final int hi = txReader.getLogicalPartitionRunEnd(lo);
             if (kind == PartitionCompactionRequestQueue.KIND_PARQUET_CONVERSION) {
                 return convertRequestedPartition(tableToken, timestampType, partitionBy, lo, hi, logicalPartitionTimestamp);
             }
@@ -1415,7 +1403,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             if (lo < 0) {
                 return;
             }
-            final int hi = findLogicalPartitionRunEnd(txFile, lo, logicalPartitionTimestamp);
+            final int hi = txFile.getLogicalPartitionRunEnd(lo);
             firstNameTxn = txFile.getPartitionNameTxn(lo);
             folderCount = hi - lo;
             collectFolders(txFile, reader.getGeometry(), lo, hi);
@@ -1659,7 +1647,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             if (lo < 0) {
                 return;
             }
-            final int hi = findLogicalPartitionRunEnd(txFile, lo, logicalPartitionTimestamp);
+            final int hi = txFile.getLogicalPartitionRunEnd(lo);
             firstNameTxn = txFile.getPartitionNameTxn(lo);
             folderCount = hi - lo;
             collectFolders(txFile, reader.getGeometry(), lo, hi);
@@ -1856,7 +1844,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             final int lo = findLogicalPartitionRunStart(txReader, logicalPartitionTimestamp);
             return lo > -1
                     && txReader.getPartitionNameTxn(lo) == targetNameTxn
-                    && findLogicalPartitionRunEnd(txReader, lo, logicalPartitionTimestamp) - lo == targetGeneration;
+                    && txReader.getLogicalPartitionRunEnd(lo) - lo == targetGeneration;
         }
         final int partitionIndex = txReader.getPartitionIndex(targetTimestamp);
         if (partitionIndex < 0 || txReader.getPartitionNameTxn(partitionIndex) != targetNameTxn) {
@@ -2125,7 +2113,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             folders.clear();
             return logicalPartitionState(folders);
         }
-        collectFolders(txFile, reader.getGeometry(), lo, findLogicalPartitionRunEnd(txFile, lo, logicalPartitionTimestamp));
+        collectFolders(txFile, reader.getGeometry(), lo, txFile.getLogicalPartitionRunEnd(lo));
         return logicalPartitionState(folders);
     }
 

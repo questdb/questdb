@@ -396,6 +396,19 @@ public class TxReader implements Closeable, Mutable {
         return -1;
     }
 
+    /**
+     * Returns the index one past the last attached partition of the logical partition that the attached partition at
+     * {@code index} belongs to. The pieces of a split logical partition are adjacent.
+     */
+    public int getLogicalPartitionRunEnd(int index) {
+        final long logicalTimestamp = getPartitionFloor(getPartitionTimestampByIndex(index));
+        int hi = index + 1;
+        while (hi < getPartitionCount() && getPartitionFloor(getPartitionTimestampByIndex(hi)) == logicalTimestamp) {
+            hi++;
+        }
+        return hi;
+    }
+
     public long getLogicalPartitionTimestamp(long timestamp) {
         return getPartitionFloor(timestamp);
     }

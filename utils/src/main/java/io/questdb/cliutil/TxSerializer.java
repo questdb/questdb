@@ -189,10 +189,10 @@ public class TxSerializer {
                 final int partitionSegmentSize = isA ? roTxMem.getInt(TX_BASE_OFFSET_PARTITIONS_SIZE_A_32) : roTxMem.getInt(TX_BASE_OFFSET_PARTITIONS_SIZE_B_32);
 
                 tx.TX_OFFSET_TXN = roTxMem.getLong(baseOffset + TX_OFFSET_TXN_64);
-                final boolean activePartitionLastCommitValid = roTxMem.getInt(
+                final boolean isActivePartitionLastCommitValid = roTxMem.getInt(
                         isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32
                 ) == getActivePartitionLastCommitValidMarker(tx.TX_OFFSET_TXN);
-                tx.TX_OFFSET_ACTIVE_PARTITION_LAST_COMMIT = activePartitionLastCommitValid
+                tx.TX_OFFSET_ACTIVE_PARTITION_LAST_COMMIT = isActivePartitionLastCommitValid
                         ? activePartitionLastCommitSecondsToMicros(roTxMem.getInt(
                         isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32
                 ))

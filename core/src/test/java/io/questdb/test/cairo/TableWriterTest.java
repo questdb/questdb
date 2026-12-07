@@ -267,6 +267,43 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampStaysInsideTheStampedSecond() throws Exception {
+        // The stamp holds whole seconds, rounded up. A live commit later in the stamped second, or exactly at its end,
+        // leaves it as it is; the first commit past it moves it to the next second.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommit = liveDay + 12 * Micros.HOUR_MICROS + 200 * Micros.MILLI_MICROS;
+            setCurrentMicros(firstCommit);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                final long stampedSecond = liveDay + 12 * Micros.HOUR_MICROS + Micros.SECOND_MICROS;
+                assertActivityStamp(token, stampedSecond);
+
+                try (TableWriter writer = getWriter(token)) {
+                    setCurrentMicros(firstCommit + 300 * Micros.MILLI_MICROS);
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 3);
+                    writer.commit();
+                    assertActivityStamp(token, stampedSecond);
+
+                    setCurrentMicros(stampedSecond);
+                    appendRow(writer, "2024-01-02T03:00:00.000000Z", 4);
+                    writer.commit();
+                    assertActivityStamp(token, stampedSecond);
+
+                    setCurrentMicros(stampedSecond + 1);
+                    appendRow(writer, "2024-01-02T04:00:00.000000Z", 5);
+                    writer.commit();
+                    assertActivityStamp(token, stampedSecond + Micros.SECOND_MICROS);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testAddColumnAndOpenWriterByDay() throws Exception {
         testAddColumnAndOpenWriter(PartitionBy.DAY, 1000);
     }
@@ -1083,6 +1120,56 @@ public class TableWriterTest extends AbstractCairoTest {
                     1\t2024-01-01T01:00:00.000000Z
                     3\t2024-01-01T05:00:00.000000Z
                     4\t2024-01-01T06:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testAppendInRangeOfParquetLastPartitionAfterDroppingReadOnlyPartition() throws Exception {
+        // The writer opened a read-only newest partition, then dropped it. The parquet partition left last is writable
+        // and was never opened, so an in-order row aimed at it must merge into it, not be skipped as read-only.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final TableToken token = engine.verifyTableName("t");
+            final long newestDay = MicrosTimestampDriver.floor("2024-01-02");
+            try (TableWriter writer = getWriter(token)) {
+                writer.getTxWriter().setPartitionReadOnlyByTimestamp(newestDay, true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            engine.releaseAllWriters();
+            try (TableWriter writer = getWriter(token)) {
+                Assert.assertTrue(writer.removePartition(newestDay));
+                appendRow(writer, "2024-01-01T05:00:00.000000Z", 3);
+                writer.commit();
+            }
+            assertParquetLastPartitionRows("""
+                    x\tts
+                    1\t2024-01-01T01:00:00.000000Z
+                    3\t2024-01-01T05:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testAppendInRangeOfReadOnlyParquetLastPartitionIsNoOp() throws Exception {
+        // A read-only parquet last partition takes no rows: an in-order row aimed at it is a no-op.
+        assertMemoryLeak(() -> {
+            final TableToken token = createParquetLastPartitionTable();
+            try (TableWriter writer = getWriter(token)) {
+                writer.getTxWriter().setPartitionReadOnlyByTimestamp(MicrosTimestampDriver.floor("2024-01-01"), true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+                final long rowCount = writer.getRowCount();
+                appendRow(writer, "2024-01-01T05:00:00.000000Z", 3);
+                writer.commit();
+                Assert.assertEquals(rowCount, writer.getRowCount());
+            }
+            assertParquetLastPartitionRows("""
+                    x\tts
+                    1\t2024-01-01T01:00:00.000000Z
                     """);
         });
     }
