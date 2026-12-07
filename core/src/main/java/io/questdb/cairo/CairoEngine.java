@@ -128,6 +128,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryCacheBuilder;
 import io.questdb.griffin.LegacyPlanner;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerFactory;
@@ -1677,7 +1678,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 throw SqlException.$(op.getViewNamePosition(), "live view START FROM is unset");
         }
 
-        // compile the SELECT to validate and get metadata. The live-view-compile flag
+        // compile the SELECT to validate and get metadata. The live view compile mode
         // suppresses indexed-symbol key extraction so the planner
         // emits a plain FilteredRecordCursorFactory shape that the incremental refresh
         // path can handle.
@@ -1716,7 +1717,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 final boolean ogAllowNonDeterministic = executionContext.allowNonDeterministicFunctions();
                 final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
                 final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
-                executionContext.setLiveViewCompile(true);
+                executionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
                 executionContext.setAllowNonDeterministicFunction(false);
                 executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, op.getViewName());
                 CompiledQuery cq;
@@ -1738,15 +1739,16 @@ public class CairoEngine implements Closeable, WriterSource {
                     }
                     throw e;
                 } finally {
-                    executionContext.setLiveViewCompile(false);
+                    executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                     executionContext.setAllowNonDeterministicFunction(ogAllowNonDeterministic);
                     executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
                 }
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                    final boolean isCompiledByLegacyPlanner = !cq.isCompiledByLogicalPlanner();
                     final LiveViewCompiledPlan plan = validateLiveViewFactory(factory, baseTableToken, op.getViewNamePosition(),
-                            compiler.isCompiledByLegacyPlanner());
+                            isCompiledByLegacyPlanner);
                     metadata = GenericRecordMetadata.copyOfNew(factory.getMetadata());
-                    if (compiler.isCompiledByLegacyPlanner()) {
+                    if (isCompiledByLegacyPlanner) {
                         validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
                     }
                     validateLiveViewColumnTypes(metadata, op.getSelectColumnPositions());
@@ -1812,12 +1814,13 @@ public class CairoEngine implements Closeable, WriterSource {
                     }
 
                     // The compile of the SELECT checked that the principal may read what its plan reads, as a SELECT
-                    // does when its cursor opens, see SqlCompilerImpl.optimise(): CREATE LIVE VIEW opens no cursor.
+                    // does when its cursor opens, see QueryPlanner.optimise(): CREATE LIVE VIEW opens no cursor.
 
                     // The new planner binds the anchor into the plan and checks it there; the legacy planner
                     // compiles no anchor, so its CREATE checks the stored anchor text.
                     final LiveViewDefinition.LvAnchorSpec anchor = op.getAnchorSpec();
-                    if (anchor != null && anchor.anchorExpressionSql != null && compiler.isCompiledByLegacyPlanner()) {
+                    assert anchor == null || anchor.anchorExpressionSql != null : "SqlParser stores the text of every anchor it captures";
+                    if (anchor != null && isCompiledByLegacyPlanner) {
                         LiveViewLegacyAnchor.validate(configuration, getFunctionFactoryCache(), compiler, anchor, baseProjMeta, executionContext);
                     }
                 }

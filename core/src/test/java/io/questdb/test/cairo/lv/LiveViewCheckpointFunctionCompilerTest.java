@@ -34,10 +34,12 @@ import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.window.LastValueDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
@@ -643,6 +645,18 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             // Unbounded look-behind: no dependency floor below the correction.
             assertNotFiniteRange("select ts, sym, first_value(x) ignore nulls over (partition by sym order by ts "
                     + "range between unbounded preceding and '2' second preceding) a from base");
+            // A frame ending at a FOLLOWING bound, even a zero one, is no lagging RANGE end.
+            final Metadata zeroFollowing = compileMetadata("select ts, sym, avg(x) over (partition by sym order by ts "
+                    + "range between '2' second preceding and '0' second following) a from base", 0);
+            Assert.assertEquals(DependencyKind.FOLLOWING_OR_DATA_DEPENDENT, zeroFollowing.dependency.getKind());
+            Assert.assertNull(zeroFollowing.rangePlan);
+            // A GROUPS frame is no RANGE frame, so its ORDER BY answers to no timestamp rule; the factory refuses it.
+            assertRangeBoundRejected("select ts, sym, sum(x) over (partition by sym order by x "
+                    + "groups between 1 preceding and current row) s from base", "function not implemented for given window parameters");
+            // A RANGE frame over an input without a designated timestamp orders by no timestamp.
+            assertRangeBoundRejected("select sym, avg(x) over (partition by sym order by x "
+                    + "range between 2 preceding and current row) a from (select sym, x from base)",
+                    "live view RANGE window function must ORDER BY the designated timestamp ASC [function=avg()]");
         });
     }
 
@@ -1169,6 +1183,46 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
     }
 
     /**
+     * The state extent follows what the factory of the call declares, not the name of the
+     * function: {@code plain_last()} builds the function {@code last_value()} builds, but its
+     * factory declares no frame-end value, so its extent is the frame's look-behind, as an
+     * accumulator's is.
+     */
+    @Test
+    public void testStateExtentFollowsTheFactoryDeclaration() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table base (ts timestamp, sym symbol, x double) timestamp(ts) partition by day wal");
+            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+            descriptors.add(new FunctionFactoryDescriptor(new LastValueDoubleWindowFunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return "plain_last(D)";
+                }
+
+                @Override
+                public boolean isFrameEndValue() {
+                    return false;
+                }
+            }));
+            engine.getFunctionFactoryCache().getFactories().put("plain_last", descriptors);
+            try {
+                final Metadata undeclared = compileMetadata(
+                        "select ts, sym, plain_last(x) over (partition by sym order by ts "
+                                + "rows between 10 preceding and 3 preceding) l from base",
+                        0
+                );
+                Assert.assertEquals(DependencyKind.ROWS_N_PRECEDING_BOUNDED_HI, undeclared.dependency.getKind());
+                Assert.assertEquals(-10, undeclared.dependency.getFrameLo());
+                Assert.assertEquals(-3, undeclared.dependency.getFrameHi());
+                Assert.assertEquals(-10, undeclared.dependency.getStateExtentLo());
+                Assert.assertEquals(10, undeclared.dependency.getRowsPrecedingCount());
+            } finally {
+                engine.getFunctionFactoryCache().getFactories().remove("plain_last");
+            }
+        });
+    }
+
+    /**
      * The unbounded frame start is admitted for one function and one frame shape. Everything
      * else that reads from one keeps the descriptor it had, which is the ineligible kind and
      * no plan - and, at CREATE, the reject
@@ -1189,6 +1243,16 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             Assert.assertFalse(accumulator.dependency.isFiniteRows());
             Assert.assertNull(accumulator.rowsPlan);
             Assert.assertFalse(accumulator.isDependencyComplete);
+
+            // A ranking function without an ANCHOR numbers each row by every row before it in its partition, which the
+            // refresh compile, unlike CREATE, does not refuse.
+            final Metadata rank = compileMetadata(
+                    "select ts, sym, row_number() over (partition by sym order by ts "
+                            + "rows between unbounded preceding and unbounded following) r from base",
+                    0
+            );
+            Assert.assertEquals(DependencyKind.UNANCHORED_RANK, rank.dependency.getKind());
+            Assert.assertNull(rank.rowsPlan);
 
             // The IGNORE NULLS spelling of the admitted function goes the same way: its state
             // is the whole frame, so an unbounded start leaves it unbounded.

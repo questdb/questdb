@@ -108,6 +108,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
     }
 
     @Override
+    public boolean isFrameEndValue() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

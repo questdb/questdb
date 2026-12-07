@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -91,18 +92,20 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
     public void testAViewStoredWithABindVariableKeepsRefreshing() throws Exception {
         // A release before the refusal stored such views. The refresh compiles the stored SELECT in its own
         // context, with nothing bound, so the column reads NULL as it did then: the refusal is CREATE's, and it
-        // must not turn a stored view INVALID on its next refresh or restart. A context that reports a live view
-        // refresh creates the view the way that release did, since the parse is not armed there. The restart's
-        // recovery and the refresh after it run in one refresh job: the job that compiles such a view defines
-        // the variable in its own context only, so a cursor another job opens finds it undefined.
+        // must not turn a stored view INVALID on its next refresh or restart. A context that reports the compile
+        // CREATE makes as the one EXPLAIN CREATE LIVE VIEW makes creates the view the way that release did: that
+        // compile applies the rules CREATE applies to the SELECT, but the parse is not armed there. The restart's
+        // recovery and the refresh after it run in one refresh job: the job that compiles such a view defines the
+        // variable in its own context only, so a cursor another job opens finds it undefined.
         assertMemoryLeak(() -> {
             createTables();
             final String select = "SELECT ts, sym, $1 v, " + W + " s FROM base";
             try (
                     SqlExecutionContextImpl releaseBeforeTheRefusal = new SqlExecutionContextImpl(engine, 1) {
                         @Override
-                        public boolean isLiveViewRefresh() {
-                            return true;
+                        public LiveViewCompileMode getLiveViewCompileMode() {
+                            final LiveViewCompileMode mode = super.getLiveViewCompileMode();
+                            return mode == LiveViewCompileMode.CREATE ? LiveViewCompileMode.EXPLAIN : mode;
                         }
                     }.with(sqlExecutionContext.getSecurityContext(), bindVariableService)
             ) {
@@ -534,8 +537,7 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
         // The parser refuses a variable only while it parses the SELECT that CREATE LIVE VIEW stores, and drops
         // that state however the parse ends. A compiler goes back to its pool and parses whatever comes next, so
         // after a refusal and after an armed compile that succeeds it takes variables again, in a statement and
-        // in a bare expression. The live view compile flag alone, which EXPLAIN CREATE LIVE VIEW sets, arms no
-        // refusal.
+        // in a bare expression. The EXPLAIN mode, which EXPLAIN CREATE LIVE VIEW sets, arms no refusal.
         assertMemoryLeak(() -> {
             createTables();
             final String select = "SELECT ts, sym, $1 v, " + W + " s FROM base";
@@ -560,11 +562,11 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
                 }
                 assertBindVariablesAccepted(compiler);
 
-                sqlExecutionContext.setLiveViewCompile(true);
+                sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
                 try (RecordCursorFactory factory = compiler.compile(select, sqlExecutionContext).getRecordCursorFactory()) {
                     assertColumnTypes(factory.getMetadata());
                 } finally {
-                    sqlExecutionContext.setLiveViewCompile(false);
+                    sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                 }
             }
         });
@@ -642,7 +644,7 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
             createTables();
             final LiveViewRefreshSqlExecutionContext refreshContext = new LiveViewRefreshSqlExecutionContext(engine, 0);
             Assert.assertFalse(refreshContext.allowNonDeterministicFunctions());
-            refreshContext.setLiveViewCompile(true);
+            refreshContext.setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
                     RecordCursorFactory factory = compiler.compile("SELECT ts, sym, $1 v, " + W + " s FROM base", refreshContext)
@@ -650,7 +652,7 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
             ) {
                 assertColumnTypes(factory.getMetadata());
             } finally {
-                refreshContext.setLiveViewCompile(false);
+                refreshContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }
@@ -811,8 +813,8 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
     }
 
     private static void armCreateCompile() {
-        // the flags CairoEngine.createLiveView sets around its compile of the stored SELECT
-        sqlExecutionContext.setLiveViewCompile(true);
+        // the mode and the guard CairoEngine.createLiveView sets around its compile of the stored SELECT
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
         sqlExecutionContext.setAllowNonDeterministicFunction(false);
     }
 
@@ -934,7 +936,7 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
     }
 
     private static void disarmCreateCompile() {
-        sqlExecutionContext.setLiveViewCompile(false);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         sqlExecutionContext.setAllowNonDeterministicFunction(true);
     }
 

@@ -63,19 +63,42 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
     private static final MatchSymbolFunctionFactory INSTANCE = new MatchSymbolFunctionFactory();
 
     /**
+     * Whether the symbol pattern conjunct negates its pattern: a {@code not} over it, or {@code !~}.
+     */
+    public static boolean isNegatedPattern(FunctionExpression pattern) {
+        return pattern.isNot() || isNotMatch(pattern);
+    }
+
+    /**
+     * Whether the call tests that its text does not match a regular expression, see
+     * {@link FunctionFactory.PatternMatch#NOT_REGEX}.
+     */
+    public static boolean isNotMatch(FunctionExpression call) {
+        return call.getPatternMatch() == PatternMatch.NOT_REGEX;
+    }
+
+    /**
+     * The pattern the {@code not} of a symbol pattern conjunct negates, or the conjunct itself, {@code !~} included.
+     */
+    public static FunctionExpression positivePattern(FunctionExpression pattern) {
+        return pattern.isNot() ? (FunctionExpression) pattern.argumentAt(0) : pattern;
+    }
+
+    /**
      * The factory of the function that matches the positive form of a symbol pattern: this one for {@code !~}, else the
      * overload of the pattern, or of the pattern its {@code not} negates.
      */
     public static FunctionFactory positivePatternFactory(FunctionExpression pattern) {
-        if ("!~".equals(pattern.getName())) {
-            return INSTANCE;
-        }
-        final FunctionExpression positive = pattern.getArgumentCount() == 1 ? (FunctionExpression) pattern.argumentAt(0) : pattern;
-        return positive.getOverload().getFactory();
+        return isNotMatch(pattern) ? INSTANCE : positivePattern(pattern).getOverload().getFactory();
     }
 
     public static boolean symbolMatches(Function arg, Record rec, SymbolKeySet symbolKeys) {
         return symbolKeys.contains(arg.getInt(rec));
+    }
+
+    @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.REGEX;
     }
 
     @Override

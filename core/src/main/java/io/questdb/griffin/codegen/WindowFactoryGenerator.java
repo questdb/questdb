@@ -45,6 +45,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.CharacterStore;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
@@ -117,20 +118,11 @@ final class WindowFactoryGenerator {
         this.characterStore = characterStore;
     }
 
-    // Borrows the factory. The internal marker guarantees the outer projection drops the keep flag: fusion skips its
-    // boolean write, so a user-visible row-selecting boolean must retain the ordinary window and filter path.
-    static boolean fuseKeepFlagFilter(FilterPlan filter, RecordCursorFactory factory) {
-        final boolean isFused = filter.getAlgorithm() == FilterPlan.Algorithm.WINDOW_KEEP_FLAG;
-        if (isFused) {
-            final CachedWindowLightRecordCursorFactory windowFactory = (CachedWindowLightRecordCursorFactory) factory;
-            windowFactory.enableRowSelecting(windowFactory.getAllWindowFunctions().getQuick(0));
-        }
-        return isFused;
-    }
-
     /**
      * Compiles the ANCHOR clause of a live view's window, which every function over the anchored window carries, or
      * returns null when no function is anchored. The anchor reads the input of the window, as its window functions do.
+     * The binder has checked the anchored window, see {@code LiveViewWindowRules.validateAnchor}: it is the only one of
+     * its block, and it partitions its rows by columns of its input.
      */
     private LiveViewAnchor compileAnchor(
             WindowPlan plan,
@@ -141,9 +133,11 @@ final class WindowFactoryGenerator {
             SqlExecutionContext executionContext
     ) throws SqlException {
         WindowSpec spec = null;
-        for (int i = 0, n = plan.getSpecs().size(); i < n && spec == null; i++) {
-            if (plan.getSpecs().getQuick(i).getAnchor() != null) {
-                spec = plan.getSpecs().getQuick(i);
+        for (int i = 0, n = plan.getSpecs().size(); i < n; i++) {
+            final WindowSpec candidate = plan.getSpecs().getQuick(i);
+            if (candidate.getAnchor() != null) {
+                assert spec == null || spec.getAnchorPosition() == candidate.getAnchorPosition() : "two anchored windows";
+                spec = candidate;
             }
         }
         if (spec == null) {
@@ -152,11 +146,9 @@ final class WindowFactoryGenerator {
         final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
         final IntList partitionColumnIndexes = new IntList(partitionBy.size());
         for (int i = 0, n = partitionBy.size(); i < n; i++) {
-            final BoundExpression key = partitionBy.getQuick(i);
-            final int index = key instanceof ColumnExpression column && !column.isCast() ? input.getColumnIndexById(column.getColumnId()) : -1;
-            if (index < 0) {
-                throw SqlException.$(key.getPosition(), "live view ANCHOR currently requires PARTITION BY to reference base columns directly");
-            }
+            final ColumnExpression key = (ColumnExpression) partitionBy.getQuick(i);
+            final int index = input.getColumnIndexById(key.getColumnId());
+            assert !key.isCast() && index > -1 : "an anchor key that is not a column of the input";
             partitionColumnIndexes.add(index);
         }
         final ObjList<WindowFunction> windowFunctions = new ObjList<>();
@@ -173,7 +165,8 @@ final class WindowFactoryGenerator {
     }
 
     /**
-     * Consumes the base and window functions; both representations share cached selection.
+     * Consumes the base and window functions; both representations share cached selection. A light window that
+     * {@code isRowSelecting} emits only the rows its single function keeps, see {@link FilterPlan.Algorithm#WINDOW_KEEP_FLAG}.
      */
     RecordCursorFactory generateCachedWindow(
             RecordCursorFactory base,
@@ -183,28 +176,27 @@ final class WindowFactoryGenerator {
             IntList columnIndexes,
             ListColumnFilter listColumnFilterA,
             ListColumnFilter listColumnFilterB,
-            ObjObjHashMap<IntList, ObjList<WindowFunction>> groupedWindow,
+            ObjObjHashMap<IntList, SortGroup> groupedWindow,
             ObjList<WindowFunction> naturalOrderFunctions,
             ObjList<WindowFunction> cachedWindowSpecFunctions,
             ObjList<WindowMapSpec> cachedWindowMapSpecs,
             ObjList<TableColumnMetadata> deferredWindowMetadata,
             ObjList<SymbolFunction> windowSymbolFunctions,
-            boolean isLight
+            boolean isLight,
+            boolean isRowSelecting
     ) throws SqlException {
+        assert isLight || !isRowSelecting : "only the light cached window selects rows by its keep flag";
         CachedWindowMapGroups cachedWindowMapGroups = null;
         boolean isTransferred = false;
         try {
             final ObjList<RecordComparator> windowComparators = new ObjList<>(groupedWindow.size());
             final ObjList<ObjList<WindowFunction>> functionGroups = new ObjList<>(groupedWindow.size());
             final ObjList<IntList> keys = new ObjList<>();
-            final boolean isSortEnabled = configuration.isSqlOrderBySortEnabled();
-            for (ObjObjHashMap.Entry<IntList, ObjList<WindowFunction>> e : groupedWindow) {
-                final boolean isEncodedEligible = isSortEnabled && SortKeyEncoder.isSupported(chainMetadata, e.key);
-                final RecordComparator comparator = isEncodedEligible
-                        ? null
-                        : recordComparatorCompiler.newInstance(chainMetadata, e.key);
-                windowComparators.add(comparator);
-                functionGroups.add(e.value);
+            for (ObjObjHashMap.Entry<IntList, SortGroup> e : groupedWindow) {
+                assert !e.value.isEncoded || SortKeyEncoder.isSupported(chainMetadata, e.key) : "encoded window sort keys do not encode";
+                assert e.value.isEncoded || !isLight : "light cached window sorts by keys that do not encode";
+                windowComparators.add(e.value.isEncoded ? null : recordComparatorCompiler.newInstance(chainMetadata, e.key));
+                functionGroups.add(e.value.functions);
                 keys.add(e.key);
             }
 
@@ -259,6 +251,9 @@ final class WindowFactoryGenerator {
                         windowSymbolFunctions
                 );
                 cachedWindowMapGroups = null;
+                if (isRowSelecting) {
+                    lightFactory.enableRowSelecting(lightFactory.getAllWindowFunctions().getQuick(0));
+                }
                 return lightFactory;
             }
 
@@ -295,8 +290,8 @@ final class WindowFactoryGenerator {
             if (!isTransferred) {
                 Misc.free(base, th);
                 Misc.free(cachedWindowMapGroups, th);
-                for (ObjObjHashMap.Entry<IntList, ObjList<WindowFunction>> entry : groupedWindow) {
-                    Misc.freeObjList(entry.value, th);
+                for (ObjObjHashMap.Entry<IntList, SortGroup> entry : groupedWindow) {
+                    Misc.freeObjList(entry.value.functions, th);
                 }
                 Misc.freeObjList(naturalOrderFunctions, th);
             }
@@ -340,20 +335,25 @@ final class WindowFactoryGenerator {
                 windowStatePlan, anchor, plans, states);
     }
 
-    RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan window, @Nullable ProjectPlan projection,
+    /**
+     * Builds the window, under the column-only projection when given. A window whose keep flag the filter over it reads,
+     * {@code isRowSelecting}, see {@link FilterPlan.Algorithm#WINDOW_KEEP_FLAG}, emits only the rows the flag keeps and
+     * stands for the filter.
+     */
+    RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan window, @Nullable ProjectPlan projection, boolean isRowSelecting,
                                        SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory base = codeGenerator.generate(frame, window.getChild(), executionContext);
-        return generateWindow(frame, window, projection, base, executionContext);
+        return generateWindow(frame, window, projection, base, isRowSelecting, executionContext);
     }
 
     /**
      * Consumes the input and builds window functions against its final record layout. A column-only
      * projection, when given, orders the output; the cached chain keeps unselected inputs after it.
      */
-    RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan plan, @Nullable ProjectPlan projection, RecordCursorFactory base,
-                                       SqlExecutionContext executionContext) throws SqlException {
+    private RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan plan, @Nullable ProjectPlan projection, RecordCursorFactory base,
+                                               boolean isRowSelecting, SqlExecutionContext executionContext) throws SqlException {
         final OutputSchema input = plan.getChild().getOutput();
-        final ObjObjHashMap<IntList, ObjList<WindowFunction>> groups = frame.windowGroups;
+        final ObjObjHashMap<IntList, SortGroup> groups = frame.windowGroups;
         groups.clear();
         ObjList<Function> functions = null;
         ObjList<WindowFunction> naturalFunctions = null;
@@ -414,15 +414,12 @@ final class WindowFactoryGenerator {
                     if (i < outputCount) {
                         final CharSequence name = output.getColumnName(i);
                         outputColumns.setQuick(i, projection == null || Chars.equals(name, column.getColumnName()) ? column
-                                : new TableColumnMetadata(Chars.toString(name), column.getColumnType(), column.getIndexType(),
-                                column.getIndexValueBlockCapacity(), column.isSymbolTableStatic(), column.getMetadata()));
+                                : TableColumnMetadata.passThroughOf(column, Chars.toString(name)));
                     }
                     if (inputPositions.getQuick(source) == i) {
                         chainMetadata.add(i, column);
                     } else {
-                        chainMetadata.add(i, new TableColumnMetadata(Chars.toString(uniqueNames.take(column.getColumnName(), characterStore, '_')),
-                                column.getColumnType(), column.getIndexType(),
-                                column.getIndexValueBlockCapacity(), column.isSymbolTableStatic(), column.getMetadata()));
+                        chainMetadata.add(i, TableColumnMetadata.passThroughOf(column, Chars.toString(uniqueNames.take(column.getColumnName(), characterStore, '_'))));
                     }
                     if (source == inputMetadata.getTimestampIndex() && chainMetadata.getTimestampIndex() < 0) {
                         chainMetadata.setTimestampIndex(i);
@@ -520,15 +517,10 @@ final class WindowFactoryGenerator {
                 }
                 final WindowMapSpec mapSpec;
                 try {
-                    executionContext.configureWindowContext(partitionRecord, partitionSink, keyTypes, order.size() > 0,
+                    FunctionInstantiator.configureWindowContext(executionContext, spec, partitionRecord, partitionSink, keyTypes,
                             isOrderDismissed ? PhysicalProperties.scanDirection(plan.getChild()).factoryDirection()
                                     : RecordCursorFactory.SCAN_DIRECTION_OTHER,
-                            order.size() == 0 ? -1 : spec.getOrderByPositions().getQuick(0),
-                            spec.getFramingMode(),
-                            spec.getRowsLo(), spec.getRowsLoExprTimeUnit(), spec.getRowsLoExprPos(), spec.getRowsLoKindPos(),
-                            spec.getRowsHi(), spec.getRowsHiExprTimeUnit(), spec.getRowsHiExprPos(), spec.getRowsHiKindPos(),
-                            spec.getExclusionKind(), spec.getExclusionKindPos(), bindMetadata.getTimestampIndex(),
-                            inputMetadata.getTimestampType(), spec.isIgnoreNulls(), spec.getNullsDescPos());
+                            bindMetadata.getTimestampIndex(), inputMetadata.getTimestampType());
                     pendingWindow = functionInstantiator.instantiateWindow(plan.getFunctions().getQuick(i), bindSchema, bindMetadata, executionContext);
                     partitionFunctions = null;
                     mapSpec = WindowMapSpec.of(executionContext.getWindowContext(), spec.getPartitionBy(), order,
@@ -555,11 +547,12 @@ final class WindowFactoryGenerator {
                                 order.setQuick(k, -order.getQuick(k));
                             }
                         }
-                        ObjList<WindowFunction> group = groups.get(order);
+                        SortGroup group = groups.get(order);
                         if (group == null) {
-                            groups.put(new IntList(order), group = new ObjList<>());
+                            groups.put(new IntList(order), group = new SortGroup(spec.isEncoded()));
                         }
-                        group.add(function);
+                        assert group.isEncoded == spec.isEncoded() : "windows of one sort group differ in key encoding";
+                        group.functions.add(function);
                     } else {
                         if (naturalFunctions == null) {
                             naturalFunctions = new ObjList<>();
@@ -579,9 +572,7 @@ final class WindowFactoryGenerator {
                             spec.getOrderByPositions(), orderNames, directions);
                 }
                 function.setColumnIndex(outputIndex);
-                final TableColumnMetadata column = new TableColumnMetadata(
-                        Chars.toString(output.getColumnName(outputIndex)), function.getType(), IndexType.NONE, 0,
-                        function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic(), null);
+                final TableColumnMetadata column = TableColumnMetadata.ofFunction(Chars.toString(output.getColumnName(outputIndex)), function);
                 windowMetadata.extendAndSet(outputIndex, column);
                 if (ColumnType.isSymbol(function.getType())) {
                     if (!(function instanceof SymbolFunction symbol)) {
@@ -621,8 +612,9 @@ final class WindowFactoryGenerator {
                     positions.setQuick(i, call.getPosition());
                     final WindowFunction function = (WindowFunction) functions.getQuick(i);
                     if (function.supportsCheckpointState() || function.isCheckpointStateless()) {
-                        LiveViewCheckpointFunctionCompiler.configure(function, window, call.getOverload().getFactory().getSignature(),
-                                i, inputMetadata, call.getPosition());
+                        final FunctionFactory factory = call.getOverload().getFactory();
+                        LiveViewCheckpointFunctionCompiler.configure(function, window, factory.getSignature(), factory.isPrefixCount(),
+                                factory.isFrameEndValue(), i, inputMetadata, call.getPosition());
                     }
                     if (window.isAnchorReset() && (window.isAnchored() || function.isCheckpointStateless())) {
                         if (anchorable == null) {
@@ -671,14 +663,14 @@ final class WindowFactoryGenerator {
             isTransferred = true;
             return generateCachedWindow(base, metadata, chainMetadata, chainTypes, indexes, copyFilter, sourceFilter,
                     groups, naturalFunctions, specFunctions, specs, windowMetadata, symbolFunctions,
-                    algorithm == WindowPlan.Algorithm.CACHED_LIGHT);
+                    algorithm == WindowPlan.Algorithm.CACHED_LIGHT, isRowSelecting);
         } catch (Throwable th) {
             if (!isTransferred) {
                 Misc.free(pendingWindow, th);
                 Misc.freeObjList(partitionFunctions, th);
                 Misc.freeObjList(functions, th);
-                for (ObjObjHashMap.Entry<IntList, ObjList<WindowFunction>> entry : groups) {
-                    Misc.freeObjList(entry.value, th);
+                for (ObjObjHashMap.Entry<IntList, SortGroup> entry : groups) {
+                    Misc.freeObjList(entry.value.functions, th);
                 }
                 groups.clear();
                 Misc.freeObjList(naturalFunctions, th);
@@ -688,6 +680,20 @@ final class WindowFactoryGenerator {
                 Misc.free(base, th);
             }
             throw th;
+        }
+    }
+
+    /**
+     * The window functions the cached window evaluates over one sort of its rows, by the keys the group's map key
+     * lists, and whether that sort compares encoded keys, as operator planning records for their windows, see
+     * {@link WindowSpec#isEncoded}.
+     */
+    static final class SortGroup {
+        final ObjList<WindowFunction> functions = new ObjList<>();
+        final boolean isEncoded;
+
+        SortGroup(boolean isEncoded) {
+            this.isEncoded = isEncoded;
         }
     }
 

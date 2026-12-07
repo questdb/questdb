@@ -361,6 +361,13 @@ public class ExpiryPolicyBinderTest extends AbstractCairoTest {
                     assertRejected(compiler, metadata, viewName, "d = 'abc'", "invalid EXPIRE ROWS predicate: inconvertible value: `abc` [STRING -> DOUBLE]");
                     assertRejected(compiler, metadata, viewName, "c = 'xy'", "invalid EXPIRE ROWS predicate: inconvertible value: `xy` [STRING -> CHAR]");
                     assertRejected(compiler, metadata, viewName, "u = 'x'", "invalid EXPIRE ROWS predicate: inconvertible value: `x` [STRING -> UUID]");
+                    // a quoted column, in any case, takes the same rule
+                    assertRejected(compiler, metadata, viewName, "\"s\" = 12345", "invalid EXPIRE ROWS predicate: type mismatch [expected=STRING, actual=INT]");
+                    assertRejected(compiler, metadata, viewName, "12345 = \"S\"", "invalid EXPIRE ROWS predicate: type mismatch [expected=STRING, actual=INT]");
+                    assertRejected(compiler, metadata, viewName, "\"D\" = 'abc'", "invalid EXPIRE ROWS predicate: inconvertible value: `abc` [STRING -> DOUBLE]");
+                    // the bind of the bare predicate refuses a qualified column before the strict form binds
+                    assertRejected(compiler, metadata, viewName, "t.s = 12345", "invalid EXPIRE ROWS predicate: Invalid table name or alias");
+                    assertRejected(compiler, metadata, viewName, "\"t\".\"s\" = 'x'", "invalid EXPIRE ROWS predicate: Invalid table name or alias");
                     // under any other root the comparison binds as a CASE, whose WHEN takes the comparison as it is
                     assertValidated(compiler, metadata, viewName, "s = 12345 OR false", false, true, true, "s");
                     assertValidated(compiler, metadata, viewName, "(s = 'x') = true", false, true, true, "s");
@@ -541,7 +548,8 @@ public class ExpiryPolicyBinderTest extends AbstractCairoTest {
     // Whether the two trees hold the same node types, tokens and argument counts in the same places, which
     // compareNodesExact does not compare.
     private static boolean isNullStatementExpression(SqlCompilerImpl compiler, TableMetadata metadata, String expression) throws SqlException {
-        return compiler.isNullStatementExpression(compiler.testParseExpression(expression, (QueryModel) null), metadata, sqlExecutionContext);
+        return compiler.getStatementExpressionBinderForTesting()
+                .isNullStatementExpression(compiler.testParseExpression(expression, (QueryModel) null), metadata, sqlExecutionContext);
     }
 
     private static boolean isSameShape(ExpressionNode a, ExpressionNode b) {

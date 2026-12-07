@@ -22,26 +22,25 @@
  *
  ******************************************************************************/
 
+
 package io.questdb.griffin.plan.logical;
 
 /**
- * What a walk over an expression or plan tree does after a {@link ExpressionVisitor} or {@link PlanVisitor} visits a
- * node, which a walk visits before its children.
+ * What a top-down walk over an expression or plan tree does after an {@link ExpressionVisitor} or {@link PlanVisitor}
+ * visits a node, which such a walk visits before its children. A bottom-up walk visits the children first, so it takes
+ * a {@link BottomUpPlanVisitor}, which can only go on or stop.
  */
-public final class TreeWalk {
+public enum TreeWalk {
     /**
      * Visits the node's children, then its later siblings.
      */
-    public static final int CONTINUE = 0;
+    CONTINUE,
     /**
      * Skips the node's children and visits its later siblings.
      */
-    public static final int SKIP_CHILDREN = 1;
+    SKIP_CHILDREN,
     /**
      * Ends the walk.
      */
-    public static final int STOP = 2;
-
-    private TreeWalk() {
-    }
+    STOP
 }

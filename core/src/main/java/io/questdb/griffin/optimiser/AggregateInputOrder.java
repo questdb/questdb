@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.optimiser;
 
-import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -37,25 +36,12 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
-import io.questdb.std.Mutable;
-import io.questdb.std.ObjList;
 
 /**
  * Drops the ordering operators beneath an aggregate whose result does not depend on its input order.
  */
-final class AggregateInputOrder implements Mutable {
-    private final FunctionFactoryCache functionFactoryCache;
-    private final ObjList<LogicalPlan> orderedBranchAggregates = new ObjList<>();
-    private final PlanVisitor orderedBranches = this::collectOrderedBranchAggregate;
-
-    AggregateInputOrder(FunctionFactoryCache functionFactoryCache) {
-        this.functionFactoryCache = functionFactoryCache;
-    }
-
-    @Override
-    public void clear() {
-        orderedBranchAggregates.clear();
-    }
+final class AggregateInputOrder {
+    private static final PlanVisitor ORDERED_BRANCHES = AggregateInputOrder::markOrderedBranchAggregate;
 
     private static boolean isUnorderedAggregate(AggregatePlan aggregate) {
         // Key-only grouping and an explicit GROUP BY clause keep their input order, including
@@ -65,16 +51,16 @@ final class AggregateInputOrder implements Mutable {
                 && LogicalPlans.isAggregateOrderIndependent(aggregate);
     }
 
-    private int collectOrderedBranchAggregate(LogicalPlan plan) {
+    private static TreeWalk markOrderedBranchAggregate(LogicalPlan plan) {
         if (plan instanceof SetOperationPlan operation) {
             LogicalPlan first = operation;
             while (first instanceof SetOperationPlan left) {
                 first = left.getLeft();
             }
             first = LogicalPlans.skipProjects(first);
-            final LogicalPlan branch = LogicalPlans.skipProjects(operation.getRight());
-            if (branch instanceof AggregatePlan && !(first instanceof AggregatePlan) && !(first instanceof SortPlan)) {
-                orderedBranchAggregates.add(branch);
+            if (LogicalPlans.skipProjects(operation.getRight()) instanceof AggregatePlan branch
+                    && !(first instanceof AggregatePlan) && !(first instanceof SortPlan)) {
+                branch.setInputOrderKept(true);
             }
         }
         return TreeWalk.CONTINUE;
@@ -87,7 +73,7 @@ final class AggregateInputOrder implements Mutable {
                         ? plan : removeAggregateInputOrder(sort.getChild());
             }
             case WindowPlan window -> {
-                if (!LogicalPlans.isInputOrderIgnored(window, functionFactoryCache)) {
+                if (!LogicalPlans.isInputOrderIgnored(window)) {
                     return plan;
                 }
                 final LogicalPlan input = window.getChild();
@@ -118,7 +104,8 @@ final class AggregateInputOrder implements Mutable {
             }
             case SetOperationPlan union when union.getOperation().isUnion() -> {
                 for (int i = 0, n = union.inputCount(); i < n; i++) {
-                    union.replaceInput(i, removeAggregateInputOrder(union.inputAt(i)));
+                    final LogicalPlan input = union.inputAt(i);
+                    union.replaceInput(input, removeAggregateInputOrder(input));
                 }
                 return plan;
             }
@@ -143,14 +130,15 @@ final class AggregateInputOrder implements Mutable {
 
     /**
      * When the first branch of a set operation is neither an aggregate nor a sort, it emits rows in
-     * its input order; an aggregate in a later branch then keeps the ORDER BY below it as well.
+     * its input order; an aggregate in a later branch then keeps the ORDER BY below it as well, see
+     * {@link AggregatePlan#isInputOrderKept()}.
      */
-    void collectOrderedBranchAggregates(LogicalPlan plan) {
-        plan.walkTopDown(orderedBranches);
+    void markOrderedBranchAggregates(LogicalPlan plan) {
+        plan.walkTopDown(ORDERED_BRANCHES);
     }
 
     void removeInputOrder(AggregatePlan aggregate) {
-        if (isUnorderedAggregate(aggregate) && orderedBranchAggregates.indexOf(aggregate) < 0) {
+        if (isUnorderedAggregate(aggregate) && !aggregate.isInputOrderKept()) {
             aggregate.replaceInput(0, removeAggregateInputOrder(aggregate.getChild()));
         }
     }

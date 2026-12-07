@@ -38,6 +38,7 @@ import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.window.BaseWindowFunction;
@@ -1467,7 +1468,7 @@ public class LiveViewWindowStatePlanTest extends AbstractLiveViewTest {
      * are live.
      */
     private static void assertPlan(String sql, PlanCheck check) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
             // A projection wrapper can sit above the window factory - two calls sharing a
@@ -1480,7 +1481,7 @@ public class LiveViewWindowStatePlanTest extends AbstractLiveViewTest {
             Assert.assertNotNull(sql, root);
             check.run(((WindowRecordCursorFactory) root).getCheckpointWindowStatePlan());
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
     }
 

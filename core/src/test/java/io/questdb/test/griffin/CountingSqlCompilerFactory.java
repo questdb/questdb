@@ -30,22 +30,32 @@ import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.LegacyPlanner;
 import io.questdb.griffin.SqlCompilerFactory;
-import io.questdb.griffin.SqlCompilerFactoryImpl;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.model.ExecutionModel;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.legacy.griffin.LegacyPlannerImpl;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Transient;
 import io.questdb.test.TestCairoEngineFactory;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * The engine's compilers, with legacy compilers that count the statements, batches and view queries they compile, so
- * that a test tells which planner served a statement.
+ * The engine's compilers, with legacy compilers that count the statements, batches and view queries they compile, and
+ * compilers that count the calls of the entry points that plan with the logical-plan planner whatever
+ * {@link io.questdb.cairo.CairoConfiguration#isSqlLegacyPlannerEnabled()} says, so that a test tells which planner
+ * served a statement. A test can make those entry points fail, as a defect of the logical-plan planner would.
  */
 public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
     private final AtomicInteger legacyCompiles = new AtomicInteger();
+    private final AtomicInteger newPlannerCompiles = new AtomicInteger();
+    private final AtomicReference<Throwable> newPlannerFailure = new AtomicReference<>();
 
     /**
      * Engines that compile with this factory.
@@ -61,7 +71,43 @@ public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
 
     @Override
     public SqlCompilerImpl getInstance(CairoEngine engine) {
-        return SqlCompilerFactoryImpl.INSTANCE.getInstance(engine);
+        return new SqlCompilerImpl(engine) {
+            @Override
+            public ExecutionModel generateExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
+                enterNewPlanner();
+                return super.generateExecutionModel(sqlText, executionContext);
+            }
+
+            @Override
+            public RecordCursorFactory generateSelectWithRetries(
+                    @Transient QueryModel initialQueryModel,
+                    @Transient SqlExecutionContext executionContext,
+                    boolean generateProgressLogger
+            ) throws SqlException {
+                enterNewPlanner();
+                return super.generateSelectWithRetries(initialQueryModel, executionContext, generateProgressLogger);
+            }
+
+            @Override
+            public RecordCursorFactory generateSelectWithoutRetries(
+                    @Transient QueryModel queryModel,
+                    @Transient SqlExecutionContext executionContext,
+                    boolean generateProgressLogger
+            ) throws SqlException {
+                enterNewPlanner();
+                return super.generateSelectWithoutRetries(queryModel, executionContext, generateProgressLogger);
+            }
+
+            @Override
+            public ExecutionModel generateViewExecutionModel(
+                    CharSequence viewSql,
+                    SqlExecutionContext executionContext,
+                    LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> outDependencies
+            ) throws SqlException {
+                enterNewPlanner();
+                return super.generateViewExecutionModel(viewSql, executionContext, outDependencies);
+            }
+        };
     }
 
     /**
@@ -69,6 +115,15 @@ public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
      */
     public int getLegacyCompiles() {
         return legacyCompiles.get();
+    }
+
+    /**
+     * The count of calls of generateExecutionModel(), generateViewExecutionModel(), generateSelectWithRetries() and
+     * generateSelectWithoutRetries(), the entry points that plan with the logical-plan planner whatever the legacy
+     * switch says.
+     */
+    public int getNewPlannerCompiles() {
+        return newPlannerCompiles.get();
     }
 
     @Override
@@ -97,5 +152,26 @@ public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
                 return super.generateViewFactory(viewSql, executionContext);
             }
         });
+    }
+
+    /**
+     * Makes each entry point {@link #getNewPlannerCompiles()} counts throw {@code failure}, or none when it is null.
+     */
+    public void setNewPlannerFailure(@Nullable Throwable failure) {
+        newPlannerFailure.set(failure);
+    }
+
+    private void enterNewPlanner() throws SqlException {
+        newPlannerCompiles.incrementAndGet();
+        final Throwable failure = newPlannerFailure.get();
+        if (failure instanceof SqlException e) {
+            throw e;
+        }
+        if (failure instanceof RuntimeException e) {
+            throw e;
+        }
+        if (failure instanceof Error e) {
+            throw e;
+        }
     }
 }

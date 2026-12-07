@@ -122,7 +122,7 @@ public final class PlanReadIds implements ExpressionVisitor, PlanExpressionVisit
     }
 
     @Override
-    public int visit(BoundExpression expression) {
+    public TreeWalk visit(BoundExpression expression) {
         if (expression instanceof OuterColumnExpression outer) {
             sink.add(outer.getColumnId());
         }
@@ -140,7 +140,7 @@ public final class PlanReadIds implements ExpressionVisitor, PlanExpressionVisit
         return expression;
     }
 
-    private int findReadingNode(LogicalPlan plan) {
+    private TreeWalk findReadingNode(LogicalPlan plan) {
         final int base = sink.size();
         plan.visitReads(this);
         return sink.size() > base ? TreeWalk.STOP : TreeWalk.CONTINUE;

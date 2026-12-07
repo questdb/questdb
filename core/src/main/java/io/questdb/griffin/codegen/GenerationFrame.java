@@ -91,7 +91,7 @@ final class GenerationFrame implements Closeable, Mutable {
     final BitSet symbolAsString = new BitSet();
     final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
     final IntList windowFunctionPositions = new IntList();
-    final ObjObjHashMap<IntList, ObjList<WindowFunction>> windowGroups = new ObjObjHashMap<>();
+    final ObjObjHashMap<IntList, WindowFactoryGenerator.SortGroup> windowGroups = new ObjObjHashMap<>();
     final ObjList<TableColumnMetadata> windowMetadata = new ObjList<>();
     final ObjList<TableColumnMetadata> windowOutputColumns = new ObjList<>();
     final WindowFactoryGenerator.WindowPartitionKeys windowPartitionKeys = new WindowFactoryGenerator.WindowPartitionKeys();
@@ -369,36 +369,16 @@ final class GenerationFrame implements Closeable, Mutable {
     }
 
     /**
-     * Pops the innermost holder, freeing what its consumer did not adopt.
+     * Pops the innermost holder, freeing what its consumer did not adopt; on the consumer's failure {@code primary},
+     * which collects a failure to free the holder.
      */
-    void popPreparedFilter() {
-        Misc.free(preparedFilters.getQuick(--preparedFilterCount));
-    }
-
-    /**
-     * Pops the holder {@link #pushPreparedFilter(boolean)} pushed, if any, freeing what its consumer did not adopt.
-     */
-    void popPreparedFilter(@Nullable PreparedFilter filter) {
-        if (filter != null) {
-            popPreparedFilter();
+    void popPreparedFilter(@Nullable Throwable primary) {
+        final PreparedFilter filter = preparedFilters.getQuick(--preparedFilterCount);
+        if (primary == null) {
+            Misc.free(filter);
+        } else {
+            Misc.free(filter, primary);
         }
-    }
-
-    /**
-     * Pops the holder {@link #pushPreparedFilter(boolean)} pushed, if any, on the consumer's failure, freeing what it
-     * holds.
-     */
-    void popPreparedFilter(@Nullable PreparedFilter filter, Throwable primary) {
-        if (filter != null) {
-            popPreparedFilter(primary);
-        }
-    }
-
-    /**
-     * Pops the innermost holder on the consumer's failure, freeing what it holds.
-     */
-    void popPreparedFilter(Throwable primary) {
-        Misc.free(preparedFilters.getQuick(--preparedFilterCount), primary);
     }
 
     /**

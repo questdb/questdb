@@ -53,4 +53,9 @@ public abstract sealed class ForwardingPlan extends UnaryPlan
         super.replaceInput(index, input);
         deriveOutput();
     }
+
+    @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        visitPassedRead(outputIndex, visitor);
+    }
 }

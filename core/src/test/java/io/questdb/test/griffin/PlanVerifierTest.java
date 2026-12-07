@@ -121,6 +121,27 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAggregateFactoryContradictsShape() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE grouped (sym SYMBOL INDEX TYPE POSTING, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT sym, sum(x) FROM grouped", AggregatePlan.class, aggregate -> {
+                Assert.assertEquals(PlanToFactoryRules.AggregateFactory.GROUP_BY, aggregate.getFactory());
+                aggregate.setFactory(PlanToFactoryRules.AggregateFactory.COUNT);
+            }, PlanVerifier.AGGREGATE_ALGORITHM);
+            assertAlgorithmContradicts("SELECT count(*) FROM grouped", AggregatePlan.class, aggregate -> {
+                Assert.assertEquals(PlanToFactoryRules.AggregateFactory.COUNT, aggregate.getFactory());
+                aggregate.setFactory(PlanToFactoryRules.AggregateFactory.GROUP_BY);
+            }, PlanVerifier.AGGREGATE_ALGORITHM);
+            assertAlgorithmContradicts("SELECT DISTINCT sym FROM grouped", AggregatePlan.class, aggregate -> {
+                Assert.assertEquals(PlanToFactoryRules.AggregateFactory.POSTING_DISTINCT, aggregate.getFactory());
+                aggregate.setFactory(PlanToFactoryRules.AggregateFactory.GROUP_BY);
+            }, PlanVerifier.AGGREGATE_ALGORITHM);
+            assertAlgorithmUnplanned("SELECT count(*) FROM grouped", AggregatePlan.class, aggregate -> aggregate.setFactory(null));
+            assertAlgorithmUnplanned("SELECT sym, sum(x) FROM grouped", AggregatePlan.class, aggregate -> aggregate.setFactory(null));
+        });
+    }
+
+    @Test
     public void testAggregateHashJoinContradictsItsInputs() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ha (k INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1048,6 +1069,34 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinMatchFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE mf_a (id INT, w INT)");
+            execute("CREATE TABLE mf_b (id INT, x INT)");
+            final String query = "SELECT a.id, b.id FROM mf_a a LEFT JOIN mf_b b ON a.id = b.id AND a.w > b.x";
+            // The LEFT step applies its ON residual while it matches rows, before it NULL-extends a master row that
+            // passes it with no slave row.
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getLast();
+                Assert.assertNotNull(step.getOnResidual());
+                Assert.assertSame(step.getOnResidual(), step.getMatchFilter());
+                step.setMatchFilter(null);
+            }, PlanVerifier.JOIN_MATCH_FILTER);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getLast();
+                step.setMatchFilter(ConstantExpression.FACTORY.newInstance().ofBoolean(true, 0));
+            }, PlanVerifier.JOIN_MATCH_FILTER);
+            // An INNER step filters the rows it joins instead, and applies no filter while it matches them.
+            assertAlgorithmContradicts(query.replace("LEFT JOIN", "JOIN"), JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getLast();
+                Assert.assertEquals(JoinKind.INNER, step.getJoinType());
+                Assert.assertNull(step.getMatchFilter());
+                step.setMatchFilter(ConstantExpression.FACTORY.newInstance().ofBoolean(true, 0));
+            }, PlanVerifier.JOIN_MATCH_FILTER);
+        });
+    }
+
+    @Test
     public void testJoinNullExtensionByOnResidual() {
         final JoinPlan join = join(source(), source(5, 6));
         final JoinInput step = join.getInputs().getQuick(1);
@@ -1189,8 +1238,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertEquals(RowCopy.JOIN_RANDOM_ACCESS, step.getInput().getOutputCopy());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
                 final FunctionSourcePlan source = find(plan, FunctionSourcePlan.class);
-                source.setPhysicalProperties(false, source.isRandomAccess(), source.isPageFrameSupported(), source.getScanDirection(),
-                        source.getOrderedColumnIndex());
+                source.setEmpty(false);
                 assertFails(plan, PlanVerifier.OUTPUT_COPY, "ProjectPlan");
             }
         });
@@ -1276,6 +1324,31 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertEquals(JoinInput.Algorithm.TEMPORAL, step.getAlgorithm());
                 step.setAlgorithm(JoinInput.Algorithm.TEMPORAL_TIME_FRAME);
             }, PlanVerifier.JOIN_ALGORITHM);
+        });
+    }
+
+    @Test
+    public void testJoinTimeFrameScanContradictsKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tfk_m (k SYMBOL, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE tfk_s (k SYMBOL, i INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // The slave's symbol column has no index, so the index hint leaves the fast scan.
+            assertAlgorithmContradicts("SELECT /*+ asof_index(m s) */ m.i, s.v FROM tfk_m m ASOF JOIN tfk_s s ON k", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.TimeFrameScan.FAST, step.getTimeFrameScan());
+                Assert.assertEquals(JoinInput.SymbolKey.STATIC, step.getTimeFrameKey());
+                step.setTimeFrameScan(JoinInput.TimeFrameScan.INDEXED, JoinInput.SymbolKey.STATIC);
+            }, PlanVerifier.JOIN_ALGORITHM);
+            // An INT key maps no symbol table, whatever the hint asks for.
+            final String intKeyJoin = "SELECT /*+ asof_index(m s) */ m.i, s.v FROM tfk_m m ASOF JOIN tfk_s s ON (i)";
+            assertAlgorithmContradicts(intKeyJoin, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinInput.TimeFrameScan.FAST, step.getTimeFrameScan());
+                Assert.assertEquals(JoinInput.SymbolKey.NONE, step.getTimeFrameKey());
+                step.setTimeFrameScan(JoinInput.TimeFrameScan.INDEXED, JoinInput.SymbolKey.NONE);
+            }, PlanVerifier.JOIN_ALGORITHM);
+            assertAlgorithmContradicts(intKeyJoin, JoinPlan.class, join -> join.getOrderedInputs().getQuick(1)
+                    .setTimeFrameScan(JoinInput.TimeFrameScan.INDEXED, JoinInput.SymbolKey.INDEXED_STATIC), PlanVerifier.JOIN_ALGORITHM);
         });
     }
 
@@ -1606,6 +1679,60 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByBucketUnfloored() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sampled (sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT sym, ts, sum(x) s FROM sampled SAMPLE BY 1h", AggregatePlan.class, aggregate -> {
+                final int bucketKeyIndex = aggregate.getBucketKeyIndex();
+                final FunctionExpression floor = (FunctionExpression) aggregate.getGroupingExpressions().getQuick(bucketKeyIndex);
+                Assert.assertEquals("timestamp_floor_utc", floor.getName());
+                aggregate.getGroupingExpressions().setQuick(bucketKeyIndex, floor.argumentAt(1));
+            }, PlanVerifier.SAMPLE_BY_BUCKET_UNFLOORED);
+        });
+    }
+
+    @Test
+    public void testSampleByCursorContradictsFacts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sampled (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT ts, first(x) FROM sampled SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", SampleByPlan.class, sample -> {
+                Assert.assertTrue(sample.isSampleByCursorRequired());
+                Assert.assertTrue(sample.hasSampleByTableInput());
+                sample.setSampleByCursorRequired(false);
+            }, PlanVerifier.SAMPLE_BY_SHAPE);
+        });
+    }
+
+    @Test
+    public void testSampleByCursorContradictsInputFacts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sampled (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String query = "SELECT ts, sum(x) s FROM (SELECT * FROM sampled) SAMPLE BY 1h FILL(NULL)";
+            assertAlgorithmContradicts(query, SampleByPlan.class, sample -> {
+                Assert.assertTrue(sample.hasSampleByDesignatedInput());
+                sample.setSampleByDesignatedInput(false);
+            }, PlanVerifier.SAMPLE_BY_SHAPE);
+            assertAlgorithmContradicts(query, SampleByPlan.class, sample -> {
+                Assert.assertTrue(sample.hasSampleBySteppableStride());
+                sample.setSampleBySteppableStride(false);
+            }, PlanVerifier.SAMPLE_BY_SHAPE);
+        });
+    }
+
+    @Test
+    public void testSampleByGroupingContradictsFacts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sampled (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT ts, sum(x) s FROM sampled SAMPLE BY 1h FILL(NULL)", AggregatePlan.class, aggregate -> {
+                Assert.assertFalse(aggregate.isSampleByCursorRequired());
+                Assert.assertTrue(aggregate.hasSampleByTableInput());
+                Assert.assertTrue(aggregate.hasSampleByFill());
+                aggregate.setSampleByTableInput(false);
+            }, PlanVerifier.SAMPLE_BY_SHAPE);
+        });
+    }
+
+    @Test
     public void testSampleByFirstLastWithoutIndex() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE grouped (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1636,6 +1763,20 @@ public class PlanVerifierTest extends AbstractCairoTest {
                         Assert.assertEquals(LatestByPlan.Algorithm.LIGHT, latest.getAlgorithm());
                         latest.setAlgorithm(LatestByPlan.Algorithm.ASCENDING_LIGHT);
                     }, PlanVerifier.LATEST_BY_ORDER);
+        });
+    }
+
+    @Test
+    public void testScanKeyPattern() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kp (sym SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // The pattern access path reads the symbols one conjunct of the residual matches, and the rest of the
+            // residual filters the rows they admit; an equal call that is not that conjunct leaves it in the rest.
+            assertAlgorithmContradicts("SELECT * FROM kp WHERE sym LIKE 'a%' AND v = 1", ScanPlan.class, scan -> {
+                final FunctionExpression pattern = scan.getKeyPattern();
+                Assert.assertNotNull(pattern);
+                scan.setKeyPattern(FunctionExpression.FACTORY.newInstance().of(pattern, pattern.getPosition()));
+            }, PlanVerifier.SCAN_KEY_PATTERN);
         });
     }
 
@@ -1748,8 +1889,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 buckets.setOutputCopy(null);
                 assertFails(plan, PlanVerifier.INPUT_RECOMPUTED, "LimitPlan");
                 final FunctionSourcePlan source = find(plan, FunctionSourcePlan.class);
-                source.setPhysicalProperties(false, source.isRandomAccess(), source.isPageFrameSupported(), source.getScanDirection(),
-                        source.getOrderedColumnIndex());
+                source.setEmpty(false);
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
         });
@@ -1769,8 +1909,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
                 final FunctionSourcePlan source = find(plan, FunctionSourcePlan.class);
                 Assert.assertTrue(source.isEmpty());
-                source.setPhysicalProperties(false, source.isRandomAccess(), source.isPageFrameSupported(), source.getScanDirection(),
-                        source.getOrderedColumnIndex());
+                source.setEmpty(false);
                 assertFails(plan, PlanVerifier.INPUT_COPY, "SortPlan");
             }
         });

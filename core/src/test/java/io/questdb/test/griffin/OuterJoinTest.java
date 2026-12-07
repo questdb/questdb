@@ -304,6 +304,31 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDemotedKeysOfTwoOuterJoinsStayWithTheirOwnJoin() throws Exception {
+        // ja.i = jb.d cannot key the join, an INT on a DOUBLE, and shares jb.d with a key that can, so each LEFT JOIN
+        // tests it on its own ON residual, and only its own
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ja (i INT, x DOUBLE)");
+            execute("INSERT INTO ja VALUES (1, 1.0), (2, 5.0), (3, 3.0)");
+            execute("CREATE TABLE jb (d DOUBLE, v INT)");
+            execute("INSERT INTO jb VALUES (1.0, 10), (3.0, 30), (5.0, 50)");
+            execute("CREATE TABLE jc (d DOUBLE, w INT)");
+            execute("INSERT INTO jc VALUES (1.0, 100), (2.0, 200), (5.0, 500)");
+            assertQuery("""
+                    SELECT ja.i, jb.v, jc.w FROM ja
+                    LEFT JOIN jb ON ja.i = jb.d AND ja.x = jb.d
+                    LEFT JOIN jc ON ja.i = jc.d AND ja.x = jc.d
+                    ORDER BY ja.i""")
+                    .returns("""
+                            i\tv\tw
+                            1\t10\t100
+                            2\tnull\tnull
+                            3\t30\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testEmptyInputsAndConstantFalsePreserveOuterRows() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -1667,6 +1692,23 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterJoinDemotedKeyBesideWhereEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            createDemotedKeyTables();
+            final String query = "SELECT x, y FROM dn_a a %s JOIN dn_b b ON a.k = b.k%s WHERE a.k = b.d ORDER BY y, x";
+            for (String join : new String[]{"LEFT", "RIGHT", "FULL"}) {
+                for (String on : new String[]{"", " AND a.k = b.d"}) {
+                    assertQuery(query.formatted(join, on))
+                            .returns("""
+                                    x\ty
+                                    1\t10
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testOuterJoinResidualConditionOnDuplicateKeys() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_dup_l (id INT, k INT, v INT)");
@@ -1755,6 +1797,68 @@ public class OuterJoinTest extends AbstractCairoTest {
                     fullNoMatch, fullLeftResidual, crossResidual);
             assertResidualOuterJoin("lp_dup_l l RIGHT JOIN lp_dup_r r ON l.k + 0 = r.k", false, "Nested Loop Right Join",
                     rightNoMatch, rightLeftResidual, crossResidual);
+        });
+    }
+
+    @Test
+    public void testRightAndFullJoinDemotedKeyBesideNullConjunct() throws Exception {
+        assertMemoryLeak(() -> {
+            createDemotedKeyTables();
+            final String select = "SELECT x, y FROM dn_a a %s JOIN dn_b b ON ";
+            assertQuery(select.formatted("RIGHT") + "a.k = b.k AND a.k = b.d AND NULL ORDER BY y, x")
+                    .returns("""
+                            x\ty
+                            null\t10
+                            null\t20
+                            """);
+            assertQuery(select.formatted("FULL") + "a.k = b.k AND a.k = b.d AND NULL ORDER BY y, x")
+                    .returns("""
+                            x\ty
+                            1\tnull
+                            2\tnull
+                            null\t10
+                            null\t20
+                            """);
+            final String right = select.formatted("RIGHT");
+            assertQuery(right + "a.k = b.k AND a.k = b.d AND b.y").noLeakCheck()
+                    .fails(right.length() + "a.k = b.k AND a.k = b.d AND ".length(), "expression type mismatch, expected: BOOLEAN, actual: INT");
+            assertQuery(right + "a.k = b.k AND b.y").noLeakCheck()
+                    .fails(right.length() + "a.k = b.k AND ".length(), "boolean expression expected");
+            assertQuery(right + "a.k = b.k AND NULL").noLeakCheck()
+                    .fails(right.length() + "a.k = b.k AND ".length(), "boolean expression expected");
+        });
+    }
+
+    @Test
+    public void testRightAndFullJoinDemotedKeyUnderAnyNames() throws Exception {
+        assertMemoryLeak(() -> {
+            createDemotedKeyTables();
+            final String[][] joins = {
+                    {"(SELECT k \"k.k\", x FROM dn_a) a", "dn_b b", "\"k.k\" = b.k AND \"k.k\" = b.d"},
+                    {"(SELECT k \"k.k\", x FROM dn_a) a", "dn_b b", "a.\"k.k\" = b.k AND a.\"k.k\" = b.d"},
+                    {"(SELECT k \"k\"\"k\", x FROM dn_a) a", "dn_b b", "\"k\"\"k\" = b.k AND \"k\"\"k\" = b.d"},
+                    {"dn_a a", "(SELECT k \"k.k\", d, y FROM dn_b) b", "a.k = \"k.k\" AND a.k = d"},
+                    {"dn_a \"\"\"a\"\"\"", "dn_b b", "\"\"\"a\"\"\".k = b.k AND \"\"\"a\"\"\".k = b.d"},
+                    {"dn_a a", "dn_b \"\"\"b\"\"\"", "a.k = \"\"\"b\"\"\".k AND a.k = \"\"\"b\"\"\".d"},
+                    {"dn_a \"a.b\"", "dn_b \"c.d\"", "\"a.b\".k = \"c.d\".k AND \"a.b\".k = \"c.d\".d"},
+                    {"dn_a \"a\"\"b\"", "dn_b \"c\"\"d\"", "\"a\"\"b\".k = \"c\"\"d\".k AND \"a\"\"b\".k = \"c\"\"d\".d"},
+                    {"dn_a \"Select\"", "dn_b \"From\"", "\"Select\".k = \"From\".k AND \"Select\".k = \"From\".d"},
+            };
+            for (String[] join : joins) {
+                assertQuery("SELECT x, y FROM " + join[0] + " RIGHT JOIN " + join[1] + " ON " + join[2] + " ORDER BY y, x")
+                        .returns("""
+                                x\ty
+                                1\t10
+                                null\t20
+                                """);
+                assertQuery("SELECT x, y FROM " + join[0] + " FULL JOIN " + join[1] + " ON " + join[2] + " ORDER BY y, x")
+                        .returns("""
+                                x\ty
+                                2\tnull
+                                1\t10
+                                null\t20
+                                """);
+            }
         });
     }
 
@@ -2012,6 +2116,13 @@ public class OuterJoinTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    private void createDemotedKeyTables() throws Exception {
+        execute("CREATE TABLE dn_a (x INT, k LONG)");
+        execute("INSERT INTO dn_a VALUES (1, 5), (2, 6)");
+        execute("CREATE TABLE dn_b (k LONG, d DOUBLE, y INT)");
+        execute("INSERT INTO dn_b VALUES (5, 5.0, 10), (6, 7.0, 20)");
     }
 
     private void createImpliedCrossKeyRows() throws Exception {

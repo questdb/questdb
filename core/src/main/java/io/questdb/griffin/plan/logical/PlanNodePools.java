@@ -69,7 +69,6 @@ public final class PlanNodePools implements Mutable {
     public final ObjectPool<LatestByPlan> latestByPlans;
     public final ObjectPool<LimitPlan> limits;
     public final int minRetainedExpressions;
-    public final int minRetainedJoinNodes;
     public final ObjectPool<OuterColumnExpression> outerColumns;
     public final ObjectPool<BindVariableExpression> parameters;
     public final ObjectPool<ProjectPlan> projects;
@@ -92,14 +91,13 @@ public final class PlanNodePools implements Mutable {
     private final IntList factPoolPeaks = ParanoiaState.PLAN_PARANOIA_MODE ? new IntList() : null;
     private final ObjList<PlanFactRecorder> newFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new ObjList<>() : null;
     private int checkedObjectCount;
-    private boolean hasSharedSources;
     private int nextColumnId;
 
     public PlanNodePools(CairoConfiguration configuration) {
         final int expressionCapacity = configuration.getSqlExpressionPoolCapacity();
         final int planCapacity = configuration.getSqlModelPoolCapacity();
         this.minRetainedExpressions = expressionCapacity;
-        this.minRetainedJoinNodes = configuration.getSqlJoinContextPoolCapacity();
+        final int minRetainedJoinNodes = minRetainedJoinNodes(configuration);
         this.aggregates = new ObjectPool<>(AggregatePlan.FACTORY, 4, planCapacity);
         this.columns = new ObjectPool<>(ColumnExpression.FACTORY, 16, expressionCapacity);
         this.constants = new ObjectPool<>(ConstantExpression.FACTORY, 4, expressionCapacity);
@@ -164,6 +162,13 @@ public final class PlanNodePools implements Mutable {
         }
     }
 
+    /**
+     * Returns the fewest objects a join-node pool of the planner trims to when it clears.
+     */
+    public static int minRetainedJoinNodes(CairoConfiguration configuration) {
+        return configuration.getSqlJoinContextPoolCapacity();
+    }
+
     @Override
     public void clear() {
         if (factPools != null) {
@@ -201,7 +206,6 @@ public final class PlanNodePools implements Mutable {
         windowJoinSteps.clear();
         windowPlans.clear();
         windowSpecs.clear();
-        hasSharedSources = false;
         nextColumnId = 0;
         if (clearedFacts != null) {
             verifyCleared();
@@ -233,35 +237,10 @@ public final class PlanNodePools implements Mutable {
     }
 
     /**
-     * Whether the statement reads the rows of a node from another place in its plan, see {@link #recordSharedSource()}.
-     */
-    public boolean hasSharedSources() {
-        return hasSharedSources;
-    }
-
-    /**
      * Allocates a column id no other column of the statement has.
      */
     public int nextColumnId() {
         return nextColumnId++;
-    }
-
-    /**
-     * A read of the rows of the join input, see {@link SourceReadPlan}, which the caller gives its columns, see
-     * {@link SourceReadPlan#addColumn}; records that the statement reads a shared source, see
-     * {@link #recordSharedSource()}.
-     */
-    public SourceReadPlan nextSourceRead(JoinInput source, int position) {
-        recordSharedSource();
-        return sourceReads.next().of(source, position);
-    }
-
-    /**
-     * Records that the statement reads the rows of a node from another place in its plan: a decorrelation domain reads
-     * its master input, see {@link SourceReadPlan}, or another consumer reads a domain, see {@link DomainReadPlan}.
-     */
-    public void recordSharedSource() {
-        hasSharedSources = true;
     }
 
     private <T extends PlanFactSource> void addFactPool(ObjectPool<T> pool, ObjectFactory<T> factory) {

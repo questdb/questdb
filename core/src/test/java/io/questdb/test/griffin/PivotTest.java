@@ -1110,9 +1110,12 @@ public class PivotTest extends AbstractSqlParserTest {
     public void testPivotMeasureAliasDuplicatesColumn() throws Exception {
         assertMemoryLeak(() -> {
             createWindowJoinTables();
-            assertExceptionNoLeakCheck("SELECT * FROM q PIVOT (sum(px) sym, count() c FOR sym IN ('a', 'b'))", 0, "Duplicate column [name=sym]");
-            assertExceptionNoLeakCheck("SELECT * FROM q PIVOT (sum(px) x, count() x FOR sym IN ('a', 'b'))", 0, "Duplicate column [name=x]");
-            assertExceptionNoLeakCheck("SELECT * FROM t PIVOT (sum(v) ts FOR s IN ('a', 'b') GROUP BY ts)", 0, "Duplicate column [name=ts]");
+            final String forName = "SELECT * FROM q PIVOT (sum(px) sym, count() c FOR sym IN ('a', 'b'))";
+            assertExceptionNoLeakCheck(forName, forName.indexOf("sym,"), "Duplicate column [name=sym]");
+            final String measureName = "SELECT * FROM q PIVOT (sum(px) x, count() x FOR sym IN ('a', 'b'))";
+            assertExceptionNoLeakCheck(measureName, measureName.indexOf("x FOR"), "Duplicate column [name=x]");
+            final String groupName = "SELECT * FROM t PIVOT (sum(v) ts FOR s IN ('a', 'b') GROUP BY ts)";
+            assertExceptionNoLeakCheck(groupName, groupName.indexOf("ts FOR"), "Duplicate column [name=ts]");
         });
     }
 
@@ -1447,7 +1450,7 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery("SELECT \"a.b\" FROM (SELECT 1 AS \"a.b\")")
                     .noLeakCheck()
                     .expectSize()
-                    .returns("b\n1\n");
+                    .returns("a.b\n1\n");
             assertQuery("SELECT * FROM (SELECT 1 AS \"a.b\") ORDER BY \"a.b\"")
                     .noLeakCheck()
                     .expectSize()
@@ -1550,6 +1553,30 @@ public class PivotTest extends AbstractSqlParserTest {
                             grp\tin\tin_2
                             A\t10\t20
                             B\t30\t40
+                            """);
+        });
+    }
+
+    @Test
+    public void testPivotRejectsScalarOverloadOfAggregate() throws Exception {
+        // array_elem_sum() of one array aggregates, of several arrays it adds them element by element in each row
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE arrays (x LONG, a DOUBLE[])");
+            execute("INSERT INTO arrays VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[3.0, 4.0]), (1, ARRAY[5.0, 6.0])");
+            for (String sql : new String[]{
+                    "SELECT * FROM arrays PIVOT (array_elem_sum(a, a) FOR x IN (1, 2))",
+                    "SELECT * FROM arrays PIVOT (array_elem_sum(a, a) s FOR x IN (1, 2) GROUP BY a)",
+                    "SELECT * FROM arrays PIVOT (count() c, array_elem_sum(a, a) s FOR x IN (1, 2))"
+            }) {
+                assertExceptionNoLeakCheck(sql, sql.indexOf("array_elem_sum"), "expected aggregate function [col=array_elem_sum(a, a)]");
+            }
+            assertQuery("SELECT * FROM arrays PIVOT (array_elem_sum(a) FOR x IN (1, 2))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            1\t2
+                            [6.0,8.0]\t[3.0,4.0]
                             """);
         });
     }
@@ -2928,7 +2955,7 @@ public class PivotTest extends AbstractSqlParserTest {
                     SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT,
                     factories
             );
-            registerPassCursor();
+            TableFunctionTestUtils.registerPassCursor(engine);
             try {
                 final String source = "(SELECT count() FROM pass_cursor((SELECT permission FROM admin_cursor())))";
                 assertViewPivotRejectsOnlyKeptCall(
@@ -2949,6 +2976,36 @@ public class PivotTest extends AbstractSqlParserTest {
                 assertClosedOnce(factories, 0);
             } finally {
                 TableFunctionTestUtils.unregister(engine, "admin_cursor");
+                TableFunctionTestUtils.unregister(engine, "pass_cursor");
+            }
+        });
+    }
+
+    @Test
+    public void testPivotInSubqueryReadsTableFunctionOverFilteredScan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (cat VARCHAR, val INT)");
+            execute("INSERT INTO data VALUES ('a', 1), ('b', 2), ('c', 3)");
+            TableFunctionTestUtils.registerPassCursor(engine);
+            try {
+                final String sql = "SELECT * FROM data PIVOT (SUM(val) FOR cat IN (SELECT cat FROM pass_cursor((SELECT cat FROM data WHERE val > 1))))";
+                assertSqlCursors("SELECT * FROM data PIVOT (SUM(val) FOR cat IN (SELECT cat FROM data WHERE val > 1))", sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                b\tc
+                                2\t3
+                                """);
+                assertQuery("SELECT cat FROM pass_cursor((SELECT cat FROM data WHERE val > 1))")
+                        .noLeakCheck()
+                        .returns("""
+                                cat
+                                b
+                                c
+                                """);
+            } finally {
                 TableFunctionTestUtils.unregister(engine, "pass_cursor");
             }
         });
@@ -3946,11 +4003,8 @@ public class PivotTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE data (grp SYMBOL, cat STRING, val INT);");
             execute("INSERT INTO data VALUES ('A', 'FNCL 2.5', 10), ('B', 'FNCL 2.5', 30);");
-            assertExceptionNoLeakCheck(
-                    "CREATE TABLE pivoted AS (SELECT * FROM data PIVOT (SUM(val) FOR cat IN ('FNCL 2.5') GROUP BY grp))",
-                    13,
-                    "invalid column name [name=FNCL 2.5"
-            );
+            final String sql = "CREATE TABLE pivoted AS (SELECT * FROM data PIVOT (SUM(val) FOR cat IN ('FNCL 2.5') GROUP BY grp))";
+            assertExceptionNoLeakCheck(sql, sql.indexOf('*'), "invalid column name [name=FNCL 2.5");
         });
     }
 
@@ -8320,36 +8374,6 @@ public class PivotTest extends AbstractSqlParserTest {
         final var functionFactories = engine.getFunctionFactoryCache().getFactories();
         Assert.assertNull(functionFactories.get(functionName));
         functionFactories.put(functionName, descriptors);
-    }
-
-    // pass_cursor(C) is a table function that returns the rows of its cursor argument, a sub-query binding compiles
-    private static void registerPassCursor() throws SqlException {
-        final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
-            @Override
-            public String getSignature() {
-                return "pass_cursor(C)";
-            }
-
-            @Override
-            public boolean isCursor() {
-                return true;
-            }
-
-            @Override
-            public Function newInstance(
-                    int position,
-                    ObjList<Function> args,
-                    IntList argPositions,
-                    CairoConfiguration configuration,
-                    SqlExecutionContext executionContext
-            ) {
-                return args.getQuick(0);
-            }
-        }));
-        final var functionFactories = engine.getFunctionFactoryCache().getFactories();
-        Assert.assertNull(functionFactories.get("pass_cursor"));
-        functionFactories.put("pass_cursor", descriptors);
     }
 
     // admin_scalar() returns 'a' and declares the given requirements, as an Enterprise administrative function such as

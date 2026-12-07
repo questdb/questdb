@@ -47,6 +47,11 @@ public class CountDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
     }
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public boolean isNonNullRowCount() {
         return true;
     }

@@ -64,6 +64,11 @@ public class WithinGeohashFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.GEOHASH_PREFIX;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

@@ -43,6 +43,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -1009,7 +1010,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
             assertEquals(0, constructionCount.get());
 
-            sqlExecutionContext.setLiveViewCompile(true);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
             try {
                 try {
                     parseFunction("ent_secure()", new GenericRecordMetadata(), createFunctionParser());
@@ -1023,7 +1024,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                 }
                 assertEquals(0, constructionCount.get());
             } finally {
-                sqlExecutionContext.setLiveViewCompile(false);
+                sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         } finally {
             sqlExecutionContext.setAllowNonDeterministicFunction(isAllowed);
@@ -2296,7 +2297,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                     0,
                     "catalogue function cannot be used in materialized view without SYSTEM ADMIN: list_objects"
             );
-            nonAdmin.setLiveViewCompile(true);
+            nonAdmin.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
             try {
                 assertParseFails(
                         "list_objects()",
@@ -2305,7 +2306,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                         "catalogue function cannot be used in live view without SYSTEM ADMIN: list_objects"
                 );
             } finally {
-                nonAdmin.setLiveViewCompile(false);
+                nonAdmin.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
             assertEquals(1, constructionCount.get());
         }
@@ -2519,6 +2520,12 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                 return 7.8;
             }
         });
+    }
+
+    @Test
+    public void testSubqueryIsNotSupported() throws Exception {
+        functions.add(new AddIntFunctionFactory());
+        assertMemoryLeak(() -> assertFail(5, "sub-query is not supported in this context", "1 + (SELECT 1)", new GenericRecordMetadata()));
     }
 
     @Test

@@ -24,6 +24,8 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -46,8 +48,6 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     private static final String RANKING = "() without an anchored WINDOW; it has no finite out-of-order influence boundary. "
             + "Add an ANCHOR to reset per segment, e.g. WINDOW w AS (PARTITION BY <key> ORDER BY <ts> ANCHOR EXPRESSION timestamp_floor('1d', <ts>))";
     private static final String READ = "sum(px) OVER w s FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ROWS 1 PRECEDING), ";
-    private static final String SCAN = "live view select must be a simple scan of a single WAL base table; "
-            + "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet";
     private static final String SELF_JOIN = "SELECT b.ts, b.sym, avg(b.px) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 2 PRECEDING) a FROM base b";
     private static final String SHAPE = "live view select must be a plain windowed scan of the base table; ";
     private static final String SINGLE_TABLE = "live view requires a single base table in FROM clause";
@@ -81,6 +81,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
             {"SELECT ts, sym, " + READ + "u AS (PARTITION BY sym ORDER BY ts)", "sym ORDER BY ts)", BARE},
             {"SELECT ts, sym, " + READ + "u AS (PARTITION BY sym ORDER BY px ROWS 1 PRECEDING)", "px ROWS", NAMED_ORDER},
             {"SELECT ts, sym, " + READ + "u AS (ROWS 1 PRECEDING)", "SELECT", NAMED_ORDER},
+            {"SELECT ts, sym, " + READ + "u AS (PARTITION BY sym ORDER BY pi ROWS 1 PRECEDING)", "pi ROWS", NAMED_ORDER},
             {"SELECT ts, sym, px FROM base WINDOW u AS (PARTITION BY sym ORDER BY ts)", "sym ORDER", BARE},
             // the shape of the plan
             {"SELECT ts, sym, px FROM base", "SELECT", "live view select must contain at least one window function"},
@@ -113,6 +114,9 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
             // a source other than a base table, at its first token
             {"SELECT ts, sym, " + W + " a FROM (SELECT ts, sym, px FROM base)", "(SELECT ts, sym, px", SINGLE_TABLE},
             {"SELECT ts, sym, " + W + " a FROM (SELECT ts, sym, px FROM base) s", "(SELECT ts, sym, px", SINGLE_TABLE},
+            // the source is refused before the window rules read the named window
+            {"SELECT sym, sum(px) OVER w s FROM (SELECT sym, px FROM base) WINDOW w AS (PARTITION BY sym ROWS 1 PRECEDING)", "(SELECT sym, px",
+                    SINGLE_TABLE},
             {"WITH CTE AS (SELECT ts, sym, px FROM base) SELECT ts, sym, " + W + " a FROM cte", "cte", SINGLE_TABLE},
             {"SELECT ts, sym, " + W + " a FROM vw", "vw", SINGLE_TABLE},
             {"SELECT ts, sym, " + W + " a FROM long_sequence(10)", "long_sequence", SINGLE_TABLE},
@@ -121,7 +125,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
             {"SELECT ts, sym, " + W + " a FROM base PIVOT (sum(px) FOR sym IN ('A')) GROUP BY ts", "PIVOT", SINGLE_TABLE},
             {"SELECT now() ts, avg(1.0) OVER (ORDER BY ts ROWS 2 PRECEDING) a", "SELECT", SINGLE_TABLE},
             {"SHOW TABLES", "SHOW", SINGLE_TABLE},
-            {"SELECT ts, sym, " + W + " a FROM base LATEST ON ts PARTITION BY sym", "SELECT", SCAN},
+            {"SELECT ts, sym, " + W + " a FROM base LATEST ON ts PARTITION BY sym", "SELECT", SHAPE + "LATEST ON is not supported yet"},
             {"SELECT ts, sym, " + W + " a FROM base WHERE ts > '2024-01-01'", "> '2024", TS_FILTER},
             // timestamp intervals that contradict each other leave no scan, where the WHERE root is
             {"SELECT ts, sym, " + W + " a FROM base WHERE ts = '2024-01-01' AND ts = '2025-01-01'", "AND", TS_FILTER},
@@ -159,6 +163,26 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
             }
             TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
             TestUtils.assertEquals(expected, sink);
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
+        });
+    }
+
+    @Test
+    public void testExplainUnderTheLegacyPlannerPrintsThePlanCreateGenerates() throws Exception {
+        // the legacy planner reads no indexed symbol filter while it generates the SELECT of a live view, and EXPLAIN
+        // CREATE generates it that way only for its own plan
+        assertMemoryLeak(() -> {
+            createBase();
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            final String select = "SELECT ts, sym, " + W + " a FROM base WHERE isym = 'A'";
+            final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
+            TestUtils.assertContains(selectPlan, "Index forward scan on: isym");
+            final String createPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
+            Assert.assertTrue(createPlan, createPlan.startsWith("QUERY PLAN\nCreate live view\n"));
+            Assert.assertFalse(createPlan, createPlan.contains("Index"));
+            TestUtils.assertContains(createPlan, "filter: isym='A'");
+            Assert.assertEquals(LiveViewCompileMode.NONE, sqlExecutionContext.getLiveViewCompileMode());
+            TestUtils.assertEquals(selectPlan, TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink));
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }

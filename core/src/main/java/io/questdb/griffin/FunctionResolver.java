@@ -170,19 +170,17 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private final ObjList<RequirementFact> capturedFacts = new ObjList<>();
     private final CairoConfiguration configuration;
     private final ObjList<Function> equalityArgs = new ObjList<>();
+    private final Resolution equalityResolution = new Resolution();
     private final FunctionArguments functionArguments = new FunctionArguments();
     private final IntList equalityPositions = new IntList();
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
-    private final ObjList<FunctionFactoryDescriptor> implicitConversions = new ObjList<>();
     private final Long256Impl long256Sink = new Long256Impl();
     private boolean cursorFunctionInstantiated;
     private FunctionResolver equalityResolver;
     private int executionRequirementPosition = -1;
     private RequirementFact firstNonDeterministicCall;
-    private boolean isSymbolTextDropped;
     private int nonDeterministicCallIndex = -1;
-    private FunctionFactoryDescriptor selectedOverload;
 
     public FunctionResolver(CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache) {
         this.configuration = configuration;
@@ -366,6 +364,13 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * Whether a value of {@code type} is an instant: a TIMESTAMP of either precision or a DATE.
+     */
+    public static boolean isTemporal(int type) {
+        return ColumnType.tagOf(type) == ColumnType.TIMESTAMP || type == ColumnType.DATE;
+    }
+
+    /**
      * Whether the operator compares two values of one type: {@code =}, {@code !=}, {@code <>}, {@code <}, {@code <=},
      * {@code >} or {@code >=}.
      */
@@ -541,8 +546,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         firstNonDeterministicCall = null;
         nonDeterministicCallIndex = -1;
         cursorFunctionInstantiated = false;
-        selectedOverload = null;
-        isSymbolTextDropped = false;
+        equalityResolution.clear();
         if (equalityResolver != null) {
             equalityResolver.clear();
         }
@@ -553,12 +557,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * untyped bind variables (a side effect on the bind variable service, in argument order), NULL substitution,
      * the conversion of constant text that a TIMESTAMP or DATE parameter no comparison reads receives, as a timestamp
      * literal, whose failure the caller's {@code timestampTextError} reports for a TIMESTAMP, and implicit casts,
-     * recorded for {@link #getImplicitConversion}. Text a comparison compares with a TIMESTAMP or DATE operand stays
-     * text: the binder reads a constant there, and {@link #convertTemporalText} converts any other. An operand compared with a
-     * scalar sub-query takes no implicit cast. A CASE condition, a BOOLEAN context, reads a scalar BOOLEAN
-     * sub-query as BOOLEAN, as an operand of AND does. Releases the arguments on failure.
+     * recorded on {@code resolution}, see {@link Resolution#getConversion}. Text a comparison compares with a
+     * TIMESTAMP or DATE operand stays text: the binder reads a constant there, and {@link #convertTemporalText}
+     * converts any other. An operand compared with a scalar sub-query takes no implicit cast. A CASE condition, a
+     * BOOLEAN context, reads a scalar BOOLEAN sub-query as BOOLEAN, as an operand of AND does. Releases the arguments
+     * on failure.
      */
     public void coerceArguments(
+            Resolution resolution,
             FunctionFactoryDescriptor candidateDescriptor,
             int position,
             CharSequence name,
@@ -568,6 +574,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         final int argCount = args == null ? 0 : args.size();
+        final ObjList<FunctionFactoryDescriptor> implicitConversions = resolution.conversions;
         implicitConversions.clear();
         implicitConversions.setPos(argCount);
         final IntList undefinedVariables = argTraits;
@@ -738,7 +745,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     /**
      * Converts the text an EXPIRE ROWS policy passes to another type, in place of {@link #convertTemporalText}, and
-     * records each conversion for {@link #getImplicitConversion}, as an implicit cast is recorded. Every read of a
+     * records each conversion on {@code resolution}, as an implicit cast is recorded. Every read of a
      * materialized view applies its policy, and the reader can change neither the policy nor the rows of the view, so
      * a value the policy cannot convert must not fail the read: it reads as NULL, as the type's NULL, or as the 0 a
      * BYTE, SHORT or CHAR reads NULL text as, so the policy reads it as it reads a NULL value. Any other value converts
@@ -751,22 +758,26 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * fails the statement that sets the policy. Each conversion takes ownership of the argument it replaces. Releases the
      * arguments on failure.
      */
-    public void convertPolicyText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions)
-            throws SqlException {
-        convertTemporalText(overload, args, argPositions, true);
+    public void convertPolicyText(
+            Resolution resolution,
+            FunctionFactoryDescriptor overload,
+            @Nullable @Transient ObjList<Function> args,
+            @Transient IntList argPositions
+    ) throws SqlException {
+        convertTemporalText(resolution, overload, args, argPositions, true);
         for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
             final int type = policyTextType(overload, i, arg);
             if (type != ColumnType.UNDEFINED) {
                 args.setQuick(i, PolicyTextFunctionFactory.convert(arg, type));
-                implicitConversions.setQuick(i, PolicyTextFunctionFactory.of(arg.getType()));
+                resolution.conversions.setQuick(i, PolicyTextFunctionFactory.of(arg.getType()));
             }
         }
     }
 
     /**
      * Converts the temporal text of the arguments of a call of the overload, see {@link #conversionOf}, and records
-     * each conversion for {@link #getImplicitConversion}, as {@link #coerceArguments} records an implicit cast. A caller
+     * each conversion on {@code resolution}, as {@link #coerceArguments} records an implicit cast. A caller
      * that constructs the call from bound arguments converts them before {@link #createFunction}, after
      * {@link #coerceArguments}; the binder converts after it has read the constants a comparison compares with a
      * TIMESTAMP or DATE operand. The conversion takes ownership of the argument it replaces. Releases the arguments on
@@ -774,9 +785,13 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      *
      * @throws SqlException the error of constant text that spells no value, see {@link TemporalTextFunctionFactory}
      */
-    public void convertTemporalText(FunctionFactoryDescriptor overload, @Nullable @Transient ObjList<Function> args, @Transient IntList argPositions)
-            throws SqlException {
-        convertTemporalText(overload, args, argPositions, false);
+    public void convertTemporalText(
+            Resolution resolution,
+            FunctionFactoryDescriptor overload,
+            @Nullable @Transient ObjList<Function> args,
+            @Transient IntList argPositions
+    ) throws SqlException {
+        convertTemporalText(resolution, overload, args, argPositions, false);
     }
 
     /**
@@ -788,6 +803,32 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             return createIndexedBindVariable(bindVariableIndex(position, name), position, executionContext);
         }
         return createNamedParameter(position, name, executionContext);
+    }
+
+    /**
+     * Resolves the call into {@code resolution} and constructs it from arguments no binder bound: the CAST it resolves
+     * to, or else the overload over the arguments, which {@link #coerceArguments} coerces and
+     * {@link #convertTemporalText} converts, reporting text that spells no timestamp as {@code Invalid date}.
+     */
+    public Function createCall(
+            Resolution resolution,
+            CharSequence name,
+            int position,
+            @Nullable @Transient ObjList<Function> args,
+            @Nullable @Transient IntList argPositions,
+            @Nullable CharSequence literal,
+            int literalPosition,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        resolveCastOrOverload(resolution, name, position, args, argPositions, literal, literalPosition, executionContext);
+        final Function cast = resolution.getCast();
+        if (cast != null) {
+            return cast;
+        }
+        final FunctionFactoryDescriptor overload = resolution.getOverload();
+        coerceArguments(resolution, overload, position, name, args, argPositions, TimestampTextError.INVALID_DATE, executionContext);
+        convertTemporalText(resolution, overload, args, argPositions);
+        return createFunction(overload, position, name, args, argPositions, executionContext);
     }
 
     /**
@@ -916,10 +957,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         equalityPositions.clear();
         equalityPositions.add(leftPosition);
         equalityPositions.add(rightPosition);
-        resolveCastOrOverload("=", rightPosition, equalityArgs, equalityPositions, null, 0, executionContext);
-        coerceArguments(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, TimestampTextError.INVALID_DATE, executionContext);
-        convertTemporalText(selectedOverload, equalityArgs, equalityPositions);
-        return createFunction(selectedOverload, rightPosition, "=", equalityArgs, equalityPositions, executionContext);
+        return createCall(equalityResolution, "=", rightPosition, equalityArgs, equalityPositions, null, 0, executionContext);
     }
 
     /**
@@ -1145,14 +1183,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * The conversion whose function the last {@link #coerceArguments} or {@link #convertTemporalText} inserted at the
-     * argument index: a registered cast or a {@link TemporalTextFunctionFactory} descriptor, or null.
-     */
-    public FunctionFactoryDescriptor getImplicitConversion(int index) {
-        return implicitConversions.getQuiet(index);
-    }
-
-    /**
      * The first non-deterministic function created for a context that refuses them since the last {@link #clear()},
      * or null.
      */
@@ -1167,21 +1197,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      */
     public int getRequirementPosition(int position) {
         return executionRequirementPosition > -1 ? executionRequirementPosition : position;
-    }
-
-    /**
-     * The overload the last {@link #resolveCastOrOverload} selected, or null when it resolved a CAST.
-     */
-    public FunctionFactoryDescriptor getSelectedOverload() {
-        return selectedOverload;
-    }
-
-    /**
-     * Whether the last {@link #resolveCastOrOverload} selected the overload over the SYMBOL its first argument is the
-     * text of, which then stands in the argument's place.
-     */
-    public boolean isSymbolTextDropped() {
-        return isSymbolTextDropped;
     }
 
     /**
@@ -1324,11 +1339,12 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
-     * Resolves the call to a CAST that needs no factory ({@link #resolveCast}), whose function it returns, or else
-     * to the overload {@link #selectOverload} selects, returning null with the overload in
-     * {@link #getSelectedOverload}; resolves again when the selection wraps a sub-query argument as BOOLEAN.
+     * Resolves the call into {@code resolution}, which it returns: to a CAST that needs no factory
+     * ({@link #resolveCast}), see {@link Resolution#getCast}, or else to the overload {@link #selectOverload} selects,
+     * see {@link Resolution#getOverload}; resolves again when the selection wraps a sub-query argument as BOOLEAN.
      */
-    public Function resolveCastOrOverload(
+    public Resolution resolveCastOrOverload(
+            Resolution resolution,
             CharSequence name,
             int position,
             @Nullable @Transient ObjList<Function> args,
@@ -1337,20 +1353,21 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             int literalPosition,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return resolveCastOrOverload(name, position, args, argPositions, literal, literalPosition, null, false, sqlExecutionContext);
+        return resolveCastOrOverload(resolution, name, position, args, argPositions, literal, literalPosition, null, false, sqlExecutionContext);
     }
 
     /**
-     * Resolves the call as {@link #resolveCastOrOverload(CharSequence, int, ObjList, IntList, CharSequence, int,
-     * SqlExecutionContext)} does, where its first argument is the text of a SYMBOL, see
+     * Resolves the call as {@link #resolveCastOrOverload(Resolution, CharSequence, int, ObjList, IntList, CharSequence,
+     * int, SqlExecutionContext)} does, where its first argument is the text of a SYMBOL, see
      * {@link FunctionFactory#isSymbolText()}, whose function, or one of its type, {@code symbol} is, or null for any
      * other first argument: selects an overload over the SYMBOL in place of its text, when one matches whose value over
      * the SYMBOL, of a static symbol table or not, {@code isSymbolTableStatic}, is its value over the text, see
      * {@link FunctionFactory#getSymbolRead}, and puts {@code symbol} in the argument's place, see
-     * {@link #isSymbolTextDropped()}. Such an overload compares the SYMBOL's keys where the text would add the hashing
-     * of each row's value. Otherwise it resolves the call over the text, whose type its errors name.
+     * {@link Resolution#isSymbolTextDropped()}. Such an overload compares the SYMBOL's keys where the text would add
+     * the hashing of each row's value. Otherwise it resolves the call over the text, whose type its errors name.
      */
-    public Function resolveCastOrOverload(
+    public Resolution resolveCastOrOverload(
+            Resolution resolution,
             CharSequence name,
             int position,
             @Nullable @Transient ObjList<Function> args,
@@ -1361,24 +1378,27 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             boolean isSymbolTableStatic,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        isSymbolTextDropped = false;
+        resolution.clear();
+        FunctionFactoryDescriptor overload;
         do {
             final Function cast = resolveCast(name, args, literal, literalPosition, sqlExecutionContext);
             if (cast != null) {
-                selectedOverload = null;
-                return cast;
+                resolution.cast = cast;
+                return resolution;
             }
             if (symbol != null) {
                 assert args != null && args.size() > 0 : "the text of a SYMBOL is the first argument";
-                selectedOverload = selectSymbolOverload(name, args, symbol, isSymbolTableStatic, sqlExecutionContext);
-                if (selectedOverload != null) {
-                    isSymbolTextDropped = true;
-                    return null;
+                overload = selectSymbolOverload(name, args, symbol, isSymbolTableStatic, sqlExecutionContext);
+                if (overload != null) {
+                    resolution.overload = overload;
+                    resolution.isSymbolTextDropped = true;
+                    return resolution;
                 }
             }
-            selectedOverload = selectOverload(name, position, args, argPositions, sqlExecutionContext);
-        } while (selectedOverload == null);
-        return null;
+            overload = selectOverload(name, position, args, argPositions, sqlExecutionContext);
+        } while (overload == null);
+        resolution.overload = overload;
+        return resolution;
     }
 
     public void restoreExecutionRequirementPosition(int position) {
@@ -1444,10 +1464,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             }
         }
         throw invalidArgument(name, position, args, argPositions, expectedDescriptor);
-    }
-
-    private static boolean isTemporal(int type) {
-        return ColumnType.tagOf(type) == ColumnType.TIMESTAMP || type == ColumnType.DATE;
     }
 
     /**
@@ -1867,19 +1883,20 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     private void convertTemporalText(
+            Resolution resolution,
             FunctionFactoryDescriptor overload,
             @Nullable @Transient ObjList<Function> args,
             @Transient IntList argPositions,
             boolean isPolicy
     ) throws SqlException {
         final int count = args == null ? 0 : args.size();
-        implicitConversions.clear();
-        implicitConversions.setPos(count);
+        resolution.conversions.clear();
+        resolution.conversions.setPos(count);
         if (count == 0) {
             return;
         }
         try {
-            convertTemporalText(overload, functionArguments.of(args, argPositions), isPolicy);
+            convertTemporalText(overload, functionArguments.of(args, argPositions, resolution.conversions), isPolicy);
         } catch (Throwable th) {
             Misc.freeObjList(args, th);
             throw th;
@@ -2185,6 +2202,58 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * What {@link #resolveCastOrOverload} resolved one call to, and the conversions {@link #coerceArguments},
+     * {@link #convertTemporalText} and {@link #convertPolicyText} then put in place of its arguments. A caller reuses
+     * one instance for the calls it resolves one after another.
+     */
+    public static final class Resolution implements Mutable {
+        private final ObjList<FunctionFactoryDescriptor> conversions = new ObjList<>();
+        private Function cast;
+        private boolean isSymbolTextDropped;
+        private FunctionFactoryDescriptor overload;
+
+        @Override
+        public void clear() {
+            conversions.clear();
+            cast = null;
+            isSymbolTextDropped = false;
+            overload = null;
+        }
+
+        /**
+         * The function of the CAST that needs no factory the call resolved to, or null when it resolved to
+         * {@link #getOverload()}. The caller owns the function.
+         */
+        public @Nullable Function getCast() {
+            return cast;
+        }
+
+        /**
+         * The conversion whose function the last coercion or conversion of temporal or policy text put at the
+         * argument index: a registered cast, a {@link TemporalTextFunctionFactory} or a
+         * {@link PolicyTextFunctionFactory} descriptor, or null.
+         */
+        public @Nullable FunctionFactoryDescriptor getConversion(int index) {
+            return conversions.getQuiet(index);
+        }
+
+        /**
+         * The overload the call resolved to, or null when it resolved to {@link #getCast()}.
+         */
+        public FunctionFactoryDescriptor getOverload() {
+            return overload;
+        }
+
+        /**
+         * Whether the overload reads the SYMBOL the first argument is the text of, which then stands in the argument's
+         * place.
+         */
+        public boolean isSymbolTextDropped() {
+            return isSymbolTextDropped;
+        }
+    }
+
+    /**
      * The arguments of a call whose temporal text
      * {@link #convertTemporalText(FunctionFactoryDescriptor, TemporalTextArguments, boolean)} converts: the functions of
      * a call the resolver constructs, or the bound expressions of a call a rewrite describes.
@@ -2220,20 +2289,22 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     // The functions of a call the resolver converts the temporal text of, which it borrows for one conversion.
-    private final class FunctionArguments implements TemporalTextArguments<SqlException>, Mutable {
-        private IntList positions;
+    private static final class FunctionArguments implements TemporalTextArguments<SqlException>, Mutable {
         private ObjList<Function> args;
+        private ObjList<FunctionFactoryDescriptor> conversions;
+        private IntList positions;
 
         @Override
         public void clear() {
             args = null;
+            conversions = null;
             positions = null;
         }
 
         @Override
         public void convertArgument(int index, FunctionFactoryDescriptor conversion, int type) throws SqlException {
             args.setQuick(index, TemporalTextFunctionFactory.convert(conversion, args.getQuick(index), type, positions.getQuick(index)));
-            implicitConversions.setQuick(index, conversion);
+            conversions.setQuick(index, conversion);
         }
 
         @Override
@@ -2251,9 +2322,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             return args.getQuick(index).getType();
         }
 
-        private FunctionArguments of(ObjList<Function> args, IntList positions) {
+        private FunctionArguments of(ObjList<Function> args, IntList positions, ObjList<FunctionFactoryDescriptor> conversions) {
             this.args = args;
             this.positions = positions;
+            this.conversions = conversions;
             return this;
         }
     }

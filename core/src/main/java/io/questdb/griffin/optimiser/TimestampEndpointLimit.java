@@ -25,15 +25,14 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
-import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.ObjectPool;
 
 /**
@@ -45,7 +44,7 @@ final class TimestampEndpointLimit implements OptimiserPass {
     private final ObjectPool<ConstantExpression> constants;
     private final ObjectPool<LimitPlan> limits;
     private final ObjectPool<SortPlan> sorts;
-    private final PlanVisitor endpointInputs = this::limitEndpointInput;
+    private final BottomUpPlanVisitor endpointInputs = this::limitEndpointInput;
 
     TimestampEndpointLimit(ObjectPool<ConstantExpression> constants, ObjectPool<LimitPlan> limits, ObjectPool<SortPlan> sorts) {
         this.constants = constants;
@@ -64,11 +63,11 @@ final class TimestampEndpointLimit implements OptimiserPass {
         return "timestamp endpoint";
     }
 
-    private int limitEndpointInput(LogicalPlan plan) {
+    private boolean limitEndpointInput(LogicalPlan plan) {
         if (plan instanceof AggregatePlan aggregate && LogicalPlans.isTimestampEndpoint(aggregate)) {
             limitInput(aggregate);
         }
-        return TreeWalk.CONTINUE;
+        return true;
     }
 
     private void limitEndpointInputs(LogicalPlan plan) {

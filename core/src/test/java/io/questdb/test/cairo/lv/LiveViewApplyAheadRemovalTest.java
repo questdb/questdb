@@ -1214,6 +1214,52 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testLateCommitBehindALeadOverAnUnreadableCommitReleasesTheRepairReader() throws Exception {
+        // The removal check cannot read the event file of the commit above the late commit, so the
+        // turn faults. The base reader the drain pinned for the repair goes back to the pool, and
+        // the view repairs once the file reads again.
+        final SecondWalEventFault fault = new SecondWalEventFault();
+        assertMemoryLeak(fault, () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                execute(TRIGGER);
+                try (WalWriter ignore = engine.getWalWriter(engine.verifyTableName("base"))) {
+                    execute(DAY2_IN_ORDER_INSERT);
+                }
+                drainWalQueue();
+                capture.start();
+                fault.arm();
+                drainJob(job);
+                fault.disarm();
+                capture.drain();
+                Assert.assertTrue(fault.getFailedOpens() > 0);
+                capture.assertLogged("cannot read WAL event file for seqTxn=");
+                Assert.assertEquals(1, instance.getRefreshFaultCount());
+                Assert.assertFalse(instance.isInvalid());
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                drainJobThroughRetryBackoff(job);
+            }
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+            assertLv("""
+                    ts\tx\trn
+                    2026-01-01T00:00:00.000000Z\t7\t1
+                    2026-01-01T00:00:01.000000Z\t1\t2
+                    2026-01-01T00:00:03.000000Z\t3\t3
+                    2026-01-01T00:00:05.000000Z\t5\t4
+                    2026-01-02T00:00:01.000000Z\t11\t5
+                    2026-01-02T00:00:02.000000Z\t12\t6
+                    2026-01-02T00:00:03.000000Z\t13\t7
+                    2026-01-02T00:00:04.000000Z\t14\t8
+                    """);
+            assertViewActiveAfterFaults(1);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testLateCommitBehindALeadWaitsForTheBaseToApplyIt() throws Exception {
         // The drain meets the trigger before the base applies it, so it cannot check that the base
         // still holds the lead's rows. The view keeps serving the lead and repairs on a later turn.
@@ -3787,6 +3833,39 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                 return true;
             }
             return false;
+        }
+    }
+
+    /**
+     * Fails, while armed, every open of an event file in the base's second WAL, which holds the
+     * commits a statement makes while another writer holds the first.
+     */
+    private static final class SecondWalEventFault extends TestFilesFacadeImpl {
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private int failedOpens;
+
+        @Override
+        public long openRO(LPSZ name) {
+            if (isArmed.get()
+                    && Utf8s.containsAscii(name, Files.SEPARATOR + "base~")
+                    && Utf8s.containsAscii(name, Files.SEPARATOR + WalUtils.WAL_NAME_BASE + "2" + Files.SEPARATOR)
+                    && Utf8s.endsWithAscii(name, Files.SEPARATOR + WalUtils.EVENT_FILE_NAME)) {
+                failedOpens++;
+                return -1;
+            }
+            return super.openRO(name);
+        }
+
+        void arm() {
+            isArmed.set(true);
+        }
+
+        void disarm() {
+            isArmed.set(false);
+        }
+
+        int getFailedOpens() {
+            return failedOpens;
         }
     }
 }

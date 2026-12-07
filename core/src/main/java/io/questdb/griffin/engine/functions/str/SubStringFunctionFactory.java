@@ -77,7 +77,8 @@ public class SubStringFunctionFactory implements FunctionFactory {
 
     /**
      * The constant the call folds to for its constant arguments, null when it builds a substring function; raises
-     * the error for a negative constant length.
+     * the error for a negative constant length. Frees no argument, as {@link #isConstructionDeferrable} requires;
+     * {@link #newInstance} frees them when the call folds.
      */
     private static StrConstant foldedConstant(ObjList<Function> args, int position) throws SqlException {
         final Function startFunc = args.getQuick(1);
@@ -85,7 +86,6 @@ public class SubStringFunctionFactory implements FunctionFactory {
         if (args.getQuick(0).isNullConstant()
                 || startFunc.isConstant() && startFunc.getInt(null) == Numbers.INT_NULL
                 || lenFunc.isConstant() && lenFunc.getInt(null) == Numbers.INT_NULL) {
-            Misc.freeObjList(args);
             return StrConstant.NULL;
         }
         if (lenFunc.isConstant()) {
@@ -93,7 +93,6 @@ public class SubStringFunctionFactory implements FunctionFactory {
             if (len < 0) {
                 throw SqlException.$(position, "negative substring length is not allowed");
             } else if (len == 0) {
-                Misc.freeObjList(args);
                 return StrConstant.EMPTY;
             }
         }

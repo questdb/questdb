@@ -114,7 +114,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
     private int jitMode;
-    private boolean liveViewCompile;
+    private LiveViewCompileMode liveViewCompileMode = LiveViewCompileMode.NONE;
     private MemoryTracker memoryTracker;
     private long nowMicros;
     private long nowNanos;
@@ -269,10 +269,10 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         );
         // Re-stamp the live-view flag on every configuration: the code generator
         // clears the window context after each window function it compiles (and
-        // clear() resets the flag), while setLiveViewCompile scopes the flag to
+        // clear() resets the flag), while setLiveViewCompileMode scopes the mode to
         // the whole statement - so a multi-window-function live view must have
         // the flag re-applied per function, not rely on the first stamp surviving.
-        windowContext.setLiveView(liveViewCompile);
+        windowContext.setLiveView(isLiveViewCompile());
     }
 
     @Override
@@ -362,6 +362,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public int getJitMode() {
         return jitMode;
+    }
+
+    @Override
+    public LiveViewCompileMode getLiveViewCompileMode() {
+        return liveViewCompileMode;
     }
 
     @Override
@@ -524,11 +529,6 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         return expiryReadPolicy == ExpiryReadPolicy.FILTER && tableToken.equals(expiryRawReadTable)
                 ? ExpiryReadPolicy.RAW
                 : expiryReadPolicy;
-    }
-
-    @Override
-    public boolean isLiveViewCompile() {
-        return liveViewCompile;
     }
 
     @Override
@@ -777,10 +777,18 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.jitMode = jitMode;
     }
 
+    /**
+     * Sets the kind of the live view compile the context runs, see {@link #getLiveViewCompileMode()}. Rejects a kind the
+     * kind of the context does not run, see {@link #isLiveViewRefresh()}: REFRESH on any context but the refresh
+     * context, and CREATE or EXPLAIN on the refresh context.
+     */
     @Override
-    public void setLiveViewCompile(boolean value) {
-        this.liveViewCompile = value;
-        this.windowContext.setLiveView(value);
+    public void setLiveViewCompileMode(LiveViewCompileMode mode) {
+        if (mode != LiveViewCompileMode.NONE && (mode == LiveViewCompileMode.REFRESH) != isLiveViewRefresh()) {
+            throw new IllegalArgumentException("live view compile mode " + mode + " contradicts the context [isLiveViewRefresh=" + isLiveViewRefresh() + ']');
+        }
+        this.liveViewCompileMode = mode;
+        this.windowContext.setLiveView(mode != LiveViewCompileMode.NONE);
     }
 
     @Override
@@ -1045,9 +1053,9 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.validationSecurityContext = null;
         // Defensive: production callers arm live-view compile mode inside a try/finally
         // that disarms it, so this is currently a backstop rather than a reachable leak,
-        // but a reused per-connection context must never inherit a stale live-view flag.
-        // setLiveViewCompile also clears the mirrored windowContext flag.
-        setLiveViewCompile(false);
+        // but a reused per-connection context must never inherit a stale live-view mode.
+        // setLiveViewCompileMode also clears the mirrored windowContext flag.
+        setLiveViewCompileMode(LiveViewCompileMode.NONE);
         isMatViewCompile = false;
         this.tableFunctionView = null;
         isMetadataProbe = false;

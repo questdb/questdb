@@ -55,6 +55,8 @@ public class SubsampleOrderByColumnTest extends AbstractCairoTest {
                     "ORDER BY expressions must appear in select list");
             assertError("SELECT ts, sum(v) AS v FROM t GROUP BY ts SUBSAMPLE uniform(3) ORDER BY ^x",
                     "ORDER BY expressions must appear in select list");
+            assertError("SELECT DISTINCT ts, v FROM t SUBSAMPLE uniform(3) ORDER BY ^u.v", "Invalid table name or alias");
+            assertError("SELECT ts, sum(v) AS v FROM t GROUP BY ts SUBSAMPLE uniform(3) ORDER BY ^u.v", "Invalid table name or alias");
             for (int mode = 0; mode < 2; mode++) {
                 setWindowMode(mode);
                 assertQuery("SELECT DISTINCT ts, v FROM t SUBSAMPLE uniform(5) ORDER BY v").returns("""

@@ -48,6 +48,7 @@ public final class WindowSpec implements PlanFactSource {
     private int exclusionKind;
     private int exclusionKindPos;
     private int framingMode;
+    private boolean isEncoded;
     private boolean isIgnoreNulls;
     private boolean isSubsampleKeepFlag;
     private int nullsDescPos;
@@ -92,6 +93,7 @@ public final class WindowSpec implements PlanFactSource {
         exclusionKind = 0;
         exclusionKindPos = 0;
         framingMode = 0;
+        isEncoded = false;
         isIgnoreNulls = false;
         isSubsampleKeepFlag = false;
         nullsDescPos = 0;
@@ -285,6 +287,17 @@ public final class WindowSpec implements PlanFactSource {
         return checkpointWindowName != null;
     }
 
+    /**
+     * True when the cached window sorts the rows of this window by keys it encodes into bytes, see
+     * {@link io.questdb.griffin.engine.orderby.SortKeyEncoder}, rather than by a compiled comparator: sorting by encoded
+     * keys is enabled and every ORDER BY key has a type that encodes, as operator planning records with the window's
+     * algorithm. False for a window the streaming factory evaluates, and for one with no ORDER BY or whose order its
+     * input delivers, which sorts nothing.
+     */
+    public boolean isEncoded() {
+        return isEncoded;
+    }
+
     public boolean isIgnoreNulls() {
         return isIgnoreNulls;
     }
@@ -439,6 +452,10 @@ public final class WindowSpec implements PlanFactSource {
         return this;
     }
 
+    public void setEncoded(boolean isEncoded) {
+        this.isEncoded = isEncoded;
+    }
+
     public void setOrderDelivered(boolean isOrderDelivered) {
         orderSource = isOrderDelivered ? OrderSource.INPUT : OrderSource.WINDOW;
     }
@@ -456,6 +473,7 @@ public final class WindowSpec implements PlanFactSource {
         visitor.fact("exclusionKind", exclusionKind);
         visitor.fact("exclusionKindPos", exclusionKindPos);
         visitor.fact("framingMode", framingMode);
+        visitor.fact("isEncoded", isEncoded);
         visitor.fact("isIgnoreNulls", isIgnoreNulls);
         visitor.fact("isSubsampleKeepFlag", isSubsampleKeepFlag);
         visitor.fact("nullsDescPos", nullsDescPos);

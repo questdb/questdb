@@ -56,15 +56,42 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjList<BoundExpression> tmpArguments;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final ObjectPool<ColumnExpression> columns;
+    private final ColumnRemap columnRemap = new ColumnRemap();
     private final ObjectPool<ConstantExpression> constants;
+    private final ExpressionMap copies = new ExpressionMap() {
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            return copyLeaf(leaf);
+        }
+    };
     private final FunctionFactoryCache functionFactoryCache;
     private final ObjectPool<FunctionExpression> functions;
     private final ObjectPool<OuterColumnExpression> outerColumns;
     private final ObjectPool<BindVariableExpression> parameters;
     private final PreparedFunctions prepared;
+    private final ExpressionMap projectedOffsetUnwrap = new ExpressionMap() {
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            return leaf;
+        }
+
+        @Override
+        BoundExpression replaceCall(FunctionExpression call) {
+            if (!call.isProjectedOffset()) {
+                return null;
+            }
+            final BoundExpression timestamp = call.argumentAt(TimestampOffsetFunctionFactory.of(call).getOffsetTimestampIndex());
+            return timestamp instanceof ColumnExpression ? timestamp : null;
+        }
+    };
+    private final ProjectionRemap projectionRemap = new ProjectionRemap();
+    private final ProjectionSubstitution projectionSubstitution = new ProjectionSubstitution();
     private final IntList tmpPositions;
+    private final RemappedCopy remappedCopy = new RemappedCopy();
+    private final RemappedMove remappedMove = new RemappedMove();
     private final ObjectPool<ObjList<BoundExpression>> rewriteArguments;
     private final RewrittenArguments rewrittenArguments = new RewrittenArguments();
+    private final Substitution substitution = new Substitution();
     private final IntList substitutedColumnId = new IntList(1);
     private final ObjList<BoundExpression> substitutedValue = new ObjList<>(1);
     private final ObjectPool<TypeExpression> types;
@@ -97,30 +124,24 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Allocates descriptions from the given pools, which their owner empties, and retargets the given preparations;
-     * the temporary lists are borrowed for single calls only.
+     * Allocates descriptions from the expression pools of {@code planNodes}, which their owner empties, and retargets
+     * the given preparations; the temporary lists are borrowed for single calls only.
      */
     public BoundExpressionRewriter(
             FunctionFactoryCache functionFactoryCache,
-            ObjectPool<ColumnExpression> columns,
-            ObjectPool<ConstantExpression> constants,
-            ObjectPool<FunctionExpression> functions,
-            ObjectPool<OuterColumnExpression> outerColumns,
-            ObjectPool<BindVariableExpression> parameters,
-            ObjectPool<TypeExpression> types,
+            PlanNodePools planNodes,
             ObjList<BoundExpression> tmpArguments,
             IntList tmpPositions,
-            PreparedFunctions prepared,
-            int minRetainedArgumentLists
+            PreparedFunctions prepared
     ) {
         this.functionFactoryCache = functionFactoryCache;
-        this.rewriteArguments = new ObjectPool<>(ObjList::new, 8, minRetainedArgumentLists);
-        this.columns = columns;
-        this.constants = constants;
-        this.functions = functions;
-        this.outerColumns = outerColumns;
-        this.parameters = parameters;
-        this.types = types;
+        this.rewriteArguments = new ObjectPool<>(ObjList::new, 8, planNodes.minRetainedExpressions);
+        this.columns = planNodes.columns;
+        this.constants = planNodes.constants;
+        this.functions = planNodes.functions;
+        this.outerColumns = planNodes.outerColumns;
+        this.parameters = planNodes.parameters;
+        this.types = planNodes.types;
         this.tmpArguments = tmpArguments;
         this.tmpPositions = tmpPositions;
         this.prepared = prepared;
@@ -205,24 +226,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * original; a sub-query cursor stays shared.
      */
     public BoundExpression copy(BoundExpression expression) {
-        return switch (expression) {
-            case ColumnExpression column ->
-                    columns.next().of(column.getColumnId(), column.getDataType(), column.getPosition(),
-                            column.isDirectReference(), column.isCast());
-            case OuterColumnExpression outer ->
-                    outerColumns.next().of(outer.getColumnId(), outer.getDataType(), outer.getPosition());
-            case FunctionExpression call -> copy(call);
-            case ConstantExpression constant ->
-                    constants.next().of(constant, constant.getSource() == null ? null : copy(constant.getSource()));
-            case BindVariableExpression parameter -> {
-                final BindVariableExpression copy = parameters.next().of(parameter.getName(), parameter.getDataType(),
-                        parameter.getFunctionFlags(), parameter.getPosition(), parameter.isDirectReference());
-                yield parameter.isPredefined() ? copy.markPredefined() : copy;
-            }
-            case TypeExpression type -> types.next().of(type.getDataType(), type.getPosition());
-            // A cursor stays shared: the instantiator keys sub-query reuse across its positions on its identity.
-            case CursorExpression cursor -> cursor;
-        };
+        return map(expression, copies, true);
     }
 
     /**
@@ -230,12 +234,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * with the original.
      */
     public BoundExpression copyRemappedColumns(BoundExpression expression, ProjectPlan projection) {
-        rewriteArguments.clear();
-        try {
-            return remapColumns0(expression, projection, false);
-        } finally {
-            rewriteArguments.clear();
-        }
+        return map(expression, projectionRemap.of(projection, false), true);
     }
 
     /**
@@ -243,12 +242,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * its preparation with the original. The map holds every column the expression reads.
      */
     public BoundExpression copyRemappedColumns(BoundExpression expression, IntIntHashMap columnIds) {
-        rewriteArguments.clear();
-        try {
-            return copyRemappedColumns0(expression, columnIds);
-        } finally {
-            rewriteArguments.clear();
-        }
+        return map(expression, remappedCopy.of(columnIds), true);
     }
 
     /**
@@ -318,12 +312,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * leaves change IDs. Call only when replacing the old expression occurrence.
      */
     public BoundExpression remapColumns(BoundExpression expression, ProjectPlan projection) {
-        rewriteArguments.clear();
-        try {
-            return remapColumns0(expression, projection, true);
-        } finally {
-            rewriteArguments.clear();
-        }
+        return map(expression, projectionRemap.of(projection, true), false);
     }
 
     /**
@@ -331,19 +320,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * column. Unchanged sub-expressions are shared; a changed call is a fresh description without a preparation.
      */
     public BoundExpression remapColumns(BoundExpression expression, IntIntHashMap columnIds) {
-        if (expression instanceof ColumnExpression column) {
-            final int columnId = columnIds.get(column.getColumnId());
-            return columnId < 0 ? column
-                    : columns.next().of(columnId, column.getDataType(), column.getPosition(), column.isDirectReference(), column.isCast());
-        }
-        if (expression instanceof OuterColumnExpression outer) {
-            final int columnId = columnIds.get(outer.getColumnId());
-            return columnId < 0 ? outer : columns.next().of(columnId, outer.getDataType(), outer.getPosition());
-        }
-        if (expression instanceof FunctionExpression call) {
-            return remapColumns(call, columnIds);
-        }
-        return expression;
+        return map(expression, columnRemap.of(columnIds), false);
     }
 
     /**
@@ -352,24 +329,7 @@ public final class BoundExpressionRewriter implements Mutable {
      * leaves change ids. Call only when replacing the old expression occurrence.
      */
     public BoundExpression remapColumns(BoundExpression expression, IntIntHashMap columnIds, OutputSchema input) {
-        rewriteArguments.clear();
-        try {
-            return moveRemappedColumns(expression, columnIds, input);
-        } finally {
-            rewriteArguments.clear();
-        }
-    }
-
-    public FunctionExpression remapColumns(FunctionExpression call, IntIntHashMap columnIds) {
-        final ObjList<BoundExpression> args = rewriteArguments.next();
-        boolean isChanged = false;
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final BoundExpression argument = call.argumentAt(i);
-            final BoundExpression remapped = remapColumns(argument, columnIds);
-            args.add(remapped);
-            isChanged |= remapped != argument;
-        }
-        return isChanged ? rewrite(call, args, call.getFunctionFlags()) : call;
+        return map(expression, remappedMove.of(columnIds, input), false);
     }
 
     /**
@@ -446,7 +406,7 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public BoundExpression substituteColumns(BoundExpression expression, IntList columnIds, ObjList<BoundExpression> replacements) {
         isReplacementPlaced = true;
-        return substitute(expression, columnIds, replacements);
+        return map(expression, substitution.of(columnIds, replacements), false);
     }
 
     /**
@@ -455,43 +415,32 @@ public final class BoundExpressionRewriter implements Mutable {
      * its own preparation.
      */
     public BoundExpression substituteProjection(BoundExpression expression, ProjectPlan projection) {
-        if (expression instanceof ColumnExpression column) {
-            final int index = projection.getOutput().getColumnIndexById(column.getColumnId());
-            final BoundExpression projected = projection.getExpressions().getQuick(index);
-            if (projected instanceof ColumnExpression projectedColumn) {
-                return columns.next().of(projectedColumn.getColumnId(), column.getDataType(), column.getPosition(),
-                        column.isDirectReference() && projectedColumn.isDirectReference(), column.isCast() || projectedColumn.isCast());
-            }
-            return copy((FunctionExpression) projected).markProjectedOffset();
-        }
-        if (expression instanceof FunctionExpression call) {
-            final ObjList<BoundExpression> args = rewriteArguments.next();
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                args.add(substituteProjection(call.argumentAt(i), projection));
-            }
-            return substituted(call, args);
-        }
-        return expression;
+        return map(expression, projectionSubstitution.of(projection), true);
     }
 
     /**
      * Removes the innermost projected timestamp offset, the one over the timestamp column.
      */
     public BoundExpression unwrapProjectedOffsets(BoundExpression expression) {
-        if (!(expression instanceof FunctionExpression call)) {
-            return expression;
+        return map(expression, projectedOffsetUnwrap, true);
+    }
+
+    /**
+     * Whether the constness of a call whose arguments a substitution rewrote is the one its factory declares over them,
+     * see {@link #substitutedFlags}: a scalar call one of whose arguments the substitution made constant or runtime
+     * constant, or no longer so.
+     */
+    private static boolean isConstnessDeclared(FunctionExpression call, ObjList<BoundExpression> arguments) {
+        if (call.isAggregate()) {
+            return false;
         }
-        if (call.isProjectedOffset()) {
-            final BoundExpression timestamp = call.argumentAt(TimestampOffsetFunctionFactory.of(call).getOffsetTimestampIndex());
-            if (timestamp instanceof ColumnExpression) {
-                return timestamp;
+        final int constness = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
+        for (int i = 0, n = arguments.size(); i < n; i++) {
+            if (((arguments.getQuick(i).getFunctionFlags() ^ call.argumentAt(i).getFunctionFlags()) & constness) != 0) {
+                return true;
             }
         }
-        final ObjList<BoundExpression> args = rewriteArguments.next();
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            args.add(unwrapProjectedOffsets(call.argumentAt(i)));
-        }
-        return rewrite(call, args, call.getFunctionFlags());
+        return false;
     }
 
     /**
@@ -579,24 +528,6 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Whether the constness of a call whose arguments a substitution rewrote is the one its factory declares over them,
-     * see {@link #substitutedFlags}: a scalar call one of whose arguments the substitution made constant or runtime
-     * constant, or no longer so.
-     */
-    private static boolean isConstnessDeclared(FunctionExpression call, ObjList<BoundExpression> arguments) {
-        if (call.isAggregate()) {
-            return false;
-        }
-        final int constness = BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT;
-        for (int i = 0, n = arguments.size(); i < n; i++) {
-            if (((arguments.getQuick(i).getFunctionFlags() ^ call.argumentAt(i).getFunctionFlags()) & constness) != 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * Replaces each text argument of a call of the overload that its TIMESTAMP or DATE parameter receives by the
      * conversion of the text that {@link FunctionResolver#convertTemporalText(FunctionFactoryDescriptor,
      * FunctionResolver.TemporalTextArguments, boolean)} decides, the policy variant for a call an EXPIRE ROWS policy
@@ -643,97 +574,59 @@ public final class BoundExpressionRewriter implements Mutable {
         }
     }
 
-    private FunctionExpression copy(FunctionExpression call) {
-        final ObjList<BoundExpression> args = rewriteArguments.next();
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            args.add(copy(call.argumentAt(i)));
-        }
-        return rewrite(call, args, call.getFunctionFlags());
+    /**
+     * Copies a leaf, an expression other than a call, into a fresh description; a sub-query cursor stays shared, as
+     * the instantiator keys sub-query reuse across its positions on its identity.
+     */
+    private BoundExpression copyLeaf(BoundExpression leaf) {
+        return switch (leaf) {
+            case ColumnExpression column ->
+                    columns.next().of(column.getColumnId(), column.getDataType(), column.getPosition(),
+                            column.isDirectReference(), column.isCast());
+            case OuterColumnExpression outer ->
+                    outerColumns.next().of(outer.getColumnId(), outer.getDataType(), outer.getPosition());
+            case ConstantExpression constant ->
+                    constants.next().of(constant, constant.getSource() == null ? null : (FunctionExpression) copy(constant.getSource()));
+            case BindVariableExpression parameter -> {
+                final BindVariableExpression copy = parameters.next().of(parameter.getName(), parameter.getDataType(),
+                        parameter.getFunctionFlags(), parameter.getPosition(), parameter.isDirectReference());
+                yield parameter.isPredefined() ? copy.markPredefined() : copy;
+            }
+            case TypeExpression type -> types.next().of(type.getDataType(), type.getPosition());
+            case CursorExpression cursor -> cursor;
+            case FunctionExpression _ -> throw new AssertionError("a call is no leaf");
+        };
     }
 
-    private BoundExpression copyRemappedColumns0(BoundExpression expression, IntIntHashMap columnIds) {
-        if (expression instanceof ColumnExpression column) {
-            final int columnId = columnIds.get(column.getColumnId());
-            if (columnId < 0) {
-                throw new IllegalArgumentException("column outside the column map");
-            }
-            return columns.next().of(columnId, column.getDataType(), column.getPosition(), column.isDirectReference(), column.isCast());
+    /**
+     * Maps the expression by the rule: each leaf to what the rule maps it to, a call the rule replaces whole to its
+     * replacement, without mapping its arguments, and each other call over its mapped arguments to what the rule maps
+     * the call to, when {@code isCopying} or the call has an argument the map changed; a call whose arguments it keeps
+     * stays shared. The argument list a call borrows from {@link #rewriteArguments} returns to the pool once the rule
+     * has built the call.
+     */
+    private BoundExpression map(BoundExpression expression, ExpressionMap rule, boolean isCopying) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return rule.mapLeaf(expression);
         }
-        if (expression instanceof FunctionExpression call) {
-            final ObjList<BoundExpression> args = rewriteArguments.next();
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                args.add(copyRemappedColumns0(call.argumentAt(i), columnIds));
-            }
-            return rewrite(call, args, call.getFunctionFlags());
-        }
-        return copy(expression);
-    }
-
-    private BoundExpression moveRemappedColumns(BoundExpression expression, IntIntHashMap columnIds, OutputSchema input) {
-        if (expression instanceof ColumnExpression column) {
-            final int columnId = columnIds.get(column.getColumnId());
-            if (columnId < 0 || columnId == column.getColumnId()) {
-                return column;
-            }
-            final ColumnExpression replacement = columns.next().of(columnId, column.getDataType(), column.getPosition(),
-                    column.isDirectReference(), column.isCast());
-            retargetPreparation(expression, replacement, columnIds, input);
+        final BoundExpression replacement = rule.replaceCall(call);
+        if (replacement != null) {
             return replacement;
         }
-        if (expression instanceof FunctionExpression call) {
-            final ObjList<BoundExpression> args = rewriteArguments.next();
-            boolean isChanged = false;
+        final int mark = rewriteArguments.getPos();
+        try {
+            final ObjList<BoundExpression> arguments = rewriteArguments.next();
+            boolean isChanged = isCopying;
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                 final BoundExpression argument = call.argumentAt(i);
-                final BoundExpression replacement = moveRemappedColumns(argument, columnIds, input);
-                args.add(replacement);
-                isChanged |= replacement != argument;
+                final BoundExpression mapped = map(argument, rule, isCopying);
+                arguments.add(mapped);
+                isChanged |= mapped != argument;
             }
-            if (isChanged) {
-                final FunctionExpression replacement = rewrite(call, args, call.getFunctionFlags());
-                retargetPreparation(expression, replacement, columnIds, input);
-                return replacement;
-            }
+            return isChanged ? rule.mapCall(call, arguments) : call;
+        } finally {
+            rewriteArguments.rewind(mark);
         }
-        return expression;
-    }
-
-    private BoundExpression remapColumns0(BoundExpression expression, ProjectPlan projection, boolean isMoving) {
-        if (expression instanceof ColumnExpression column) {
-            final ColumnExpression input = projectionColumn(projection, column.getColumnId(), column.getDataType());
-            final boolean isDirectReference = column.isDirectReference() && input.isDirectReference();
-            final boolean isCast = column.isCast() || input.isCast();
-            final BoundExpression replacement = isMoving && input.getColumnId() == column.getColumnId()
-                    && isDirectReference == column.isDirectReference() && isCast == column.isCast() ? column
-                    : columns.next().of(input.getColumnId(), column.getDataType(), column.getPosition(), isDirectReference, isCast);
-            if (isMoving) {
-                retargetPreparation(expression, replacement, projection);
-            }
-            return replacement;
-        }
-        if (expression instanceof FunctionExpression call) {
-            final ObjList<BoundExpression> args = rewriteArguments.next();
-            final int count = call.getArgumentCount();
-            args.setPos(count);
-            boolean changed = false;
-            for (int i = 0; i < count; i++) {
-                final BoundExpression original = call.argumentAt(i);
-                final BoundExpression replacement = remapColumns0(original, projection, isMoving);
-                args.setQuick(i, replacement);
-                changed |= original != replacement;
-            }
-            if (changed || !isMoving) {
-                final FunctionExpression replacement = rewrite(call, args, call.getFunctionFlags());
-                args.clear();
-                if (isMoving) {
-                    retargetPreparation(expression, replacement, projection);
-                }
-                return replacement;
-            }
-            args.clear();
-            return expression;
-        }
-        return isMoving ? expression : copy(expression);
     }
 
     private void retargetPreparation(BoundExpression expression, BoundExpression replacement, ProjectPlan projection) {
@@ -752,45 +645,13 @@ public final class BoundExpressionRewriter implements Mutable {
         }
     }
 
-    private BoundExpression substitute(BoundExpression expression, IntList columnIds, ObjList<BoundExpression> replacements) {
-        if (expression instanceof ColumnExpression column) {
-            final int index = columnIds.indexOf(column.getColumnId(), 0, columnIds.size());
-            if (index < 0) {
-                return expression;
-            }
-            if (isReplacementPlaced) {
-                return copy(replacements.getQuick(index));
-            }
-            isReplacementPlaced = true;
-            return replacements.getQuick(index);
-        }
-        if (!(expression instanceof FunctionExpression call)) {
-            return expression;
-        }
-        ObjList<BoundExpression> args = null;
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final BoundExpression argument = call.argumentAt(i);
-            final BoundExpression substituted = substitute(argument, columnIds, replacements);
-            if (args == null && substituted != argument) {
-                args = rewriteArguments.next();
-                for (int k = 0; k < i; k++) {
-                    args.add(call.argumentAt(k));
-                }
-            }
-            if (args != null) {
-                args.add(substituted);
-            }
-        }
-        return args == null ? expression : substituted(call, args);
-    }
-
     private BoundExpression substituteColumn0(BoundExpression expression, int columnId, BoundExpression replacement) {
         substitutedColumnId.clear();
         substitutedColumnId.add(columnId);
         substitutedValue.clear();
         substitutedValue.add(replacement);
         try {
-            return substitute(expression, substitutedColumnId, substitutedValue);
+            return map(expression, substitution.of(substitutedColumnId, substitutedValue), false);
         } finally {
             substitutedValue.clear();
         }
@@ -825,6 +686,175 @@ public final class BoundExpressionRewriter implements Mutable {
     @FunctionalInterface
     public interface ConjunctTest {
         boolean test(BoundExpression conjunct) throws SqlException;
+    }
+
+    /**
+     * What {@link #map} makes of an expression: the expression in place of each leaf, an expression other than a call,
+     * the expression in place of a call it replaces whole, by default none, and the expression in place of any other
+     * call over its mapped arguments, by default the call's description over them.
+     */
+    private abstract class ExpressionMap {
+
+        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
+            return rewrite(call, arguments, call.getFunctionFlags());
+        }
+
+        abstract BoundExpression mapLeaf(BoundExpression leaf);
+
+        /**
+         * The expression in place of the call, whose arguments the map then leaves unmapped, or null to map the call
+         * over its mapped arguments.
+         */
+        BoundExpression replaceCall(FunctionExpression call) {
+            return null;
+        }
+    }
+
+    // Reads each column and outer column the map holds under its mapped id, as a column.
+    private final class ColumnRemap extends ExpressionMap {
+        private IntIntHashMap columnIds;
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            if (leaf instanceof ColumnExpression column) {
+                final int columnId = columnIds.get(column.getColumnId());
+                return columnId < 0 ? column
+                        : columns.next().of(columnId, column.getDataType(), column.getPosition(), column.isDirectReference(), column.isCast());
+            }
+            if (leaf instanceof OuterColumnExpression outer) {
+                final int columnId = columnIds.get(outer.getColumnId());
+                return columnId < 0 ? outer : columns.next().of(columnId, outer.getDataType(), outer.getPosition());
+            }
+            return leaf;
+        }
+
+        private ColumnRemap of(IntIntHashMap columnIds) {
+            this.columnIds = columnIds;
+            return this;
+        }
+    }
+
+    // Reads each column through a projection of plain columns, moving the preparations the original owns or copying.
+    private final class ProjectionRemap extends ExpressionMap {
+        private boolean isMoving;
+        private ProjectPlan projection;
+
+        @Override
+        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
+            final BoundExpression replacement = super.mapCall(call, arguments);
+            if (isMoving) {
+                retargetPreparation(call, replacement, projection);
+            }
+            return replacement;
+        }
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            if (!(leaf instanceof ColumnExpression column)) {
+                return isMoving ? leaf : copyLeaf(leaf);
+            }
+            final ColumnExpression input = projectionColumn(projection, column.getColumnId(), column.getDataType());
+            final boolean isDirectReference = column.isDirectReference() && input.isDirectReference();
+            final boolean isCast = column.isCast() || input.isCast();
+            final BoundExpression replacement = isMoving && input.getColumnId() == column.getColumnId()
+                    && isDirectReference == column.isDirectReference() && isCast == column.isCast() ? column
+                    : columns.next().of(input.getColumnId(), column.getDataType(), column.getPosition(), isDirectReference, isCast);
+            if (isMoving) {
+                retargetPreparation(column, replacement, projection);
+            }
+            return replacement;
+        }
+
+        private ProjectionRemap of(ProjectPlan projection, boolean isMoving) {
+            this.projection = projection;
+            this.isMoving = isMoving;
+            return this;
+        }
+    }
+
+    // Replaces each column with its own copy of the expression the projection computes for it.
+    private final class ProjectionSubstitution extends ExpressionMap {
+        private ProjectPlan projection;
+
+        @Override
+        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
+            return substituted(call, arguments);
+        }
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            if (!(leaf instanceof ColumnExpression column)) {
+                return leaf;
+            }
+            final int index = projection.getOutput().getColumnIndexById(column.getColumnId());
+            final BoundExpression projected = projection.getExpressions().getQuick(index);
+            if (projected instanceof ColumnExpression projectedColumn) {
+                return columns.next().of(projectedColumn.getColumnId(), column.getDataType(), column.getPosition(),
+                        column.isDirectReference() && projectedColumn.isDirectReference(), column.isCast() || projectedColumn.isCast());
+            }
+            return ((FunctionExpression) copy(projected)).markProjectedOffset();
+        }
+
+        private ProjectionSubstitution of(ProjectPlan projection) {
+            this.projection = projection;
+            return this;
+        }
+    }
+
+    // Copies, reading each column under the id the map holds for it, which it holds for every column read.
+    private final class RemappedCopy extends ExpressionMap {
+        private IntIntHashMap columnIds;
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            if (!(leaf instanceof ColumnExpression column)) {
+                return copyLeaf(leaf);
+            }
+            final int columnId = columnIds.get(column.getColumnId());
+            if (columnId < 0) {
+                throw new IllegalArgumentException("column outside the column map");
+            }
+            return columns.next().of(columnId, column.getDataType(), column.getPosition(), column.isDirectReference(), column.isCast());
+        }
+
+        private RemappedCopy of(IntIntHashMap columnIds) {
+            this.columnIds = columnIds;
+            return this;
+        }
+    }
+
+    // Reads each column the map holds under its mapped id over the input, moving the preparations the original owns.
+    private final class RemappedMove extends ExpressionMap {
+        private IntIntHashMap columnIds;
+        private OutputSchema input;
+
+        @Override
+        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
+            final BoundExpression replacement = super.mapCall(call, arguments);
+            retargetPreparation(call, replacement, columnIds, input);
+            return replacement;
+        }
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            if (!(leaf instanceof ColumnExpression column)) {
+                return leaf;
+            }
+            final int columnId = columnIds.get(column.getColumnId());
+            if (columnId < 0 || columnId == column.getColumnId()) {
+                return column;
+            }
+            final ColumnExpression replacement = columns.next().of(columnId, column.getDataType(), column.getPosition(),
+                    column.isDirectReference(), column.isCast());
+            retargetPreparation(column, replacement, columnIds, input);
+            return replacement;
+        }
+
+        private RemappedMove of(IntIntHashMap columnIds, OutputSchema input) {
+            this.columnIds = columnIds;
+            this.input = input;
+            return this;
+        }
     }
 
     // The arguments of a call the rewriter describes, whose temporal text it converts.
@@ -862,6 +892,40 @@ public final class BoundExpressionRewriter implements Mutable {
             this.arguments = arguments;
             this.positions = positions;
             this.isPolicy = isPolicy;
+            return this;
+        }
+    }
+
+    // Replaces each column the list holds with its replacement, placed whole once, see isReplacementPlaced, and copied
+    // at every further reference.
+    private final class Substitution extends ExpressionMap {
+        private IntList columnIds;
+        private ObjList<BoundExpression> replacements;
+
+        @Override
+        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
+            return substituted(call, arguments);
+        }
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            if (!(leaf instanceof ColumnExpression column)) {
+                return leaf;
+            }
+            final int index = columnIds.indexOf(column.getColumnId(), 0, columnIds.size());
+            if (index < 0) {
+                return leaf;
+            }
+            if (isReplacementPlaced) {
+                return copy(replacements.getQuick(index));
+            }
+            isReplacementPlaced = true;
+            return replacements.getQuick(index);
+        }
+
+        private Substitution of(IntList columnIds, ObjList<BoundExpression> replacements) {
+            this.columnIds = columnIds;
+            this.replacements = replacements;
             return this;
         }
     }

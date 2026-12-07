@@ -97,8 +97,8 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
             // Cursor columns wrap the horizon in a JoinPlan before wildcard binding.
             assertQuery("SELECT count() FROM (SELECT a.*, pg_database() AS db" + from + ")")
                     .noRandomAccess().expectSize().returns("count\n1\n");
-            assertQuery("SELECT count() FROM (SELECT *, pg_database() AS db" + from + ")")
-                    .fails(0, "Duplicate column [name=db]");
+            final String duplicate = "SELECT count() FROM (SELECT *, pg_database() AS db" + from + ")";
+            assertQuery(duplicate).fails(duplicate.indexOf("db FROM"), "Duplicate column [name=db]");
             final String expected = "x\ty\toffset\n2026-01-01T00:00:00.000000Z\t2026-01-01T00:00:00.000000Z\t0\n";
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
@@ -1029,7 +1029,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
     public void testTimeFrameScanRecordedOnStep() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_tfs_m (k SYMBOL, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE lp_tfs_s (k SYMBOL INDEX, i INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE lp_tfs_s (k SYMBOL INDEX, i INT, v INT, k2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final String join = " m.i, s.v FROM lp_tfs_m m ASOF JOIN lp_tfs_s s ON ";
             assertTimeFrameScan("SELECT" + join + "k", JoinInput.TimeFrameScan.FAST, "AsOf Join Fast");
             assertTimeFrameScan("SELECT /*+ asof_dense(m s) */" + join + "k", JoinInput.TimeFrameScan.DENSE_SINGLE_SYMBOL, "AsOf Join Dense Single Symbol");
@@ -1038,10 +1038,13 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
             assertTimeFrameScan("SELECT /*+ asof_index(m s) */" + join + "(i)", JoinInput.TimeFrameScan.FAST, "AsOf Join Fast");
             assertTimeFrameScan("SELECT /*+ asof_memoized(m s) */" + join + "k", JoinInput.TimeFrameScan.MEMOIZED, "AsOf Join Memoized");
             assertTimeFrameScan("SELECT /*+ asof_memoized_driveby(m s) */" + join + "k", JoinInput.TimeFrameScan.MEMOIZED_DRIVEBY, "AsOf Join Memoized");
-            // A self-join on the same symbol column maps no symbol keys; a selection over the slave hides its table.
+            // A self-join on the same symbol column maps no symbol keys, also where a selection over the slave moves the
+            // column; a self-join on another symbol column maps them.
             assertTimeFrameScan("SELECT /*+ asof_index(m s) */ m.i, s.v FROM lp_tfs_s m ASOF JOIN lp_tfs_s s ON k",
                     JoinInput.TimeFrameScan.FAST, "AsOf Join Fast");
             assertTimeFrameScan("SELECT /*+ asof_index(m s) */ m.i, s.v FROM lp_tfs_s m ASOF JOIN (SELECT ts, v, k FROM lp_tfs_s) s ON k",
+                    JoinInput.TimeFrameScan.FAST, "AsOf Join Fast");
+            assertTimeFrameScan("SELECT /*+ asof_index(m s) */ m.i, s.v FROM lp_tfs_s m ASOF JOIN lp_tfs_s s ON m.k2 = s.k",
                     JoinInput.TimeFrameScan.INDEXED, "AsOf Join Indexed");
             assertTimeFrameScan("SELECT m.i, s.v FROM lp_tfs_m m ASOF JOIN lp_tfs_s s", null, "AsOf Join Fast");
             assertTimeFrameScan("SELECT /*+ asof_linear(m s) */" + join + "k", null, "AsOf Join Light");

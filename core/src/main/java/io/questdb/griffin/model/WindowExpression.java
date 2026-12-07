@@ -62,8 +62,7 @@ public final class WindowExpression extends QueryColumn {
     private ExpressionNode anchorExpression;
     private byte anchorKind = ANCHOR_KIND_NONE;
     private int anchorPosition;
-    // ANCHOR DAILY '<HH:MM>' [tz] — captured at parse time. Desugared into
-    // anchorExpression by the live-view validator.
+    // ANCHOR DAILY '<HH:MM>' [tz], whose anchorExpression is the call the parser builds for it
     private long anchorDailyTimeUs;
     private CharSequence anchorDailyTimeZone;
     private int anchorDailyTimeZonePosition;
@@ -423,8 +422,19 @@ public final class WindowExpression extends QueryColumn {
         return (WindowExpression) super.of(alias, ast);
     }
 
-    public void setAnchorDaily(long timeUs, CharSequence timeZone, int timeZonePosition, int position) {
+    /**
+     * Replaces the value of the ANCHOR clause, of either kind.
+     */
+    public void replaceAnchorExpression(ExpressionNode expression) {
+        this.anchorExpression = expression;
+    }
+
+    /**
+     * Sets an ANCHOR DAILY clause, whose value is {@code expression}, the call the clause stands for.
+     */
+    public void setAnchorDaily(ExpressionNode expression, long timeUs, CharSequence timeZone, int timeZonePosition, int position) {
         this.anchorKind = ANCHOR_KIND_DAILY;
+        this.anchorExpression = expression;
         this.anchorDailyTimeUs = timeUs;
         this.anchorDailyTimeZone = timeZone;
         this.anchorDailyTimeZonePosition = timeZonePosition;

@@ -45,6 +45,11 @@ public class NegNullFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

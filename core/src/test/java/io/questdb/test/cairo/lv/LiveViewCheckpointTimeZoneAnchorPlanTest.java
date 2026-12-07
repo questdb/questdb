@@ -757,7 +757,7 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
      * desugared {@code ANCHOR DAILY 'HH:MM' '<zone>'} expression carries.
      * <p>
      * The origin stays a microsecond constant on both precisions because that is what the
-     * desugaring emits whatever the base column is - {@code SqlParser.desugarDailyAnchor}
+     * desugaring emits whatever the base column is - {@code ExpressionParser.dailyAnchor}
      * spells it {@code '1970-01-01THH:MM:00.000000Z'::timestamp} - so the runtime scales it
      * the same way the plan's own origin has to be scaled, and the two are compared rather
      * than assumed equal.

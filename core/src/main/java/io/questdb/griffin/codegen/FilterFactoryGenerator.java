@@ -119,10 +119,6 @@ final class FilterFactoryGenerator {
         return isTrue ? factory : frame.emptied(placementLo, frame.placementMark(), factory);
     }
 
-    private static boolean isNegated(FunctionExpression pattern) {
-        return pattern.getArgumentCount() == 1 || "!~".equals(pattern.getName());
-    }
-
     private void clearJitScratch(Throwable failure) {
         final boolean hasPrimary = failure != null;
         failure = Misc.clearBestEffort(failure, jitIRSerializer);
@@ -152,13 +148,8 @@ final class FilterFactoryGenerator {
             Throwable cleanupFailure = null;
             try {
                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
-                if (base != null) {
-                    try (PageFrameCursor cursor = base.getPageFrameCursor(executionContext, ORDER_ANY)) {
-                        jitIRSerializer.of(jitIRMem, executionContext, metadata, input, cursor, bindVarFunctions);
-                        jitOptions = jitIRSerializer.serialize(predicate, forceScalar, enableJitDebug, enableJitNullChecks);
-                    }
-                } else {
-                    jitIRSerializer.of(jitIRMem, executionContext, metadata, input, null, bindVarFunctions);
+                try (PageFrameCursor cursor = base != null ? base.getPageFrameCursor(executionContext, ORDER_ANY) : null) {
+                    jitIRSerializer.of(jitIRMem, executionContext, metadata, input, cursor, bindVarFunctions);
                     jitOptions = jitIRSerializer.serialize(predicate, forceScalar, enableJitDebug, enableJitNullChecks);
                 }
                 compiledFilter = new CompiledFilter();
@@ -195,7 +186,7 @@ final class FilterFactoryGenerator {
             SqlExecutionContext executionContext,
             boolean isUpdate,
             BoundExpression limitCount,
-            boolean enablePreTouch
+            boolean isPreTouched
     ) throws SqlException {
         final IntHashSet columns = new IntHashSet();
         try {
@@ -207,7 +198,7 @@ final class FilterFactoryGenerator {
         }
         final RecordCursorFactory jitFactory = tryGenerateJitFilter(
                 frame, base, filter, columns, executionContext,
-                predicate, input, isUpdate, enablePreTouch, limitCount
+                predicate, input, isUpdate, isPreTouched, limitCount
         );
         if (jitFactory != null) {
             return jitFactory;
@@ -227,15 +218,15 @@ final class FilterFactoryGenerator {
             throw th;
         }
         return generateJavaFilter(base, filter, true, columns, workerFilters, limit,
-                limitCount == null ? 0 : limitCount.getPosition(), enablePreTouch, executionContext);
+                limitCount == null ? 0 : limitCount.getPosition(), isPreTouched, executionContext);
     }
 
     private Function positivePattern(GenerationFrame frame, FunctionExpression pattern, OutputSchema input, RecordMetadata metadata,
                                      SqlExecutionContext executionContext) throws SqlException {
-        if (!isNegated(pattern)) {
+        if (!MatchSymbolFunctionFactory.isNegatedPattern(pattern)) {
             return functionInstantiator.instantiate(pattern, input, metadata, executionContext);
         }
-        if (pattern.getArgumentCount() == 1) {
+        if (pattern.isNot()) {
             return functionInstantiator.instantiate(pattern.argumentAt(0), input, metadata, executionContext);
         }
         final ObjList<Function> arguments = frame.functions;
@@ -341,11 +332,7 @@ final class FilterFactoryGenerator {
             failure = th;
             throw th;
         } finally {
-            if (failure == null) {
-                frame.popPreparedFilter();
-            } else {
-                frame.popPreparedFilter(failure);
-            }
+            frame.popPreparedFilter(failure);
         }
     }
 
@@ -366,7 +353,7 @@ final class FilterFactoryGenerator {
             boolean isUpdate,
             FilterPlan.Algorithm algorithm,
             BoundExpression limitCount,
-            boolean enablePreTouch
+            boolean isPreTouched
     ) throws SqlException {
         assert algorithm.isFolded() || (algorithm == FilterPlan.Algorithm.GATE) == filter.isRuntimeConstant() : "filter algorithm differs from its function";
         return switch (algorithm) {
@@ -374,10 +361,29 @@ final class FilterFactoryGenerator {
             case FOLDED_FALSE -> generateFolded(frame, placementLo, base, filter, false);
             case GATE -> new RuntimeConstGateRecordCursorFactory(base, filter);
             case PARALLEL ->
-                    generateParallel(frame, predicate, input, base, filter, executionContext, isUpdate, limitCount, enablePreTouch);
-            case SERIAL, WINDOW_KEEP_FLAG ->
-                    generateJavaFilter(base, filter, false, null, null, null, 0, false, executionContext);
+                    generateParallel(frame, predicate, input, base, filter, executionContext, isUpdate, limitCount, isPreTouched);
+            case SERIAL, WINDOW_KEEP_FLAG -> new FilteredRecordCursorFactory(base, filter);
         };
+    }
+
+    /**
+     * Filters the factory as {@code algorithm} says, see
+     * {@link #generate(GenerationFrame, BoundExpression, OutputSchema, RecordCursorFactory, Function, int, SqlExecutionContext, boolean, FilterPlan.Algorithm, BoundExpression, boolean)},
+     * with a filter that stops at no LIMIT count and does not pre-touch the columns it reads.
+     */
+    RecordCursorFactory generate(
+            GenerationFrame frame,
+            BoundExpression predicate,
+            OutputSchema input,
+            RecordCursorFactory base,
+            Function filter,
+            int placementLo,
+            SqlExecutionContext executionContext,
+            boolean isUpdate,
+            FilterPlan.Algorithm algorithm
+    ) throws SqlException {
+        final boolean isPreTouched = false;
+        return generate(frame, predicate, input, base, filter, placementLo, executionContext, isUpdate, algorithm, null, isPreTouched);
     }
 
     /**
@@ -386,11 +392,11 @@ final class FilterFactoryGenerator {
      */
     RecordCursorFactory generateCovering(
             GenerationFrame frame, BoundExpression predicate, OutputSchema input, CoveringIndexRecordCursorFactory base, Function filter,
-            SqlExecutionContext executionContext, boolean isParallel, BoundExpression limitCount, boolean enablePreTouch
+            SqlExecutionContext executionContext, boolean isParallel, BoundExpression limitCount, boolean isPreTouched
     ) throws SqlException {
         Function limit = null;
         ObjList<Function> workers = null;
-        boolean isAdopted = false;
+        boolean isTransferred = false;
         try {
             IntHashSet columns = null;
             if (isParallel) {
@@ -403,11 +409,11 @@ final class FilterFactoryGenerator {
                         executionContext.getSharedQueryWorkerCount(), executionContext);
             }
             final int limitPosition = limitCount == null ? 0 : limitCount.getPosition();
-            isAdopted = true;
+            isTransferred = true;
             return generateJavaFilter(base, filter, isParallel, columns, workers,
-                    limit, limitPosition, enablePreTouch, executionContext);
+                    limit, limitPosition, isPreTouched, executionContext);
         } catch (Throwable th) {
-            if (!isAdopted) {
+            if (!isTransferred) {
                 Misc.freeObjList(workers, th);
                 Misc.free(limit, th);
                 Misc.free(filter, th);
@@ -428,7 +434,7 @@ final class FilterFactoryGenerator {
             @Nullable ObjList<Function> workers,
             @Nullable Function limit,
             int limitPosition,
-            boolean enablePreTouch,
+            boolean isPreTouched,
             SqlExecutionContext executionContext
     ) {
         if (isParallel) {
@@ -436,7 +442,7 @@ final class FilterFactoryGenerator {
             return new AsyncFilteredRecordCursorFactory(
                     executionContext.getCairoEngine(), configuration, executionContext.getMessageBus(),
                     base, filter, columns, reduceTaskFactory, workers, limit, limitPosition,
-                    executionContext.getSharedQueryWorkerCount(), enablePreTouch
+                    executionContext.getSharedQueryWorkerCount(), isPreTouched
             );
         }
         assert workers == null;
@@ -475,8 +481,9 @@ final class FilterFactoryGenerator {
 
     /**
      * Filters the factory, which holds what the generator placed from {@code placementLo} on, with
-     * the filter the join step applies to its joined rows, as {@link JoinInput#getFilterAlgorithm} says. Consumes both
-     * executable roots on entry, including on failure.
+     * the filter the join step applies to its joined rows, as {@link JoinInput#getFilterAlgorithm} says. The joined
+     * rows are not the rows of the target scan of an UPDATE. Consumes both executable roots on entry, including on
+     * failure.
      */
     RecordCursorFactory generatePostJoin(
             GenerationFrame frame,
@@ -487,8 +494,8 @@ final class FilterFactoryGenerator {
             int placementLo,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        return generate(frame, predicate, step.getOutput(), base, filter, placementLo, executionContext, false,
-                step.getFilterAlgorithm(), null, false);
+        final boolean isUpdate = false;
+        return generate(frame, predicate, step.getOutput(), base, filter, placementLo, executionContext, isUpdate, step.getFilterAlgorithm());
     }
 
     /**
@@ -528,10 +535,11 @@ final class FilterFactoryGenerator {
             if (residual != null) {
                 residualFilter = functionInstantiator.instantiate(residual, input, metadata, executionContext);
             }
-            final FunctionExpression positive = pattern.getArgumentCount() == 1 ? (FunctionExpression) pattern.argumentAt(0) : pattern;
+            final FunctionExpression positive = MatchSymbolFunctionFactory.positivePattern(pattern);
             final int keyIndex = input.getColumnIndexById(((ColumnExpression) positive.argumentAt(0)).getColumnId());
             final AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter filter =
-                    new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(provider, residualFilter, isNegated(pattern), keyIndex);
+                    new AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter(provider, residualFilter,
+                            MatchSymbolFunctionFactory.isNegatedPattern(pattern), keyIndex);
             provider = null;
             residualFilter = null;
             return filter;
@@ -620,7 +628,7 @@ final class FilterFactoryGenerator {
             BoundExpression predicate,
             OutputSchema input,
             boolean isUpdate,
-            boolean enablePreTouch,
+            boolean isPreTouched,
             @Nullable BoundExpression limitCount
     ) throws SqlException {
         if (!isJitApplicable(isUpdate, executionContext)) {
@@ -637,7 +645,7 @@ final class FilterFactoryGenerator {
             throw th;
         }
         if (!isCompiled) {
-            frame.popPreparedFilter();
+            frame.popPreparedFilter(null);
             return null;
         }
         LOG.debug().$("JIT enabled for (sub)query [fd=").$(executionContext.getRequestFd()).I$();
@@ -662,11 +670,11 @@ final class FilterFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        frame.popPreparedFilter();
+        frame.popPreparedFilter(null);
         return new AsyncJitFilteredRecordCursorFactory(
                 executionContext.getCairoEngine(), configuration, executionContext.getMessageBus(),
                 base, resources, reduceTaskFactory, limit, limitPosition,
-                executionContext.getSharedQueryWorkerCount(), enablePreTouch
+                executionContext.getSharedQueryWorkerCount(), isPreTouched
         );
     }
 }

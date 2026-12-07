@@ -125,6 +125,7 @@ final class HashJoinGroupByFactoryGenerator {
         final PreparedFilter probeFilter = frame.pushPreparedFilter();
         final PreparedFilter buildFilter = frame.pushPreparedFilter();
         Throwable primary = null;
+        boolean isTransferred = false;
         try {
             // The ordinary plan builds the master first, and the first build of a bind variable without a type infers it.
             final boolean isMasterBuilt = hashJoin.getBuildSide() == BuildSide.MASTER;
@@ -157,42 +158,27 @@ final class HashJoinGroupByFactoryGenerator {
                     probe = gate(gate, probe, hashJoin.getProbeOutput(), executionContext);
                     build = gate(gate, build, buildInput, executionContext);
                 }
-                RecordCursorFactory ownedProbe = probe;
-                RecordCursorFactory ownedBuild = build;
-                HashJoinGroupByFunctions ownedFunctions = functions;
-                Function ownedOn = buildOnFilter;
-                ObjList<Function> ownedOnWorkers = workerBuildOnFilters;
-                AsyncFilterContext ownedProbeContext = probeContext;
-                AsyncFilterContext ownedBuildContext = buildContext;
-                probe = null;
-                build = null;
-                functions = null;
-                buildOnFilter = null;
-                workerBuildOnFilters = null;
-                probeContext = null;
-                buildContext = null;
-                return new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(), ownedProbe, ownedBuild,
-                        ownedBuildContext, ownedOn, ownedOnWorkers, metadata, ownedFunctions, ownedProbeContext,
+                isTransferred = true;
+                return new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(), probe, build,
+                        buildContext, buildOnFilter, workerBuildOnFilters, metadata, functions, probeContext,
                         hashJoin.getJoinType() != JoinKind.INNER, workers, hashJoin.getJoinType(), isMasterBuilt);
             }
         } catch (Throwable th) {
             primary = th;
             throw th;
         } finally {
-            Throwable failure = Misc.freeBestEffort(primary, functions);
-            failure = Misc.freeBestEffort(failure, buildOnFilter);
-            failure = Misc.freeObjListBestEffort(failure, workerBuildOnFilters);
-            failure = Misc.freeBestEffort(failure, probeContext);
-            failure = Misc.freeBestEffort(failure, buildContext);
-            failure = Misc.freeBestEffort(failure, probe);
-            failure = Misc.freeBestEffort(failure, build);
-            if (failure != null) {
-                frame.popPreparedFilter(failure);
-                frame.popPreparedFilter(failure);
-            } else {
-                frame.popPreparedFilter();
-                frame.popPreparedFilter();
+            Throwable failure = primary;
+            if (!isTransferred) {
+                failure = Misc.freeBestEffort(failure, functions);
+                failure = Misc.freeBestEffort(failure, buildOnFilter);
+                failure = Misc.freeObjListBestEffort(failure, workerBuildOnFilters);
+                failure = Misc.freeBestEffort(failure, probeContext);
+                failure = Misc.freeBestEffort(failure, buildContext);
+                failure = Misc.freeBestEffort(failure, probe);
+                failure = Misc.freeBestEffort(failure, build);
             }
+            frame.popPreparedFilter(failure);
+            frame.popPreparedFilter(failure);
             if (primary == null) {
                 CairoException.rethrowCleanupFailure(failure);
             }

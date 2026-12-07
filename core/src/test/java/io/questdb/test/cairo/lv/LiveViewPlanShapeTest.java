@@ -133,7 +133,7 @@ public class LiveViewPlanShapeTest extends AbstractLiveViewTest {
                             + "FROM base b JOIN base c ON (sym)", "JOIN",
                     "live view requires a single base table in FROM clause");
             assertRejected("SELECT ts, sym, " + W + " a FROM base LATEST ON ts PARTITION BY sym", "SELECT",
-                    "live view select must be a simple scan of a single WAL base table; joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
+                    "live view select must be a plain windowed scan of the base table; LATEST ON is not supported yet");
         });
     }
 

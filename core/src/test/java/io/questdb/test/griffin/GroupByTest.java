@@ -3351,6 +3351,96 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImplicitSymbolKeyOverJoinAndUnion() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE gt (s SYMBOL, k INT)");
+            execute("CREATE TABLE gu (s SYMBOL, k INT)");
+            execute("INSERT INTO gt VALUES ('a', 1), ('b', 2), ('a', 3)");
+            execute("INSERT INTO gu VALUES ('b', 1), ('c', 2), ('b', 3), ('c', 4)");
+            final String joined = "SELECT t.s, count() c FROM gt t JOIN gu u ON t.k = u.k";
+            final String united = "SELECT s, count() c FROM (SELECT s FROM gt UNION ALL SELECT s FROM gu)";
+            assertQuery(joined + " ORDER BY s")
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [s]
+                                Async Hash Join Group By workers: 1
+                                  logicalJoinType: inner
+                                  physicalJoinType: inner
+                                  inputSwapped: true
+                                  condition: u.k=t.k
+                                  buildStrategy: shared
+                                  buildPayload: copied when the probe is large enough
+                                  keys: [s]
+                                  values: [count(*)]
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: gu
+                                    Build
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: gt
+                            """)
+                    .returns("""
+                            s\tc
+                            a\t2
+                            b\t1
+                            """);
+            assertQuery(united + " ORDER BY s")
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [s]
+                                GroupBy vectorized: false
+                                  keys: [s]
+                                  values: [count(*)]
+                                    UnionSymbolCast
+                                      functions: [s::symbol]
+                                        Union All
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: gt
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: gu
+                            """)
+                    .returns("""
+                            s\tc
+                            a\t2
+                            b\t3
+                            c\t2
+                            """);
+            assertQuery("SELECT g.s, g.c, x.k FROM (" + joined + ") g JOIN gu x ON g.s = x.s ORDER BY x.k")
+                    .returns("""
+                            s\tc\tk
+                            b\t1\t1
+                            b\t1\t3
+                            """);
+            assertQuery("SELECT g.s, g.c, x.k FROM (" + united + ") g JOIN gu x ON g.s = x.s ORDER BY x.k")
+                    .returns("""
+                            s\tc\tk
+                            b\t3\t1
+                            c\t2\t2
+                            b\t3\t3
+                            c\t2\t4
+                            """);
+            assertQuery("SELECT * FROM (" + joined + ") WHERE s = 'b'")
+                    .expectSize()
+                    .returns("""
+                            s\tc
+                            b\t1
+                            """);
+            assertQuery("SELECT * FROM (" + united + ") WHERE s = 'c'")
+                    .expectSize()
+                    .returns("""
+                            s\tc
+                            c\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testKeyOfArrayOrIntervalTypeGroups() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG, d DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
@@ -3526,6 +3616,10 @@ public class GroupByTest extends AbstractCairoTest {
                     {"SELECT DISTINCT r FROM " + records, "r FROM", "key type is not supported: RECORD"},
                     {"SELECT x, row_number() OVER (PARTITION BY r) rn FROM " + records, "r)", "key type is not supported: RECORD"},
                     {"SELECT * FROM t PIVOT (count() FOR x IN (SELECT DISTINCT current_schemas(true) c FROM t))", "current_schemas", "key type is not supported: text[]"},
+                    {"SELECT * FROM " + texts + " PIVOT (count() FOR x IN (1, 2) GROUP BY c)", "c)", "key type is not supported: text[]"},
+                    {"SELECT * FROM " + texts + " PIVOT (count() FOR x IN (1, 2) GROUP BY ts, c)", "c)", "key type is not supported: text[]"},
+                    {"SELECT * FROM t PIVOT (count() FOR x IN (1, 2) GROUP BY current_schemas(true))", "current_schemas(true))", "key type is not supported: text[]"},
+                    {"SELECT * FROM " + records + " PIVOT (count() FOR x IN (1, 2) GROUP BY r)", "r)", "key type is not supported: RECORD"},
             };
             for (String[] c : cases) {
                 assertException(c[0], c[0].indexOf(c[1]), c[2]);
@@ -5223,6 +5317,25 @@ public class GroupByTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: avg
                             """);
+        });
+    }
+
+    @Test
+    public void testWildcardOutsideGroupByRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE arrays (x LONG, a DOUBLE[], b DOUBLE[])");
+            final String[][] cases = {
+                    {"SELECT *, count() FROM t GROUP BY x", "*"},
+                    {"SELECT x, count(), * FROM t GROUP BY x", "*"},
+                    {"SELECT x, t.*, count() FROM t GROUP BY x", "t.*"},
+                    // array_elem_sum() of two arrays adds them in each row, and a value of a row is no key here
+                    {"SELECT x, array_elem_sum(a, b) FROM arrays GROUP BY x", "array_elem_sum"},
+                    {"SELECT x, count(), array_elem_sum(a, b) s FROM arrays GROUP BY x", "array_elem_sum"}
+            };
+            for (String[] c : cases) {
+                assertException(c[0], c[0].indexOf(c[1]), "not enough columns in group by");
+            }
         });
     }
 

@@ -95,7 +95,7 @@ import static org.junit.Assert.fail;
  *     it executes ({@code testInsertAsSelectSuccessLeavesTableFunctionFactoryToTheGeneratedTree}, and the
  *     {@code testSubQueryNeverGenerated*} tests the previous item does not name).</li>
  *     <li>The plan of a {@code PIVOT ... FOR ... IN (SELECT ...)} sub-query. Binding opens the sub-query's
- *     table function, and {@code SqlCompilerImpl#compileSubqueryFactory} generates the sub-query through
+ *     table function, and {@code QueryPlanner#compileSubqueryFactory} generates the sub-query through
  *     {@code generateSelectOneShot()}, runs it, and closes the plan. The statement's sweep runs when it
  *     fails afterwards ({@code testPivotInSubQuery*}).</li>
  *     <li>{@code ScanFactoryGenerator#generateFunctionSource}, which takes over a factory and projects its

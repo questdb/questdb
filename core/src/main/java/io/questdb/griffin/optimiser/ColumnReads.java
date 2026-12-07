@@ -55,7 +55,6 @@ import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
-import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -128,8 +127,9 @@ final class ColumnReads implements Mutable {
     }
 
     /**
-     * Adds the input columns the plan reads to compute the output columns the read set holds. A projection column that
-     * reads an earlier column of the projection by alias reads that column too.
+     * Adds the input columns the plan reads to compute the output columns the read set holds, see
+     * {@link LogicalPlan#visitOutputReads}. A projection column that reads an earlier column of the projection by alias
+     * reads that column too, and so does a fill column the fill fills from another column.
      */
     void collectInputReads(LogicalPlan plan) {
         switch (plan) {
@@ -138,33 +138,10 @@ final class ColumnReads implements Mutable {
             // A source read reads every column it pairs: a decorrelation domain groups by all of them.
             case SourceReadPlan read -> readColumnIds.addAll(read.getTargetColumnIds());
             case SampleByPlan sample -> sample.visitReads(planReads);
-            case AggregatePlan aggregate -> {
-                // A count reads no column: the rows it counts are those of its input, whatever the input computes.
-                for (int i = 0, n = aggregate.getGroupingExpressions().size(); i < n; i++) {
-                    aggregate.getGroupingExpressions().getQuick(i).walk(expressionReads);
-                }
-                final int keyCount = aggregate.getGroupingExpressions().size();
-                for (int i = 0, n = aggregate.getAggregates().size(); i < n; i++) {
-                    if (readColumnIds.contains(aggregate.getOutput().getColumnId(keyCount + i))) {
-                        aggregate.getAggregates().getQuick(i).walk(expressionReads);
-                    }
-                }
-            }
-            case WindowPlan window -> {
-                for (int i = 0, n = window.getFunctionColumnIds().size(); i < n; i++) {
-                    if (readColumnIds.contains(window.getFunctionColumnIds().getQuick(i))) {
-                        window.getFunctions().getQuick(i).walk(expressionReads);
-                        final WindowSpec spec = window.getSpecs().getQuick(i);
-                        for (int k = 0, m = spec.getPartitionBy().size(); k < m; k++) {
-                            spec.getPartitionBy().getQuick(k).walk(expressionReads);
-                        }
-                        readColumnIds.addAll(spec.getOrderByColumnIds());
-                        if (spec.getAnchor() != null) {
-                            spec.getAnchor().walk(expressionReads);
-                        }
-                    }
-                }
-            }
+            // The keys define the groups. A count reads no column: the rows it counts are those of its input, whatever
+            // the input computes.
+            case AggregatePlan aggregate -> readOutputs(aggregate, aggregate.getGroupingExpressions().size());
+            case WindowPlan window -> readOutputs(window, 0);
             case JoinPlan join -> {
                 final ObjList<JoinInput> steps = LogicalPlans.orderedSteps(join);
                 for (int i = 0, n = steps.size(); i < n; i++) {
@@ -199,28 +176,16 @@ final class ColumnReads implements Mutable {
                 horizon.visitReads(planReads);
             }
             case SetOperationPlan operation -> {
-                final boolean isNarrowed = isNarrowedUnionAll(operation);
-                final OutputSchema output = operation.getOutput();
-                for (int i = 0, n = operation.inputCount(); i < n; i++) {
-                    final OutputSchema input = operation.inputAt(i).getOutput();
-                    for (int k = 0, m = input.getColumnCount(); k < m; k++) {
-                        if (!isNarrowed || readColumnIds.contains(output.getColumnId(k))) {
-                            readColumnIds.add(input.getColumnId(k));
-                        }
+                if (isNarrowedUnionAll(operation)) {
+                    readOutputs(operation, 0);
+                } else {
+                    // Set equality compares whole rows of every input.
+                    for (int i = 0, n = operation.inputCount(); i < n; i++) {
+                        readAllColumns(operation.inputAt(i).getOutput());
                     }
                 }
             }
-            case ProjectPlan project -> {
-                final OutputSchema output = project.getOutput();
-                for (int readCount = -1, count = readOutputCount(output); count != readCount; count = readOutputCount(output)) {
-                    readCount = count;
-                    for (int i = output.getColumnCount() - 1; i >= 0; i--) {
-                        if (readColumnIds.contains(output.getColumnId(i))) {
-                            project.getExpressions().getQuick(i).walk(expressionReads);
-                        }
-                    }
-                }
-            }
+            case ProjectPlan project -> readOutputClosure(project);
             case FilterPlan filter -> filter.visitReads(planReads);
             case SortPlan sort -> sort.visitReads(planReads);
             case LatestByPlan latest -> {
@@ -235,22 +200,12 @@ final class ColumnReads implements Mutable {
             case FillPlan fill -> {
                 readColumnIds.add(fill.getTimestampColumnId());
                 final IntList targets = fill.getTargetColumnIds();
-                final IntList sources = fill.getSourceColumnIds();
-                final ObjList<FillMode> modes = fill.getModes();
                 for (int i = 0, n = targets.size(); i < n; i++) {
-                    if (modes.getQuick(i) == FillMode.KEY) {
+                    if (fill.getModes().getQuick(i) == FillMode.KEY) {
                         readColumnIds.add(targets.getQuick(i));
-                    } else if (readColumnIds.contains(targets.getQuick(i))) {
-                        int entry = i;
-                        while (entry >= 0 && modes.getQuick(entry) == FillMode.PREV_COLUMN) {
-                            final int source = sources.getQuick(entry);
-                            if (!readColumnIds.add(source)) {
-                                break;
-                            }
-                            entry = targets.indexOf(source, 0, targets.size());
-                        }
                     }
                 }
+                readOutputClosure(fill);
             }
             // Every value contributes to tuple equality, including hidden columns.
             case DistinctPlan distinct -> readAllColumns(distinct.getChild().getOutput());
@@ -315,16 +270,41 @@ final class ColumnReads implements Mutable {
 
     /**
      * Adds the output columns the plan keeps whether or not a consumer reads them: an aggregate or a SAMPLE BY keeps its
-     * grouping keys, which define its groups, and a projection keeps its declared designated timestamp.
+     * grouping keys, which define its groups, and a projection keeps its declared designated timestamp. The SAMPLE BY
+     * cursor buckets its rows whether or not a key outputs the bucket, so it keeps its bucket key only where its query
+     * level reads the bucket, see {@link GroupingPlan#isSampleByBucketRead()}; a FILL(LINEAR) it performs keeps every
+     * aggregate, since its fill values follow the aggregates by position.
      */
     void retainOutputs(LogicalPlan plan) {
         if (plan instanceof GroupingPlan grouping) {
             final OutputSchema output = grouping.getOutput();
-            for (int i = 0, n = grouping.getGroupingExpressions().size(); i < n; i++) {
-                readColumnIds.add(output.getColumnId(i));
+            final int prunableKeyIndex = grouping instanceof SampleByPlan && !grouping.isSampleByBucketRead() ? grouping.getBucketKeyIndex() : -1;
+            final int keyCount = grouping.getGroupingExpressions().size();
+            for (int i = 0; i < keyCount; i++) {
+                if (i != prunableKeyIndex) {
+                    readColumnIds.add(output.getColumnId(i));
+                }
+            }
+            if (grouping instanceof SampleByPlan sample && sample.getFillModes().size() > 0) {
+                for (int i = keyCount, n = output.getColumnCount(); i < n; i++) {
+                    readColumnIds.add(output.getColumnId(i));
+                }
             }
         } else if (plan instanceof ProjectPlan project && project.hasTimestampDeclaration()) {
             readColumnIds.add(project.getOutput().getTimestampColumnId());
+        }
+    }
+
+    /**
+     * Adds the input columns that compute the output columns of the plan the read set holds, until the set holds every
+     * column they read, an output column of the plan included: a projection column may read an earlier column of the
+     * projection by alias, and a fill column the previous value of another column the fill fills.
+     */
+    private void readOutputClosure(LogicalPlan plan) {
+        final OutputSchema output = plan.getOutput();
+        for (int readCount = -1, count = readOutputCount(output); count != readCount; count = readOutputCount(output)) {
+            readCount = count;
+            readOutputs(plan, 0);
         }
     }
 
@@ -341,6 +321,19 @@ final class ColumnReads implements Mutable {
     private void readAllColumns(OutputSchema output) {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             readColumnIds.add(output.getColumnId(i));
+        }
+    }
+
+    /**
+     * Adds the input columns that compute the first {@code keptCount} output columns of the plan and the output columns
+     * the read set holds.
+     */
+    private void readOutputs(LogicalPlan plan, int keptCount) {
+        final OutputSchema output = plan.getOutput();
+        for (int i = output.getColumnCount() - 1; i >= 0; i--) {
+            if (i < keptCount || readColumnIds.contains(output.getColumnId(i))) {
+                plan.visitOutputReads(i, planReads);
+            }
         }
     }
 }

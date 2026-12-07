@@ -25,17 +25,15 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.griffin.OperatorExpression;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SymbolKeyExtractor;
-import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctSplit;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -112,6 +110,7 @@ final class FilterPushdown implements OptimiserPass {
     private int pushedSetTimestampIndex;
     private int selectedJoinSource;
     private final ConjunctTest selectedJoinConjuncts = this::isSelectedJoinConjunct;
+    private final PlanRewriter inputFilterPushdown = this::pushDownFilters0;
     private final PlanRewriter joinFilters = this::pushJoinFilters;
     private int singleColumnId;
     private final ExpressionVisitor singleColumnReads = expression -> {
@@ -155,7 +154,7 @@ final class FilterPushdown implements OptimiserPass {
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
         plan.rewriteBottomUp(joinFilters);
         // Pushdown and pruning read the ordered-branch marks when they drop an aggregate's input order.
-        aggregateInputOrder.collectOrderedBranchAggregates(plan);
+        aggregateInputOrder.markOrderedBranchAggregates(plan);
         return pushDownFilters(plan);
     }
 
@@ -227,18 +226,6 @@ final class FilterPushdown implements OptimiserPass {
         return !expression.walk(FilterPushdown::nullLiteral);
     }
 
-    private static boolean isColumnConstantComparison(BoundExpression predicate) {
-        if (!(predicate instanceof FunctionExpression call) || !call.isEquality()) {
-            return false;
-        }
-        final ColumnExpression column = transitiveFilterColumn(predicate);
-        if (column == null) {
-            return false;
-        }
-        final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
-        return (value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
-    }
-
     private static boolean isColumnValueComparison(BoundExpression predicate) {
         if (!(predicate instanceof FunctionExpression call) || !call.isEquality()) {
             return false;
@@ -248,38 +235,14 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Whether the conjunct reads only plain projected columns and projected timestamp offsets (see
-     * {@link #isTimestampOffset}). A conjunct over an offset compares it with constants only, so interval extraction
-     * inverts the offset where the column reaches a scan as its designated timestamp.
+     * Whether the conjunct reads only plain projected columns and projected timestamp offsets of direct column
+     * references (see {@link LogicalPlans#timestampOffsetColumn}). A conjunct over an offset compares it with constants
+     * only, so interval extraction inverts the offset where the column reaches a scan as its designated timestamp.
      */
     private static boolean isComputedProjectionPushable(BoundExpression conjunct, ProjectPlan project) {
         final int leaves = projectedLeaves(conjunct, project);
         return LogicalPlans.isOrderIndependent(conjunct) && leaves != OTHER_LEAVES
                 && (leaves != OFFSET_LEAVES || !hasInputTimestamp(project));
-    }
-
-    /**
-     * Whether the value is spelled from literals, bind variables, operators, casts, the conversions of text the resolver
-     * inserts and runtime-constant functions only. A constant folded from a call counts as that call.
-     */
-    private static boolean isConstantSpelling(BoundExpression expression) {
-        if (expression instanceof ConstantExpression constant) {
-            return constant.getSource() == null || isConstantSpelling(constant.getSource());
-        }
-        if (expression instanceof FunctionExpression call) {
-            final String name = call.getName();
-            if (!OperatorExpression.getRegistry().isOperator(name) && !"cast".equals(name) && !call.isConversion()
-                    && !call.getOverload().getFactory().isRuntimeConstant()) {
-                return false;
-            }
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (!isConstantSpelling(call.argumentAt(i))) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return expression instanceof BindVariableExpression || expression instanceof TypeExpression;
     }
 
     private static boolean isLatestKeyParameter(BoundExpression expression, int keyId, ScanPlan scan) {
@@ -300,7 +263,7 @@ final class FilterPushdown implements OptimiserPass {
         if (call.isNot()) {
             return isLatestKeyResidual(call.argumentAt(0));
         }
-        if (call.getArgumentCount() != 2 || ComparisonOperator.of(call.getName()) == null) {
+        if (call.getArgumentCount() != 2 || call.getComparisonOperator() == null) {
             return false;
         }
         final BoundExpression left = call.argumentAt(0);
@@ -313,8 +276,7 @@ final class FilterPushdown implements OptimiserPass {
         if (!(expression instanceof FunctionExpression call)) {
             return false;
         }
-        final String name = call.getName();
-        if ("in".equals(name)) {
+        if (call.isMembershipTest()) {
             if (call.getArgumentCount() < 2 || !LogicalPlans.isKeyColumn(call.argumentAt(0), keyId)) {
                 return false;
             }
@@ -352,7 +314,7 @@ final class FilterPushdown implements OptimiserPass {
 
     private static boolean isSingleKeySelector(BoundExpression selector) {
         final FunctionExpression call = (FunctionExpression) selector;
-        return call.isEquality() || "in".equals(call.getName()) && call.getArgumentCount() == 2;
+        return call.isEquality() || call.isMembershipTest() && call.getArgumentCount() == 2;
     }
 
     private static boolean isSubsampleKeepFilter(FilterPlan filter) {
@@ -365,26 +327,11 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * A timestamp offset, see {@link TimestampOffsetFunctionFactory}, with a constant unit and INT stride over a plain
-     * input column. Over the input's designated timestamp any unit qualifies; over another column only a fixed-duration
-     * unit does.
-     */
-    private static boolean isTimestampOffset(BoundExpression expression, OutputSchema input) {
-        final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(expression);
-        if (offset == null) {
-            return false;
-        }
-        final FunctionExpression call = (FunctionExpression) expression;
-        final BoundExpression unit = call.argumentAt(offset.getOffsetUnitIndex());
-        return unit instanceof ConstantExpression
-                && call.argumentAt(offset.getOffsetStrideIndex()) instanceof ConstantExpression stride && stride.isLiteral()
-                && stride.getDataType() == ColumnType.INT
-                && call.argumentAt(offset.getOffsetTimestampIndex()) instanceof ColumnExpression column && column.isDirectReference()
-                && (column.getColumnId() == input.getTimestampColumnId() || LogicalPlans.isFixedDurationDateaddUnit(unit));
-    }
-
-    /**
-     * A conjunct that pins a direct column reference: column = constant or column ~ pattern, free of NULL literals.
+     * A conjunct that pins a direct column reference, free of NULL literals: column = value, a value that holds one
+     * value per execution, constant or runtime constant, or column ~ pattern, whose pattern reads no column: the regex
+     * functions bind only a constant or runtime constant pattern. A copy of the fact over a column the join keys equal
+     * to its column holds wherever the fact does, so the pass derives such copies by this one rule both from the join's
+     * own conjuncts and from a filter it pushes into the join.
      */
     private static boolean isTransitiveFact(BoundExpression predicate) {
         final ColumnExpression column = transitiveFilterColumn(predicate);
@@ -393,11 +340,13 @@ final class FilterPushdown implements OptimiserPass {
         }
         final FunctionExpression call = (FunctionExpression) predicate;
         final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
-        return !hasNullLiteral(value) && switch (call.getName()) {
-            case "=" -> isConstantSpelling(value);
-            case "~" -> !LogicalPlans.readsColumn(value);
-            default -> false;
-        };
+        if (hasNullLiteral(value)) {
+            return false;
+        }
+        if (call.isEquality()) {
+            return (value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
+        }
+        return call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX;
     }
 
     // Bind variables report non-determinism for plan caching, yet hold one value per execution.
@@ -449,7 +398,7 @@ final class FilterPushdown implements OptimiserPass {
         return position;
     }
 
-    private static int nullLiteral(BoundExpression expression) {
+    private static TreeWalk nullLiteral(BoundExpression expression) {
         if (expression instanceof ConstantExpression constant) {
             return constant.getDataType() == ColumnType.NULL || constant.getSource() != null && hasNullLiteral(constant.getSource())
                     ? TreeWalk.STOP : TreeWalk.SKIP_CHILDREN;
@@ -465,7 +414,8 @@ final class FilterPushdown implements OptimiserPass {
                 return project.getChild().getOutput().getColumnIndexById(reference.getColumnId()) >= 0
                         && canPushThroughProjection(column, project) ? PLAIN_LEAVES : OTHER_LEAVES;
             }
-            return isTimestampOffset(projected, project.getChild().getOutput()) ? OFFSET_LEAVES : OTHER_LEAVES;
+            final ColumnExpression shifted = LogicalPlans.timestampOffsetColumn(projected, project.getChild().getOutput().getTimestampColumnId());
+            return shifted != null && shifted.isDirectReference() ? OFFSET_LEAVES : OTHER_LEAVES;
         }
         if (expression instanceof FunctionExpression call) {
             final int flags = call.getFunctionFlags();
@@ -685,7 +635,7 @@ final class FilterPushdown implements OptimiserPass {
         if (call.isAnd()) {
             deriveTransitiveFiltersFromPushedPredicate(join, call.argumentAt(0), isMasterNulled);
             deriveTransitiveFiltersFromPushedPredicate(join, call.argumentAt(1), isMasterNulled);
-        } else if (isColumnConstantComparison(call)) {
+        } else if (isTransitiveFact(call)) {
             final int source = joinSourceOrdinal(call, join);
             if (source >= 0 && isTransitiveFactSafe(join, source, isMasterNulled, predicate, -1)) {
                 deriveTransitiveFilters(join, predicate);
@@ -878,159 +828,94 @@ final class FilterPushdown implements OptimiserPass {
         return columnMap.size() > 0;
     }
 
+    /**
+     * Merges the outer filter's conjuncts after the inner filter's, which must reject a row before the outer predicate
+     * evaluates it, into the outer filter over the inner filter's input; returns false, merging nothing, when either
+     * predicate is unstable or the inner filter keeps the rows a SUBSAMPLE marks.
+     */
+    private boolean mergeInnerFilter(FilterPlan filter, FilterPlan inner) throws SqlException {
+        if (isSubsampleKeepFilter(inner) || isUnstable(inner.getPredicate()) || isUnstable(filter.getPredicate())) {
+            return false;
+        }
+        tmpExpressions.clear();
+        LogicalPlans.collectConjuncts(filter.getPredicate(), tmpExpressions);
+        BoundExpression combined = inner.getPredicate();
+        for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
+            combined = context.getRewriter().combineConjunction(combined, tmpExpressions.getQuick(i), filter.getPosition());
+        }
+        tmpExpressions.clear();
+        filter.of(inner.getChild(), combined, filter.getPosition());
+        filter.deriveOutput();
+        return true;
+    }
+
+    /**
+     * Moves the filter down the plan as far as it goes and returns the plan that replaces it. The filter crosses
+     * column projections, whose columns it reads in their inputs, and sorts it does not reorder, merges with the
+     * filters it meets, and hands the conjuncts it can move to the operator that stops it, see the
+     * {@code pushDownFilterBelow} and {@code pushDownFilterInto} methods, which splice what remains back in place.
+     */
     private LogicalPlan pushDownFilter(FilterPlan filter) throws SqlException {
         LogicalPlan result = filter;
         UnaryPlan parent = null;
         ProjectPlan crossedProject = null;
         boolean isOrderCrossed = false;
         while (true) {
-            final LogicalPlan input = filter.getChild();
             final UnaryPlan crossed;
             final BoundExpression predicate;
-            if (input instanceof ProjectPlan project && !LogicalPlans.isColumnProjection(project)) {
-                conjunctScope = project;
-                context.getRewriter().splitConjuncts(filter.getPredicate(), computedProjectionConjuncts, conjunctSplit);
-                final BoundExpression movable = conjunctSplit.getMatched();
-                if (movable == null) {
-                    return result;
+            switch (filter.getChild()) {
+                case ProjectPlan project when !LogicalPlans.isColumnProjection(project) -> {
+                    return pushDownFilterBelowComputedProjection(result, parent, filter, project);
                 }
-                final BoundExpression residual = conjunctSplit.getRemainder();
-                final BoundExpression substituted = context.getRewriter().substituteProjection(movable, project);
-                final FilterPlan pushed = filters.next().of(project.getChild(), substituted, substituted.getPosition());
-                project.replaceInput(0, pushDownScopedFilter(pushed));
-                return spliceResidual(result, parent, filter, project, residual);
-            }
-            if (input instanceof ProjectPlan project) {
                 // A projected timestamp CAST keeps scalar precision in its consumer's scope.
-                if (!canPushThroughProjection(filter.getPredicate(), project)) {
-                    if (!LogicalPlans.isOrderIndependent(filter.getPredicate())) {
+                case ProjectPlan project when !canPushThroughProjection(filter.getPredicate(), project) -> {
+                    return pushDownFilterBelowProjection(result, parent, filter, project);
+                }
+                case ProjectPlan project -> {
+                    crossed = project;
+                    crossedProject = project;
+                    // Remapping completes before edges change. The binder remains the sole
+                    // owner of any prepared closure; the rule owns descriptions only.
+                    predicate = context.getRewriter().remapColumns(filter.getPredicate(), project);
+                }
+                case FilterPlan inner -> {
+                    if (!mergeInnerFilter(filter, inner)) {
                         return result;
                     }
-                    conjunctScope = project;
-                    context.getRewriter().splitConjuncts(filter.getPredicate(), projectionConjuncts, conjunctSplit);
-                    final BoundExpression movable = conjunctSplit.getMatched();
-                    if (movable == null) {
-                        return result;
-                    }
-                    final BoundExpression residual = conjunctSplit.getRemainder();
-                    final BoundExpression remapped = context.getRewriter().remapColumns(movable, project);
-                    final FilterPlan pushed = filters.next().of(project.getChild(), remapped, remapped.getPosition());
-                    project.replaceInput(0, pushDownFilter(pushed));
-                    return spliceResidual(result, parent, filter, project, residual);
+                    continue;
                 }
-                crossed = project;
-                crossedProject = project;
-                // Remapping completes before edges change. The binder remains the sole
-                // owner of any prepared closure; the rule owns descriptions only.
-                predicate = context.getRewriter().remapColumns(filter.getPredicate(), project);
-            } else if (input instanceof FilterPlan inner) {
-                if (isSubsampleKeepFilter(inner) || isUnstable(inner.getPredicate()) || isUnstable(filter.getPredicate())) {
+                case SortPlan sort when !LogicalPlans.isOrderIndependent(filter.getPredicate()) -> {
+                    return pushDownFilterBelowSort(result, parent, filter, sort);
+                }
+                case SortPlan sort -> {
+                    crossed = sort;
+                    predicate = filter.getPredicate();
+                    isOrderCrossed = true;
+                }
+                case JoinPlan join -> {
+                    return pushDownFilterIntoJoin(result, parent, filter, join);
+                }
+                case SetOperationPlan operation -> {
+                    return pushDownFilterIntoSetOperation(result, parent, filter, operation);
+                }
+                case AggregatePlan aggregate when !(aggregate.getChild() instanceof HorizonJoinPlan) && aggregate.getReaderCount() == 0 -> {
+                    return pushDownFilterBelowAggregate(result, parent, filter, aggregate);
+                }
+                case FillPlan fill -> {
+                    return pushDownFilterBelowFill(result, parent, filter, fill);
+                }
+                case WindowPlan window -> {
+                    return pushDownFilterBelowWindow(result, parent, filter, window);
+                }
+                case LatestByPlan latest -> {
+                    return pushDownFilterBelowLatestBy(result, parent, filter, latest, crossedProject, isOrderCrossed);
+                }
+                // In particular, never change which rows LIMIT selects.
+                default -> {
                     return result;
                 }
-                // The inner predicate must reject a row before the outer predicate evaluates it.
-                tmpExpressions.clear();
-                LogicalPlans.collectConjuncts(filter.getPredicate(), tmpExpressions);
-                BoundExpression combined = inner.getPredicate();
-                for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
-                    combined = context.getRewriter().combineConjunction(combined, tmpExpressions.getQuick(i), filter.getPosition());
-                }
-                tmpExpressions.clear();
-                filter.of(inner.getChild(), combined, filter.getPosition());
-                filter.deriveOutput();
-                continue;
-            } else if (input instanceof SortPlan sort) {
-                if (!LogicalPlans.isOrderIndependent(filter.getPredicate())) {
-                    context.getRewriter().splitConjuncts(filter.getPredicate(), ORDER_INDEPENDENT_CONJUNCTS, conjunctSplit);
-                    final BoundExpression movable = conjunctSplit.getMatched();
-                    if (movable == null) {
-                        return result;
-                    }
-                    final BoundExpression residual = conjunctSplit.getRemainder();
-                    final FilterPlan pushed = filters.next().of(sort.getChild(), movable, movable.getPosition());
-                    sort.replaceInput(0, pushDownFilter(pushed));
-                    return spliceResidual(result, parent, filter, sort, residual);
-                }
-                crossed = sort;
-                predicate = filter.getPredicate();
-                isOrderCrossed = true;
-            } else if (input instanceof JoinPlan join) {
-                final BoundExpression residual = pushSingleSourceJoinFilter(join, filter.getPredicate(), join.getOrderedInputs().size() - 1);
-                deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0);
-                return spliceResidual(result, parent, filter, join, residual);
-            } else if (input instanceof SetOperationPlan operation) {
-                final int timestampIndex = LogicalPlans.setTimestampIndex(operation);
-                if (timestampIndex < 0) {
-                    return result;
-                }
-                return spliceResidual(result, parent, filter, operation, pushSetConjuncts(operation, filter.getPredicate(), timestampIndex));
-            } else if (input instanceof AggregatePlan aggregate && !(aggregate.getChild() instanceof HorizonJoinPlan) && aggregate.getReaderCount() == 0) {
-                if (!mapGroupingKeys(aggregate) || isUnstable(filter.getPredicate())) {
-                    return result;
-                }
-                context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
-                final BoundExpression movable = conjunctSplit.getMatched();
-                if (movable == null) {
-                    return result;
-                }
-                final BoundExpression residual = conjunctSplit.getRemainder();
-                final BoundExpression remapped = context.getRewriter().remapColumns(movable, columnMap, aggregate.getChild().getOutput());
-                final FilterPlan pushed = filters.next().of(aggregate.getChild(), remapped, remapped.getPosition());
-                aggregate.replaceInput(0, pushDownScopedFilter(pushed));
-                return spliceResidual(result, parent, filter, aggregate, residual);
-            } else if (input instanceof FillPlan) {
-                // Keyed fill emits the same buckets for each surviving key, so key-only
-                // conjuncts filter the aggregate input instead.
-                final LogicalPlan fillInput = input.inputAt(0);
-                if (!(fillInput instanceof AggregatePlan aggregate) || !mapGroupingKeys(aggregate)
-                        || !LogicalPlans.isOrderIndependent(filter.getPredicate())) {
-                    return result;
-                }
-                context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
-                final BoundExpression movable = conjunctSplit.getMatched();
-                if (movable == null) {
-                    return result;
-                }
-                final BoundExpression residual = conjunctSplit.getRemainder();
-                final FilterPlan pushed = filters.next().of(fillInput, movable, movable.getPosition());
-                input.replaceInput(0, pushDownFilter(pushed));
-                return spliceResidual(result, parent, filter, input, residual);
-            } else if (input instanceof WindowPlan window) {
-                // A conjunct over keys that every function of the window partitions by drops whole partitions, so what
-                // the window computes over the rows it keeps stays the same.
-                if (!mapPartitionKeys(window) || isUnstable(filter.getPredicate())) {
-                    return result;
-                }
-                context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
-                final BoundExpression movable = conjunctSplit.getMatched();
-                if (movable == null) {
-                    return result;
-                }
-                final BoundExpression residual = conjunctSplit.getRemainder();
-                final FilterPlan pushed = filters.next().of(window.getChild(), movable, movable.getPosition());
-                window.replaceInput(0, pushDownScopedFilter(pushed));
-                return spliceResidual(result, parent, filter, window, residual);
-            } else if (input instanceof LatestByPlan latest) {
-                final BoundExpression selector = isOrderCrossed ? null : latestKeySelector(latest, filter, result);
-                if (selector == null) {
-                    // LATEST BY already emits rows in ascending timestamp order.
-                    if (parent instanceof SortPlan sort && crossedProject != null && crossedProject.getChild() == sort) {
-                        if (sort.getColumnIds().size() == 1
-                                && sort.getColumnIds().getQuick(0) == input.getOutput().getTimestampColumnId()
-                                && sort.getDirections().getQuick(0) == SortDirection.ASCENDING) {
-                            crossedProject.replaceInput(0, filter);
-                        }
-                    }
-                    return result;
-                }
-                input.replaceInput(0, filters.next().of(input.inputAt(0), selector, selector.getPosition()));
-                return spliceResidual(result, parent, filter, input, context.getRewriter().removeConjunct(filter.getPredicate(), selector));
-            } else {
-                // In particular, never change which rows LATEST BY or LIMIT selects, or
-                // move a predicate through computed projections.
-                return result;
             }
-            final LogicalPlan newInput = crossed.getChild();
-            filter.of(newInput, predicate, filter.getPosition());
+            filter.of(crossed.getChild(), predicate, filter.getPosition());
             filter.deriveOutput();
             crossed.replaceInput(0, filter);
             if (parent == null) {
@@ -1040,6 +925,169 @@ final class FilterPushdown implements OptimiserPass {
             }
             parent = crossed;
         }
+    }
+
+    /**
+     * Moves the conjuncts over the grouping keys below the aggregate: they drop whole groups.
+     */
+    private LogicalPlan pushDownFilterBelowAggregate(LogicalPlan result, UnaryPlan parent, FilterPlan filter, AggregatePlan aggregate) throws SqlException {
+        if (!mapGroupingKeys(aggregate) || isUnstable(filter.getPredicate())) {
+            return result;
+        }
+        context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
+        final BoundExpression movable = conjunctSplit.getMatched();
+        if (movable == null) {
+            return result;
+        }
+        final BoundExpression residual = conjunctSplit.getRemainder();
+        final BoundExpression remapped = context.getRewriter().remapColumns(movable, columnMap, aggregate.getChild().getOutput());
+        final FilterPlan pushed = filters.next().of(aggregate.getChild(), remapped, remapped.getPosition());
+        aggregate.replaceInput(0, pushDownScopedFilter(pushed));
+        return spliceResidual(result, parent, filter, aggregate, residual);
+    }
+
+    /**
+     * Moves the conjuncts a computed projection lets through, see {@link #isComputedProjectionPushable}, below it, over
+     * the expressions they read.
+     */
+    private LogicalPlan pushDownFilterBelowComputedProjection(LogicalPlan result, UnaryPlan parent, FilterPlan filter, ProjectPlan project) throws SqlException {
+        conjunctScope = project;
+        context.getRewriter().splitConjuncts(filter.getPredicate(), computedProjectionConjuncts, conjunctSplit);
+        final BoundExpression movable = conjunctSplit.getMatched();
+        if (movable == null) {
+            return result;
+        }
+        final BoundExpression residual = conjunctSplit.getRemainder();
+        final BoundExpression substituted = context.getRewriter().substituteProjection(movable, project);
+        final FilterPlan pushed = filters.next().of(project.getChild(), substituted, substituted.getPosition());
+        project.replaceInput(0, pushDownScopedFilter(pushed));
+        return spliceResidual(result, parent, filter, project, residual);
+    }
+
+    /**
+     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate: the fill emits the same
+     * buckets for each key that survives.
+     */
+    private LogicalPlan pushDownFilterBelowFill(LogicalPlan result, UnaryPlan parent, FilterPlan filter, FillPlan fill) throws SqlException {
+        final LogicalPlan fillInput = fill.inputAt(0);
+        if (!(fillInput instanceof AggregatePlan aggregate) || !mapGroupingKeys(aggregate)
+                || !LogicalPlans.isOrderIndependent(filter.getPredicate())) {
+            return result;
+        }
+        context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
+        final BoundExpression movable = conjunctSplit.getMatched();
+        if (movable == null) {
+            return result;
+        }
+        final BoundExpression residual = conjunctSplit.getRemainder();
+        final FilterPlan pushed = filters.next().of(fillInput, movable, movable.getPosition());
+        fill.replaceInput(0, pushDownFilter(pushed));
+        return spliceResidual(result, parent, filter, fill, residual);
+    }
+
+    /**
+     * Moves the conjunct that selects keys of the LATEST BY, see {@link #latestKeySelector}, below it, unless the filter
+     * crossed a sort on its way. Without one, the filter stays, and a sort the filter crossed through a column
+     * projection by the designated timestamp ascending, which LATEST BY already emits, reads the filter directly.
+     */
+    private LogicalPlan pushDownFilterBelowLatestBy(
+            LogicalPlan result,
+            UnaryPlan parent,
+            FilterPlan filter,
+            LatestByPlan latest,
+            ProjectPlan crossedProject,
+            boolean isOrderCrossed
+    ) throws SqlException {
+        final BoundExpression selector = isOrderCrossed ? null : latestKeySelector(latest, filter, result);
+        if (selector == null) {
+            if (parent instanceof SortPlan sort && crossedProject != null && crossedProject.getChild() == sort) {
+                if (sort.getColumnIds().size() == 1
+                        && sort.getColumnIds().getQuick(0) == latest.getOutput().getTimestampColumnId()
+                        && sort.getDirections().getQuick(0) == SortDirection.ASCENDING) {
+                    crossedProject.replaceInput(0, filter);
+                }
+            }
+            return result;
+        }
+        latest.replaceInput(0, filters.next().of(latest.inputAt(0), selector, selector.getPosition()));
+        return spliceResidual(result, parent, filter, latest, context.getRewriter().removeConjunct(filter.getPredicate(), selector));
+    }
+
+    /**
+     * Moves the conjuncts a column projection lets through, see {@link #canPushThroughProjection}, below it, over the
+     * columns of its input, when the filter as a whole cannot cross it.
+     */
+    private LogicalPlan pushDownFilterBelowProjection(LogicalPlan result, UnaryPlan parent, FilterPlan filter, ProjectPlan project) throws SqlException {
+        if (!LogicalPlans.isOrderIndependent(filter.getPredicate())) {
+            return result;
+        }
+        conjunctScope = project;
+        context.getRewriter().splitConjuncts(filter.getPredicate(), projectionConjuncts, conjunctSplit);
+        final BoundExpression movable = conjunctSplit.getMatched();
+        if (movable == null) {
+            return result;
+        }
+        final BoundExpression residual = conjunctSplit.getRemainder();
+        final BoundExpression remapped = context.getRewriter().remapColumns(movable, project);
+        final FilterPlan pushed = filters.next().of(project.getChild(), remapped, remapped.getPosition());
+        project.replaceInput(0, pushDownFilter(pushed));
+        return spliceResidual(result, parent, filter, project, residual);
+    }
+
+    /**
+     * Moves the conjuncts that do not depend on the row order below the sort, when the filter as a whole does.
+     */
+    private LogicalPlan pushDownFilterBelowSort(LogicalPlan result, UnaryPlan parent, FilterPlan filter, SortPlan sort) throws SqlException {
+        context.getRewriter().splitConjuncts(filter.getPredicate(), ORDER_INDEPENDENT_CONJUNCTS, conjunctSplit);
+        final BoundExpression movable = conjunctSplit.getMatched();
+        if (movable == null) {
+            return result;
+        }
+        final BoundExpression residual = conjunctSplit.getRemainder();
+        final FilterPlan pushed = filters.next().of(sort.getChild(), movable, movable.getPosition());
+        sort.replaceInput(0, pushDownFilter(pushed));
+        return spliceResidual(result, parent, filter, sort, residual);
+    }
+
+    /**
+     * Moves the conjuncts over keys that every function of the window partitions by below the window: they drop whole
+     * partitions, so what the window computes over the rows it keeps stays the same.
+     */
+    private LogicalPlan pushDownFilterBelowWindow(LogicalPlan result, UnaryPlan parent, FilterPlan filter, WindowPlan window) throws SqlException {
+        if (!mapPartitionKeys(window) || isUnstable(filter.getPredicate())) {
+            return result;
+        }
+        context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
+        final BoundExpression movable = conjunctSplit.getMatched();
+        if (movable == null) {
+            return result;
+        }
+        final BoundExpression residual = conjunctSplit.getRemainder();
+        final FilterPlan pushed = filters.next().of(window.getChild(), movable, movable.getPosition());
+        window.replaceInput(0, pushDownScopedFilter(pushed));
+        return spliceResidual(result, parent, filter, window, residual);
+    }
+
+    /**
+     * Moves the conjuncts that read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, and
+     * derives the filters their transitive facts imply for the other inputs.
+     */
+    private LogicalPlan pushDownFilterIntoJoin(LogicalPlan result, UnaryPlan parent, FilterPlan filter, JoinPlan join) throws SqlException {
+        final BoundExpression residual = pushSingleSourceJoinFilter(join, filter.getPredicate(), join.getOrderedInputs().size() - 1);
+        deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0);
+        return spliceResidual(result, parent, filter, join, residual);
+    }
+
+    /**
+     * Moves the conjuncts every branch of the set operation can take into the branches, see {@link #pushSetConjuncts},
+     * when the set operation designates a timestamp.
+     */
+    private LogicalPlan pushDownFilterIntoSetOperation(LogicalPlan result, UnaryPlan parent, FilterPlan filter, SetOperationPlan operation) throws SqlException {
+        final int timestampIndex = LogicalPlans.setTimestampIndex(operation);
+        if (timestampIndex < 0) {
+            return result;
+        }
+        return spliceResidual(result, parent, filter, operation, pushSetConjuncts(operation, filter.getPredicate(), timestampIndex));
     }
 
     private LogicalPlan pushDownFilters(LogicalPlan root) throws SqlException {
@@ -1063,9 +1111,7 @@ final class FilterPushdown implements OptimiserPass {
             default -> isLatestKeyScope = false;
         }
         try {
-            for (int i = 0, n = plan.inputCount(); i < n; i++) {
-                plan.replaceInput(i, pushDownFilters0(plan.inputAt(i)));
-            }
+            plan.rewriteInputs(inputFilterPushdown);
         } finally {
             isLatestKeyScope = wasLatestKeyScope;
             latestKeyLimit = outerLimit;

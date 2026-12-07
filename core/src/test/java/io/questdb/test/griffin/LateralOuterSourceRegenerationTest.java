@@ -233,6 +233,43 @@ public class LateralOuterSourceRegenerationTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnionOrderedBranchAggregateOuterLimit() throws Exception {
+        // The LIMIT keeps the first groups of the later UNION branch, whose ORDER BY its first branch keeps; the
+        // domain reads a copy of the source, which a serial GROUP BY lets source read inlining make, and the copy
+        // must keep that ORDER BY too.
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            execute("CREATE TABLE s (k STRING, n LONG, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    ('a', 1, 1::TIMESTAMP), ('b', 2, 2::TIMESTAMP), ('b', 3, 3::TIMESTAMP), ('c', 4, 4::TIMESTAMP),
+                    ('c', 5, 5::TIMESTAMP), ('c', 6, 6::TIMESTAMP), ('d', 7, 7::TIMESTAMP), ('d', 8, 8::TIMESTAMP),
+                    ('d', 9, 9::TIMESTAMP), ('d', 10, 10::TIMESTAMP)
+                    """);
+            String source = """
+                    (SELECT k, c FROM (
+                        SELECT 'z' k, x - 1 c, x::TIMESTAMP f FROM long_sequence(1)
+                        UNION ALL
+                        SELECT k, count() c, first(ts) f FROM (SELECT * FROM s ORDER BY k DESC)
+                    ) LIMIT 3)""";
+            assertQuery(source).noRandomAccess().returns("""
+                    k\tc
+                    z\t0
+                    d\t4
+                    c\t3
+                    """);
+            String query = "SELECT o.k, o.c, l.m FROM " + source
+                    + " o JOIN LATERAL (SELECT count() m FROM s WHERE s.n <= o.c) l ON true";
+            assertQuery(query + " ORDER BY o.c").returns("""
+                    k\tc\tm
+                    z\t0\t0
+                    c\t3\t3
+                    d\t4\t4
+                    """);
+        });
+    }
+
     private static String lateral(String source) {
         return "SELECT o.ts, o.x, l.c FROM " + source
                 + " o JOIN LATERAL (SELECT count() c FROM u WHERE u.ts <= o.ts) l ON true";

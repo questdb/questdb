@@ -49,22 +49,47 @@ import io.questdb.std.LongList;
  * permission covers them.
  */
 final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisitor {
+    // references what an output column reads at the position of the reference of the output column
+    private final PlanExpressionVisitor passedColumnReads = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            reference(columnId, passedPosition);
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            if (expression instanceof ColumnExpression column) {
+                reference(column.getColumnId(), passedPosition);
+            } else {
+                expression.walk(ReferencedColumns.this);
+            }
+            return expression;
+        }
+    };
     private final PlanVisitor passedReads = this::passReferences;
-    private final IntIntHashMap positions;
+    private final IntIntHashMap positions = new IntIntHashMap();
     private final PlanVisitor scans = this::markScan;
     private final PlanVisitor statedReads = this::collect;
+    private int passedPosition;
 
-    ReferencedColumns(IntIntHashMap positions) {
-        this.positions = positions;
+    /**
+     * The id of the column {@code expression} references, a column of its own query level or of an outer one, or -1
+     * when it is no column reference.
+     */
+    static int referencedColumnId(BoundExpression expression) {
+        return switch (expression) {
+            case ColumnExpression column -> column.getColumnId();
+            case OuterColumnExpression outer -> outer.getColumnId();
+            default -> -1;
+        };
     }
 
     @Override
-    public int visit(BoundExpression expression) {
-        switch (expression) {
-            case ColumnExpression column -> reference(column.getColumnId(), column.getPosition());
-            case OuterColumnExpression outer -> reference(outer.getColumnId(), outer.getPosition());
-            default -> {
-            }
+    public TreeWalk visit(BoundExpression expression) {
+        final int columnId = referencedColumnId(expression);
+        if (columnId > -1) {
+            reference(columnId, expression.getPosition());
         }
         return TreeWalk.CONTINUE;
     }
@@ -81,49 +106,29 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
         return expression;
     }
 
-    private int collect(LogicalPlan plan) {
+    private TreeWalk collect(LogicalPlan plan) {
         if (!(plan instanceof ProjectPlan project && project.isImplied())) {
             plan.visitReads(this);
         }
         return TreeWalk.CONTINUE;
     }
 
-    private int markScan(LogicalPlan plan) {
+    private TreeWalk markScan(LogicalPlan plan) {
         if (plan instanceof ScanPlan scan && scan.getViewRead() == null) {
             scan.markReferencedColumns(positions);
         }
         return TreeWalk.CONTINUE;
     }
 
-    private int passReferences(LogicalPlan plan) {
-        switch (plan) {
-            case ProjectPlan project when project.isImplied() -> {
-                final OutputSchema output = project.getOutput();
-                for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                    final int index = positions.keyIndex(output.getColumnId(i));
-                    if (index < 0) {
-                        final BoundExpression expression = project.getExpressions().getQuick(i);
-                        if (expression instanceof ColumnExpression column) {
-                            reference(column.getColumnId(), positions.valueAt(index));
-                        } else {
-                            expression.walk(this);
-                        }
-                    }
+    private TreeWalk passReferences(LogicalPlan plan) {
+        if (plan instanceof ProjectPlan project && project.isImplied() || plan instanceof SetOperationPlan) {
+            final OutputSchema output = plan.getOutput();
+            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+                final int index = positions.keyIndex(output.getColumnId(i));
+                if (index < 0) {
+                    passedPosition = positions.valueAt(index);
+                    plan.visitOutputReads(i, passedColumnReads);
                 }
-            }
-            case SetOperationPlan operation -> {
-                final OutputSchema output = operation.getOutput();
-                for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                    final int index = positions.keyIndex(output.getColumnId(i));
-                    if (index < 0) {
-                        final int position = positions.valueAt(index);
-                        for (int k = 0, count = operation.inputCount(); k < count; k++) {
-                            reference(operation.inputAt(k).getOutput().getColumnId(i), position);
-                        }
-                    }
-                }
-            }
-            default -> {
             }
         }
         return TreeWalk.CONTINUE;

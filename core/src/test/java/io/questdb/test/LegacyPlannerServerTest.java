@@ -195,6 +195,39 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testPgPipelineReturnsEachStatementToItsCompilingPlanner() throws Exception {
+        final String firstSql = "INSERT INTO c VALUES (1)";
+        final String secondSql = "INSERT INTO c VALUES (2)";
+        createDummyConfiguration(RACING);
+        assertMemoryLeak(() -> {
+            final SwitchingCompilerFactory compilers = new SwitchingCompilerFactory("INSERT INTO c VALUES (");
+            try (
+                    ServerMain serverMain = startServer(compilers);
+                    Connection conn = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                    Statement stmt = conn.createStatement()
+            ) {
+                serverMain.getEngine().execute("CREATE TABLE c (x INT)");
+                // the batch pipelines both inserts up to one Sync, and the reload lands between their compiles
+                compilers.reloadBeforeNextCompileOf(secondSql, serverMain, true);
+                stmt.addBatch(firstSql);
+                stmt.addBatch(secondSql);
+                Assert.assertArrayEquals(new int[]{1, 1}, stmt.executeBatch());
+                compilers.assertCompiles(2, 1);
+                // the Sync returned each insert to the connection's cache under the key of its compiling planner
+                Assert.assertEquals(1, stmt.executeUpdate(secondSql));
+                compilers.assertCompiles(2, 1);
+                Assert.assertEquals(1, stmt.executeUpdate(firstSql));
+                compilers.assertCompiles(3, 2);
+                reloadPlanner(serverMain, false, RACING);
+                Assert.assertEquals(1, stmt.executeUpdate(firstSql));
+                compilers.assertCompiles(3, 2);
+                Assert.assertEquals(1, stmt.executeUpdate(secondSql));
+                compilers.assertCompiles(4, 2);
+            }
+        });
+    }
+
+    @Test
     public void testPgPreparedStatementOpenAcrossReloadReturnsToItsPlanner() throws Exception {
         createDummyConfiguration(CACHING);
         assertMemoryLeak(() -> {
@@ -502,15 +535,18 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
     }
 
     /**
-     * Compilers that count the compiles of one SQL text, by either planner and by the legacy planner alone, and that
-     * reload the planner switch once, at the next compile of the text: just before {@link SqlCompiler#compile} reads
-     * the switch, or, in a batch, just before the callback's cache lookup, after the batch has read it.
+     * Compilers that count the compiles of the SQL texts that start with a prefix, by either planner and by the legacy
+     * planner alone, and that reload the planner switch once, at the next compile of such a text, or of the one
+     * {@link #reloadBeforeNextCompileOf} names: just before {@link SqlCompiler#compile} reads the switch, or, in a
+     * batch, just before the callback's cache lookup, after the batch has read it.
      */
     private static final class SwitchingCompilerFactory implements SqlCompilerFactory {
         private final AtomicInteger compiles = new AtomicInteger();
         private final AtomicInteger legacyCompiles = new AtomicInteger();
         private final String sql;
         private volatile Runnable beforeNextCompile;
+        // the prefix of the text whose compile runs beforeNextCompile, or null for any text the factory counts
+        private volatile String beforeNextCompileOf;
 
         private SwitchingCompilerFactory(String sql) {
             this.sql = sql;
@@ -522,7 +558,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
                 @Override
                 public @NotNull CompiledQuery compile(@NotNull CharSequence sqlText, @NotNull SqlExecutionContext executionContext) throws SqlException {
                     if (isCounted(sqlText)) {
-                        runBeforeCompile();
+                        runBeforeCompile(sqlText);
                         compiles.incrementAndGet();
                     }
                     return super.compile(sqlText, executionContext);
@@ -542,7 +578,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
                         @Override
                         public boolean preCompile(SqlCompiler compiler, CharSequence sqlText) {
                             if (isCounted(sqlText)) {
-                                runBeforeCompile();
+                                runBeforeCompile(sqlText);
                             }
                             return batchCallback.preCompile(compiler, sqlText);
                         }
@@ -574,12 +610,18 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
         }
 
         private void reloadBeforeNextCompile(ServerMain serverMain, boolean isLegacy) {
+            reloadBeforeNextCompileOf(null, serverMain, isLegacy);
+        }
+
+        private void reloadBeforeNextCompileOf(String sqlPrefix, ServerMain serverMain, boolean isLegacy) {
+            beforeNextCompileOf = sqlPrefix;
             beforeNextCompile = () -> TestUtils.unchecked(() -> reloadPlanner(serverMain, isLegacy, RACING));
         }
 
-        private void runBeforeCompile() {
+        private void runBeforeCompile(CharSequence sqlText) {
             final Runnable action = beforeNextCompile;
-            if (action != null) {
+            final String sqlPrefix = beforeNextCompileOf;
+            if (action != null && (sqlPrefix == null || Chars.startsWith(sqlText, sqlPrefix))) {
                 beforeNextCompile = null;
                 action.run();
             }

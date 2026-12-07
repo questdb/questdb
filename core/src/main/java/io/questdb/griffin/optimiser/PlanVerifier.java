@@ -131,6 +131,7 @@ public final class PlanVerifier {
     public static final String JOIN_FILTER_ORIGINS = "join filter conjuncts and their origins differ in length";
     public static final String JOIN_INPUT_SOURCE = "join input has neither a plan nor an UNNEST, or both";
     public static final String JOIN_KEY_LOOKUP = "join key lookups contradict the keys operator planning checks instead of looking them up";
+    public static final String JOIN_MATCH_FILTER = "join step match filter is not the ON residual of a step that NULL-extends an input";
     public static final String JOIN_NULL_EXTENSION = "join step NULL-extended by its ON residual is not a LEFT, RIGHT or FULL hash join with an ON residual";
     public static final String JOIN_NULL_KEY_CHECK = "join step NULL key check contradicts whether it NULL-extends master rows by its ON residual";
     public static final String JOIN_ON_KEPT = "join step that does not commute lost an ON condition fact in decorrelation";
@@ -165,6 +166,9 @@ public final class PlanVerifier {
     public static final String READ_UNCHECKED = "node reads an expression or column id its checks do not cover";
     public static final String SAMPLE_BY_ALGORITHM = "SAMPLE BY algorithm contradicts its fill";
     public static final String SAMPLE_BY_BUCKET = "SAMPLE BY bucket key is not a grouping key over the SAMPLE BY timestamp";
+    public static final String SAMPLE_BY_BUCKET_UNFLOORED = "aggregate groups by the bare SAMPLE BY timestamp, which only the SAMPLE BY cursor buckets";
+    public static final String SAMPLE_BY_SHAPE = "SAMPLE BY shape contradicts the facts of its clause";
+    public static final String SCAN_KEY_PATTERN = "scan key pattern is not a conjunct of its residual";
     public static final String SCAN_LIMIT = "scan has a LIMIT hi without a lo";
     public static final String SCAN_SHAPE = "scan source column indexes differ in length from its output";
     public static final String SET_OPERATION_CAST = "set operation cast facts differ from its branch types";
@@ -363,6 +367,14 @@ public final class PlanVerifier {
         }
     }
 
+    /**
+     * Whether {@code conjunct} is, by identity, one of the conjuncts of the AND tree {@code predicate}.
+     */
+    private static boolean isConjunct(BoundExpression predicate, BoundExpression conjunct) {
+        return predicate == conjunct || predicate instanceof FunctionExpression call && call.isAnd()
+                && (isConjunct(call.argumentAt(0), conjunct) || isConjunct(call.argumentAt(1), conjunct));
+    }
+
     private static boolean sameColumns(OutputSchema output, OutputSchema input) {
         final int n = output.getColumnCount();
         if (n != input.getColumnCount()) {
@@ -421,6 +433,11 @@ public final class PlanVerifier {
                 expression(output, scan.getKeySubquery());
             }
             predicate(output, scan.getKeyPattern());
+            // the generator filters the rows the pattern admits with the residual less the pattern, which it removes
+            // by identity
+            if (scan.getKeyPattern() != null && !isConjunct(scan.getResidual(), scan.getKeyPattern())) {
+                fail(SCAN_KEY_PATTERN);
+            }
             predicate(output, scan.getWithin());
         }
     }
@@ -484,7 +501,7 @@ public final class PlanVerifier {
         }
     }
 
-    private int expressionNode(BoundExpression expression) {
+    private TreeWalk expressionNode(BoundExpression expression) {
         if (!(expression instanceof CursorExpression) && !expressionIdentities.add(System.identityHashCode(expression))
                 && occurrences.count(expressionRoot, expression) > 1) {
             fail(EXPRESSION_SHARED);
@@ -674,6 +691,10 @@ public final class PlanVerifier {
         final int bucketKeyIndex = aggregate.getBucketKeyIndex();
         if (bucketKeyIndex >= keyCount || bucketKeyIndex >= 0 && !LogicalPlans.readsColumn(keys.getQuick(bucketKeyIndex), aggregate.getTimestampColumnId())) {
             fail(SAMPLE_BY_BUCKET);
+        }
+        // an aggregate groups each row by its bucket key, so a bare timestamp key makes a group of every timestamp
+        if (aggregate instanceof AggregatePlan && bucketKeyIndex >= 0 && keys.getQuick(bucketKeyIndex) instanceof ColumnExpression) {
+            fail(SAMPLE_BY_BUCKET_UNFLOORED);
         }
         if (aggregate.getTimestampColumnId() >= 0) {
             site = "SAMPLE BY timestamp";
@@ -939,6 +960,12 @@ public final class PlanVerifier {
         joinScope.addColumnsFrom(source);
         if (!isUnordered) {
             stepPredicates(step);
+        }
+        if (step.getAlgorithm() != null) {
+            site = "match filter";
+            predicate(joinScope, step.getMatchFilter());
+            site = "joined row filter";
+            predicate(joinScope, step.getJoinedRowFilter());
         }
         if (step.getOutput().getColumnCount() > 0 && !sameColumns(step.getOutput(), joinScope)) {
             fail(JOIN_SCOPE);
@@ -1239,7 +1266,7 @@ public final class PlanVerifier {
         }
     }
 
-    private int sharedSource(LogicalPlan plan) {
+    private TreeWalk sharedSource(LogicalPlan plan) {
         if (plan instanceof ReadPlan) {
             node = plan;
             fail(SHARED_SOURCE_UNRECORDED);
@@ -1372,6 +1399,15 @@ public final class PlanVerifier {
             }
             site = "window join filter";
             predicate(joinScope, step.getFilter());
+            if (step.isSymbolKeyPlanned()) {
+                site = "window join residual filter";
+                predicate(joinScope, step.getResidualFilter());
+                if (step.getMasterSymbolKeyColumnId() >= 0) {
+                    site = "window join symbol key";
+                    readColumn(joinScope, step.getMasterSymbolKeyColumnId());
+                    readColumn(joinScope, step.getSlaveSymbolKeyColumnId());
+                }
+            }
             final ObjList<FunctionExpression> aggregates = step.getAggregates();
             if (step.getAggregateColumnIds().size() != aggregates.size()) {
                 fail(WINDOW_JOIN_SHAPE);
@@ -1425,7 +1461,7 @@ public final class PlanVerifier {
         private BoundExpression target;
 
         @Override
-        public int visit(BoundExpression expression) {
+        public TreeWalk visit(BoundExpression expression) {
             if (expression == target) {
                 matchCount++;
                 return TreeWalk.SKIP_CHILDREN;

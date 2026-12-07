@@ -28,8 +28,10 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 
 /**
- * A SAMPLE BY grouping the SAMPLE BY cursor executes: the bucketed timestamp and the keys on the grid the grouping
- * records, with the range and fill the clause states. The cursor reads the grid's time zone and offset itself.
+ * A SAMPLE BY grouping: the bucket and the keys on the grid the grouping records, with the range and fill the clause
+ * states. The binder binds every SAMPLE BY without grouping sets as one; the optimiser then lowers it to an
+ * {@link AggregatePlan} over the floored bucket, or keeps it for the SAMPLE BY cursor, which buckets the timestamp
+ * itself and reads the grid's time zone and offset, see {@link GroupingPlan#isSampleByCursorRequired()}.
  */
 public final class SampleByPlan extends GroupingPlan {
     public static final ObjectFactory<SampleByPlan> FACTORY = SampleByPlan::new;

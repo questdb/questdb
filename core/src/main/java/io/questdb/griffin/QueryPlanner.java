@@ -1,0 +1,788 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin;
+
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntityColumnFilter;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.bind.BindScopeStack;
+import io.questdb.griffin.bind.ExpiryPolicyBinder;
+import io.questdb.griffin.bind.JoinGraphBuilder;
+import io.questdb.griffin.bind.SqlBinder;
+import io.questdb.griffin.bind.UpdateTarget;
+import io.questdb.griffin.codegen.SqlCodeGenerator;
+import io.questdb.griffin.model.ExecutionModel;
+import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.optimiser.LiveViewPlanShape;
+import io.questdb.griffin.optimiser.SqlOptimiser;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanReadIds;
+import io.questdb.griffin.plan.logical.PlanTables;
+import io.questdb.griffin.plan.logical.Subquery;
+import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntList;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
+import io.questdb.std.ObjectPool;
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+import java.io.Closeable;
+
+/**
+ * The logical-plan planner of one compiler: it binds the queries of the statements the compiler hands it into a
+ * logical plan, optimises and authorizes the plan, and generates its factories. It owns the binder, the optimiser and
+ * the code generator, the pools and preparations they share, and the plan of the statement, until the compiler clears
+ * it. It shares the parse structures of the compiler: the expression pool, the character store and the temporaries.
+ */
+final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler, Mutable, QuietCloseable {
+    // Name and position of each bare name that binding read as a call to a zero-argument function, such as `version`,
+    // in the last statement the planner bound while it recorded them, see setBareNoArgCallRecording().
+    private final ObjList<String> bareNoArgCallNames = new ObjList<>();
+    private final IntList bareNoArgCallPositions = new IntList();
+    private final SqlBinder binder;
+    private final CharacterStore characterStore;
+    private final SqlCodeGenerator codeGenerator;
+    private final ObjList<Subquery> compiledSubqueries = new ObjList<>();
+    private final ObjList<QueryModel> compiledSubqueryModels = new ObjList<>();
+    private final CairoConfiguration configuration;
+    private final OutputSchema emptySchema = new OutputSchema();
+    private final BoundExpressionRewriter expressionRewriter;
+    private final OutputSchema expressionScope = new OutputSchema();
+    private final FunctionInstantiator functionInstantiator;
+    private final FunctionResolver functionResolver;
+    private final TableFunctionSources functionSources;
+    private final PlannerHost host;
+    private final JoinGraphBuilder joinGraphBuilder;
+    private final LiveViewPlanShape liveViewPlanShape = new LiveViewPlanShape();
+    private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
+    private final SqlOptimiser optimiser;
+    private final SqlParserCallback parserCallback;
+    private final PlanNodePools planNodePools;
+    private final PlanReadIds planReadIds = new PlanReadIds();
+    private final PlanTables planTables = new PlanTables();
+    private final PreparedFunctions preparedFunctions;
+    private final BindScopeStack scopes = new BindScopeStack();
+    private final ObjectPool<ExpressionNode> sqlNodePool;
+    private final SqlParser sqlParser;
+    private final StatementExpressionStep<Boolean> statementExpressionNull = this::isNullBoundStatementExpression;
+    private final StatementExpressionStep<Integer> statementExpressionType = this::boundStatementExpressionType;
+    private final StatementExpressionStep<Function> statementFunction = this::instantiateStatementExpression;
+    private final ObjList<Subquery> subqueries = new ObjList<>();
+    private final CompilerTemporaries temporaries;
+    private final PostOrderTreeTraversalAlgo traversalAlgo;
+    private final UpdateTarget updateTarget;
+    private final ViewDefinitionReads viewDefinitionReads = new ViewDefinitionReads();
+    // True while the planner plans the SELECT that CREATE TABLE AS SELECT copies into the table it creates, whose
+    // columns take the names of the SELECT's columns, see validateSelectColumnNames().
+    private boolean isCreateTableSelectCompile;
+    private LogicalPlan root;
+    // The dependency map of the view whose SELECT the statement records, which optimise() fills, or null when the
+    // statement records no view definition. Set through setViewDefinitionDependencies(), which keeps the binder's flag
+    // in step with it.
+    private @Nullable LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> viewDefinitionDependencies;
+
+    /**
+     * A planner over the parse structures of a compiler, which outlives it: the planner allocates from the expression
+     * pool and the character store the parser fills, and shares the compiler's temporaries, function parser, bytecode
+     * assembler and column filter.
+     */
+    QueryPlanner(
+            CairoConfiguration configuration,
+            PlannerHost host,
+            SqlParserCallback parserCallback,
+            SqlParser sqlParser,
+            FunctionParser functionParser,
+            ObjectPool<ExpressionNode> sqlNodePool,
+            CharacterStore characterStore,
+            PostOrderTreeTraversalAlgo traversalAlgo,
+            CompilerTemporaries temporaries,
+            BytecodeAssembler asm,
+            EntityColumnFilter entityColumnFilter
+    ) {
+        this.configuration = configuration;
+        this.host = host;
+        this.parserCallback = parserCallback;
+        this.sqlParser = sqlParser;
+        this.sqlNodePool = sqlNodePool;
+        this.characterStore = characterStore;
+        this.traversalAlgo = traversalAlgo;
+        this.temporaries = temporaries;
+        this.functionResolver = functionParser.getFunctionResolver();
+        try {
+            this.planNodePools = new PlanNodePools(configuration);
+            this.updateTarget = new UpdateTarget(temporaries.names);
+            this.preparedFunctions = new PreparedFunctions(configuration.getSqlExpressionPoolCapacity());
+            this.expressionRewriter = newExpressionRewriter(functionParser);
+            this.functionInstantiator = newFunctionInstantiator(functionParser);
+            this.functionSources = new TableFunctionSources(functionResolver, preparedFunctions, functionInstantiator, planNodePools);
+            this.joinGraphBuilder = new JoinGraphBuilder(configuration, planNodePools, temporaries);
+            this.codeGenerator = new SqlCodeGenerator(configuration, characterStore, asm, entityColumnFilter, emptySchema, planTables,
+                    expressionRewriter, functionInstantiator, functionSources, temporaries);
+            this.binder = newBinder(functionParser, scopes, expressionRewriter, functionInstantiator);
+            this.optimiser = new SqlOptimiser(configuration, characterStore, functionParser.getFunctionFactoryCache(), planNodePools,
+                    temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionInstantiator, functionSources, planTables);
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
+    }
+
+    @Override
+    public Function bindStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType, SqlExecutionContext executionContext)
+            throws SqlException {
+        return expression == null ? null : bindStatementExpression(expression, metadata, preferredType, statementFunction, executionContext);
+    }
+
+    @Override
+    public int bindStatementExpressionType(ExpressionNode expression, RecordMetadata metadata, SqlExecutionContext executionContext)
+            throws SqlException {
+        return expression == null ? ColumnType.UNDEFINED
+                : bindStatementExpression(expression, metadata, ColumnType.UNDEFINED, statementExpressionType, executionContext);
+    }
+
+    @Override
+    public Subquery bindSubquery(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException {
+        final int depth = scopes.depth();
+        final int subqueryDepth = depth + 1;
+        boolean isWindowContextPushed = false;
+        final LogicalPlan subqueryRoot;
+        try {
+            scopes.enter(subqueryDepth);
+            scopes.clearCurrent();
+            isWindowContextPushed = pushSubqueryWindowContext(executionContext);
+            subqueryRoot = binder.bind(model, binder.getParserCallback(), executionContext);
+        } finally {
+            scopes.enter(depth);
+            popSubqueryWindowContext(executionContext, isWindowContextPushed);
+        }
+        nonDeterministicCalls.rejectExternalSource(subqueryRoot, position, executionContext);
+        final Subquery subquery = planNodePools.subqueries.next().of(subqueryRoot, subqueryDepth,
+                LogicalPlans.isResultStable(subqueryRoot, executionContext.isParallelGroupByEnabled(), null));
+        subqueries.add(subquery);
+        return subquery;
+    }
+
+    /**
+     * Clears the statement: its plan, its preparations and the state of the binder, the optimiser and the code
+     * generator. The compiler clears the planner before it recycles the query models the planner read.
+     */
+    @Override
+    public void clear() {
+        Throwable failure = clearPlan(null);
+        failure = Misc.clearBestEffort(failure, scopes);
+        failure = clearBinding(failure);
+        failure = Misc.clearBestEffort(failure, optimiser);
+        failure = Misc.clearBestEffort(failure, planNodePools);
+        failure = Misc.clearBestEffort(failure, codeGenerator);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Frees what the planner owns. It tolerates a planner whose constructor failed part way.
+     */
+    @Override
+    public void close() {
+        Throwable failure = Misc.freeBestEffort(null, codeGenerator);
+        failure = clearPlan(failure);
+        failure = Misc.freeBestEffort(failure, functionSources);
+        failure = clearBinding(failure);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    public Subquery compileSubquery(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException {
+        return compileSubquery(model, position, false, executionContext);
+    }
+
+    @Override
+    public RecordCursorFactory compileSubqueryFactory(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException {
+        return host.generateSelectOneShot(model, compileSubquery(model, position, true, executionContext), executionContext);
+    }
+
+    @Override
+    public RecordCursorFactory generateSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
+        final int depth = scopes.depth();
+        executionContext.pushTimestampRequiredFlag(false);
+        boolean isWindowContextPushed = false;
+        try {
+            scopes.enter(subquery.getDepth());
+            isWindowContextPushed = pushSubqueryWindowContext(executionContext);
+            final LogicalPlan plan = subquery.getRoot();
+            final RecordCursorFactory factory = codeGenerator.generate(plan, executionContext);
+            try {
+                assert plan.getOutput().hasColumnTypesOf(factory.getMetadata()) : "generated sub-query metadata differs from its plan";
+                assert executionContext.allowNonDeterministicFunctions() || !factory.usesExternalDataSource()
+                        : "external sub-query passed the binding guard";
+            } catch (Throwable th) {
+                Misc.free(factory, th);
+                throw th;
+            }
+            return factory;
+        } finally {
+            popSubqueryWindowContext(executionContext, isWindowContextPushed);
+            scopes.enter(depth);
+            executionContext.popTimestampRequiredFlag();
+        }
+    }
+
+    @Override
+    public boolean isNullStatementExpression(ExpressionNode expression, RecordMetadata metadata, SqlExecutionContext executionContext)
+            throws SqlException {
+        return bindStatementExpression(expression, metadata, ColumnType.UNDEFINED, statementExpressionNull, executionContext);
+    }
+
+    /**
+     * Binds the KEEP filter of the row-expiry policy of a view in a fresh scope, see
+     * {@link ExpiryPolicyBinder#bindKeepFilter}. Nothing generates the bound filter, so the functions its binding
+     * prepared close before this returns.
+     */
+    void bindExpiryKeepFilter(RecordMetadata viewMetadata, CharSequence viewName, int position, SqlExecutionContext executionContext)
+            throws SqlException {
+        clearExpressions();
+        scopes.clearCurrent();
+        try {
+            binder.getExpiryPolicyBinder().bindKeepFilter(viewMetadata, viewName, position, parserCallback, executionContext);
+        } finally {
+            CairoException.rethrowCleanupFailure(closePrepared(null));
+        }
+    }
+
+    /**
+     * Binds the model into {@link #root}, the bound plan the caller optimises.
+     */
+    void bindQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
+        assert model.getColumns().size() > 0 || model.getNestedModel() == null;
+        bareNoArgCallNames.clear();
+        bareNoArgCallPositions.clear();
+        optimiser.clear();
+        planNodePools.clear();
+        CairoException.rethrowCleanupFailure(clearPlan(null));
+        scopes.clear();
+        clearExpressionStages();
+        binder.clear();
+        try {
+            root = binder.bind(model, parserCallback, executionContext);
+            binder.validateKeys(0);
+            binder.markWildcardReads(root);
+        } catch (SqlException e) {
+            nonDeterministicCalls.rejectCreated(functionResolver, executionContext);
+            throw e;
+        }
+    }
+
+    void clearCodeGenerator() {
+        codeGenerator.clear();
+    }
+
+    Throwable closePrepared(Throwable primary) {
+        planTables.clear();
+        return functionSources.closePrepared(preparedFunctions.closePrepared(primary));
+    }
+
+    /**
+     * Binds, optimises and authorizes the query into the statement's plan, which {@link #generatePlan} generates and
+     * which stays readable until the compiler clears it.
+     */
+    void compileQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
+        bindQuery(model, executionContext);
+        optimise(executionContext);
+    }
+
+    void freePlanningResources(Throwable failure) {
+        final Throwable cleanup = closePrepared(failure);
+        assert cleanup == failure;
+    }
+
+    RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format) {
+        return codeGenerator.generateExplain(model, factory, format);
+    }
+
+    /**
+     * Generates the plan {@link #compileQuery} prepared; every consumer of a sub-query generates its own copy of it.
+     * Closes every preparation generation did not adopt.
+     */
+    RecordCursorFactory generatePlan(int selectPosition, SqlExecutionContext executionContext) throws SqlException {
+        final RecordCursorFactory factory;
+        try {
+            planTables.refresh(executionContext);
+            optimiser.planAccessPaths(root, codeGenerator.getGenerationDepth(), executionContext.isTimestampRequired(), executionContext);
+            liveViewPlanShape.reject(root, planTables, selectPosition, executionContext);
+            factory = codeGenerator.generate(root, executionContext);
+        } catch (Throwable th) {
+            final Throwable failure = closePrepared(th);
+            assert failure == th;
+            throw th;
+        }
+        final Throwable cleanup = closePrepared(null);
+        if (cleanup != null) {
+            Misc.free(factory, cleanup);
+        }
+        CairoException.rethrowCleanupFailure(cleanup);
+        return factory;
+    }
+
+    ObjList<String> getBareNoArgCallNames() {
+        return bareNoArgCallNames;
+    }
+
+    IntList getBareNoArgCallPositions() {
+        return bareNoArgCallPositions;
+    }
+
+    @TestOnly
+    int getBindScopeCount() {
+        return scopes.scopeCount();
+    }
+
+    ExpiryPolicyBinder getExpiryPolicyBinder() {
+        return binder.getExpiryPolicyBinder();
+    }
+
+    @TestOnly
+    int getGenerationDepth() {
+        return codeGenerator.getGenerationDepth();
+    }
+
+    @TestOnly
+    int getGenerationFrameCount() {
+        return codeGenerator.getGenerationFrameCount();
+    }
+
+    @TestOnly
+    int getJoinEqualityCapacity() {
+        return planNodePools.joinEqualities.getCapacity();
+    }
+
+    /**
+     * Returns the largest room, in values, that an int list of a pooled join graph keeps.
+     */
+    @TestOnly
+    int getJoinGraphCapacity() {
+        int capacity = 0;
+        for (int i = 0, n = planNodePools.joinGraphs.getCapacity(); i < n; i++) {
+            capacity = Math.max(capacity, planNodePools.joinGraphs.peekQuick(i).getCapacity());
+        }
+        return capacity;
+    }
+
+    /**
+     * Returns the largest room, in columns, that the output schema of a pooled join or join input keeps.
+     */
+    @TestOnly
+    int getJoinSchemaCapacity() {
+        int capacity = 0;
+        for (int i = 0, n = planNodePools.joins.getCapacity(); i < n; i++) {
+            capacity = Math.max(capacity, planNodePools.joins.peekQuick(i).getOutput().getCapacity());
+        }
+        for (int i = 0, n = planNodePools.joinInputs.getCapacity(); i < n; i++) {
+            capacity = Math.max(capacity, planNodePools.joinInputs.peekQuick(i).getOutput().getCapacity());
+        }
+        return capacity;
+    }
+
+    /**
+     * The position in the SQL text of each output column of the statement's plan, see
+     * {@link SqlBinder#getOutputColumnPositions}.
+     */
+    IntList getOutputColumnPositions() {
+        return binder.getOutputColumnPositions(root);
+    }
+
+    @TestOnly
+    int getPlanColumnPoolCapacity() {
+        return planNodePools.columns.getCapacity();
+    }
+
+    @TestOnly
+    int getPreparedFunctionCapacity() {
+        return preparedFunctions.getEntryCapacity();
+    }
+
+    /**
+     * Returns how many roots the binder prepared for the last statement it bound, until it binds another.
+     */
+    @TestOnly
+    int getPreparedFunctionCount() {
+        return preparedFunctions.mark();
+    }
+
+    /**
+     * The plan of the statement, which stays readable until the planner clears it, or null before
+     * {@link #bindQuery} binds one.
+     */
+    LogicalPlan getRoot() {
+        return root;
+    }
+
+    @TestOnly
+    int getSubqueryPoolCapacity() {
+        return planNodePools.subqueries.getCapacity();
+    }
+
+    /**
+     * The table an UPDATE statement binds as its target, see {@link UpdateTarget}.
+     */
+    UpdateTarget getUpdateTarget() {
+        return updateTarget;
+    }
+
+    /**
+     * Returns how many nodes of optimised plans the walks that check and record the columns a view reads have visited
+     * over the life of this planner, see {@link ViewDefinitionReads}.
+     */
+    @TestOnly
+    long getViewDependencyVisitCount() {
+        return viewDefinitionReads.getVisitCount();
+    }
+
+    @TestOnly
+    long getWindowCallComparisonCount() {
+        return optimiser.getWindowCallComparisonCount();
+    }
+
+    /**
+     * A stand-alone binder over its own expression stages that shares this planner's statement structures; the
+     * planner must outlive it.
+     */
+    @TestOnly
+    SqlBinder newStandaloneBinder(FunctionParser parser) {
+        return newBinder(parser, new BindScopeStack(), newExpressionRewriter(parser), newFunctionInstantiator(parser));
+    }
+
+    /**
+     * Optimises and authorizes every sub-query bound so far, in the order their binding finished, then the
+     * statement's bound plan: every query of the statement is authorized before any of its factories is generated.
+     * A statement that records a view or a live view, see {@link #isDefinitionCompile}, checks, after
+     * {@link SqlCompilerImpl#authorizeColumnAccess}, which an edition may override, that the principal may read what
+     * each scan of each of its query levels reads, as the open of the scan's cursor would, and collects the
+     * dependencies of a view from the statement's own level, see {@link ViewDefinitionReads}: these statements open
+     * no cursor of their SELECT, whose open does work in proportion to the data. The statement checks the reads of
+     * each sub-query binding compiles as binding compiles it, see
+     * {@link #compileSubquery(QueryModel, int, boolean, SqlExecutionContext)}, a PIVOT IN sub-query included, whose
+     * cursor binding opens: the open checks only what the optimised plan of the sub-query still reads. Last, a
+     * statement that stores the columns of its SELECT under their names checks the names, see
+     * {@link #validateSelectColumnNames}.
+     */
+    void optimise(SqlExecutionContext executionContext) throws SqlException {
+        optimiseSubqueries(0, executionContext);
+        root = optimiser.optimise(root, executionContext.isTimestampRequired(), executionContext);
+        host.authorizeColumnAccess(executionContext, root);
+        if (viewDefinitionDependencies != null) {
+            viewDefinitionReads.authorizeAndCollect(executionContext, root, planTables, binder.getNamedObjects(),
+                    binder.getEveryColumnReadTables(), viewDefinitionDependencies);
+        } else if (isDefinitionCompile(executionContext)) {
+            viewDefinitionReads.authorize(executionContext, root, planTables);
+        }
+        nonDeterministicCalls.reject(root, executionContext);
+        if (viewDefinitionDependencies != null || isCreateTableSelectCompile) {
+            validateSelectColumnNames();
+        }
+    }
+
+    /**
+     * Starts or stops recording, in {@link #bareNoArgCallNames} and {@link #bareNoArgCallPositions}, each bare name
+     * that binding reads as a call to a zero-argument function. Every statement the planner binds empties both lists
+     * first.
+     */
+    void setBareNoArgCallRecording(boolean isRecording) {
+        binder.setBareNoArgCallSink(isRecording ? bareNoArgCallNames : null, isRecording ? bareNoArgCallPositions : null);
+    }
+
+    void setCreateTableSelectCompile(boolean isCreateTableSelectCompile) {
+        this.isCreateTableSelectCompile = isCreateTableSelectCompile;
+    }
+
+    @TestOnly
+    void setEnableJitNullChecks(boolean value) {
+        codeGenerator.setEnableJitNullChecks(value);
+    }
+
+    @TestOnly
+    void setFullFatJoins(boolean value) {
+        optimiser.setFullFatJoins(value);
+    }
+
+    /**
+     * Marks the statements the planner plans, until the caller passes null, as the SELECT of the view definition whose
+     * dependency map {@code dependencies} is, which optimise() fills; null ends the view definition compile. Sets the
+     * binder's flag with it, see {@link SqlBinder#setViewDefinitionCompile}.
+     */
+    void setViewDefinitionDependencies(@Nullable LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies) {
+        binder.setViewDefinitionCompile(dependencies != null);
+        viewDefinitionDependencies = dependencies;
+    }
+
+    private static void popSubqueryWindowContext(SqlExecutionContext executionContext, boolean isWindowContextPushed) {
+        if (isWindowContextPushed) {
+            executionContext.popWindowContext();
+        }
+    }
+
+    private static boolean pushSubqueryWindowContext(SqlExecutionContext executionContext) {
+        if (executionContext.getWindowContext().isEmpty()) {
+            return false;
+        }
+        executionContext.pushWindowContext();
+        return true;
+    }
+
+    /**
+     * Binds a stand-alone expression of a statement over a schema built from {@code metadata} and returns what
+     * {@code step} makes of it. What the binding prepared and the result did not adopt closes before this returns;
+     * a failure also frees the result.
+     */
+    private <T> T bindStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType, StatementExpressionStep<T> step,
+                                          SqlExecutionContext executionContext) throws SqlException {
+        assert root == null;
+        expressionScope.clear();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            expressionScope.addColumnFrom(metadata, i, i);
+        }
+        T result = null;
+        try {
+            result = step.apply(expression, metadata, preferredType, executionContext);
+            clearExpressions();
+            return result;
+        } catch (Throwable th) {
+            if (result instanceof Closeable closeable) {
+                Misc.free(closeable, th);
+            }
+            final Throwable failure = closePrepared(th);
+            assert failure == th;
+            throw th;
+        } finally {
+            expressionScope.clear();
+        }
+    }
+
+    /**
+     * The type of a stand-alone expression of a statement, whose root binds as the overload it selects, see
+     * {@link #bindStatementExpressionType}.
+     */
+    private Integer boundStatementExpressionType(ExpressionNode expression, RecordMetadata metadata, int preferredType,
+                                                 SqlExecutionContext executionContext) throws SqlException {
+        final BoundExpression bound = binder.bindExpressionClassifyingRoot(expression, expressionScope, executionContext);
+        if (bound instanceof FunctionExpression call && call.isAggregate()) {
+            throw SqlException.$(bound.getPosition(), "aggregate functions are not supported");
+        }
+        return bound.getDataType();
+    }
+
+    private Throwable clearBinding(Throwable failure) {
+        if (binder != null) {
+            failure = Misc.clearBestEffort(failure, functionInstantiator);
+            binder.clearExpressions();
+            expressionRewriter.clear();
+        }
+        return Misc.clearBestEffort(failure, binder);
+    }
+
+    private void clearExpressionStages() {
+        try {
+            functionInstantiator.clear();
+        } finally {
+            binder.clearExpressions();
+            expressionRewriter.clear();
+        }
+    }
+
+    /**
+     * Recycles the bound expressions, their preparations and the sub-queries they read while the plan nodes stay: a
+     * standalone expression keeps only the function it instantiated.
+     */
+    private void clearExpressions() {
+        planTables.clear();
+        final Throwable failure = Misc.clearBestEffort(null, preparedFunctions);
+        try {
+            CairoException.rethrowCleanupFailure(failure);
+        } finally {
+            subqueries.clear();
+            clearExpressionStages();
+            planNodePools.clearExpressions();
+        }
+    }
+
+    private Throwable clearPlan(Throwable failure) {
+        root = null;
+        subqueries.clear();
+        compiledSubqueryModels.clear();
+        compiledSubqueries.clear();
+        planTables.clear();
+        failure = Misc.clearBestEffort(failure, preparedFunctions);
+        return Misc.clearBestEffort(failure, functionSources);
+    }
+
+    /**
+     * Binds a sub-query, optimises it after the sub-queries it contains and plans its access paths, once per statement.
+     * A sub-query whose rows binding consumes binds in consumed mode, see {@link SqlBinder#enterConsumedSubquery}. A
+     * statement that records a view or a live view checks the reads of each of them, see {@link #optimise}.
+     *
+     * @param isConsumed whether binding opens the cursor of the sub-query and consumes its rows, as it does for a PIVOT
+     *                   IN sub-query
+     */
+    private Subquery compileSubquery(QueryModel model, int position, boolean isConsumed, SqlExecutionContext executionContext)
+            throws SqlException {
+        final int compiled = compiledSubqueryModels.indexOf(model);
+        if (compiled >= 0) {
+            return compiledSubqueries.getQuick(compiled);
+        }
+        final int first = subqueries.size();
+        final int keyMark = binder.keyMark();
+        final Subquery subquery;
+        if (isConsumed) {
+            binder.enterConsumedSubquery();
+        }
+        try {
+            subquery = bindSubquery(model, position, executionContext);
+        } finally {
+            if (isConsumed) {
+                binder.exitConsumedSubquery();
+            }
+        }
+        binder.validateKeys(keyMark);
+        optimiseSubqueries(first, executionContext);
+        subqueries.setPos(first);
+        nonDeterministicCalls.reject(subquery.getRoot(), executionContext);
+        optimiser.planAccessPaths(subquery.getRoot(), codeGenerator.getGenerationDepth(), false, executionContext);
+        compiledSubqueryModels.add(model);
+        compiledSubqueries.add(subquery);
+        return subquery;
+    }
+
+    /**
+     * The function a stand-alone expression of a statement instantiates once its sub-queries optimise, see
+     * {@link #bindStatementExpression(ExpressionNode, RecordMetadata, int, SqlExecutionContext)}.
+     */
+    private Function instantiateStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType,
+                                                    SqlExecutionContext executionContext) throws SqlException {
+        final BoundExpression bound = binder.bindExpression(expression, expressionScope, preferredType, executionContext);
+        optimiseSubqueries(0, executionContext);
+        return functionInstantiator.instantiate(bound, expressionScope, metadata, executionContext);
+    }
+
+    /**
+     * Whether the planner plans the SELECT of a view or a live view that the statement records: CREATE VIEW, ALTER
+     * VIEW and CREATE OR REPLACE VIEW, see {@link #setViewDefinitionDependencies}, and CREATE LIVE VIEW, see
+     * {@link SqlExecutionContext#isLiveViewCreateCompile()}.
+     */
+    private boolean isDefinitionCompile(SqlExecutionContext executionContext) {
+        return viewDefinitionDependencies != null || executionContext.isLiveViewCreateCompile();
+    }
+
+    /**
+     * Whether a stand-alone expression of a statement binds to a constant NULL, see {@link #isNullStatementExpression}.
+     */
+    private Boolean isNullBoundStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType,
+                                                   SqlExecutionContext executionContext) throws SqlException {
+        return binder.bindExpression(expression, expressionScope, preferredType, executionContext) instanceof ConstantExpression constant
+                && constant.isNull();
+    }
+
+    private SqlBinder newBinder(FunctionParser functionParser, BindScopeStack scopes, BoundExpressionRewriter rewriter, FunctionInstantiator instantiator) {
+        return new SqlBinder(configuration, functionParser, this, this, new ExpiryPolicyParser(sqlParser), scopes,
+                sqlNodePool, characterStore, planNodePools, planTables, preparedFunctions, functionSources, rewriter, instantiator, joinGraphBuilder,
+                updateTarget, emptySchema, traversalAlgo, planReadIds, temporaries);
+    }
+
+    private BoundExpressionRewriter newExpressionRewriter(FunctionParser parser) {
+        return new BoundExpressionRewriter(parser.getFunctionFactoryCache(), planNodePools, temporaries.arguments, temporaries.positions,
+                preparedFunctions);
+    }
+
+    private FunctionInstantiator newFunctionInstantiator(FunctionParser parser) {
+        return new FunctionInstantiator(this, parser.getFunctionResolver(), preparedFunctions, temporaries.scope,
+                planNodePools.minRetainedExpressions);
+    }
+
+    /**
+     * Optimises the sub-queries from {@code first} on and, where the statement records a view or a live view, checks
+     * the reads of each, see {@link #optimise}.
+     */
+    private void optimiseSubqueries(int first, SqlExecutionContext executionContext) throws SqlException {
+        for (int i = first, n = subqueries.size(); i < n; i++) {
+            final Subquery subquery = subqueries.getQuick(i);
+            optimiseSubquery(subquery, executionContext);
+            if (isDefinitionCompile(executionContext)) {
+                viewDefinitionReads.authorize(executionContext, subquery.getRoot(), planTables);
+            }
+        }
+    }
+
+    private void optimiseSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
+        subquery.setRoot(optimiser.optimise(subquery.getRoot(), false, executionContext));
+        assert subquery.getRoot().getOutput().hasColumnTypesOf(subquery.getOutputMetadata().getMetadata())
+                : "optimised sub-query output differs from its bound output";
+        host.authorizeColumnAccess(executionContext, subquery.getRoot());
+    }
+
+    /**
+     * Rejects an output column of the optimised plan of the SELECT whose name a table column cannot take, at the
+     * position of the column in the SELECT: CREATE TABLE AS SELECT names the columns of the table it creates after
+     * them, and a view records them as its own. CREATE VIEW, ALTER VIEW, the compile that records a view definition
+     * again after a row-expiry policy change and CREATE TABLE AS SELECT all run it, so a view keeps the names a table
+     * keeps.
+     */
+    private void validateSelectColumnNames() throws SqlException {
+        final OutputSchema output = root.getOutput();
+        final IntList positions = binder.getOutputColumnPositions(root);
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final CharSequence columnName = output.getColumnName(i);
+            if (!TableUtils.isValidColumnName(columnName, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH)) {
+                throw SqlException.position(positions.getQuick(i))
+                        .put("invalid column name [name=")
+                        .put(columnName)
+                        .put(", position=")
+                        .put(i)
+                        .put(']');
+            }
+        }
+    }
+
+    /**
+     * What a statement makes of a stand-alone expression it binds, see {@link #bindStatementExpression}.
+     */
+    @FunctionalInterface
+    private interface StatementExpressionStep<T> {
+        T apply(ExpressionNode expression, RecordMetadata metadata, int preferredType, SqlExecutionContext executionContext) throws SqlException;
+    }
+}

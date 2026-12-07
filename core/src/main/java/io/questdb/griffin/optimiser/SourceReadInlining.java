@@ -60,7 +60,6 @@ final class SourceReadInlining implements OptimiserPass {
     private final ColumnReads queryReads = new ColumnReads();
     private final IntHashSet readColumnIds = new IntHashSet();
     private final PlanNodePools planNodes;
-    private boolean isParallelGroupByEnabled;
     private ProjectPlan lastInlined;
     private int readIndex;
 
@@ -76,7 +75,6 @@ final class SourceReadInlining implements OptimiserPass {
         if (!context.hasSharedSources()) {
             return plan;
         }
-        isParallelGroupByEnabled = context.getExecutionContext().isParallelGroupByEnabled();
         inlinedReads.clear();
         queryReads.ofPlan(plan, queryReadColumnIds);
         decideReads(plan);
@@ -119,7 +117,7 @@ final class SourceReadInlining implements OptimiserPass {
      */
     private ProjectPlan inline(SourceReadPlan read) {
         final OutputSchema sourceOutput = read.getSource().getInput().getOutput();
-        final LogicalPlan copy = copier.copy(read.getSource().getInput(), null);
+        final LogicalPlan copy = copier.copy(read.getSource().getInput());
         final ProjectPlan project = planNodes.projects.next().of(copy, read.getPosition());
         final OutputSchema output = read.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
@@ -165,7 +163,7 @@ final class SourceReadInlining implements OptimiserPass {
             return false;
         }
         columnReads.ofSourceRead(read, readColumnIds);
-        final SourceReadPlan.Shape shape = PlanToFactoryRules.sourceReadShape(source, isParallelGroupByEnabled, readColumnIds, queryReadColumnIds);
+        final SourceReadPlan.Shape shape = PlanToFactoryRules.sourceReadShape(source, context.isParallelGroupByEnabled(), readColumnIds, queryReadColumnIds);
         return shape == SourceReadPlan.Shape.REREADABLE || shape == SourceReadPlan.Shape.UNREADABLE;
     }
 }

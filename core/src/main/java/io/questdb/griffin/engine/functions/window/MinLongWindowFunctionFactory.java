@@ -67,6 +67,11 @@ public class MinLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
         return SIGNATURE;
     }
 
+    @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
     /**
      * Create a window function instance that computes the minimum of long values for the configured window.
      * <p>

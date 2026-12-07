@@ -96,13 +96,12 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
     );
 
     /**
-     * Whether the {@link LegacyPlanner} compiled the statements of the last {@link #compile} or {@link #compileBatch}
-     * call. The call reads the server's reloadable {@link io.questdb.cairo.CairoConfiguration#isSqlLegacyPlannerEnabled()}
-     * once, so a select cache returns the statements to the key of the planner that compiled them, even when a reload
-     * flips the switch between the cache lookup and the compile.
+     * Compiles one statement into its execution model without executing it; for a query,
+     * {@link #generateSelectWithRetries} or {@link #generateSelectWithoutRetries} then generates the plan this call
+     * prepared. Unlike {@link #compile}, this method, those two and {@link #generateViewExecutionModel} always plan with
+     * the logical-plan planner, whatever {@link io.questdb.cairo.CairoConfiguration#isSqlLegacyPlannerEnabled()} says:
+     * the {@link LegacyPlanner} builds models of its own types, which these methods neither return nor take.
      */
-    boolean isCompiledByLegacyPlanner();
-
     ExecutionModel generateExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException;
 
     /**
@@ -123,6 +122,13 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
             SqlExecutionContext executionContext,
             LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> outDependencies
     ) throws SqlException;
+
+    /**
+     * Parses one statement into its model, with the views it reads expanded, and plans nothing: unlike
+     * {@link #generateExecutionModel}, it runs no binder, optimiser or code generator of either planner, and raises no
+     * compile-view events. The model stays valid until the next call on this compiler.
+     */
+    ExecutionModel parseExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException;
 
     /**
      * Parses a single expression text into an {@link ExpressionNode} tree without

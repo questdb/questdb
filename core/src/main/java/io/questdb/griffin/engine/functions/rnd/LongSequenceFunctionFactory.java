@@ -240,20 +240,27 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         private final Rnd rnd = new Rnd();
         private final Function seedHiFunc;
         private final Function seedLoFunc;
+        // a constant seed, read when the call binds, as a constant count is
+        private long seedHi;
+        private long seedLo;
 
         public SeedingLongSequenceCursorFactory(RecordMetadata metadata, Function countFunc, Function seedLoFunc, Function seedHiFunc) {
             super(metadata, countFunc);
             this.seedLoFunc = seedLoFunc;
             this.seedHiFunc = seedHiFunc;
+            if (seedLoFunc.isConstant()) {
+                seedLo = seedLoFunc.getLong(null);
+            }
+            if (seedHiFunc.isConstant()) {
+                seedHi = seedHiFunc.getLong(null);
+            }
         }
 
         // The rnd seeds are reset on every open, so even downstream seeded rnd_* draws are reproducible.
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
             final RecordCursor cursor = super.getCursor(executionContext);
-            seedLoFunc.init(null, executionContext);
-            seedHiFunc.init(null, executionContext);
-            rnd.reset(seedLoFunc.getLong(null), seedHiFunc.getLong(null));
+            rnd.reset(seed(seedLoFunc, seedLo, executionContext), seed(seedHiFunc, seedHi, executionContext));
             executionContext.setRandom(rnd);
             return cursor;
         }
@@ -262,9 +269,9 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         public void toPlan(PlanSink sink) {
             super.toPlan(sink);
             sink.meta("seedLo");
-            seedToPlan(sink, seedLoFunc);
+            seedToPlan(sink, seedLoFunc, seedLo);
             sink.meta("seedHi");
-            seedToPlan(sink, seedHiFunc);
+            seedToPlan(sink, seedHiFunc, seedHi);
         }
 
         @Override
@@ -274,9 +281,17 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
             Misc.free(seedHiFunc);
         }
 
-        private static void seedToPlan(PlanSink sink, Function seedFunc) {
+        private static long seed(Function seedFunc, long constantSeed, SqlExecutionContext executionContext) throws SqlException {
             if (seedFunc.isConstant()) {
-                sink.val(seedFunc.getLong(null));
+                return constantSeed;
+            }
+            seedFunc.init(null, executionContext);
+            return seedFunc.getLong(null);
+        }
+
+        private static void seedToPlan(PlanSink sink, Function seedFunc, long constantSeed) {
+            if (seedFunc.isConstant()) {
+                sink.val(constantSeed);
             } else {
                 sink.val(seedFunc);
             }

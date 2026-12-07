@@ -40,6 +40,7 @@ import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjStack;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.datetime.microtime.Micros;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -357,6 +358,78 @@ public class ExpressionParser {
             node.paramCount = 2;
         }
         opStack.push(node);
+    }
+
+    /**
+     * The call an ANCHOR DAILY clause stands for, which the binder binds and the definition of a live view stores as
+     * text: the floor to a day of the window's ORDER BY column at the time of day, on the civil days of the time zone
+     * when the clause names one. Its nodes sit at the ANCHOR keyword, the time zone at its literal.
+     * <ul>
+     *     <li>UTC midnight, without a time zone or with {@code 'UTC'}: {@code timestamp_floor('1d', <ts>)}. A UTC zone
+     *     at the zero offset adds nothing, so both spellings give the same call.</li>
+     *     <li>Another time without a time zone:
+     *     {@code timestamp_floor('1d', <ts>, '1970-01-01THH:MM:00.000000Z'::timestamp)}.</li>
+     *     <li>With a time zone:
+     *     {@code timestamp_floor_utc('1d', <ts>, '1970-01-01THH:MM:00.000000Z'::timestamp, '+00:00', '<tz>')}, the
+     *     UTC-encoded variant, which keeps the buckets apart through a DST fall-back.</li>
+     * </ul>
+     * A day-or-larger period keeps the wall clock's highest reading through a DST fall-back, so the hour the fall-back
+     * repeats stays in the bucket it started in: under {@code ANCHOR DAILY '02:30' 'Europe/Berlin'} the rows that read
+     * 02:00 to 02:29 CET after the 03:00 CEST fall-back keep that day's anchor value. The floor never decreases, so a
+     * live view segment, one maximal run of adjacent rows sharing an anchor value, holds every row of its bucket, as a
+     * SAMPLE BY bucket over the same floor does.
+     *
+     * @param timeZone the time zone the clause names, unquoted, or null
+     */
+    private ExpressionNode dailyAnchor(
+            WindowExpression window,
+            long timeUs,
+            @Nullable CharSequence timeZone,
+            int timeZonePosition,
+            int position
+    ) throws SqlException {
+        if (window.getOrderBy().size() == 0) {
+            throw SqlException.$(position, "ANCHOR DAILY requires ORDER BY <timestamp column>");
+        }
+        final ExpressionNode order = window.getOrderBy().getQuick(0);
+        if (order.type != ExpressionNode.LITERAL) {
+            throw SqlException.$(order.position, "ANCHOR DAILY requires ORDER BY a base timestamp column");
+        }
+        final ExpressionNode unit = expressionNodePool.next().of(ExpressionNode.CONSTANT, "'1d'", 0, position);
+        final ExpressionNode timestamp = ExpressionNode.deepClone(expressionNodePool, order);
+        timestamp.position = position;
+        if (timeUs == 0 && (timeZone == null || Chars.equalsIgnoreCase("UTC", timeZone))) {
+            final ExpressionNode floor = expressionNodePool.next().of(ExpressionNode.FUNCTION, "timestamp_floor", 0, position);
+            floor.paramCount = 2;
+            floor.lhs = unit;
+            floor.rhs = timestamp;
+            return floor;
+        }
+        final long minutes = timeUs / Micros.MINUTE_MICROS;
+        final CharacterStoreEntry originEntry = characterStore.newEntry();
+        originEntry.put("'1970-01-01T").put(minutes / 600).put(minutes / 60 % 10).put(':')
+                .put(minutes % 60 / 10).put(minutes % 10).put(":00.000000Z'");
+        final ExpressionNode origin = expressionNodePool.next().of(ExpressionNode.FUNCTION, "cast", 0, position);
+        origin.paramCount = 2;
+        origin.lhs = expressionNodePool.next().of(ExpressionNode.CONSTANT, originEntry.toImmutable(), 0, position);
+        origin.rhs = expressionNodePool.next().of(ExpressionNode.CONSTANT, "timestamp", 0, position);
+        final ExpressionNode floor;
+        if (timeZone == null) {
+            floor = expressionNodePool.next().of(ExpressionNode.FUNCTION, "timestamp_floor", 0, position);
+            floor.paramCount = 3;
+        } else {
+            floor = expressionNodePool.next().of(ExpressionNode.FUNCTION, "timestamp_floor_utc", 0, position);
+            floor.paramCount = 5;
+            final CharacterStoreEntry timeZoneEntry = characterStore.newEntry();
+            timeZoneEntry.put('\'').put(timeZone).put('\'');
+            floor.args.add(expressionNodePool.next().of(ExpressionNode.CONSTANT, timeZoneEntry.toImmutable(), 0, timeZonePosition));
+            floor.args.add(expressionNodePool.next().of(ExpressionNode.CONSTANT, "'+00:00'", 0, position));
+        }
+        // the arguments of a call of more than two go last to first
+        floor.args.add(origin);
+        floor.args.add(timestamp);
+        floor.args.add(unit);
+        return floor;
     }
 
     private boolean isColonColonOnTop() {
@@ -2568,8 +2641,8 @@ public class ExpressionParser {
         // the closing ')'. Two forms:
         //   ANCHOR EXPRESSION <expr>
         //   ANCHOR DAILY '<HH:MM>' ['<tz>']
-        // CREATE LIVE VIEW validation enforces "ANCHOR + bounded frame is rejected",
-        // not here — the parser only captures the syntax.
+        // The binder applies the rules on an anchored window, such as the reject of
+        // a bounded frame; the parser only captures the syntax.
         if (tok != null && SqlKeywords.isAnchorKeyword(tok)) {
             int anchorPos = lexer.lastTokenPosition();
             if (!anchorAllowed) {
@@ -2609,7 +2682,7 @@ public class ExpressionParser {
                     tzPos = lexer.lastTokenPosition();
                     tok = SqlUtil.fetchNext(lexer);
                 }
-                windowCol.setAnchorDaily(timeUs, tz, tzPos, anchorPos);
+                windowCol.setAnchorDaily(dailyAnchor(windowCol, timeUs, tz, tzPos, anchorPos), timeUs, tz, tzPos, anchorPos);
             } else {
                 throw SqlException.$(lexer.lastTokenPosition(), "'expression' or 'daily' expected after 'anchor'");
             }

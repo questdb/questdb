@@ -26,7 +26,8 @@ package io.questdb.griffin.plan.logical;
 
 /**
  * The binary comparison a function name spells: {@code =}, {@code !=} or {@code <>}, {@code <}, {@code <=},
- * {@code >} and {@code >=}.
+ * {@code >} and {@code >=}. A bound call carries the comparison of its overload, see
+ * {@link FunctionExpression#getComparisonOperator()}, which the planner reads instead of the call's name.
  */
 public enum ComparisonOperator {
     EQUAL,
@@ -37,7 +38,8 @@ public enum ComparisonOperator {
     GREATER_OR_EQUAL;
 
     /**
-     * The comparison the function name spells, or null when it spells none.
+     * The comparison the function name spells, or null when it spells none. The descriptor of an overload reads it
+     * once from the name its factory registers, see {@link io.questdb.griffin.FunctionFactoryDescriptor#getComparisonOperator()}.
      */
     public static ComparisonOperator of(String name) {
         return switch (name) {

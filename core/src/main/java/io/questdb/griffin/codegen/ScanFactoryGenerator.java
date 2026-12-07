@@ -73,18 +73,15 @@ import io.questdb.griffin.engine.table.SymbolPatternIndexRecordCursorFactory;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
-import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.LatestByPlan;
-import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanTable;
@@ -158,7 +155,7 @@ final class ScanFactoryGenerator {
             int keyColumnIndex,
             Function symbolFunc,
             int indexDirection,
-            boolean followsOrderByAdvice,
+            boolean isOrderByAdviceFollowed,
             IntList columnIndexes,
             IntList columnSizeShifts,
             boolean isRandomAccess
@@ -170,57 +167,11 @@ final class ScanFactoryGenerator {
                 new DeferredSymbolIndexRowCursorFactory(keyColumnIndex, symbolFunc, indexDirection),
                 queryMeta,
                 dfcFactory,
-                followsOrderByAdvice,
+                isOrderByAdviceFollowed,
                 columnIndexes,
                 columnSizeShifts,
                 isRandomAccess
         );
-    }
-
-    private static boolean countSymbols(BoundExpression expression, IntList keyIds, IntList counts) {
-        if (!(expression instanceof FunctionExpression call)) {
-            return true;
-        }
-        if (call.isAnd()) {
-            return countSymbols(call.argumentAt(0), keyIds, counts) && countSymbols(call.argumentAt(1), keyIds, counts);
-        }
-        if (call.isOr()) {
-            return false;
-        }
-        switch (call.getName()) {
-            case "=" -> {
-                for (int i = 0; i < 2; i++) {
-                    final int key = keyPosition(call.argumentAt(i), keyIds);
-                    if (key >= 0) {
-                        final BoundExpression value = call.argumentAt(1 - i);
-                        if (!(value instanceof ConstantExpression) && !(value instanceof BindVariableExpression)) {
-                            return false;
-                        }
-                        counts.increment(key, 1);
-                    }
-                }
-            }
-            case "in" -> {
-                if (keyPosition(call.argumentAt(0), keyIds) >= 0) {
-                    for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
-                        if (call.argumentAt(i) instanceof CursorExpression) {
-                            return false;
-                        }
-                    }
-                    counts.increment(keyPosition(call.argumentAt(0), keyIds), call.getArgumentCount() - 1);
-                }
-            }
-            case "!=", "<>" -> {
-                return keyPosition(call.argumentAt(0), keyIds) < 0 && keyPosition(call.argumentAt(1), keyIds) < 0;
-            }
-            case "not" -> {
-                return call.argumentAt(0) instanceof FunctionExpression negated && "in".equals(negated.getName())
-                        && keyPosition(negated.argumentAt(0), keyIds) < 0;
-            }
-            default -> {
-            }
-        }
-        return true;
     }
 
     private static int frameOrder(ScanPlan scan) {
@@ -239,11 +190,6 @@ final class ScanFactoryGenerator {
         return scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME || ParanoiaState.PLAN_PARANOIA_MODE;
     }
 
-    private static int keyPosition(BoundExpression expression, IntList keyIds) {
-        return expression instanceof ColumnExpression column && column.isDirectReference()
-                ? keyIds.indexOf(column.getColumnId(), 0, keyIds.size()) : -1;
-    }
-
     private static SortDirection requestedDirection(ScanPlan scan) {
         final SortKeys requestedOrder = scan.getRequestedOrder();
         return requestedOrder.isEmpty() ? SortDirection.ASCENDING : requestedOrder.getDirections().getQuick(0);
@@ -255,24 +201,6 @@ final class ScanFactoryGenerator {
             case ColumnType.SYMBOL -> Record.GET_SYM;
             default -> Record.GET_VARCHAR;
         };
-    }
-
-    /**
-     * Estimates how many values of each key a residual admits: equalities and IN lists over a key
-     * count their values, and anything that can admit arbitrary values leaves every key unbounded.
-     */
-    private static IntList symbolCounts(BoundExpression residual, IntList keyIds) {
-        final IntList counts = new IntList(keyIds.size());
-        counts.setAll(keyIds.size(), 0);
-        if (!countSymbols(residual, keyIds, counts)) {
-            counts.setAll(keyIds.size(), Integer.MAX_VALUE);
-        }
-        for (int i = 0, n = counts.size(); i < n; i++) {
-            if (counts.getQuick(i) == 0) {
-                counts.setQuick(i, Integer.MAX_VALUE);
-            }
-        }
-        return counts;
     }
 
     private static void verifyIntervals(ScanPlan scan, @Nullable IntervalExtractor scanIntervals) {
@@ -425,7 +353,6 @@ final class ScanFactoryGenerator {
         PartitionFrameCursorFactory frames = null;
         RecordCursorFactory subquery = null;
         Record.CharSequenceFunction keyGetter = null;
-        IntList symbolCounts = null;
         try {
             filter = residual == null ? null : functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext);
             if (filter != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE) {
@@ -440,8 +367,6 @@ final class ScanFactoryGenerator {
             if (keySubquery != null) {
                 subquery = functionInstantiator.generateSubquery(keySubquery, executionContext);
                 keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
-            } else if (residual != null) {
-                symbolCounts = symbolCounts(residual, latest.getKeyColumnIds());
             }
         } catch (Throwable th) {
             Misc.free(subquery, th);
@@ -457,7 +382,7 @@ final class ScanFactoryGenerator {
                     scan.getIndexRead() != ScanPlan.IndexRead.NONE, keyGetter, indexes, shifts);
         }
         return latestByGenerator.generateLatestByScan(frame, scan, frames, metadata, table, indexes, shifts, latest.getKeyColumnIds(),
-                filter, keys, excludedKeys, symbolCounts, executionContext);
+                filter, keys, excludedKeys, executionContext);
     }
 
     private RecordCursorFactory generatePageFrameScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext,
@@ -587,19 +512,8 @@ final class ScanFactoryGenerator {
         final BoundExpression predicate = scan.getResidual();
         final FunctionExpression pattern = scan.getKeyPattern();
         final OutputSchema input = scan.getOutput();
+        final BoundExpression residual = expressionRewriter.removeConjunct(predicate, pattern);
         final boolean isCovering = scan.getIndexRead() == ScanPlan.IndexRead.COVERING;
-        frame.expressions.clear();
-        LogicalPlans.collectConjuncts(predicate, frame.expressions);
-        BoundExpression residual = null;
-        for (int i = 0, n = frame.expressions.size(); i < n; i++) {
-            final BoundExpression conjunct = frame.expressions.getQuick(i);
-            if (conjunct != pattern) {
-                residual = expressionRewriter.combineConjunction(conjunct, residual, 0);
-            }
-        }
-        if ("!~".equals(pattern.getName())) {
-            Misc.free(functionInstantiator.instantiate(pattern, input, metadata, executionContext));
-        }
         final AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter filter =
                 filterGenerator.instantiatePatternFilter(frame, pattern, residual, input, metadata, executionContext);
         if (filter == null) {
@@ -906,7 +820,7 @@ final class ScanFactoryGenerator {
             Function key,
             @Nullable Function filter,
             int indexDirection,
-            boolean followsOrderByAdvice,
+            boolean isOrderByAdviceFollowed,
             IntList columnIndexes,
             IntList columnSizeShifts,
             int @Nullable [] coveringMapping,
@@ -916,7 +830,7 @@ final class ScanFactoryGenerator {
             assert filter == null;
             final RecordCursorFactory backup = scan.hasCoveringBackup()
                     ? buildSingleSymbolIndexScan(configuration, metadata, frames, keyIndex,
-                    key, indexDirection, followsOrderByAdvice, columnIndexes, columnSizeShifts, scan.isRandomAccess())
+                    key, indexDirection, isOrderByAdviceFollowed, columnIndexes, columnSizeShifts, scan.isRandomAccess())
                     : null;
             return new CoveringIndexRecordCursorFactory(metadata, frames, columnIndexes.getQuick(keyIndex),
                     key, columnIndexes, coveringMapping, null, false, null, null,
@@ -924,10 +838,10 @@ final class ScanFactoryGenerator {
         }
         if (filter == null) {
             return buildSingleSymbolIndexScan(configuration, metadata, frames, keyIndex,
-                    key, indexDirection, followsOrderByAdvice, columnIndexes, columnSizeShifts, scan.isRandomAccess());
+                    key, indexDirection, isOrderByAdviceFollowed, columnIndexes, columnSizeShifts, scan.isRandomAccess());
         }
         return new PageFrameRecordCursorFactory(configuration, metadata, frames,
-                new DeferredSymbolIndexFilteredRowCursorFactory(keyIndex, key, filter, indexDirection), followsOrderByAdvice,
+                new DeferredSymbolIndexFilteredRowCursorFactory(keyIndex, key, filter, indexDirection), isOrderByAdviceFollowed,
                 filter, false, columnIndexes, columnSizeShifts, scan.isRandomAccess(), false, false);
     }
 

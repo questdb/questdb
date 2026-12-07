@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
@@ -816,7 +817,7 @@ public class TimestampDiffFunctionFactoryTest extends AbstractFunctionFactoryTes
         argPositions.add(9);
         argPositions.add(14);
         argPositions.add(18);
-        parser.getFunctionResolver().convertTemporalText(descriptor, args, argPositions);
+        parser.getFunctionResolver().convertTemporalText(new FunctionResolver.Resolution(), descriptor, args, argPositions);
         try (Function function = parser.getFunctionResolver().createFunction(descriptor, 0, "datediff", args, argPositions, sqlExecutionContext)) {
             function.init(null, sqlExecutionContext);
             for (int i = 0; i < 1_000; i++) {

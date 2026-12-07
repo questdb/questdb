@@ -336,8 +336,8 @@ public class CreateDropViewTest extends AbstractViewTest {
             // iv gains a PIVOT IN sub-query as CREATE VIEW generates the plan of its SELECT: after the compile that
             // records the values of the PIVOT IN sub-queries, none, and before the compile of the SELECT as a query of
             // its own for the metadata of the view, which takes the values from it. That compile finds iv out of date,
-            // so CREATE VIEW compiles both again: the second attempt runs the sub-query once, and the view has the
-            // columns iv has now.
+            // so CREATE VIEW compiles both again: the second attempt runs the sub-query once, checking the read of cats
+            // as it compiles the sub-query and as binding opens its cursor, and the view has the columns iv has now.
             final AtomicInteger generationCount = new AtomicInteger();
             final AtomicBoolean isAltering = new AtomicBoolean();
             SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
@@ -360,7 +360,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                 SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
             }
             assertEquals(2, generationCount.get());
-            assertEquals(1, securityContext.takeReadCount());
+            assertEquals(2, securityContext.takeReadCount());
             drainViewQueue();
             assertViewState("v");
             assertQuery("SELECT * FROM v ORDER BY grp")
@@ -791,7 +791,8 @@ public class CreateDropViewTest extends AbstractViewTest {
     // view, and asserts that the statement runs the sub-query once, that the view records the metadata of the SELECT
     // as a query of its own, before and after the view compile that follows, and that the view returns the rows,
     // ordered by their first column. Then ALTER VIEW and CREATE OR REPLACE VIEW of the view, which compile the SELECT
-    // for the dependencies of the view only, run the sub-query once too.
+    // for the dependencies of the view only, run the sub-query once too. A statement that runs the sub-query once
+    // checks the read of the table twice: as it compiles the sub-query, and as binding opens its cursor.
     private void assertPivotInSubQueryRunsOnce(String tableName, String viewSql, String expectedRows) throws Exception {
         final String expectedMetadata;
         try (RecordCursorFactory factory = select(viewSql)) {
@@ -802,7 +803,7 @@ public class CreateDropViewTest extends AbstractViewTest {
             for (String statement : new String[]{"CREATE VIEW", "CREATE VIEW IF NOT EXISTS", "CREATE OR REPLACE VIEW"}) {
                 final String sql = statement + " v AS (" + viewSql + ")";
                 execute(sql, context);
-                assertEquals(sql, 1, securityContext.takeReadCount());
+                assertEquals(sql, 2, securityContext.takeReadCount());
                 assertEquals(sql, expectedMetadata, metadataOfView("v"));
                 drainViewQueue();
                 assertViewState("v");
@@ -815,7 +816,7 @@ public class CreateDropViewTest extends AbstractViewTest {
 
                 for (String replacingStatement : new String[]{"ALTER VIEW", "CREATE OR REPLACE VIEW"}) {
                     execute(replacingStatement + " v AS (" + viewSql + ")", context);
-                    assertEquals(replacingStatement + " after " + sql, 1, securityContext.takeReadCount());
+                    assertEquals(replacingStatement + " after " + sql, 2, securityContext.takeReadCount());
                     drainViewQueue();
                     assertViewState("v");
                 }

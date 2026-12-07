@@ -25,7 +25,7 @@
 package io.questdb.cutlass;
 
 import io.questdb.cairo.SecurityContext;
-import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Mutable;
 import io.questdb.std.str.StringSink;
@@ -36,8 +36,9 @@ import org.jetbrains.annotations.Nullable;
  * The key of a statement in the server-wide select and insert caches, which share compiled statements across
  * connections. It holds the select cache scope of the principal the statement runs for, see
  * {@link SecurityContext#getSelectCacheScope()}, and the planner whose plans the key reaches: a lookup holds the
- * planner the server names at the time, and a compile replaces it with the planner that compiled the statement, so the
- * statement returns to the key of its own planner even when a reload flips the switch in between.
+ * planner the server names at the time, and a compile replaces it with the planner that compiled the statement, see
+ * {@link #ofCompiled(CompiledQuery)}, so the statement returns to the key of its own planner even when a reload flips
+ * the switch in between.
  * <p>
  * The logical-plan planner keys the shared {@code null} scope by the SQL text itself, unless the client declared
  * variables outside the text, see {@link SqlExecutionContext#getQueryVariables()}, or the text starts with a NUL or a
@@ -50,13 +51,25 @@ public final class SelectCacheKey implements Mutable {
     private static final char LEGACY_PLANNER_MARKER = '\u0001';
     private static final char PLANNER_MARKER = '\u0000';
     private final StringSink sink = new StringSink();
+    // the key the last key() or insertKey() call returned, or null once the scope or the planner changed since
+    private @Nullable CharSequence builtKey;
     private boolean isLegacyPlanner;
     private @Nullable CharSequence scope;
+
+    /**
+     * Returns the key the last {@link #key} or {@link #insertKey} call returned, or null when none did since the key
+     * took its scope and planner, or since a compile changed the planner. The key stays valid while the SQL text and
+     * the variables it was built from stay unchanged.
+     */
+    public @Nullable CharSequence builtKey() {
+        return builtKey;
+    }
 
     @Override
     public void clear() {
         scope = null;
         isLegacyPlanner = false;
+        builtKey = null;
     }
 
     /**
@@ -65,6 +78,7 @@ public final class SelectCacheKey implements Mutable {
     public void copyOf(@NotNull SelectCacheKey other) {
         scope = other.scope;
         isLegacyPlanner = other.isLegacyPlanner;
+        builtKey = null;
     }
 
     /**
@@ -72,14 +86,14 @@ public final class SelectCacheKey implements Mutable {
      * across principals, so the key carries no scope.
      */
     public CharSequence insertKey(@NotNull CharSequence sqlText) {
-        return build(null, sqlText, "");
+        return builtKey = build(null, sqlText, "");
     }
 
     /**
      * Returns the select cache key of the SQL text in the scope and for the planner this key holds.
      */
     public CharSequence key(@NotNull CharSequence sqlText) {
-        return build(scope, sqlText, "");
+        return builtKey = build(scope, sqlText, "");
     }
 
     /**
@@ -89,7 +103,7 @@ public final class SelectCacheKey implements Mutable {
      * variables, the key is the one {@link #key(CharSequence)} returns.
      */
     public CharSequence key(@NotNull CharSequence sqlText, @NotNull CharSequence variables) {
-        return build(scope, sqlText, variables);
+        return builtKey = build(scope, sqlText, variables);
     }
 
     /**
@@ -109,19 +123,21 @@ public final class SelectCacheKey implements Mutable {
     public SelectCacheKey of(@Nullable CharSequence scope, boolean isLegacyPlanner) {
         this.scope = scope;
         this.isLegacyPlanner = isLegacyPlanner;
+        builtKey = null;
         return this;
     }
 
     /**
-     * Holds the planner that compiled the statement the compiler compiled last, the one whose key the statement
-     * returns to, and returns whether it differs from the planner the key held: a key built before then reaches
-     * the plans of the other planner.
+     * Holds the planner that compiled the query, the one whose key the statement returns to. When it differs from the
+     * planner the key held, a key built before reaches the plans of the other planner, and {@link #builtKey()} drops
+     * it.
      */
-    public boolean setCompiledBy(@NotNull SqlCompiler compiler) {
-        final boolean isCompiledByLegacyPlanner = compiler.isCompiledByLegacyPlanner();
-        final boolean isPlannerChanged = isCompiledByLegacyPlanner != isLegacyPlanner;
-        isLegacyPlanner = isCompiledByLegacyPlanner;
-        return isPlannerChanged;
+    public void ofCompiled(@NotNull CompiledQuery compiledQuery) {
+        final boolean isCompiledByLegacyPlanner = !compiledQuery.isCompiledByLogicalPlanner();
+        if (isCompiledByLegacyPlanner != isLegacyPlanner) {
+            isLegacyPlanner = isCompiledByLegacyPlanner;
+            builtKey = null;
+        }
     }
 
     private static boolean startsWithMarker(@NotNull CharSequence sqlText) {

@@ -1347,6 +1347,18 @@ public class LatestByTest extends AbstractCairoTest {
                             1
                             2
                             """);
+            final String narrowed = "SELECT id FROM (SELECT id, s, ts, g::GEOHASH(3c) g3 FROM pos) WHERE g3 within(#dr5) LATEST ON ts PARTITION BY s";
+            assertQuery(narrowed)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("LatestByAllIndexed")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertSqlCursors("SELECT id FROM (SELECT id, ts, row_number() OVER (PARTITION BY s ORDER BY ts DESC) rn FROM pos WHERE g within(#dr5)) "
+                    + "WHERE rn = 1 ORDER BY ts", narrowed);
         });
         engine.getSqlCompilerPool().releaseAll();
     }
@@ -2327,6 +2339,102 @@ public class LatestByTest extends AbstractCairoTest {
             final String expected = "s\tt\tv\na\tx\t3\nb\tx\t4\na\t\t5\nb\t\t6\n";
             assertQuery("SELECT s, t, v FROM pair_nulls LATEST ON ts PARTITION BY s, t").sizeMayVary().returns(expected);
             assertQuery("SELECT s, t, v FROM pair_nulls WHERE v > 0 LATEST ON ts PARTITION BY s, t").sizeMayVary().returns(expected);
+        });
+    }
+
+    @Test
+    public void testLatestByFilterCrossesSortAndLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lrows (s SYMBOL, v DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO lrows VALUES
+                    ('a', 1, '2024-01-01T00:00:00Z'),
+                    ('b', 20, '2024-01-01T01:00:00Z'),
+                    ('a', 11, '2024-01-02T00:00:00Z'),
+                    ('c', 5, '2024-01-01T02:00:00Z'),
+                    ('b', 2, '2024-01-03T00:00:00Z')
+                    """);
+            final String latest = "SELECT ts, s, v FROM (SELECT * FROM lrows LATEST ON ts PARTITION BY s) ORDER BY ";
+            final String reference = "SELECT ts, s, v FROM (SELECT ts, s, v, row_number() OVER (PARTITION BY s ORDER BY ts DESC) rn FROM lrows) "
+                    + "WHERE rn = 1 AND v > 1 ORDER BY ";
+            final String ascending = replaceTimestampSuffix("""
+                    ts\ts\tv
+                    2024-01-01T02:00:00.000000Z\tc\t5.0
+                    2024-01-02T00:00:00.000000Z\ta\t11.0
+                    2024-01-03T00:00:00.000000Z\tb\t2.0
+                    """, timestampType.getTypeName());
+            // LATEST BY emits its rows by ascending timestamp, so the filter reads it directly and the sort goes.
+            assertQuery("SELECT * FROM (" + latest + "ts) WHERE v > 1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: 1<v")
+                    .withPlanNotContaining("Sort", "sort")
+                    .returns(ascending);
+            assertSqlCursors(reference + "ts", "SELECT * FROM (" + latest + "ts) WHERE v > 1");
+            // A sort by more keys, or by descending timestamp, stays over the filter.
+            assertQuery("SELECT * FROM (" + latest + "ts, v) WHERE v > 1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("keys: [ts, v]", "Filter filter: 1<v")
+                    .returns(ascending);
+            assertSqlCursors(reference + "ts, v", "SELECT * FROM (" + latest + "ts, v) WHERE v > 1");
+            assertQuery("SELECT * FROM (" + latest + "ts DESC) WHERE v > 1")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .withPlanContaining("keys: [ts desc]", "Filter filter: 1<v")
+                    .returns(replaceTimestampSuffix("""
+                            ts\ts\tv
+                            2024-01-03T00:00:00.000000Z\tb\t2.0
+                            2024-01-02T00:00:00.000000Z\ta\t11.0
+                            2024-01-01T02:00:00.000000Z\tc\t5.0
+                            """, timestampType.getTypeName()));
+            assertSqlCursors(reference + "ts DESC", "SELECT * FROM (" + latest + "ts DESC) WHERE v > 1");
+            // Under a LIMIT without an order, only a selector of one key moves below LATEST BY: rows of several keys
+            // would come back in key order.
+            final String limited = "SELECT v FROM (SELECT s, v FROM lrows LATEST ON ts PARTITION BY s) WHERE s IN ";
+            final String limitedReference = "SELECT v FROM (SELECT s, v, ts, row_number() OVER (PARTITION BY s ORDER BY ts DESC) rn FROM lrows) "
+                    + "WHERE rn = 1 AND s IN ";
+            assertQuery(limited + "('a', 'b') LIMIT 1").noLeakCheck().returns("v\n11.0\n");
+            assertSqlCursors(limitedReference + "('a', 'b') ORDER BY ts LIMIT 1", limited + "('a', 'b') LIMIT 1");
+            assertQuery(limited + "('b') LIMIT 1").noLeakCheck().returns("v\n2.0\n");
+            assertSqlCursors(limitedReference + "('b') LIMIT 1", limited + "('b') LIMIT 1");
+            final String eitherKey = "SELECT v FROM (SELECT s, v FROM lrows LATEST ON ts PARTITION BY s) WHERE s = 'a' OR s = 'b' LIMIT 1";
+            assertQuery(eitherKey).noLeakCheck().returns("v\n11.0\n");
+            assertSqlCursors(limitedReference + "('a', 'b') ORDER BY ts LIMIT 1", eitherKey);
+        });
+    }
+
+    @Test
+    public void testLatestByPairKeysUnderKeyTestsThatBoundNoKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pair_tests (s SYMBOL, t SYMBOL, u SYMBOL, v INT, f BOOLEAN, ts " + timestampType.getTypeName()
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO pair_tests VALUES
+                    ('a', 'x', 'a', 1, false, '2024-01-01T00:00:00Z'),
+                    ('b', 'x', 'b', 2, true, '2024-01-01T01:00:00Z'),
+                    ('a', 'y', 'c', 3, false, '2024-01-01T02:00:00Z'),
+                    ('a', 'x', 'b', 4, true, '2024-01-02T00:00:00Z'),
+                    ('b', 'y', 'a', 5, false, '2024-01-02T01:00:00Z'),
+                    ('c', 'x', 'c', 6, true, '2024-01-02T02:00:00Z')
+                    """);
+            final String notA = "s\tt\tv\nb\tx\t2\nb\ty\t5\nc\tx\t6\n";
+            final String[][] cases = {
+                    {"'a' != s", notA},
+                    {"NOT s IN ('a')", notA},
+                    {"s IN ('a', 'b') AND 'a' != s", "s\tt\tv\nb\tx\t2\nb\ty\t5\n"},
+                    {"u != s", "s\tt\tv\na\ty\t3\na\tx\t4\nb\ty\t5\n"},
+                    {"NOT u IN ('a')", "s\tt\tv\nb\tx\t2\na\ty\t3\na\tx\t4\nc\tx\t6\n"},
+                    {"NOT v > 4", "s\tt\tv\nb\tx\t2\na\ty\t3\na\tx\t4\n"},
+                    {"s::SYMBOL = 'a'", "s\tt\tv\na\ty\t3\na\tx\t4\n"},
+                    {"NOT f", "s\tt\tv\na\tx\t1\na\ty\t3\nb\ty\t5\n"}
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT s, t, v FROM pair_tests WHERE " + c[0] + " LATEST ON ts PARTITION BY s, t";
+                assertQuery(sql).noLeakCheck().sizeMayVary().returns(c[1]);
+                assertSqlCursors("SELECT s, t, v FROM (SELECT s, t, v, ts, row_number() OVER (PARTITION BY s, t ORDER BY ts DESC) rn "
+                        + "FROM pair_tests WHERE " + c[0] + ") WHERE rn = 1 ORDER BY ts", sql);
+            }
         });
     }
 

@@ -32,10 +32,9 @@ import org.jetbrains.annotations.TestOnly;
 /**
  * One {@link BindScope} per nesting depth of the compiler's statements: the statement binds at depth 0 and a
  * sub-query one depth deeper than the query that contains it. Queries bind one at a time at each depth, a sub-query
- * only inside the query that contains it, so the scope of a depth serves every sub-query of that depth. Optimising
- * and generating a sub-query enter the depth it bound at. Clearing the stack keeps the scopes of the depths its
- * recent uses reached, see {@link RetainedCapacity}, and of at least the first {@link #MIN_RETAINED_DEPTH}
- * depths, and drops deeper ones.
+ * only inside the query that contains it, so the scope of a depth serves every sub-query of that depth. Generating a
+ * sub-query enters the depth it bound at. Clearing the stack keeps the scopes of the depths its recent uses reached,
+ * see {@link RetainedCapacity}, and of at least the first {@link #MIN_RETAINED_DEPTH} depths, and drops deeper ones.
  */
 public final class BindScopeStack implements Mutable {
     static final int MIN_RETAINED_DEPTH = 32;

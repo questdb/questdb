@@ -349,6 +349,8 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                     },
                     {"timestamp_floor('1d', nope)", "nope", "Invalid column: nope"},
                     {"timestamp_floor('1x', ts)", "'1x'", "invalid unit '1x'"},
+                    {"timestamp_floor('xd', ts)", "'xd'", "invalid unit 'xd'"},
+                    {"timestamp_floor('', ts)", "''", "invalid unit ''"},
                     {"ts::long / no_such_fn(ts)", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
                     {"-no_such_fn(ts)", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
                     {"(no_such_fn(ts))", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
@@ -441,14 +443,15 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
 
     @Test
     public void testAnchorPurityRejectStaysAtTheAnchorKeyword() throws Exception {
-        // An anchor that binds but returns a type no view anchors on, folds to a constant or aggregates is
-        // refused at the ANCHOR keyword, not at a token of the expression. The refusal comes after the
+        // An anchor that binds but returns a type no view anchors on, is or folds to a constant or aggregates
+        // is refused at the ANCHOR keyword, not at a token of the expression. The refusal comes after the
         // anchor bound, which must have reset the live-view-compile flag all the same.
         assertMemoryLeak(() -> {
             createBase();
             final String[][] cases = {
                     {"sym", "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got SYMBOL"},
                     {"length('hello')", "ANCHOR EXPRESSION must not be a constant"},
+                    {"1", "ANCHOR EXPRESSION must not be a constant"},
                     {"sum(x)", "ANCHOR EXPRESSION must not contain aggregation; sum() is not allowed"}
             };
             for (String[] c : cases) {
@@ -752,7 +755,9 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                     {"now()", "now", "now"},
                     {"timestamp_floor('1d', now())", "now", "now"},
                     {"systimestamp()", "systimestamp", "systimestamp"},
-                    {"ts::long + sysdate()::long", "sysdate", "sysdate"}
+                    {"ts::long + sysdate()::long", "sysdate", "sysdate"},
+                    // of two calls, the one code generation creates first: arguments go last to first
+                    {"rnd_long() + rnd_int()", "rnd_int", "rnd_int"}
             };
             for (String[] c : cases) {
                 final String sql = anchored(c[0]);
@@ -772,6 +777,12 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
             createBase();
             final String sql = anchored("ts::long + test_rt_const_ts_counter('2024-01-01T00:00:00.000000Z')::long");
             assertCreateRejected(sql, SqlException.class, positionOf(sql, "test_rt_const_ts_counter"),
+                    "ANCHOR EXPRESSION must be deterministic; test_rt_const_ts_counter() is not allowed");
+            assertLiveViewCompileFlagReset();
+            // of two, the reject names the one a non-deterministic call in its place would name
+            final String two = anchored("test_rt_const_ts_counter('2024-01-01T00:00:00.000000Z')::long"
+                    + " + test_rt_const_ts_counter('2024-01-02T00:00:00.000000Z')::long");
+            assertCreateRejected(two, SqlException.class, two.lastIndexOf("test_rt_const_ts_counter"),
                     "ANCHOR EXPRESSION must be deterministic; test_rt_const_ts_counter() is not allowed");
             assertLiveViewCompileFlagReset();
         });

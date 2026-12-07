@@ -69,6 +69,7 @@ final class TemporalJoinBinder {
     private final AggregateBinder aggregateBinder;
     private final SqlBinder binder;
     private final BindContext ctx;
+    private final ObjList<ExpressionNode> horizonSlavePredicates = new ObjList<>();
     private final JoinBinder joinBinder;
     private final OrderBinder orderBinder;
     private final WindowBinder windowBinder;
@@ -172,15 +173,12 @@ final class TemporalJoinBinder {
         };
     }
 
-    private static int horizonGroupByIndex(ExpressionNode key) {
-        if (key.type != ExpressionNode.CONSTANT) {
-            return -1;
+    private static boolean holdsColumn(ExpressionNode column, OutputSchema schema, CharSequence alias) throws SqlException {
+        final int index = FunctionBinder.findColumn(column, schema, alias);
+        if (index == OutputSchema.COLUMN_AMBIGUOUS) {
+            throw SqlException.ambiguousColumn(column.position, column.token);
         }
-        try {
-            return Numbers.parseInt(key.token);
-        } catch (NumericException e) {
-            return -1;
-        }
+        return index >= 0;
     }
 
     private static long horizonTimeValue(CharSequence token, int position, TimestampDriver timestampDriver) throws SqlException {
@@ -206,46 +204,9 @@ final class TemporalJoinBinder {
         }
     }
 
-    private static boolean isHorizonGroupByMatch(ExpressionNode key, QueryColumn column) {
-        return isSameIgnoringQualifier(key, column.getAst())
-                || FunctionBinder.qualifierEnd(key, null) < 0 && isNameSpelling(column.getAlias(), key.token);
-    }
-
     private static boolean isHorizonOffsetModel(QueryModel model) {
         return model.getTableNameExpr() == null && model.getNestedModel() == null
                 && model.getHorizonJoinContext().getAlias() != null;
-    }
-
-    private static boolean isSameIgnoringQualifier(ExpressionNode a, ExpressionNode b) {
-        if (a == null || b == null) {
-            return a == b;
-        }
-        if (a.type != b.type) {
-            return false;
-        }
-        if (a.type == ExpressionNode.QUERY) {
-            return ExpressionNode.compareNodesExact(a, b);
-        }
-        if (a.type == ExpressionNode.LITERAL) {
-            return Chars.equalsIgnoreCase(a.token, b.token) || Chars.equalsIgnoreCase(unqualified(a), b.token)
-                    || Chars.equalsIgnoreCase(a.token, unqualified(b));
-        }
-        if (a.type == ExpressionNode.FUNCTION ? !Chars.equalsIgnoreCase(a.token, b.token) : !Chars.equals(a.token, b.token)) {
-            return false;
-        }
-        final int count = a.args.size();
-        if (count != b.args.size()) {
-            return false;
-        }
-        if (count < 3) {
-            return isSameIgnoringQualifier(a.lhs, b.lhs) && isSameIgnoringQualifier(a.rhs, b.rhs);
-        }
-        for (int i = 0; i < count; i++) {
-            if (!isSameIgnoringQualifier(a.args.getQuick(i), b.args.getQuick(i))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /**
@@ -356,14 +317,6 @@ final class TemporalJoinBinder {
         }
     }
 
-    private static boolean holdsColumn(ExpressionNode column, OutputSchema schema, CharSequence alias) throws SqlException {
-        final int index = FunctionBinder.findColumn(column, schema, alias);
-        if (index == OutputSchema.COLUMN_AMBIGUOUS) {
-            throw SqlException.ambiguousColumn(column.position, column.token);
-        }
-        return index >= 0;
-    }
-
     /**
      * The step of the slave that holds the column, or -1 when {@code master}, the master of the join, which
      * {@code masterAlias} names, holds it or no model does. Rejects a name that more than one model of the join holds.
@@ -385,35 +338,41 @@ final class TemporalJoinBinder {
         return step;
     }
 
-    static CharSequence windowJoinAggregateName(ExpressionNode node, QueryModel model) {
-        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            final QueryColumn column = model.getColumns().getQuick(i);
-            if (column.getAst() == node) {
-                return column.getName();
-            }
-        }
-        return node.token;
+    /**
+     * The index in {@code input} of the column a column of the ON (column, ...) shorthand of a WINDOW JOIN names: the
+     * column of the source {@code alias} names where the input qualifies its columns, as the master of a join and the
+     * scope of a step with the aggregates of the earlier steps do; the column of that name otherwise.
+     */
+    private static int windowJoinShorthandIndex(ExpressionNode column, OutputSchema input, @Nullable CharSequence alias) throws SqlException {
+        final CharSequence name = column.token;
+        final int index = alias != null && input.hasColumnQualifiers()
+                ? input.getColumnIndexQuiet(alias, name, 0, name.length())
+                : FunctionBinder.findColumn(column, input, alias);
+        return FunctionBinder.checkColumn(column, index, input, alias);
     }
 
     /**
-     * Binds the equality keys of the ON clause into the step and returns the conjunction of its conjuncts that read
-     * only the slave or no column at all, which filter the slave, and of the equalities of slave columns the step
-     * filters on instead of keying them, see {@link LogicalPlans#filteredKeyIndex}; rejects any other conjunct.
+     * Binds the equality keys of the ON clause into the step, adds the conjuncts that read only the slave or no column
+     * at all, which filter the slave, to {@code slavePredicates}, and returns the conjunction of {@code keyFilter}
+     * and of the equalities of slave columns the step filters on instead of keying them, see
+     * {@link LogicalPlans#filteredKeyIndex}, bound over the slave. Rejects a conjunct that neither keys the step nor
+     * filters the slave.
      */
-    private ExpressionNode bindHorizonKeys(ExpressionNode criteria, ExpressionNode slaveFilter, HorizonJoinSlave step, OutputSchema master,
-                                           CharSequence masterAlias, OutputSchema slave, CharSequence slaveAlias) throws SqlException {
+    private BoundExpression bindHorizonKeys(ExpressionNode criteria, BoundExpression keyFilter, ObjList<ExpressionNode> slavePredicates,
+                                            HorizonJoinSlave step, OutputSchema master, CharSequence masterAlias, OutputSchema slave,
+                                            CharSequence slaveAlias, SqlExecutionContext executionContext) throws SqlException {
         if (criteria == null) {
-            return slaveFilter;
+            return keyFilter;
         }
         if (criteria.isAnd()) {
-            slaveFilter = bindHorizonKeys(criteria.lhs, slaveFilter, step, master, masterAlias, slave, slaveAlias);
-            return bindHorizonKeys(criteria.rhs, slaveFilter, step, master, masterAlias, slave, slaveAlias);
+            keyFilter = bindHorizonKeys(criteria.lhs, keyFilter, slavePredicates, step, master, masterAlias, slave, slaveAlias, executionContext);
+            return bindHorizonKeys(criteria.rhs, keyFilter, slavePredicates, step, master, masterAlias, slave, slaveAlias, executionContext);
         }
         if (isSlavePredicate(criteria, master, masterAlias, slaveAlias)) {
-            return ctx.combinePredicates(slaveFilter, criteria);
+            slavePredicates.add(criteria);
+            return keyFilter;
         }
-        if (criteria.paramCount == 2 && Chars.equals(criteria.token, '=')
-                && criteria.lhs.type == ExpressionNode.LITERAL && criteria.rhs.type == ExpressionNode.LITERAL) {
+        if (JoinBinder.isLiteralEquality(criteria)) {
             final boolean isMasterLeft = FunctionBinder.findColumn(criteria.lhs, master, masterAlias) >= 0;
             final ExpressionNode masterNode = isMasterLeft ? criteria.lhs : criteria.rhs;
             final ExpressionNode slaveNode = isMasterLeft ? criteria.rhs : criteria.lhs;
@@ -424,12 +383,12 @@ final class TemporalJoinBinder {
                 final int slaveId = slave.getColumnId(slaveIndex);
                 final int keyIndex = LogicalPlans.filteredKeyIndex(step.getKeys(), masterId, slaveId, slave);
                 if (keyIndex > -1) {
-                    final ExpressionNode keyNode = slaveKeyColumn(step.getKeys().getQuick(keyIndex), slave, slaveAlias);
-                    return ctx.combinePredicates(slaveFilter, ctx.binaryNode(ExpressionNode.OPERATION, "=", 0, keyNode, slaveNode,
-                            criteria.position));
+                    final JoinKey key = step.getKeys().getQuick(keyIndex);
+                    return combineHorizonKeyFilter(keyFilter, key.getSlaveColumnId(), key.getPosition(), slaveId, slaveNode.position,
+                            criteria.position, slave, executionContext);
                 }
                 step.addKey(masterId, slaveId, slaveNode.position);
-                return slaveFilter;
+                return keyFilter;
             }
         }
         throw SqlException.$(criteria.position, "unsupported HORIZON join expression [expr='").put(criteria).put("']");
@@ -463,10 +422,19 @@ final class TemporalJoinBinder {
         setter.set(bound, null, 0, timeUnit, position);
     }
 
+    private void bindWindowJoinBounds(WindowJoinStep step, WindowJoinContext syntax, OutputSchema master,
+                                      SqlExecutionContext executionContext) throws SqlException {
+        bindWindowJoinBound(step::setLo, syntax.getLoKind(), syntax.getLoKindPos(), WindowJoinContext.PRECEDING, syntax.getLoExpr(),
+                syntax.getLoExprTimeUnit(), syntax.getLoExprPos(), master, step.getSlaveAlias(), executionContext);
+        bindWindowJoinBound(step::setHi, syntax.getHiKind(), syntax.getHiKindPos(), WindowJoinContext.FOLLOWING, syntax.getHiExpr(),
+                syntax.getHiExprTimeUnit(), syntax.getHiExprPos(), master, step.getSlaveAlias(), executionContext);
+    }
+
     /**
      * Binds the ON clause of the WINDOW JOIN step against its scope. A column of the ON (column, ...) shorthand
-     * resolves in the master and in the slave apart, each under its alias, and its equality binds on the two column
-     * ids: the columns of a master without an alias have no qualifier that tells them from the slave's.
+     * resolves in the master and in the slave apart, each under its alias, see {@link #windowJoinShorthandIndex}, and
+     * its equality binds on the two column ids: the columns of a master without an alias have no qualifier that tells
+     * them from the slave's.
      */
     private BoundExpression bindWindowJoinCriteria(QueryModel occurrence, WindowJoinStep step, OutputSchema scope, CharSequence masterAlias,
                                                    SqlExecutionContext executionContext) throws SqlException {
@@ -483,10 +451,8 @@ final class TemporalJoinBinder {
         final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
         for (int i = 0, n = shorthand.size(); i < n; i++) {
             final ExpressionNode column = shorthand.getQuick(i);
-            final ExpressionNode masterColumn = ctx.bindingExpressions.next().ofColumn(ctx.qualifiedJoinName(masterAlias, column.token), column.position);
-            final ExpressionNode slaveColumn = ctx.bindingExpressions.next().ofColumn(ctx.qualifiedJoinName(step.getSlaveAlias(), column.token), column.position);
-            final int masterId = master.getColumnId(ctx.bindColumnIndex(masterColumn, master, masterAlias));
-            final int slaveId = slave.getColumnId(ctx.bindColumnIndex(slaveColumn, slave, step.getSlaveAlias()));
+            final int masterId = master.getColumnId(windowJoinShorthandIndex(column, master, masterAlias));
+            final int slaveId = slave.getColumnId(windowJoinShorthandIndex(column, slave, step.getSlaveAlias()));
             final BoundExpression equality = ctx.functionBinder.bindCall("=", column.position,
                     ctx.planNodes.columns.next().of(masterId, scope.getColumnType(scope.getColumnIndexById(masterId)), column.position),
                     ctx.planNodes.columns.next().of(slaveId, scope.getColumnType(scope.getColumnIndexById(slaveId)), column.position),
@@ -512,22 +478,27 @@ final class TemporalJoinBinder {
         }
     }
 
-    private void bindWindowJoinBounds(WindowJoinStep step, WindowJoinContext syntax, OutputSchema master,
-                                      SqlExecutionContext executionContext) throws SqlException {
-        bindWindowJoinBound(step::setLo, syntax.getLoKind(), syntax.getLoKindPos(), WindowJoinContext.PRECEDING, syntax.getLoExpr(),
-                syntax.getLoExprTimeUnit(), syntax.getLoExprPos(), master, step.getSlaveAlias(), executionContext);
-        bindWindowJoinBound(step::setHi, syntax.getHiKind(), syntax.getHiKindPos(), WindowJoinContext.FOLLOWING, syntax.getHiExpr(),
-                syntax.getHiExprTimeUnit(), syntax.getHiExprPos(), master, step.getSlaveAlias(), executionContext);
+    /**
+     * The conjunction of {@code keyFilter} and of the equality of the two slave columns, bound over the slave of a
+     * HORIZON JOIN step, at {@code position}.
+     */
+    private BoundExpression combineHorizonKeyFilter(BoundExpression keyFilter, int leftId, int leftPosition, int rightId, int rightPosition,
+                                                    int position, OutputSchema slave, SqlExecutionContext executionContext) throws SqlException {
+        final BoundExpression equality = ctx.functionBinder.bindCall("=", position,
+                ctx.planNodes.columns.next().of(leftId, slave.getColumnType(slave.getColumnIndexById(leftId)), leftPosition),
+                ctx.planNodes.columns.next().of(rightId, slave.getColumnType(slave.getColumnIndexById(rightId)), rightPosition),
+                slave, executionContext);
+        return ctx.expressionRewriter.combineConjunction(keyFilter, equality, position);
     }
 
     /**
      * Turns each key of the step whose columns cannot key it, see {@link LogicalPlans#isJoinKeyable}, while those of a
      * key on the same master column can, into a filter of the slave on the equality of the two slave columns, and
-     * returns the conjunction of {@code slaveFilter} and those equalities. Other such keys stay, and binding rejects
+     * returns the conjunction of {@code keyFilter} and those equalities. Other such keys stay, and binding rejects
      * them.
      */
-    private ExpressionNode filterUnkeyableHorizonKeys(HorizonJoinSlave step, ExpressionNode slaveFilter, OutputSchema master,
-                                                      OutputSchema slave, CharSequence slaveAlias) {
+    private BoundExpression filterUnkeyableHorizonKeys(HorizonJoinSlave step, BoundExpression keyFilter, OutputSchema master,
+                                                       OutputSchema slave, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<JoinKey> keys = step.getKeys();
         for (int i = 0; i < keys.size(); ) {
             final JoinKey key = keys.getQuick(i);
@@ -537,12 +508,12 @@ final class TemporalJoinBinder {
                 i++;
                 continue;
             }
-            final ExpressionNode keyableNode = slaveKeyColumn(keys.getQuick(keyIndex), slave, slaveAlias);
-            final ExpressionNode keyNode = slaveKeyColumn(key, slave, slaveAlias);
-            slaveFilter = ctx.combinePredicates(slaveFilter, ctx.binaryNode(ExpressionNode.OPERATION, "=", 0, keyableNode, keyNode, key.getPosition()));
+            final JoinKey keyable = keys.getQuick(keyIndex);
+            keyFilter = combineHorizonKeyFilter(keyFilter, keyable.getSlaveColumnId(), keyable.getPosition(), key.getSlaveColumnId(),
+                    key.getPosition(), key.getPosition(), slave, executionContext);
             keys.remove(i);
         }
-        return slaveFilter;
+        return keyFilter;
     }
 
     private int firstUnresolvableReference(ExpressionNode node, OutputSchema scope, CharSequence alias) {
@@ -569,21 +540,6 @@ final class TemporalJoinBinder {
         resolveHorizonWhere(where, output);
         if (outsidePosition != Integer.MAX_VALUE) {
             throw SqlException.position(outsidePosition).put("WHERE clause of HORIZON JOIN can only reference left-hand side columns");
-        }
-    }
-
-    private void resolveHorizonWhere(ExpressionNode node, OutputSchema output) throws SqlException {
-        if (node == null || node.queryModel != null) {
-            return;
-        }
-        if (node.type == ExpressionNode.LITERAL) {
-            if (!ctx.functionBinder.isOuterColumn(node, output, null)) {
-                FunctionBinder.resolveColumn(node, output, null);
-            }
-            return;
-        }
-        for (int i = 0, n = node.operandCount(); i < n; i++) {
-            resolveHorizonWhere(node.operandAt(i), output);
         }
     }
 
@@ -620,50 +576,18 @@ final class TemporalJoinBinder {
         }
     }
 
-    /**
-     * The reference to the slave column of the key of a HORIZON JOIN step, qualified by the slave's alias, at the
-     * key's position.
-     */
-    private ExpressionNode slaveKeyColumn(JoinKey key, OutputSchema slave, CharSequence slaveAlias) {
-        return ctx.bindingExpressions.next().ofColumn(
-                ctx.qualifiedJoinName(slaveAlias, slave.getColumnName(slave.getColumnIndexById(key.getSlaveColumnId()))), key.getPosition());
-    }
-
-    private void validateHorizonGroupBy(ObjList<QueryColumn> selected, ObjList<ExpressionNode> groupBy) throws SqlException {
-        for (int i = 0, n = groupBy.size(); i < n; i++) {
-            final ExpressionNode key = groupBy.getQuick(i);
-            final int index = horizonGroupByIndex(key);
-            if (index > 0) {
-                if (index > selected.size()) {
-                    throw SqlException.$(key.position, "GROUP BY position ").put(index).put(" is not in select list");
-                }
-                if (ctx.isAggregate(selected.getQuick(index - 1).getAst())) {
-                    throw SqlException.$(key.position, "HORIZON JOIN GROUP BY cannot reference aggregate column at position ").put(index);
-                }
-                continue;
-            }
-            boolean isFound = false;
-            for (int k = 0, m = selected.size(); k < m && !isFound; k++) {
-                final QueryColumn column = selected.getQuick(k);
-                isFound = !ctx.isAggregate(column.getAst()) && isHorizonGroupByMatch(key, column);
-            }
-            if (!isFound) {
-                throw SqlException.$(key.position, "HORIZON JOIN GROUP BY column must match a non-aggregate SELECT column");
-            }
+    private void resolveHorizonWhere(ExpressionNode node, OutputSchema output) throws SqlException {
+        if (node == null || node.queryModel != null) {
+            return;
         }
-        for (int i = 0, n = selected.size(); i < n; i++) {
-            final QueryColumn column = selected.getQuick(i);
-            if (ctx.hasAggregate(column.getAst())) {
-                continue;
+        if (node.type == ExpressionNode.LITERAL) {
+            if (!ctx.functionBinder.isOuterColumn(node, output, null)) {
+                FunctionBinder.resolveColumn(node, output, null);
             }
-            boolean isCovered = false;
-            for (int k = 0, m = groupBy.size(); k < m && !isCovered; k++) {
-                final ExpressionNode key = groupBy.getQuick(k);
-                isCovered = horizonGroupByIndex(key) == i + 1 || isHorizonGroupByMatch(key, column);
-            }
-            if (!isCovered) {
-                throw SqlException.$(column.getAst().position, "non-aggregate column must be included in HORIZON JOIN GROUP BY clause");
-            }
+            return;
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            resolveHorizonWhere(node.operandAt(i), output);
         }
     }
 
@@ -708,30 +632,8 @@ final class TemporalJoinBinder {
     }
 
     /**
-     * The step of the WINDOW JOIN whose window the aggregate call reads: the step of the slave columns it reads, the
-     * first step when it reads none.
-     */
-    int windowJoinStepOf(ExpressionNode node, WindowJoinPlan plan) throws SqlException {
-        return Math.max(windowJoinReferencedStep(node, plan, -1, node.position), 0);
-    }
-
-    /**
-     * The scope the aggregates of step {@code step} of the WINDOW JOIN bind over: the output of the join so far, the
-     * aggregates of the earlier steps included, then the columns of the step's slave. A PIVOT that adds the aggregates
-     * of each step in turn, see {@link #addWindowJoinAggregate}, opens the step's scope this way first.
-     */
-    OutputSchema windowJoinStepScope(WindowJoinPlan plan, int step) {
-        final WindowJoinStep target = plan.getSteps().getQuick(step);
-        target.getMasterScope().copyFrom(plan.getOutput());
-        final OutputSchema scope = target.getScope();
-        scope.copyFrom(plan.getOutput());
-        scope.addColumnsFrom(target.getSlave().getOutput(), target.getSlaveAlias());
-        return scope;
-    }
-
-    /**
-     * A constant timestamp offset, see {@link TimestampOffsetFunctionFactory}, over the designated timestamp keeps its
-     * order when its unit adds a fixed duration, so it designates the projection when the timestamp itself is not
+     * A constant timestamp offset over the designated timestamp keeps its order when its unit adds a fixed duration,
+     * see {@link LogicalPlans#timestampOffsetColumn}, so it designates the projection when the timestamp itself is not
      * selected.
      */
     static void designateTimestampOffset(ProjectPlan project) {
@@ -748,19 +650,38 @@ final class TemporalJoinBinder {
             }
         }
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            final BoundExpression expression = project.getExpressions().getQuick(i);
-            final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(expression);
-            if (offset != null && expression instanceof FunctionExpression call
-                    && LogicalPlans.isFixedDurationDateaddUnit(call.argumentAt(offset.getOffsetUnitIndex()))
-                    && call.argumentAt(offset.getOffsetStrideIndex()) instanceof ConstantExpression stride && stride.isLiteral()
-                    && (ColumnType.tagOf(stride.getDataType()) == ColumnType.INT || ColumnType.tagOf(stride.getDataType()) == ColumnType.LONG
-                    || ColumnType.tagOf(stride.getDataType()) == ColumnType.SHORT || ColumnType.tagOf(stride.getDataType()) == ColumnType.BYTE)
-                    && call.argumentAt(offset.getOffsetTimestampIndex()) instanceof ColumnExpression column && column.getColumnId() == timestampId
-                    && ColumnType.isTimestamp(output.getColumnType(i))) {
+            final ColumnExpression shifted = LogicalPlans.timestampOffsetColumn(project.getExpressions().getQuick(i), -1);
+            if (shifted != null && shifted.getColumnId() == timestampId) {
+                assert ColumnType.isTimestamp(output.getColumnType(i)) : "dateadd() returns the type of the timestamp it shifts";
                 output.setTimestampIndex(i);
                 return;
             }
         }
+    }
+
+    /**
+     * SQL places the offset source immediately before the last slave. The runtime layout always
+     * places it after the master, so wildcard expansion maps source order onto that layout.
+     */
+    static int horizonWildcardIndex(HorizonJoinPlan horizon, int index) {
+        final int masterCount = horizon.getMaster().getOutput().getColumnCount();
+        int precedingSlaveCount = 0;
+        for (int i = 0, n = horizon.getSlaves().size() - 1; i < n; i++) {
+            precedingSlaveCount += horizon.getSlaves().getQuick(i).getInput().getOutput().getColumnCount();
+        }
+        if (index < masterCount || index >= masterCount + precedingSlaveCount + 2) {
+            return index;
+        }
+        return index < masterCount + precedingSlaveCount ? index + 2 : index - precedingSlaveCount;
+    }
+
+    static boolean isExactHorizonColumn(ExpressionNode expression, OutputSchema output, int index) {
+        final CharSequence qualifier = output.getColumnQualifier(index);
+        final CharSequence name = output.getColumnName(index);
+        final CharSequence token = expression.token;
+        final int dot = FunctionBinder.qualifierEnd(expression, output);
+        return qualifier == null ? Chars.equals(token, name)
+                : dot >= 0 && Chars.equals(qualifier, token, 0, dot) && Chars.equals(name, token, dot + 1, token.length());
     }
 
     /**
@@ -855,6 +776,29 @@ final class TemporalJoinBinder {
         }
     }
 
+    static CharSequence windowJoinAggregateName(ExpressionNode node, QueryModel model) {
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            final QueryColumn column = model.getColumns().getQuick(i);
+            if (column.getAst() == node) {
+                return column.getName();
+            }
+        }
+        return node.token;
+    }
+
+    /**
+     * Adds {@code aggregate}, bound over the scope of step {@code step}, see {@link #windowJoinStepScope}, to the step and
+     * to the output of the WINDOW JOIN as a column named after {@code name}, and returns that column.
+     */
+    ColumnExpression addWindowJoinAggregate(WindowJoinPlan plan, int step, FunctionExpression aggregate, CharSequence name, int position) {
+        final WindowJoinStep target = plan.getSteps().getQuick(step);
+        final int columnId = ctx.planNodes.nextColumnId();
+        target.getAggregates().add(aggregate);
+        target.getAggregateColumnIds().add(columnId);
+        plan.getOutput().add(columnId, ctx.createOutputName(name), aggregate.getDataType(), false);
+        return ctx.planNodes.columns.next().of(columnId, aggregate.getDataType(), position);
+    }
+
     /**
      * Binds the HORIZON JOIN of {@code source}, whose master {@code where} and the {@code conjuncts} the caller adds to
      * it filter.
@@ -873,10 +817,6 @@ final class TemporalJoinBinder {
         }
         rejectWindows(model, source, "WINDOW functions are not allowed in HORIZON JOIN queries");
         final ObjList<QueryColumn> selected = model.getColumns();
-        final ObjList<ExpressionNode> groupBy = groupingBlock.getGroupBy();
-        if (groupBy.size() > 0) {
-            validateHorizonGroupBy(selected, groupBy);
-        }
         int offsetIndex = -1;
         for (int i = 1; i < sourceCount && offsetIndex < 0; i++) {
             if (isHorizonOffsetModel(sources.getQuick(i))) {
@@ -954,13 +894,22 @@ final class TemporalJoinBinder {
             final OutputSchema slaveOutput = slave.getOutput();
             JoinBinder.validateTimeSeriesTimestamps(step.getPosition(), masterOutput.getColumnId(masterTimestampIndex), slave);
             output.addColumnsFrom(slaveOutput, slaveAlias);
-            final ExpressionNode slaveFilter = filterUnkeyableHorizonKeys(step, bindHorizonKeys(occurrence.getJoinCriteria(), null, step,
-                    masterOutput, masterAlias, slaveOutput, slaveAlias), masterOutput, slaveOutput, slaveAlias);
+            horizonSlavePredicates.clear();
+            final BoundExpression onKeyFilter = bindHorizonKeys(occurrence.getJoinCriteria(), null, horizonSlavePredicates, step,
+                    masterOutput, masterAlias, slaveOutput, slaveAlias, executionContext);
+            final BoundExpression keyFilter = filterUnkeyableHorizonKeys(step, onKeyFilter, masterOutput, slaveOutput, executionContext);
+            ExpressionNode slaveFilter = null;
+            for (int k = 0, m = horizonSlavePredicates.size(); k < m; k++) {
+                slaveFilter = ctx.combinePredicates(slaveFilter, horizonSlavePredicates.getQuick(k));
+            }
+            BoundExpression predicate = keyFilter;
             if (slaveFilter != null) {
-                final BoundExpression predicate = binder.bindPredicate(slaveFilter, slave, occurrence, executionContext);
-                if (LogicalPlans.constantTruth(predicate) != 1) {
-                    plan.replaceInput(plan.getSlaves().size(), ctx.planNodes.filters.next().of(slave, predicate, predicate.getPosition()));
-                }
+                predicate = keyFilter == null ? binder.bindPredicate(slaveFilter, slave, occurrence, executionContext)
+                        : ctx.expressionRewriter.combineConjunction(binder.bindPredicateConjuncts(slaveFilter, slave, occurrence, executionContext),
+                        keyFilter, keyFilter.getPosition());
+            }
+            if (predicate != null && LogicalPlans.constantTruth(predicate) != 1) {
+                plan.replaceInput(plan.getSlaves().size(), ctx.planNodes.filters.next().of(slave, predicate, predicate.getPosition()));
             }
             final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
             for (int k = 0, m = shorthand.size(); k < m; k++) {
@@ -996,31 +945,6 @@ final class TemporalJoinBinder {
             }
         }
         return plan;
-    }
-
-    static boolean isExactHorizonColumn(ExpressionNode expression, OutputSchema output, int index) {
-        final CharSequence qualifier = output.getColumnQualifier(index);
-        final CharSequence name = output.getColumnName(index);
-        final CharSequence token = expression.token;
-        final int dot = FunctionBinder.qualifierEnd(expression, output);
-        return qualifier == null ? Chars.equals(token, name)
-                : dot >= 0 && Chars.equals(qualifier, token, 0, dot) && Chars.equals(name, token, dot + 1, token.length());
-    }
-
-    /**
-     * SQL places the offset source immediately before the last slave. The runtime layout always
-     * places it after the master, so wildcard expansion maps source order onto that layout.
-     */
-    static int horizonWildcardIndex(HorizonJoinPlan horizon, int index) {
-        final int masterCount = horizon.getMaster().getOutput().getColumnCount();
-        int precedingSlaveCount = 0;
-        for (int i = 0, n = horizon.getSlaves().size() - 1; i < n; i++) {
-            precedingSlaveCount += horizon.getSlaves().getQuick(i).getInput().getOutput().getColumnCount();
-        }
-        if (index < masterCount || index >= masterCount + precedingSlaveCount + 2) {
-            return index;
-        }
-        return index < masterCount + precedingSlaveCount ? index + 2 : index - precedingSlaveCount;
     }
 
     /**
@@ -1147,6 +1071,7 @@ final class TemporalJoinBinder {
         }
         final WindowJoinPlan plan = bindWindowJoin(model, model.getColumns(), source, where, null, executionContext);
         final OutputSchema output = plan.getOutput();
+        binder.nameWholeQuotedColumns(model, output);
         final CharSequence masterAlias = plan.getSteps().getQuick(0).getMasterAlias();
         final ObjList<ColumnExpression> aggregateColumns = scope.substitutionColumns;
         final ObjList<ExpressionNode> aggregateSources = scope.substitutionNodes;
@@ -1219,17 +1144,9 @@ final class TemporalJoinBinder {
         return isOrderBound ? orderBinder.bindLimit(result, model, executionContext) : result;
     }
 
-    /**
-     * Adds {@code aggregate}, bound over the scope of step {@code step}, see {@link #windowJoinStepScope}, to the step and
-     * to the output of the WINDOW JOIN as a column named after {@code name}, and returns that column.
-     */
-    ColumnExpression addWindowJoinAggregate(WindowJoinPlan plan, int step, FunctionExpression aggregate, CharSequence name, int position) {
-        final WindowJoinStep target = plan.getSteps().getQuick(step);
-        final int columnId = ctx.planNodes.nextColumnId();
-        target.getAggregates().add(aggregate);
-        target.getAggregateColumnIds().add(columnId);
-        plan.getOutput().add(columnId, ctx.createOutputName(name), aggregate.getDataType(), false);
-        return ctx.planNodes.columns.next().of(columnId, aggregate.getDataType(), position);
+    void clear() {
+        horizonSlavePredicates.clear();
+        windowJoinConjuncts.clear();
     }
 
     void collectWindowJoinAggregateOccurrences(ExpressionNode node, WindowJoinPlan plan, ObjList<ExpressionNode> sources,
@@ -1284,8 +1201,26 @@ final class TemporalJoinBinder {
         }
     }
 
-    void clear() {
-        windowJoinConjuncts.clear();
+    /**
+     * The step of the WINDOW JOIN whose window the aggregate call reads: the step of the slave columns it reads, the
+     * first step when it reads none.
+     */
+    int windowJoinStepOf(ExpressionNode node, WindowJoinPlan plan) throws SqlException {
+        return Math.max(windowJoinReferencedStep(node, plan, -1, node.position), 0);
+    }
+
+    /**
+     * The scope the aggregates of step {@code step} of the WINDOW JOIN bind over: the output of the join so far, the
+     * aggregates of the earlier steps included, then the columns of the step's slave. A PIVOT that adds the aggregates
+     * of each step in turn, see {@link #addWindowJoinAggregate}, opens the step's scope this way first.
+     */
+    OutputSchema windowJoinStepScope(WindowJoinPlan plan, int step) {
+        final WindowJoinStep target = plan.getSteps().getQuick(step);
+        target.getMasterScope().copyFrom(plan.getOutput());
+        final OutputSchema scope = target.getScope();
+        scope.copyFrom(plan.getOutput());
+        scope.addColumnsFrom(target.getSlave().getOutput(), target.getSlaveAlias());
+        return scope;
     }
 
     @FunctionalInterface

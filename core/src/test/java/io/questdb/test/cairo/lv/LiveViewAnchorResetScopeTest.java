@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
@@ -996,7 +997,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                     FROM base
                     WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1m', ts))""";
 
-            sqlExecutionContext.setLiveViewCompile(true);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
                     RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
@@ -1018,7 +1019,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                 );
                 Assert.assertEquals("sum", anchorable.getQuick(0).getName());
             } finally {
-                sqlExecutionContext.setLiveViewCompile(false);
+                sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }
@@ -1146,10 +1147,10 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
     /**
      * The frontier sweep and a ring-shaped member of the anchorable subset.
      * <p>
-     * A ring-shaped function does reach the subset. {@code SqlParser.validateLiveViewAnchors}
-     * refuses an ANCHOR on a non-default frame, but {@code WindowExpression.isNonDefaultFrame()}
-     * reads the framing mode and the two bounds only - it never looks at the exclusion mode -
-     * so {@code RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW} reads
+     * A ring-shaped function does reach the subset. {@code LiveViewWindowRules.validateAnchor}
+     * refuses an ANCHOR on a non-default frame, but it reads the framing mode and the two
+     * bounds only - it never looks at the exclusion mode - so
+     * {@code RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW} reads
      * as the default frame there and keeps its ANCHOR. The fold in
      * {@code WindowContextImpl.getRowsHi()} then moves the frame end below the current row,
      * which sends {@code avg} to its RANGE-frame implementation: one resizable ring slab per

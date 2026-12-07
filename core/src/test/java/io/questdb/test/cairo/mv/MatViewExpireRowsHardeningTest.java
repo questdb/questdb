@@ -614,6 +614,14 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                 // A threshold that references a column is not a constant bound.
                 Assert.assertEquals(Numbers.LONG_NULL, compiler.expiryTimestampThreshold(
                         sqlExecutionContext, metadata, "ts < ts", "ts"));
+                // Nor is one that reads a bind variable: the sweep evaluates the stored text with no statement of its
+                // own, so whatever value the context holds is no bound of the policy.
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, day2);
+                Assert.assertEquals(Numbers.LONG_NULL, compiler.expiryTimestampThreshold(
+                        sqlExecutionContext, metadata, "ts < $1", "ts"));
+                Assert.assertEquals(Numbers.LONG_NULL, compiler.expiryTimestampThreshold(
+                        sqlExecutionContext, metadata, "ts < $1 + 1", "ts"));
             }
         });
     }

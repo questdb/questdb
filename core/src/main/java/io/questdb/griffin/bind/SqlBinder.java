@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.view.ViewRead;
 import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.CharacterStore;
@@ -41,13 +42,14 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.PreparedFunctions;
-import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlParserCallback;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.StatementExpressionBinder;
+import io.questdb.griffin.SubqueryCompiler;
 import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryColumn;
@@ -86,6 +88,7 @@ import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
@@ -110,11 +113,12 @@ public final class SqlBinder implements Mutable {
     private final LateralBinder lateralBinder;
     private final int maxModelDepth;
     private final OrderBinder orderBinder;
+    private final LowerCaseCharSequenceIntHashMap parsedAliasSequences = new LowerCaseCharSequenceIntHashMap();
     private final PivotBinder pivotBinder;
-    private final ReferencedColumns referencedColumns;
+    private final ReferencedColumns referencedColumns = new ReferencedColumns();
     private final SampleByBinder sampleByBinder;
     private final TemporalJoinBinder temporalJoinBinder;
-    private final IntHashSet tmpIds;
+    private final IntHashSet tmpIds = new IntHashSet();
     private final IntList tmpOutputColumns;
     private final UpdateBinder updateBinder;
     private final WildcardReads wildcardReads = new WildcardReads();
@@ -125,12 +129,13 @@ public final class SqlBinder implements Mutable {
     private LogicalPlan predicateSource;
 
     /**
-     * The compiler's binder, which binds every query of its statements with the scope of the query's nesting depth.
+     * The planner's binder, which binds every query of its statements with the scope of the query's nesting depth.
      */
     public SqlBinder(
             CairoConfiguration configuration,
             FunctionParser functionParser,
-            SqlCompilerImpl compiler,
+            SubqueryCompiler subqueryCompiler,
+            StatementExpressionBinder statementExpressionBinder,
             ExpiryPolicyParser expiryPolicyParser,
             BindScopeStack scopes,
             ObjectPool<ExpressionNode> sqlNodePool,
@@ -152,22 +157,19 @@ public final class SqlBinder implements Mutable {
         this.functionParser = functionParser;
         this.maxModelDepth = configuration.getSqlWindowMaxRecursion() + 1;
         this.hintScopes = new ObjectPool<>(LowerCaseCharSequenceObjHashMap::new, 4, configuration.getSqlModelPoolCapacity());
-        this.tmpOutputColumns = temporaries.values;
-        this.tmpIds = temporaries.ids;
-        this.referencedColumns = new ReferencedColumns(temporaries.idMap);
-        this.ctx = new BindContext(compiler, functionParser, scopes, sqlNodePool, characterStore, emptySchema, planNodePools, planTables,
+        this.tmpOutputColumns = temporaries.newIntList();
+        this.ctx = new BindContext(subqueryCompiler, functionParser, scopes, sqlNodePool, characterStore, emptySchema, planNodePools, planTables,
                 preparedFunctions, functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, temporaries);
         this.expiryReadBinder = new ExpiryReadBinder(ctx, this, expiryPolicyParser);
-        this.expiryPolicyBinder = new ExpiryPolicyBinder(ctx, this, expiryReadBinder, expiryPolicyParser, compiler);
+        this.expiryPolicyBinder = new ExpiryPolicyBinder(ctx, this, expiryReadBinder, expiryPolicyParser, statementExpressionBinder);
         this.windowBinder = new WindowBinder(ctx, temporaries);
         this.lateralBinder = new LateralBinder(ctx, this, configuration.getSqlModelPoolCapacity());
         this.joinBinder = new JoinBinder(ctx, this, configuration, lateralBinder, joinGraphBuilder, temporaries);
         this.sampleByBinder = new SampleByBinder(ctx, this, configuration, functionParser.getFunctionResolver(), windowBinder);
-        this.orderBinder = new OrderBinder(ctx, sampleByBinder, temporaries);
-        this.aggregateBinder = new AggregateBinder(ctx, orderBinder, sampleByBinder, temporaries);
+        this.orderBinder = new OrderBinder(ctx, sampleByBinder);
+        this.aggregateBinder = new AggregateBinder(ctx, orderBinder, sampleByBinder);
         this.temporalJoinBinder = new TemporalJoinBinder(ctx, this, orderBinder, aggregateBinder, joinBinder, windowBinder);
-        this.pivotBinder = new PivotBinder(ctx, this, configuration, windowBinder, temporalJoinBinder, aggregateBinder, joinBinder,
-                temporaries, compiler);
+        this.pivotBinder = new PivotBinder(ctx, this, configuration, windowBinder, temporalJoinBinder, aggregateBinder, joinBinder, subqueryCompiler);
         this.updateBinder = new UpdateBinder(ctx, this, windowBinder, orderBinder, updateTarget);
     }
 
@@ -280,8 +282,10 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
-     * Enters a sub-query whose rows binding consumes, which the client runs while it binds the statement, so its scans
-     * read their rows even in an UPDATE the WAL sequences, see {@link #bindScan}.
+     * Enters a sub-query whose rows binding consumes, such as a PIVOT IN sub-query, which the client runs while it
+     * binds the statement, so its scans read their rows even in an UPDATE the WAL sequences, see {@link #bindScan}.
+     * Every other scan of such an UPDATE, a scan in the sub-query argument of a table function included, binds as a
+     * stub: the WAL apply runs the statement again and reads the rows then.
      */
     public void enterConsumedSubquery() {
         consumedSubqueryDepth++;
@@ -354,6 +358,10 @@ public final class SqlBinder implements Mutable {
             }
         }
         return false;
+    }
+
+    private static boolean isParsedLiteralName(QueryColumn column) {
+        return column.isAliasSynthesized() && column.getAst().type == ExpressionNode.LITERAL;
     }
 
     private static boolean isProjectionReference(ExpressionNode expression, OutputSchema source, OutputSchema scope) {
@@ -434,7 +442,7 @@ public final class SqlBinder implements Mutable {
         if (index < 0) {
             index = scope.cursorSources.size();
             scope.cursorSources.add(node);
-            scope.cursorNames.add(parsedColumnName(name != null ? name : node.token));
+            scope.cursorNames.add(name != null ? name : parsedColumnName(node.token));
         }
         scope.cursorNodes.add(node);
         scope.cursorSourceIndexes.add(index);
@@ -460,7 +468,7 @@ public final class SqlBinder implements Mutable {
             final CharSequence name = uniqueCursorName(scope.cursorNames.getQuick(i), join.getOutput());
             scope.cursorNames.setQuick(i, name);
             ctx.addTableNameFunctionObject(scope.cursorSources.getQuick(i));
-            final FunctionSourcePlan record = ctx.functionSources.bindRecord(scope.cursorSources.getQuick(i), name, executionContext);
+            final FunctionSourcePlan record = ctx.functionSources.bindRecord(scope.cursorSources.getQuick(i), name, ctx.functionBinder, executionContext);
             final CharacterStoreEntry entry = ctx.characterStore.newEntry();
             entry.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put(i + 1);
             final CharSequence alias = entry.toImmutable();
@@ -515,11 +523,11 @@ public final class SqlBinder implements Mutable {
 
     private LogicalPlan bindFunctionSource(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
         ctx.addTableNameFunctionObject(expression);
-        return ctx.functionSources.bind(expression, executionContext);
+        return ctx.functionSources.bind(expression, ctx.functionBinder, executionContext);
     }
 
     LogicalPlan bindQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
-        enterModel();
+        enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
         final ExpressionNode originatingView = model.getOriginatingViewNameExpr();
@@ -551,7 +559,7 @@ public final class SqlBinder implements Mutable {
     }
 
     private LogicalPlan bindQueryBlock(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
-        enterModel();
+        enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
         scope.currentHints = mergeHints(model, scope.currentHints);
@@ -604,17 +612,18 @@ public final class SqlBinder implements Mutable {
         } else {
             sourcePlan = bindBlockSource(model, source, where, executionContext);
         }
+        nameWholeQuotedColumns(model, sourcePlan.getOutput());
         if (source.getSampleBy() != null && !source.hasGroupingSets()) {
             ctx.retainImplicitTimestamp(sourcePlan);
         }
         if (source.getSampleBy() != null && source.hasGroupingSets()) {
             sampleByBinder.validateGroupingSets(source);
         }
+        // Grouping sets repeat the rows of each bucket, which only a grouping over the bucket computes.
         final GroupingPlan sampleBy = source.getSampleBy() == null ? null
-                : SampleByBinder.requiresSampleByCursor(source, sourcePlan) ? sampleByBinder.bindSampleBy(model, source, sourcePlan, executionContext)
-                  : ctx.planNodes.aggregates.next();
-        final BoundExpression sampleByBucket = sampleBy instanceof AggregatePlan aggregate
-                ? sampleByBinder.bindSampleByBucket(model, source, sourcePlan, aggregate, executionContext) : null;
+                : source.hasGroupingSets() ? ctx.planNodes.aggregates.next() : ctx.planNodes.sampleByPlans.next();
+        final BoundExpression sampleByBucket = sampleBy == null ? null
+                : sampleByBinder.bindSampleBy(model, source, sourcePlan, sampleBy, executionContext);
         bindScope.resetAliases();
         bindScope.projectionAliasIndexes.clear();
 
@@ -631,6 +640,9 @@ public final class SqlBinder implements Mutable {
         }
 
         aggregateBinder.validateGroupByKeys(model, source);
+        if (isHorizonJoin) {
+            aggregateBinder.validateHorizonGroupBy(model, source, sourcePlan.getOutput());
+        }
         if (model.isDistinct() && isOrderBound) {
             aggregateBinder.validateDistinctOrder(model, source, sourcePlan.getOutput());
         }
@@ -640,7 +652,7 @@ public final class SqlBinder implements Mutable {
             windowBinder.validateWindowAggregation(model, source);
         }
         if (!hasWindows && model.getNamedWindows().size() > 0 && windowBinder.isLiveViewDefinitionQuery(executionContext)) {
-            windowBinder.validateUnreadLiveViewWindows(model, input.getOutput(), false, executionContext);
+            windowBinder.validateUnreadLiveViewWindows(model, source, input.getOutput(), false, executionContext);
         }
         if (hasWindows) {
             input = windowBinder.bindWindows(model, source, input, executionContext);
@@ -749,7 +761,7 @@ public final class SqlBinder implements Mutable {
                 bindScope.preferredTimestampColumnId = project.getOutput().getColumnId(last);
             }
             if (!isHorizonJoin && hasComputedProjection && index >= 0 && index == output.getTimestampIndex()
-                    && !Chars.equals(parsedColumnName(expression.token), output.getColumnName(index))) {
+                    && !Chars.equals(unqualified(expression, output), output.getColumnName(index))) {
                 // Ordinary computed SELECTs preserve designation only under the source spelling.
                 // Horizon streams resolve timestamp identity independently of its spelling.
                 bindScope.nonTimestampReferenceIds.add(project.getOutput().getColumnId(last));
@@ -797,6 +809,23 @@ public final class SqlBinder implements Mutable {
             return bindSetOperation(model, executionContext);
         } finally {
             ctx.isSetOperationBranch = wasSetOperationBranch;
+        }
+    }
+
+    /**
+     * Adds the table column at {@code columnIndex} to the output of the scan, see {@link #bindTableColumn}, and to the
+     * indexed columns of the scan when {@code isIndexed}.
+     */
+    private void bindScanColumn(ScanPlan scan, int columnIndex, CharSequence name, int type, boolean isSymbolTableStatic, boolean isIndexed,
+                                boolean isTimestamp) {
+        final OutputSchema output = scan.getOutput();
+        bindTableColumn(output, name, type, isSymbolTableStatic, isTimestamp);
+        scan.getSourceColumnIndexes().add(columnIndex);
+        if (isIndexed) {
+            scan.getIndexedColumnIds().add(output.getColumnId(output.getColumnCount() - 1));
+        }
+        if (isTimestamp) {
+            scan.setNativeTimestamp(output.getTimestampColumnId(), type);
         }
     }
 
@@ -931,10 +960,7 @@ public final class SqlBinder implements Mutable {
                 return bindTimestamp(expiryReadBinder.bindQueryRead(table.getTableToken(), expiryPolicy, source.getViewNameExpr(), tableName.position, executionContext), source);
             }
             final ScanPlan scan = bindScan(source, tableName, table.getTableToken(), table.getMetadataVersion(), executionContext);
-            for (int i = 0, n = table.getColumnCount(); i < n; i++) {
-                bindScanColumn(scan, i, table.getColumnName(i), table.getColumnType(i), table.isSymbolTableStatic(i),
-                        table.isIndexed(i), i == table.getTimestampIndex());
-            }
+            bindScanColumns(scan, table);
             // the marker names the table a policy reads, and that read keeps its row ids
             scan.setRandomAccess(!isRowIdSuppressed || expiryPredicate != null);
             if (expiryPredicate != null) {
@@ -953,9 +979,8 @@ public final class SqlBinder implements Mutable {
             for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
                 final ExpressionNode order = source.getOrderBy().getQuick(i);
                 if (order.type == ExpressionNode.LITERAL && FunctionBinder.findColumn(order, input.getOutput(), sourceAlias(source)) == -1) {
-                    final int dot = FunctionBinder.qualifierEnd(order, input.getOutput());
-                    if (dot > -1 && FunctionBinder.isUnknownQualifier(GenericLexer.unquote(order.token.subSequence(0, dot)), input.getOutput(), sourceAlias(source))) {
-                        throw SqlException.$(order.position, "Invalid table name or alias");
+                    if (FunctionBinder.hasUnknownQualifier(order, input.getOutput(), sourceAlias(source))) {
+                        throw FunctionBinder.invalidQualifier(order.position);
                     }
                     throw orderNotSelected(order);
                 }
@@ -968,6 +993,20 @@ public final class SqlBinder implements Mutable {
             result = sampleByBinder.bindSubsample(input, sourcePlan, source, executionContext);
         }
         return isOrderBound ? orderBinder.bindLimit(result, model, executionContext) : result;
+    }
+
+    /**
+     * Adds a column of a table to {@code output}, as a read of the table lists it: a new column id, the symbol table
+     * capability of the column and, for the designated timestamp, the designation and the native timestamp provenance
+     * a filter of the read parses timestamp literals at.
+     */
+    private void bindTableColumn(OutputSchema output, CharSequence name, int type, boolean isSymbolTableStatic, boolean isTimestamp) {
+        output.add(ctx.planNodes.nextColumnId(), name, type, true);
+        output.setSymbolTableStatic(output.getColumnCount() - 1, isSymbolTableStatic);
+        if (isTimestamp) {
+            output.setTimestampIndex(output.getColumnCount() - 1);
+            ctx.scope().intrinsicTimestampColumnIds.add(output.getTimestampColumnId());
+        }
     }
 
     private LogicalPlan bindTimestamp(LogicalPlan input, QueryModel source) throws SqlException {
@@ -1062,12 +1101,12 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
-     * Enters a sub-query or query block one level below the current model, rejecting a level past
-     * {@link #maxModelDepth}.
+     * Enters {@code model}, a sub-query or query block one level below the current model, rejecting a level past
+     * {@link #maxModelDepth} at the model.
      */
-    private void enterModel() throws SqlException {
+    private void enterModel(QueryModel model) throws SqlException {
         if (modelDepth >= maxModelDepth) {
-            throw SqlException.$(0, "SQL model is too complex to evaluate");
+            throw SqlException.$(model.getModelPosition(), "SQL model is too complex to evaluate");
         }
         modelDepth++;
     }
@@ -1118,6 +1157,38 @@ public final class SqlBinder implements Mutable {
             }
         }
         return referenceScope;
+    }
+
+    /**
+     * Names the literal columns from {@code from} on that SqlParser named again, in order, by the rules of
+     * SqlParser#generateColumnAlias, against the names the other columns of the block hold now, so they end up named
+     * as SqlParser names them where the columns before them have the names they hold now.
+     */
+    private void renameParsedLiterals(QueryModel model, int from) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        final LowerCaseCharSequenceObjHashMap<QueryColumn> aliases = model.getAliasToColumnMap();
+        for (int i = from, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            if (isParsedLiteralName(column)) {
+                aliases.remove(column.getAlias());
+            }
+        }
+        parsedAliasSequences.clear();
+        for (int i = from, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            if (isParsedLiteralName(column)) {
+                final CharSequence token = column.getAst().token;
+                column.setAlias(
+                        configuration.isColumnAliasExpressionEnabled()
+                                ? SqlUtil.createExprColumnAlias(ctx.characterStore, token, aliases, parsedAliasSequences,
+                                configuration.getColumnAliasGeneratedMaxSize(), false)
+                                : SqlUtil.createColumnAlias(ctx.characterStore, GenericLexer.unquote(token),
+                                Chars.indexOfLastUnquoted(token, '.'), aliases, parsedAliasSequences, false),
+                        QueryColumn.SYNTHESIZED_ALIAS_POSITION
+                );
+                model.addField(column);
+            }
+        }
     }
 
     private int scanHints(QueryModel source, SqlExecutionContext executionContext) {
@@ -1407,6 +1478,15 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
+     * Binds a predicate over the output of {@code input} as a filter of it, as {@link #bindPredicate} does, except that
+     * each of its conjuncts binds as an argument of AND, even a lone one: other bound conjuncts join the predicate.
+     */
+    BoundExpression bindPredicateConjuncts(ExpressionNode expression, LogicalPlan input, QueryModel source, SqlExecutionContext executionContext)
+            throws SqlException {
+        return bindFilterConjunct(expression, input.getOutput(), input, sourceAlias(source), true, executionContext);
+    }
+
+    /**
      * Binds the scan of a table without columns; {@link #bindScanColumn} adds each column of the table to it.
      */
     ScanPlan bindScan(QueryModel source, ExpressionNode tableName, TableToken token, long metadataVersion, SqlExecutionContext executionContext) {
@@ -1458,32 +1538,24 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
-     * Adds the table column at {@code columnIndex} to the output of the scan.
+     * Adds the columns of {@code table} to the output of {@code scan}, as a read of the table lists them, see
+     * {@link #bindTableColumn}, with the indexes they carry.
      */
-    void bindScanColumn(ScanPlan scan, int columnIndex, CharSequence name, int type, boolean isSymbolTableStatic, boolean isIndexed,
-                        boolean isTimestamp) {
-        final OutputSchema output = scan.getOutput();
-        bindTableColumn(output, name, type, isSymbolTableStatic, isTimestamp);
-        scan.getSourceColumnIndexes().add(columnIndex);
-        if (isIndexed) {
-            scan.getIndexedColumnIds().add(output.getColumnId(output.getColumnCount() - 1));
-        }
-        if (isTimestamp) {
-            scan.setNativeTimestamp(output.getTimestampColumnId(), type);
+    void bindScanColumns(ScanPlan scan, PlanTable table) {
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            bindScanColumn(scan, i, table.getColumnName(i), table.getColumnType(i), table.isSymbolTableStatic(i), table.isIndexed(i),
+                    i == table.getTimestampIndex());
         }
     }
 
     /**
-     * Adds a column of a table to {@code output}, as a read of the table lists it: a new column id, the symbol table
-     * capability of the column and, for the designated timestamp, the designation and the native timestamp provenance
-     * a filter of the read parses timestamp literals at.
+     * Adds the columns of {@code metadata}, the metadata of a table, to the output of {@code scan}, see
+     * {@link #bindScanColumns(ScanPlan, PlanTable)}.
      */
-    void bindTableColumn(OutputSchema output, CharSequence name, int type, boolean isSymbolTableStatic, boolean isTimestamp) {
-        output.add(ctx.planNodes.nextColumnId(), name, type, true);
-        output.setSymbolTableStatic(output.getColumnCount() - 1, isSymbolTableStatic);
-        if (isTimestamp) {
-            output.setTimestampIndex(output.getColumnCount() - 1);
-            ctx.scope().intrinsicTimestampColumnIds.add(output.getTimestampColumnId());
+    void bindScanColumns(ScanPlan scan, RecordMetadata metadata) {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            bindScanColumn(scan, i, metadata.getColumnName(i), metadata.getColumnType(i), metadata.isSymbolTableStatic(i),
+                    metadata.isColumnIndexed(i), i == metadata.getTimestampIndex());
         }
     }
 
@@ -1508,7 +1580,7 @@ public final class SqlBinder implements Mutable {
             final CharSequence name = requestedName != null ? requestedName
                     : cursorSource < 0 ? column.getName() : bindScope.cursorNames.getQuick(cursorSource);
             if (getColumnIndexQuiet(project.getOutput(), name) >= 0) {
-                throw SqlException.duplicateColumn(0, name);
+                throw SqlException.duplicateColumn(column.getAliasPosition() > 0 ? column.getAliasPosition() : expression.position, name);
             }
             final OutputSchema scope = referenceScope != null ? referenceScope : bindingScope;
             final BoundExpression bound = updateTargetType != ColumnType.UNDEFINED
@@ -1567,6 +1639,17 @@ public final class SqlBinder implements Mutable {
      */
     LatestByPlan bindSourceLatestBy(LogicalPlan sourcePlan, QueryModel source) throws SqlException {
         return source.getLatestBy().size() == 0 || isLatestOverLeadingInput(source) ? null : bindLatestBy(sourcePlan, source);
+    }
+
+    /**
+     * Adds the columns of {@code metadata} to {@code output}, as a read of a table of those columns lists them, see
+     * {@link #bindTableColumn}.
+     */
+    void bindTableColumns(OutputSchema output, RecordMetadata metadata) {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            bindTableColumn(output, metadata.getColumnName(i), metadata.getColumnType(i), metadata.isSymbolTableStatic(i),
+                    i == metadata.getTimestampIndex());
+        }
     }
 
     /**
@@ -1654,6 +1737,29 @@ public final class SqlBinder implements Mutable {
      */
     boolean isLatestOverLeadingInput(QueryModel source) {
         return source.getLatestBy().size() > 0 && source.getJoinModels().size() > 1;
+    }
+
+    /**
+     * Names a SELECT column the statement spells as one quoted name with dots after the whole name, where the name
+     * binds whole to a column of {@code input}, see {@link FunctionBinder#qualifierEnd}. SqlParser, which knows no
+     * columns, names it after its last dot, as it names a qualified column, which the column stays when no column has
+     * the whole name. A column keeps the parser's name where another column of the block has the whole name. The
+     * literal columns after it that SqlParser named take their names again, see {@link #renameParsedLiterals}.
+     */
+    void nameWholeQuotedColumns(QueryModel model, OutputSchema input) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            final ExpressionNode ast = column.getAst();
+            if (isParsedLiteralName(column) && ast.isQuoted
+                    && Chars.indexOfLastUnquoted(ast.token, '.') >= 0 && FunctionBinder.qualifierEnd(ast, input) < 0
+                    && model.getAliasToColumnMap().excludes(ast.token)) {
+                model.getAliasToColumnMap().remove(column.getAlias());
+                column.setAlias(ast.token, QueryColumn.SYNTHESIZED_ALIAS_POSITION);
+                model.addField(column);
+                renameParsedLiterals(model, i + 1);
+            }
+        }
     }
 
     void validateBlockWindows(QueryModel model, QueryModel source) throws SqlException {

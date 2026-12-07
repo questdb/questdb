@@ -35,7 +35,7 @@ import io.questdb.std.IntList;
  * place in the tree, where they reach it once. Only a pass that relates the read to its target follows
  * {@link #getTarget()}.
  */
-public abstract sealed class ReadPlan extends LogicalPlan permits DomainReadPlan, SourceReadPlan {
+public abstract sealed class ReadPlan extends LeafPlan permits DomainReadPlan, SourceReadPlan {
     private final IntList targetColumnIds = new IntList();
     private Algorithm algorithm;
 
@@ -64,21 +64,6 @@ public abstract sealed class ReadPlan extends LogicalPlan permits DomainReadPlan
      */
     public IntList getTargetColumnIds() {
         return targetColumnIds;
-    }
-
-    @Override
-    public LogicalPlan inputAt(int index) {
-        throw new IndexOutOfBoundsException("read has no input: " + index);
-    }
-
-    @Override
-    public int inputCount() {
-        return 0;
-    }
-
-    @Override
-    public void replaceInput(int index, LogicalPlan input) {
-        throw new IndexOutOfBoundsException("read has no input: " + index);
     }
 
     public void setAlgorithm(Algorithm algorithm) {

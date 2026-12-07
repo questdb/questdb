@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -87,7 +88,7 @@ public class LiveViewWindowArenaRewindTest extends AbstractCairoTest {
                     SELECT ts, sym, avg(v) OVER (
                       PARTITION BY sym ORDER BY ts RANGE 1 minute PRECEDING
                     ) AS v FROM base""";
-            sqlExecutionContext.setLiveViewCompile(true);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
                     RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
@@ -133,7 +134,7 @@ public class LiveViewWindowArenaRewindTest extends AbstractCairoTest {
                     );
                 }
             } finally {
-                sqlExecutionContext.setLiveViewCompile(false);
+                sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }

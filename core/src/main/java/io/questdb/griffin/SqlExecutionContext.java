@@ -188,6 +188,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     int getJitMode();
 
     /**
+     * Returns the compile of a live view's SELECT that this context runs, which the code that starts the compile sets
+     * through {@link #setLiveViewCompileMode}, or {@link LiveViewCompileMode#NONE} outside such a compile. It is the kind
+     * of the compile, which the kind of the context bounds, see {@link #isLiveViewRefresh()}: the refresh context runs
+     * only {@link LiveViewCompileMode#REFRESH} compiles, and any other context runs every other kind.
+     */
+    default LiveViewCompileMode getLiveViewCompileMode() {
+        return LiveViewCompileMode.NONE;
+    }
+
+    /**
      * Returns the tracker bound to the currently active workload, or
      * {@code null} between workloads. The workload entry point sets it via
      * {@link #setMemoryTracker(MemoryTracker)} on acquisition and clears it
@@ -413,9 +423,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     // Returns true when the current compile is the one CairoEngine.createLiveView makes of the SELECT
-    // a CREATE LIVE VIEW stores: a definition compile with the determinism guard armed.
+    // a CREATE LIVE VIEW stores, see LiveViewCompileMode.CREATE.
     default boolean isLiveViewCreateCompile() {
-        return isLiveViewDefinitionCompile() && !allowNonDeterministicFunctions();
+        return getLiveViewCompileMode() == LiveViewCompileMode.CREATE;
     }
 
     // Returns true when the current compile plans the SELECT a CREATE LIVE VIEW statement defines: the
@@ -423,22 +433,24 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     // the window calls of the SELECT and on the shape of its plan; a refresh compiles what CREATE
     // accepted.
     default boolean isLiveViewDefinitionCompile() {
-        return isLiveViewCompile() && !isLiveViewRefresh();
+        final LiveViewCompileMode mode = getLiveViewCompileMode();
+        return mode == LiveViewCompileMode.CREATE || mode == LiveViewCompileMode.EXPLAIN;
     }
 
-    // Returns true when the current compile is the CREATE-time or refresh-time
-    // compile of a live view's SELECT. Compile-time switch that lets window
-    // function factories opt into live-view-only machinery (e.g. the
-    // tombstone value-layout slot that drives anchor-driven compaction)
-    // and lets the planner suppress indexed-symbol key
-    // extraction so the planner falls back to a plain FilteredRecordCursorFactory
-    // shape that the incremental refresh path can handle.
+    // Returns true when the current compile is any compile of a live view's SELECT, see
+    // LiveViewCompileMode. Compile-time switch that lets window function factories opt into
+    // live-view-only machinery (e.g. the tombstone value-layout slot that drives anchor-driven
+    // compaction) and lets the planner suppress indexed-symbol key extraction so the planner
+    // falls back to a plain FilteredRecordCursorFactory shape that the incremental refresh path
+    // can handle.
     default boolean isLiveViewCompile() {
-        return false;
+        return getLiveViewCompileMode() != LiveViewCompileMode.NONE;
     }
 
-    // The refresh of a live view compiles the SQL that CREATE accepted, with no caller to authorize:
-    // a catalogue function written in that SQL needs no SYSTEM ADMIN here, see
+    // Returns true for the context the refresh of a live view compiles and runs the view's SELECT on: the
+    // kind of the context, fixed for its life, where getLiveViewCompileMode() is the kind of the compile
+    // it runs, REFRESH and no other. The refresh compiles the SQL that CREATE accepted, with no caller to
+    // authorize: a catalogue function written in that SQL needs no SYSTEM ADMIN here, see
     // SqlExecutionRequirements.DISCLOSES_OBJECTS.
     default boolean isLiveViewRefresh() {
         return false;
@@ -695,7 +707,7 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void setJitMode(int jitMode);
 
-    default void setLiveViewCompile(boolean value) {
+    default void setLiveViewCompileMode(LiveViewCompileMode mode) {
     }
 
     default void setExecutionResources(@Nullable SqlExecutionResources resources) {

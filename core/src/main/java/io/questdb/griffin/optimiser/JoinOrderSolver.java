@@ -379,7 +379,7 @@ final class JoinOrderSolver implements Mutable {
     private boolean isLiftable(JoinPlan join, int source, int position, int outer, IntHashSet readColumnIds) {
         final ObjList<JoinInput> inputs = join.getInputs();
         final JoinInput input = inputs.getQuick(source);
-        if (input.isDependent() || input.getInput() == null || !LogicalPlans.isResultStable(input.getInput(), true, readColumnIds)) {
+        if (input.isDependent() || input.getInput() == null || !LogicalPlans.isResultStable(input.getInput(), context.isParallelGroupByEnabled(), readColumnIds)) {
             return false;
         }
         final IntList lateral = graph.getLateralDependencies();
@@ -553,7 +553,7 @@ final class JoinOrderSolver implements Mutable {
             children.add(childrenPool.next());
             joinTypes.add(type);
             isFirstInputFixed = isFirstInputFixed || type.isTemporal() || type == JoinKind.UNNEST || input.isDependent()
-                    || !LogicalPlans.isResultStable(input.getInput(), true, readColumnIds);
+                    || !LogicalPlans.isResultStable(input.getInput(), context.isParallelGroupByEnabled(), readColumnIds);
         }
         for (int i = 0, n = graph.getResiduals().size(); !isFirstInputFixed && i < n; i++) {
             isFirstInputFixed = !LogicalPlans.isOrderIndependent(graph.getResiduals().getQuick(i));

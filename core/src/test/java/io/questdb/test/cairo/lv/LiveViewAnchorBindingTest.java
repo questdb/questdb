@@ -31,6 +31,7 @@ import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.test.tools.TestUtils;
@@ -231,13 +232,13 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
             final LiveViewDefinition.LvAnchorSpec stored = engine.getLiveViewRegistry().getViewInstance("lv").getDefinition().getAnchorSpec();
             Assert.assertNotNull(stored);
             Assert.assertEquals("Wa", stored.windowName);
-            sqlExecutionContext.setLiveViewCompile(true);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
             try (RecordCursorFactory factory = select(select)) {
                 final LiveViewAnchor anchor = windowFactory(factory).getLiveViewAnchor();
                 Assert.assertNotNull(anchor);
                 Assert.assertEquals("Wa", anchor.getWindowName());
             } finally {
-                sqlExecutionContext.setLiveViewCompile(false);
+                sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }
@@ -438,11 +439,11 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
 
     // the encoded checkpoint identity of the first window function the SELECT compiles to, as a live view compiles it
     private static byte[] checkpointIdentity(String select) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (RecordCursorFactory factory = select(select)) {
             return windowFactory(factory).getWindowFunctions().getQuick(0).checkpointFunctionIdentity().getEncoded();
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
     }
 

@@ -218,7 +218,7 @@ final class DecorrelationDomains implements Mutable {
             mapping.push(outerId, columnId);
         }
         producer.domain.addReader();
-        planNodes.recordSharedSource();
+        context.recordSharedSource();
         return read;
     }
 
@@ -227,7 +227,7 @@ final class DecorrelationDomains implements Mutable {
      * {@link #outerIds} holds, in that order, each paired with the source column it reads.
      */
     private SourceReadPlan readSource(JoinInput source, int position) {
-        final SourceReadPlan read = planNodes.nextSourceRead(source, position);
+        final SourceReadPlan read = context.nextSourceRead(source, position);
         final OutputSchema sourceOutput = source.getInput().getOutput();
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
             read.addColumn(context.newColumnId(), sourceOutput.getColumnIndexById(ctx.masterColumn(domainOuterIds.getQuick(i))), false);

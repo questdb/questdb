@@ -57,6 +57,7 @@ import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
@@ -1789,7 +1790,7 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     protected static final class UncheckedLiveViewCompileContext extends LiveViewRefreshSqlExecutionContext {
         public UncheckedLiveViewCompileContext() {
             super(engine, 0);
-            setLiveViewCompile(true);
+            setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
         }
 
         @Override

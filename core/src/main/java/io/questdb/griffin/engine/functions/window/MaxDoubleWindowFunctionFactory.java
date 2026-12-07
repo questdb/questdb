@@ -91,6 +91,11 @@ public class MaxDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     }
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

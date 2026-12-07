@@ -87,6 +87,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         final int zeroColumnType = !cursorFunction.isNullConstant()
                 ? cursorFunction.getRecordCursorFactory().getMetadata().getColumnType(0)
                 : ColumnType.NULL;
+        validateCursorColumn(1, zeroColumnType, position);
         if (ColumnType.isNull(zeroColumnType)) {
             // only NULL matches a column of NULLs, and only when the sub-query returns a row; a NULL constant in place
             // of the sub-query is one NULL
@@ -101,13 +102,10 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
 
         // use first column to create list of values (over multiple records)
-        // supported column types are VARCHAR, STRING and SYMBOL
-        final Record.CharSequenceFunction func = switch (zeroColumnType) {
+        final Record.CharSequenceFunction func = switch (ColumnType.tagOf(zeroColumnType)) {
             case ColumnType.STRING -> Record.GET_STR;
             case ColumnType.SYMBOL -> Record.GET_SYM;
-            case ColumnType.VARCHAR -> Record.GET_VARCHAR;
-            default ->
-                    throw SqlException.position(position).put("supported column types are VARCHAR, SYMBOL and STRING, found: ").put(ColumnType.nameOf(zeroColumnType));
+            default -> Record.GET_VARCHAR;
         };
 
         if (valueFunction.isNullConstant()) {
@@ -119,6 +117,21 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             return new SymbolInCursorFunc(symbolFunction, cursorFunction, func);
         }
         return new StrInCursorFunc(valueFunction, cursorFunction, func);
+    }
+
+    /**
+     * Rejects a sub-query whose first column holds no text. The index, LATEST ON and the function read the column as
+     * text, and only NULL matches a column of untyped NULLs.
+     */
+    @Override
+    public void validateCursorColumn(int argIndex, int columnType, int position) throws SqlException {
+        switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.NULL -> {
+            }
+            default -> throw SqlException.position(position)
+                    .put("supported column types are VARCHAR, SYMBOL and STRING, found: ")
+                    .put(ColumnType.nameOf(columnType));
+        }
     }
 
     public static class StrInCursorFunc extends BooleanFunction implements BinaryFunction {

@@ -3743,7 +3743,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         } catch (SqlException e) {
             // JitFilterBinding binds the filter as the WHERE clause of a SELECT of x
             Assert.assertEquals("SELECT * FROM x WHERE ".length() + filter.indexOf('\''), e.getPosition());
-            TestUtils.assertEquals("reader or column index is missing for symbol constant: '" + KNOWN_SYMBOL_1 + "'", e.getFlyweightMessage());
+            TestUtils.assertEquals("symbol table is missing for symbol constant: '" + KNOWN_SYMBOL_1 + "'", e.getFlyweightMessage());
         }
     }
 

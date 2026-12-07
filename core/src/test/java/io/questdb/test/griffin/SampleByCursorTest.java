@@ -28,8 +28,10 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FillMode;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.std.Misc;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -525,6 +527,73 @@ public class SampleByCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastKeyAndConstantArgumentReadTheProjection() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows("lp_sample_cursor", "TIMESTAMP");
+            final String sql = "SELECT ts,k::SYMBOL kk,sum(v*2) total FROM lp_sample_cursor SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts,kk";
+            PlanShape.assertPlanned(engine, sqlExecutionContext, sql, SampleByPlan.class, sample -> {
+                final OutputSchema projected = sample.getChild().getOutput();
+                int symbolKeyCount = 0;
+                for (int i = 0, n = sample.getGroupingExpressions().size(); i < n; i++) {
+                    final int index = projected.getColumnIndexById(((ColumnExpression) sample.getGroupingExpressions().getQuick(i)).getColumnId());
+                    if (projected.getColumnType(index) == ColumnType.SYMBOL) {
+                        Assert.assertTrue(projected.isSymbolTableStatic(index));
+                        symbolKeyCount++;
+                    }
+                }
+                Assert.assertEquals(1, symbolKeyCount);
+            });
+            assertRowsOnly(
+                    sql,
+                    """
+                            ts	kk	total
+                            2024-01-01T00:15:00.000000Z	a	2.0
+                            2024-01-01T00:15:00.000000Z	b	6.0
+                            2024-01-01T02:15:00.000000Z	a	10.0
+                            2024-01-01T03:15:00.000000Z	b	14.0
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testOrderByUnselectedBucketAndDeclaredInputTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows("lp_sample_cursor", "TIMESTAMP");
+            assertRowsOnly(
+                    "SELECT sum(v) total FROM lp_sample_cursor SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY hour(ts) DESC",
+                    """
+                            total
+                            7.0
+                            5.0
+                            4.0
+                            """
+            );
+            final String latestOn = "SELECT ts,sum(v) total FROM lp_sample_cursor LATEST ON ts PARTITION BY k SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            PlanShape.assertPlanned(engine, sqlExecutionContext, latestOn, SampleByPlan.class, sample -> Assert.assertTrue(sample.isTimestampRequired()));
+            assertRowsOnly(
+                    latestOn,
+                    """
+                            ts	total
+                            2024-01-01T02:15:00.000000Z	5.0
+                            2024-01-01T03:15:00.000000Z	7.0
+                            """
+            );
+            final String declared = "SELECT ts,sum(v) total FROM (lp_sample_cursor TIMESTAMP(ts)) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            PlanShape.assertPlanned(engine, sqlExecutionContext, declared, SampleByPlan.class, sample -> Assert.assertFalse(sample.isTimestampRequired()));
+            assertRowsOnly(
+                    declared,
+                    """
+                            ts	total
+                            2024-01-01T00:15:00.000000Z	4.0
+                            2024-01-01T02:15:00.000000Z	5.0
+                            2024-01-01T03:15:00.000000Z	7.0
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testComputedKeysUseRawInputAndUserOrderFollowsSampling() throws Exception {
         assertMemoryLeak(() -> {
             createRows("lp_sample_cursor", "TIMESTAMP");
@@ -775,6 +844,8 @@ public class SampleByCursorTest extends AbstractCairoTest {
             assertQuery("SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY v) SAMPLE BY 1h FROM '2024-01-01T00:15:00' TO '2024-01-01T04:00:00'").noLeakCheck().fails(76, "Sample by requires a designated TIMESTAMP");
             assertQuery("SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY ts DESC) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(0, "base query does not provide ASC order over designated TIMESTAMP column");
             assertQuery("SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY ts DESC) TIMESTAMP(ts) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(0, "base query does not provide ASC order over designated TIMESTAMP column");
+            assertQuery("SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY ts DESC) SAMPLE BY 1h FILL(NULL)").noLeakCheck().fails(0, "base query does not provide ASC order over designated TIMESTAMP column");
+            assertQuery("SELECT ts,sum(v) FROM lp_sample_cursor SAMPLE BY 1h FROM now TO '2024-01-01T04:00:00'").noLeakCheck().fails(57, "Invalid column: now");
             assertQuery("SELECT ts,sum(v) FROM lp_sample_cursor SAMPLE BY (1.5) h ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(55, "unexpected token [h]");
             assertQuery("SELECT ts,sum(v) FROM lp_sample_cursor SAMPLE BY 1h FILL('bad') ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(57, "inconvertible value: `bad` [STRING -> DOUBLE]");
             assertQuery("SELECT ts,sum(v),count(),max(v) FROM lp_sample_cursor SAMPLE BY 1h FILL(0,0) ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(72, "not enough fill values");

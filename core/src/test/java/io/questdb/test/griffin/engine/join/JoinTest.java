@@ -10284,6 +10284,58 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSelfJoinOnSymbolKeyOfAliasedColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createSelfJoinSymbolTables();
+            assertQuery("""
+                    SELECT t1.s, t1.ts, w.sa, w.ts ts1, w.v
+                    FROM t t1
+                    JOIN (
+                        SELECT t.s sa, t.ts, sum(p.v) v
+                        FROM t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING
+                    ) w ON t1.s = w.sa
+                    ORDER BY t1.ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async Window Fast Join")
+                    .returns("""
+                            s\tts\tsa\tts1\tv
+                            a\t2024-01-01T00:00:00.000000Z\ta\t2024-01-01T00:00:00.000000Z\t1.0
+                            b\t2024-01-01T00:00:01.000000Z\tb\t2024-01-01T00:00:01.000000Z\t2.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSelfJoinOnSymbolKeysOfOneNameAndTwoColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createSelfJoinSymbolTables();
+            assertQuery("""
+                    SELECT t1.s, t1.ts, w.s s1, w.ts ts1, w.v
+                    FROM t t1
+                    JOIN (
+                        SELECT t.s2 s, t.ts, sum(p.v) v
+                        FROM t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING
+                    ) w ON t1.s = w.s
+                    ORDER BY t1.ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async Window Fast Join")
+                    .returns("""
+                            s\tts\ts1\tts1\tv
+                            a\t2024-01-01T00:00:00.000000Z\ta\t2024-01-01T00:00:01.000000Z\t2.0
+                            b\t2024-01-01T00:00:01.000000Z\tb\t2024-01-01T00:00:00.000000Z\t1.0
+                            """);
+        });
+    }
+
+    @Test
     public void testSpliceColumnEqColumnMasterFilterStaysPostJoin() throws Exception {
         // SPLICE variant of testColumnEqColumnMasterFilterStaysPostJoin: a same-table column
         // comparison (m.c1 = m.c2) is single-table, so it used to be pushed into the master
@@ -12026,6 +12078,21 @@ public class JoinTest extends AbstractCairoTest {
                     ('2024-01-02T09:00:00.000000Z', 'A', 104.0),
                     ('2024-01-02T09:00:01.000000Z', 'A', 105.0)""");
         execute("INSERT INTO weights VALUES ('A', 10.0), ('B', 20.0)");
+    }
+
+    private void createSelfJoinSymbolTables() throws SqlException {
+        execute("CREATE TABLE t (s SYMBOL, s2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                ('a', 'b', '2024-01-01T00:00:00.000000Z'),
+                ('b', 'a', '2024-01-01T00:00:01.000000Z')
+                """);
+        execute("CREATE TABLE p (s SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO p VALUES
+                ('a', 1.0, '2024-01-01T00:00:00.000000Z'),
+                ('b', 2.0, '2024-01-01T00:00:01.000000Z')
+                """);
     }
 
     private String queryResult(String query) throws SqlException {

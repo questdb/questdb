@@ -64,7 +64,7 @@ final class HashJoinGroupByTestSupport {
     }
 
     static FunctionInstantiator instantiator(SqlCompilerImpl compiler, FunctionResolver resolver) {
-        return new FunctionInstantiator(compiler, resolver, new PreparedFunctions(4), new OutputSchema(), 4);
+        return new FunctionInstantiator(compiler.getSubqueryCompilerForTesting(), resolver, new PreparedFunctions(4), new OutputSchema(), 4);
     }
 
     static int sourceColumn(LogicalPlan input, int columnId) {

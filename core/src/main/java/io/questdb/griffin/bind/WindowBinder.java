@@ -34,11 +34,11 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.CompilerTemporaries;
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.NonDeterministicCalls;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
-import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
@@ -59,10 +59,8 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 
 import static io.questdb.griffin.bind.BindContext.*;
@@ -88,30 +86,16 @@ final class WindowBinder {
     private final VirtualRecord bindPartitionRecord = new VirtualRecord(new ObjList<>());
     private final BindContext ctx;
     private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
+    // the windows of the block no call reads, each at the index of its name, and null for one a call reads
+    private final ObjList<WindowSpec> unreadWindowSpecs = new ObjList<>();
+    private final ObjList<WindowExpression> unreadWindowSyntaxes = new ObjList<>();
     private final IntList windowGroupMembers;
-    private final IntHashSet windowInheritancePositions;
+    private final IntHashSet windowInheritancePositions = new IntHashSet();
     private int windowLevelCount;
 
     WindowBinder(BindContext ctx, CompilerTemporaries temporaries) {
         this.ctx = ctx;
-        this.windowGroupMembers = temporaries.values;
-        this.windowInheritancePositions = temporaries.ids;
-    }
-
-    /**
-     * The innermost call of the expression that keeps state between calls: a random or runtime-constant one.
-     */
-    private static FunctionExpression findStatefulCall(BoundExpression expression) {
-        if (!(expression instanceof FunctionExpression call)) {
-            return null;
-        }
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final FunctionExpression argument = findStatefulCall(call.argumentAt(i));
-            if (argument != null) {
-                return argument;
-            }
-        }
-        return (call.getFunctionFlags() & (BoundExpression.RANDOM | BoundExpression.RUNTIME_CONSTANT)) != 0 ? call : null;
+        this.windowGroupMembers = temporaries.newIntList();
     }
 
     /**
@@ -243,13 +227,12 @@ final class WindowBinder {
     /**
      * Binds the value of the ANCHOR clause of a live-view window against the input of the window, as its PARTITION BY
      * keys bind, and rejects a value the anchor cannot reset its window by: one that aggregates, holds a window,
-     * non-deterministic, random or runtime-constant call, is constant or is not a TIMESTAMP, LONG or INT.
+     * non-deterministic, random or runtime-constant call, is constant or is not a TIMESTAMP, LONG or INT. The value of
+     * ANCHOR DAILY is the call the parser builds for it, see {@code ExpressionParser.dailyAnchor}.
      */
     private BoundExpression bindAnchor(WindowExpression syntax, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
         final int position = syntax.getAnchorPosition();
-        final ExpressionNode node = syntax.getAnchorKind() == WindowExpression.ANCHOR_KIND_DAILY
-                ? dailyAnchor(syntax)
-                : syntax.getAnchorExpression();
+        final ExpressionNode node = syntax.getAnchorExpression();
         if (ctx.isAggregate(node)) {
             throw SqlException.$(position, "ANCHOR EXPRESSION must not contain aggregation; ")
                     .put(Chars.toLowerCaseAscii(node.token)).put("() is not allowed");
@@ -272,15 +255,14 @@ final class WindowBinder {
         } finally {
             executionContext.setAllowNonDeterministicFunction(isNonDeterministicAllowed);
         }
-        final CharSequence offender = nonDeterministicCalls.findOffender(anchor);
+        CharSequence offender = nonDeterministicCalls.findOffender(anchor, BoundExpression.NON_DETERMINISTIC);
+        if (offender == null) {
+            // a random or runtime-constant call keeps state between calls
+            offender = nonDeterministicCalls.findOffender(anchor, BoundExpression.RANDOM | BoundExpression.RUNTIME_CONSTANT);
+        }
         if (offender != null) {
             throw SqlException.$(nonDeterministicCalls.getOffenderPosition(), "ANCHOR EXPRESSION must be deterministic; ")
                     .put(offender).put("() is not allowed");
-        }
-        final FunctionExpression stateful = findStatefulCall(anchor);
-        if (stateful != null) {
-            throw SqlException.$(stateful.getPosition(), "ANCHOR EXPRESSION must be deterministic; ")
-                    .put(stateful.getName()).put("() is not allowed");
         }
         if ((anchor.getFunctionFlags() & BoundExpression.CONSTANT) != 0) {
             throw SqlException.$(position, "ANCHOR EXPRESSION must not be a constant");
@@ -291,10 +273,6 @@ final class WindowBinder {
                     .put(ColumnType.nameOf(anchor.getDataType()));
         }
         return anchor;
-    }
-
-    private ExpressionNode anchorNode(int type, CharSequence token, int position) {
-        return ctx.bindingExpressions.next().of(type, token, 0, position);
     }
 
     /**
@@ -344,20 +322,15 @@ final class WindowBinder {
                 }
             }
             final boolean isPartitioned = keyTypes.getColumnCount() > 0;
-            final int orderCount = spec.getOrderByColumnIds().size();
-            final boolean isTimestampOrdered = orderCount == 1
+            final boolean isTimestampOrdered = spec.getOrderByColumnIds().size() == 1
                     && spec.getOrderByColumnIds().getQuick(0) == input.getTimestampColumnId();
             final int direction = isTimestampOrdered
                     ? spec.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING ? RecordCursorFactory.SCAN_DIRECTION_FORWARD : RecordCursorFactory.SCAN_DIRECTION_BACKWARD
                     : RecordCursorFactory.SCAN_DIRECTION_OTHER;
             final int timestampIndex = input.getTimestampIndex();
-            executionContext.configureWindowContext(isPartitioned ? bindPartitionRecord : null, isPartitioned ? UNUSED_PARTITION_SINK : null,
-                    keyTypes, orderCount > 0,
-                    direction, orderCount > 0 ? spec.getOrderByPositions().getQuick(0) : -1,
-                    spec.getFramingMode(), spec.getRowsLo(), spec.getRowsLoExprTimeUnit(), spec.getRowsLoExprPos(), spec.getRowsLoKindPos(),
-                    spec.getRowsHi(), spec.getRowsHiExprTimeUnit(), spec.getRowsHiExprPos(), spec.getRowsHiKindPos(),
-                    spec.getExclusionKind(), spec.getExclusionKindPos(), timestampIndex,
-                    timestampIndex < 0 ? ColumnType.UNDEFINED : input.getColumnType(timestampIndex), spec.isIgnoreNulls(), spec.getNullsDescPos());
+            FunctionInstantiator.configureWindowContext(executionContext, spec, isPartitioned ? bindPartitionRecord : null,
+                    isPartitioned ? UNUSED_PARTITION_SINK : null, keyTypes, direction, timestampIndex,
+                    timestampIndex < 0 ? ColumnType.UNDEFINED : input.getColumnType(timestampIndex));
             return ctx.functionBinder.bindWindow(expression, bindingScope, sourceAlias(source), executionContext);
         } finally {
             executionContext.clearWindowContext();
@@ -444,10 +417,6 @@ final class WindowBinder {
             spec.addOrderBy(id, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
                     input.getColumnName(input.getColumnIndexById(id)), order.position);
         }
-        if (syntax.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
-            spec.ofAnchor(bindAnchor(syntax, source, executionContext), syntax.getAnchorKind(), syntax.getAnchorPosition(),
-                    syntax.getAnchorDailyTimeUs(), syntax.getAnchorDailyTimeZone());
-        }
         return orderViolation;
     }
 
@@ -513,53 +482,6 @@ final class WindowBinder {
         final ExpressionNode copy = ExpressionNode.deepClone(ctx.bindingExpressions, syntax);
         addWindowCopies(copy, occurrence);
         return copy;
-    }
-
-    /**
-     * The call an ANCHOR DAILY stands for, at the ANCHOR keyword with its time zone at the time zone literal: the floor
-     * to a day of the window's ORDER BY column, at the time of day, on the civil days of the time zone when the clause
-     * names one; UTC at midnight floors on epoch days.
-     */
-    private ExpressionNode dailyAnchor(WindowExpression syntax) {
-        final int position = syntax.getAnchorPosition();
-        assert syntax.getOrderBy().size() > 0 && syntax.getOrderBy().getQuick(0).type == ExpressionNode.LITERAL
-                : "SqlParser.desugarDailyAnchor refuses ANCHOR DAILY without an ORDER BY column";
-        final ExpressionNode order = syntax.getOrderBy().getQuick(0);
-        final long timeUs = syntax.getAnchorDailyTimeUs();
-        final CharSequence timeZone = syntax.getAnchorDailyTimeZone();
-        final ExpressionNode unit = anchorNode(ExpressionNode.CONSTANT, "'1d'", position);
-        final ExpressionNode timestamp = anchorNode(ExpressionNode.LITERAL, order.token, position);
-        if (timeUs == 0 && (timeZone == null || Chars.equalsIgnoreCase("UTC", timeZone))) {
-            final ExpressionNode floor = anchorNode(ExpressionNode.FUNCTION, "timestamp_floor", position);
-            floor.paramCount = 2;
-            floor.lhs = unit;
-            floor.rhs = timestamp;
-            return floor;
-        }
-        final long minutes = timeUs / Micros.MINUTE_MICROS;
-        final StringSink sink = Misc.getThreadLocalSink();
-        sink.put("'1970-01-01T").put(minutes / 600).put(minutes / 60 % 10).put(':').put(minutes % 60 / 10).put(minutes % 10).put(":00.000000Z'");
-        final ExpressionNode origin = anchorNode(ExpressionNode.FUNCTION, "cast", position);
-        origin.paramCount = 2;
-        origin.lhs = anchorNode(ExpressionNode.CONSTANT, sink.toString(), position);
-        origin.rhs = anchorNode(ExpressionNode.CONSTANT, "timestamp", position);
-        final ExpressionNode floor;
-        if (timeZone == null) {
-            floor = anchorNode(ExpressionNode.FUNCTION, "timestamp_floor", position);
-            floor.paramCount = 3;
-        } else {
-            floor = anchorNode(ExpressionNode.FUNCTION, "timestamp_floor_utc", position);
-            floor.paramCount = 5;
-            sink.clear();
-            sink.put('\'').put(timeZone).put('\'');
-            floor.args.add(anchorNode(ExpressionNode.CONSTANT, sink.toString(), syntax.getAnchorDailyTimeZonePosition()));
-            floor.args.add(anchorNode(ExpressionNode.CONSTANT, "'+00:00'", position));
-        }
-        // the arguments of a call of more than two go last to first
-        floor.args.add(origin);
-        floor.args.add(timestamp);
-        floor.args.add(unit);
-        return floor;
     }
 
     private int findAggregateOverWindowPosition(ExpressionNode expression) {
@@ -906,7 +828,7 @@ final class WindowBinder {
             return null;
         }
         if (expression.windowExpression != null) {
-            return rewriteWindowAliases(expression, model, source, -1, false, false, executionContext);
+            return rewriteWindowAliases(expression, model, source, -1, AliasContext.SELECT_ITEM, executionContext);
         }
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
             expression.setOperandAt(i, rewriteOrderWindowAliases(expression.operandAt(i), model, source, executionContext));
@@ -922,8 +844,7 @@ final class WindowBinder {
      * no column either: no window function computes those items.
      */
     private ExpressionNode rewriteWindowAliases(ExpressionNode expression, QueryModel model, QueryModel source, int columnIndex,
-                                                boolean isWindowArgument, boolean isWindowSpecItem, SqlExecutionContext executionContext)
-            throws SqlException {
+                                                AliasContext context, SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
         if (expression == null) {
             return null;
@@ -932,6 +853,7 @@ final class WindowBinder {
         final boolean isLiteral = expression.type == ExpressionNode.LITERAL && !expression.isWildcard();
         final boolean isAlias = isLiteral && FunctionBinder.qualifierEnd(expression, null) < 0 && getColumnIndexQuiet(input, expression.token) < 0;
         final boolean isOuter = isLiteral && ctx.functionBinder.isOuterColumn(expression, input, sourceAlias(source));
+        final boolean isWindowArgument = context != AliasContext.SELECT_ITEM;
         if (!isWindowArgument && isLiteral && !isAlias && !isOuter) {
             ctx.bindColumnIndex(expression, input, source);
         }
@@ -963,13 +885,13 @@ final class WindowBinder {
                 if (id < 0) {
                     scope.windowAliasIds.setQuick(i, -2);
                     final ExpressionNode aliased = rewriteWindowAliases(copyWindowSyntax(column.getAst(), column.getAst()),
-                            model, source, i, true, false, executionContext);
+                            model, source, i, AliasContext.WINDOW_ARGUMENT, executionContext);
                     scope.windowAliasIds.setQuick(i, -1);
                     if (ctx.hasAggregate(aliased)) {
                         return aliased;
                     }
                     if (findWindowPosition(aliased) >= 0) {
-                        if (isWindowSpecItem) {
+                        if (context == AliasContext.WINDOW_SPEC_ITEM) {
                             throw SqlException.invalidColumn(expression.position, expression.token);
                         }
                         scope.windowAliasCopies.add(aliased);
@@ -995,20 +917,23 @@ final class WindowBinder {
             final WindowExpression syntax = resolveWindowSyntax(expression.windowExpression, model, executionContext);
             expression.windowExpression = syntax;
             for (int i = 0, n = syntax.getPartitionBy().size(); i < n; i++) {
-                syntax.getPartitionBy().setQuick(i, rewriteWindowAliases(syntax.getPartitionBy().getQuick(i), model, source, columnIndex, true, true, executionContext));
+                syntax.getPartitionBy().setQuick(i, rewriteWindowAliases(syntax.getPartitionBy().getQuick(i), model, source, columnIndex,
+                        AliasContext.WINDOW_SPEC_ITEM, executionContext));
             }
             for (int i = 0, n = syntax.getOrderBy().size(); i < n; i++) {
-                syntax.getOrderBy().setQuick(i, rewriteWindowAliases(syntax.getOrderBy().getQuick(i), model, source, columnIndex, true, true, executionContext));
+                syntax.getOrderBy().setQuick(i, rewriteWindowAliases(syntax.getOrderBy().getQuick(i), model, source, columnIndex,
+                        AliasContext.WINDOW_SPEC_ITEM, executionContext));
             }
-            if (syntax.getAnchorKind() == WindowExpression.ANCHOR_KIND_EXPRESSION) {
-                syntax.setAnchorExpression(rewriteWindowAliases(syntax.getAnchorExpression(), model, source, columnIndex, true, true, executionContext),
-                        syntax.getAnchorPosition());
+            if (syntax.getAnchorExpression() != null) {
+                syntax.replaceAnchorExpression(rewriteWindowAliases(syntax.getAnchorExpression(), model, source, columnIndex,
+                        AliasContext.WINDOW_SPEC_ITEM, executionContext));
             }
-            isWindowArgument = true;
         }
+        final AliasContext operandContext = expression.windowExpression != null && context == AliasContext.SELECT_ITEM
+                ? AliasContext.WINDOW_ARGUMENT
+                : context;
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
-            expression.setOperandAt(i, rewriteWindowAliases(expression.operandAt(i), model, source, columnIndex, isWindowArgument,
-                    isWindowSpecItem, executionContext));
+            expression.setOperandAt(i, rewriteWindowAliases(expression.operandAt(i), model, source, columnIndex, operandContext, executionContext));
         }
         return expression;
     }
@@ -1037,6 +962,36 @@ final class WindowBinder {
             }
         }
         return order;
+    }
+
+    /**
+     * The id of the input column a name in the ORDER BY of a window no call reads binds to, or -1 when it binds to
+     * none. A SELECT alias reads as in the ORDER BY of a window a call reads, see {@link #rewriteWindowAliases}: the
+     * alias of a column names that column, the alias of a computed column names no column of the input, and the alias
+     * of a window call names nothing the window can order by.
+     */
+    private int unreadWindowOrderColumnId(
+            ExpressionNode order,
+            QueryModel model,
+            QueryModel source,
+            OutputSchema scope,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ExpressionNode name = order;
+        if (FunctionBinder.qualifierEnd(order, null) < 0 && getColumnIndexQuiet(scope, order.token) < 0) {
+            final int index = selectAliasIndex(model.getColumns(), order.token);
+            if (index > -1) {
+                final ExpressionNode selected = model.getColumns().getQuick(index).getAst();
+                if (selected.type == ExpressionNode.LITERAL) {
+                    name = selected;
+                } else if (findWindowPosition(selected) < 0) {
+                    return -1;
+                }
+            }
+        }
+        return ctx.functionBinder.bind(name, scope, sourceAlias(source), executionContext) instanceof ColumnExpression column
+                ? column.getColumnId()
+                : -1;
     }
 
     private boolean validateWindowAggregation(ExpressionNode expression) throws SqlException {
@@ -1186,7 +1141,7 @@ final class WindowBinder {
                 ast.paramCount = 0;
             }
             final ExpressionNode expression = bindScope.windowAliasIds.getQuick(i) >= 0 ? ast
-                    : rewriteWindowAliases(ast, model, source, i, false, false, executionContext);
+                    : rewriteWindowAliases(ast, model, source, i, AliasContext.SELECT_ITEM, executionContext);
             bindScope.windowSelectIndexes.putIfAbsent(expression, i);
             bindScope.windowSelectExpressions.add(expression);
             collectWindowNodes(expression);
@@ -1203,6 +1158,9 @@ final class WindowBinder {
         bindScope.windowColumnIds.setAll(bindScope.windowNodes.size(), -1);
         int orderViolationIndex = -1;
         ExpressionNode orderViolation = null;
+        final int secondAnchorPosition = executionContext.isLiveViewDefinitionCompile()
+                ? LiveViewWindowRules.secondAnchorPosition(model.getNamedWindows())
+                : -1;
         for (int level = 1; level <= levels; level++) {
             bindVolatileAliasCopies(model, source, executionContext);
             bindScope.windowLevelSpecs.clear();
@@ -1219,6 +1177,16 @@ final class WindowBinder {
                     orderViolationIndex = i;
                     orderViolation = violation;
                 }
+                if (syntax.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
+                    // SqlParser reads an ANCHOR only in the SELECT of a live view, which binds under a live-view compile
+                    assert spec.isCheckpointed() : "an ANCHOR bound outside a live-view compile";
+                    if (executionContext.isLiveViewDefinitionCompile()) {
+                        LiveViewWindowRules.validateAnchor(spec, syntax.getAnchorPosition(), secondAnchorPosition,
+                                bindScope.windowInput.getOutput());
+                    }
+                    spec.ofAnchor(bindAnchor(syntax, source, executionContext), syntax.getAnchorKind(), syntax.getAnchorPosition(),
+                            syntax.getAnchorDailyTimeUs(), syntax.getAnchorDailyTimeZone());
+                }
             }
             final WindowPlan window = ctx.planNodes.windowPlans.next().of(bindScope.windowInput, model.getModelPosition());
             if (level == 1) {
@@ -1233,10 +1201,11 @@ final class WindowBinder {
                 final ExpressionNode node = bindScope.windowNodes.getQuick(i);
                 final WindowSpec spec = bindScope.windowLevelSpecs.getQuick(specIndex++);
                 if (spec.isCheckpointed()) {
+                    final OutputSchema windowInput = bindScope.windowInput.getOutput();
                     if (isLiveViewDefinitionQuery(executionContext)) {
-                        LiveViewCheckpointFunctionCompiler.validateCall(spec, node.token, bindScope.windowInput.getOutput(), node.position);
+                        LiveViewWindowRules.validateCall(spec, node.token, ctx.functionFactoryCache, windowInput, node.position);
                     }
-                    LiveViewCheckpointFunctionCompiler.validateRange(spec, node.token, bindScope.windowInput.getOutput(), node.position);
+                    LiveViewWindowRules.validateRange(spec, node.token, ctx.functionFactoryCache, windowInput, node.position);
                 }
                 final FunctionExpression function = bindWindowFunction(replaceWindowCallReferences(node), spec, bindScope.windowInput.getOutput(), windowInputScope(),
                         source, executionContext);
@@ -1257,7 +1226,7 @@ final class WindowBinder {
             }
         }
         if (isLiveViewDefinitionQuery(executionContext)) {
-            validateUnreadLiveViewWindows(model, input.getOutput(), true, executionContext);
+            validateUnreadLiveViewWindows(model, source, input.getOutput(), true, executionContext);
         }
         resolveWindowAliasReferences(source, executionContext);
         for (int i = 0, n = bindScope.windowSelectExpressions.size(); i < n; i++) {
@@ -1495,39 +1464,56 @@ final class WindowBinder {
 
     /**
      * Rejects, at the CREATE of a live view, a named window of the block that no window call reads, see
-     * {@link LiveViewCheckpointFunctionCompiler#validateUnreadWindow}. Its PARTITION BY and ANCHOR do not bind, since
-     * nothing reads them, and its ORDER BY resolves by name among the columns of the window input.
+     * {@link LiveViewWindowRules#validateUnreadWindow}, once every anchored one answered to the rules on its definition,
+     * see {@link LiveViewWindowRules#validateUnreadAnchor}. Its ORDER BY binds over the input of the window and reads
+     * the SELECT aliases, as the ORDER BY of a window a call reads does, see {@link #unreadWindowOrderColumnId}; its
+     * PARTITION BY and ANCHOR do not bind, since nothing reads them.
      *
      * @param hasWindowCalls whether the block has window calls, which {@link #bindWindows} bound
      */
-    void validateUnreadLiveViewWindows(QueryModel model, OutputSchema input, boolean hasWindowCalls, SqlExecutionContext executionContext)
-            throws SqlException {
-        final ObjList<CharSequence> names = model.getNamedWindows().keys();
+    void validateUnreadLiveViewWindows(
+            QueryModel model,
+            QueryModel source,
+            OutputSchema input,
+            boolean hasWindowCalls,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final LowerCaseCharSequenceObjHashMap<WindowExpression> windows = model.getNamedWindows();
+        final ObjList<CharSequence> names = windows.keys();
+        final int secondAnchorPosition = LiveViewWindowRules.secondAnchorPosition(windows);
+        unreadWindowSpecs.clear();
+        unreadWindowSyntaxes.clear();
         for (int i = 0, n = names.size(); i < n; i++) {
             final CharSequence name = names.getQuick(i);
             if (hasWindowCalls && isWindowRead(name)) {
+                unreadWindowSpecs.add(null);
+                unreadWindowSyntaxes.add(null);
                 continue;
             }
-            final WindowExpression syntax = resolveWindowSyntax(model.getNamedWindows().get(name), model, executionContext);
+            final WindowExpression syntax = resolveWindowSyntax(windows.get(name), model, executionContext);
             final WindowSpec spec = newSpec(syntax, executionContext);
+            if (windows.get(name).getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
+                LiveViewWindowRules.validateUnreadAnchor(syntax, spec, secondAnchorPosition);
+            }
+            unreadWindowSpecs.add(spec);
+            unreadWindowSyntaxes.add(syntax);
+        }
+        final OutputSchema scope = ctx.windowBindingScope(input);
+        for (int i = 0, n = names.size(); i < n; i++) {
+            final WindowSpec spec = unreadWindowSpecs.getQuick(i);
+            if (spec == null) {
+                continue;
+            }
+            final WindowExpression syntax = unreadWindowSyntaxes.getQuick(i);
             for (int k = 0, m = syntax.getOrderBy().size(); k < m; k++) {
                 final ExpressionNode order = syntax.getOrderBy().getQuick(k);
-                final int index = order.type == ExpressionNode.LITERAL ? getColumnIndexQuiet(input, order.token) : -1;
-                spec.addOrderBy(index < 0 ? -1 : input.getColumnId(index), SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
-                        order.token, order.position);
+                final int id = order.type == ExpressionNode.LITERAL
+                        ? unreadWindowOrderColumnId(order, model, source, scope, executionContext)
+                        : -1;
+                spec.addOrderBy(id, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
+                        id < 0 ? order.token : input.getColumnName(input.getColumnIndexById(id)), order.position);
             }
-            final int position;
-            if (syntax.getAnchorPosition() > 0) {
-                position = syntax.getAnchorPosition();
-            } else if (syntax.getPartitionBy().size() > 0) {
-                position = syntax.getPartitionBy().getQuick(0).position;
-            } else if (syntax.getOrderBy().size() > 0) {
-                position = syntax.getOrderBy().getQuick(0).position;
-            } else {
-                position = model.getModelPosition();
-            }
-            LiveViewCheckpointFunctionCompiler.validateUnreadWindow(name, spec, syntax.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE,
-                    syntax.getPartitionBy().size(), position, input);
+            LiveViewWindowRules.validateUnreadWindow(names.getQuick(i), syntax, spec, model.getModelPosition(), input);
         }
     }
 
@@ -1592,5 +1578,23 @@ final class WindowBinder {
             this.isPureWindowFunctionMatched = isPureWindowFunctionMatched;
             this.isAggregateSkipped = isAggregateSkipped;
         }
+    }
+
+    /**
+     * Where an expression whose SELECT aliases {@link #rewriteWindowAliases} rewrites sits.
+     */
+    private enum AliasContext {
+        /**
+         * A SELECT or ORDER BY expression, outside the arguments of a window call.
+         */
+        SELECT_ITEM,
+        /**
+         * An argument of a window call, which reads the input of the window.
+         */
+        WINDOW_ARGUMENT,
+        /**
+         * A PARTITION BY, ORDER BY or ANCHOR item of a window, which no window function computes.
+         */
+        WINDOW_SPEC_ITEM
     }
 }

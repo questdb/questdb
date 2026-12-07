@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.FunctionResolver;
@@ -80,6 +79,7 @@ import static io.questdb.griffin.bind.BindContext.*;
 final class SampleByBinder {
     private static final String FROM_BOUND_ERROR = "from lower bound must be a constant expression convertible to a TIMESTAMP";
     private static final String OFFSET_ERROR = "offset must be a constant expression of STRING or CHAR type";
+    private static final String TIMEZONE_ERROR = "timezone must be a constant expression of STRING or CHAR type";
     private static final String TO_BOUND_ERROR = "to upper bound must be a constant expression convertible to a TIMESTAMP";
     private final SqlBinder binder;
     private final CairoConfiguration configuration;
@@ -137,6 +137,17 @@ final class SampleByBinder {
     }
 
     /**
+     * True when a time zone that only execution knows converts the FROM origin of a stride shorter than a day to UTC,
+     * which the bucket cannot floor from, as it takes a constant origin. Only a period literal reaches here: an
+     * expression stride requires the cursor, see {@link #requiresSampleByCursorAlignment}.
+     */
+    private static boolean hasRuntimeZonedOrigin(QueryModel source, GroupingPlan sampleBy) {
+        assert source.getSampleByUnit() == null : "an expression stride requires the SAMPLE BY cursor";
+        return source.getSampleByFrom() != null && isSubDayPeriod(source.getSampleBy()) && sampleBy.getTimezone() != null
+                && !(sampleBy.getTimezone() instanceof ConstantExpression);
+    }
+
+    /**
      * True when the SAMPLE BY unit buckets the timestamps by a fixed width, as every unit up to a day does.
      */
     private static boolean isFixedWidthUnit(char unit) {
@@ -159,10 +170,18 @@ final class SampleByBinder {
     }
 
     /**
+     * True when the unit that ends the SAMPLE BY period literal {@code period} is shorter than a day. The parser takes
+     * the literal from a lexer token, which is never empty.
+     */
+    private static boolean isSubDayPeriod(ExpressionNode period) {
+        return CommonUtils.isSubDayUnit(period.token.charAt(TimestampSamplerFactory.periodUnitIndex(period.token)));
+    }
+
+    /**
      * True when the SAMPLE BY aligns its buckets to the UTC calendar at no offset: no time zone or a constant UTC one,
      * and a constant offset of zero.
      */
-    private static boolean isUtcCalendar(SampleByPlan plan) {
+    private static boolean isUtcCalendar(GroupingPlan plan) {
         if (!(plan.getOffset() instanceof ConstantExpression offset) || offset.getStrValue() == null) {
             return false;
         }
@@ -184,11 +203,15 @@ final class SampleByBinder {
         return false;
     }
 
+    /**
+     * True when the SAMPLE BY of {@code source} takes a shape only the cursor computes, see
+     * {@link GroupingPlan#isSampleByCursorRequired()}, apart from a FROM that a runtime time zone converts. A FROM
+     * other than a constant literal, such as a bare name that reads as a zero-argument call, binds to a value only
+     * execution knows, while the bucket floors from a constant origin.
+     */
     private static boolean requiresSampleByCursorAlignment(QueryModel source) {
         final ExpressionNode from = source.getSampleByFrom();
-        if (source.getSampleByOffset() == null || source.getSampleByUnit() != null
-                || from != null && (from.type == ExpressionNode.BIND_VARIABLE || from.type == ExpressionNode.FUNCTION
-                || from.type == ExpressionNode.OPERATION || from.type == ExpressionNode.QUERY)) {
+        if (source.getSampleByOffset() == null || source.getSampleByUnit() != null || from != null && from.type != ExpressionNode.CONSTANT) {
             return true;
         }
         return hasLinearFill(source);
@@ -202,6 +225,22 @@ final class SampleByBinder {
         final int unitIndex = TimestampSamplerFactory.periodUnitIndex(period.token);
         grouping.setPeriod(period.token, TimestampSamplerFactory.parsePeriodStride(period.token, period.position), period.position,
                 period.token.charAt(unitIndex), period.position + unitIndex);
+    }
+
+    /**
+     * Records on {@code sampleBy} the facts of the SAMPLE BY of {@code source} and of its input from which the
+     * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}.
+     */
+    private static void setSampleByFacts(
+            QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType
+    ) {
+        sampleBy.setSampleByCursorRequired(isCursorRequired);
+        sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
+        sampleBy.setSampleByFill(hasFill(source));
+        sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
+        sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
+        sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan));
+        sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);
     }
 
     private static SqlException fillTypeMismatch(int position, int fillType, int targetType) {
@@ -385,6 +424,19 @@ final class SampleByBinder {
     }
 
     /**
+     * The bound {@code value}, a time in the bound time zone {@code timezone}, as the UTC timestamp of
+     * {@code timestampType} it names.
+     */
+    private BoundExpression bindSampleByUtc(
+            BoundExpression value, BoundExpression timezone, int timestampType, SqlExecutionContext executionContext
+    ) throws SqlException {
+        final int position = value.getPosition();
+        final BoundExpression utc = ctx.functionBinder.bindCall("to_utc", position, value, timezone, ctx.emptySchema, executionContext);
+        return utc.getDataType() == timestampType ? utc
+                : ctx.functionBinder.bindCall("cast", position, utc, ctx.planNodes.types.next().of(timestampType, position), ctx.emptySchema, executionContext);
+    }
+
+    /**
      * Binds the bound value as its own preparation, so the interval consumer adopts it, and compares the
      * timestamp against a placeholder for it.
      */
@@ -433,10 +485,6 @@ final class SampleByBinder {
         return ctx.binaryNode(ExpressionNode.OPERATION, operator, 0, sampleByTimestamp(input, 0), bound, 0);
     }
 
-    private ExpressionNode sampleByNull() {
-        return ctx.bindingExpressions.next().of(ExpressionNode.CONSTANT, "null", 0, 0);
-    }
-
     /**
      * The OFFSET node the SAMPLE BY binds, see {@link #bindSampleByOffset}: none without an OFFSET, the default for a
      * NULL literal, and any other offset as written.
@@ -474,6 +522,13 @@ final class SampleByBinder {
 
     private ExpressionNode sampleByToUtc(ExpressionNode value, ExpressionNode timezone) {
         return ctx.binaryNode(ExpressionNode.FUNCTION, "to_utc", 0, value, timezone, value.position);
+    }
+
+    /**
+     * The time zone of the SAMPLE BY of {@code source}, as {@code sampleBy} holds it bound; null for none and for UTC.
+     */
+    private BoundExpression sampleByZone(QueryModel source, GroupingPlan sampleBy) {
+        return sampleByTimezone(source) == null ? null : sampleBy.getTimezone();
     }
 
     /**
@@ -604,7 +659,26 @@ final class SampleByBinder {
         }
     }
 
-    private void validateSampleByQuery(QueryModel model, QueryModel source, OutputSchema input, boolean isBucket) throws SqlException {
+    /**
+     * Fails at the time zone of the SAMPLE BY when it is a constant that names no zone.
+     */
+    private void validateSampleByTimezone(BoundExpression timezone, int timestampType, SqlExecutionContext executionContext)
+            throws SqlException {
+        if (timezone instanceof ConstantExpression) {
+            try (Function zone = ctx.functionInstantiator.instantiate(timezone, ctx.emptySchema, executionContext)) {
+                final CharSequence name = zone.getStrA(null);
+                if (name != null) {
+                    try {
+                        ColumnType.getTimestampDriver(timestampType).getTimezoneRules(DateLocaleFactory.EN_LOCALE, name);
+                    } catch (CairoException e) {
+                        throw SqlException.$(timezone.getPosition(), e.getFlyweightMessage());
+                    }
+                }
+            }
+        }
+    }
+
+    private void validateSampleByQuery(QueryModel model, QueryModel source, OutputSchema input) throws SqlException {
         final int timestampIndex = sampleByTimestampIndex(input);
         final ExpressionNode sampleBy = source.getSampleBy();
         if (timestampIndex < 0 && (source.getSampleByFrom() != null || source.getSampleByTo() != null)) {
@@ -633,7 +707,7 @@ final class SampleByBinder {
             if (wildcard == null && expression.isWildcard()) {
                 wildcard = expression;
             }
-            hasAggregate |= ctx.hasAggregate(expression) || isBucket && expression.type == ExpressionNode.FUNCTION
+            hasAggregate |= ctx.hasAggregate(expression) || expression.type == ExpressionNode.FUNCTION
                     && ctx.functionFactoryCache.isGroupBy(expression.token);
         }
         if (wildcard != null && timestampIndex > -1 && !requiresSampleByCursorAlignment(source)) {
@@ -703,20 +777,6 @@ final class SampleByBinder {
     }
 
     /**
-     * True when the SAMPLE BY runs in its own cursor rather than as a GROUP BY over the bucket: for an alignment only the
-     * cursor has, and over any source but a plain table read. A read under an EXPIRE ROWS policy is a sub-query of the
-     * view to the SAMPLE BY, which keeps the order and the timestamp the cursor publishes to the consumers above it, and
-     * its streaming. Grouping sets group over the bucket whatever the source, since each set repeats the rows.
-     */
-    static boolean requiresSampleByCursor(QueryModel source, LogicalPlan input) {
-        if (source.hasGroupingSets()) {
-            return false;
-        }
-        return requiresSampleByCursorAlignment(source) || !isPlainTableRead(source, input) && (source.getTimestamp() == null
-                || source.getSampleByFrom() != null || source.getSampleByTo() != null || hasFill(source));
-    }
-
-    /**
      * The index of the first argument of the SUBSAMPLE call whose value the binder validates, the target and then the
      * cadence seed, that reads a sub-query, or -1 when none does. Such an argument binds only with the window call,
      * which validates it and every validated argument after it; the binder validates the arguments before it on their
@@ -734,7 +794,8 @@ final class SampleByBinder {
 
     /**
      * The FILL values follow the grouping's aggregates by position. The fill steps over the grid of the grouping, in
-     * its time zone for a stride of a day or more.
+     * its time zone for a stride of a day or more, from the range and with the offset the grouping binds, see
+     * {@link #bindSampleBy}.
      */
     FillPlan bindFill(
             QueryModel source, GroupingPlan aggregate, ObjList<ExpressionNode> aggregateNodes, SqlExecutionContext executionContext
@@ -756,19 +817,23 @@ final class SampleByBinder {
         plan.deriveOutput();
         final int timestampType = output.getColumnType(timestampIndex);
         plan.setPeriod(aggregate.getStride(), aggregate.getPeriodUnit(), aggregate.getPeriodUnitPosition());
-        final ExpressionNode timezone = sampleByTimezone(source);
+        final BoundExpression timezone = sampleByZone(source, aggregate);
         final boolean isSubDay = CommonUtils.isSubDayUnit(plan.getPeriodUnit());
-        final ExpressionNode from = source.getSampleByFrom();
-        final ExpressionNode to = source.getSampleByTo();
-        final ExpressionNode rangeTimezone = isSubDay ? timezone : null;
-        plan.setFrom(bindSampleByBound(sampleByRangeBound(from, rangeTimezone, timestampType), timestampType, FROM_BOUND_ERROR, executionContext));
-        plan.setTo(bindSampleByBound(sampleByRangeBound(to, rangeTimezone, timestampType), timestampType, TO_BOUND_ERROR, executionContext));
+        final BoundExpression from = scope.sampleByFrom;
+        final BoundExpression to = scope.sampleByTo;
+        if (isSubDay && timezone != null) {
+            plan.setFrom(from == null ? null : bindSampleByUtc(from, timezone, timestampType, executionContext));
+            plan.setTo(to == null ? null : bindSampleByUtc(to, timezone, timestampType, executionContext));
+        } else {
+            plan.setFrom(from);
+            plan.setTo(to);
+        }
         if (!isSubDay && timezone != null) {
-            plan.setTimezone(aggregate.getTimezone());
+            plan.setTimezone(timezone);
         }
         final ExpressionNode offset = sampleByOffset(source);
         if ((timezone == null || isSubDay && from != null || !isSubDay) && offset != null && offset != SqlParser.ZERO_OFFSET) {
-            plan.setOffset(bindSampleByOffset(offset, executionContext));
+            plan.setOffset(aggregate.getOffset());
         }
         final ObjList<FunctionExpression> aggregates = aggregate.getAggregates();
         final boolean isBroadcast = fillCount < fillValueCount(aggregates);
@@ -887,51 +952,6 @@ final class SampleByBinder {
         }
     }
 
-    SampleByPlan bindSampleBy(
-            QueryModel model, QueryModel source, LogicalPlan input, SqlExecutionContext executionContext
-    ) throws SqlException {
-        ctx.scope().sampleByTimestampColumnId = input.getOutput().getTimestampColumnId();
-        final ExpressionNode sampleBy = source.getSampleBy();
-        validateSampleByQuery(model, source, input.getOutput(), false);
-        final int timestampIndex = sampleByTimestampIndex(input.getOutput());
-        final int timestampType = input.getOutput().getColumnType(timestampIndex);
-        markTimestampSubqueries(source, timestampType);
-
-        final SampleByPlan plan = ctx.planNodes.sampleByPlans.next().of(input, model.getModelPosition());
-        plan.setTimestampColumnId(input.getOutput().getColumnId(timestampIndex));
-        // LATEST ON names its timestamp without declaring the sampled input's order.
-        plan.setTimestampRequired(source.getTimestamp() == null || !source.isExplicitTimestamp() && source.getLatestBy().size() > 0);
-        plan.setJoinInput(source.getJoinModels().size() > 1);
-        plan.setFillInput(isFillPlanned(source));
-        plan.setTimezone(bindSampleByParameter(source.getSampleByTimezoneName(), ColumnType.STRING, executionContext));
-        validateRuntimeConstant(plan.getTimezone(), ColumnType.STRING, "timezone must be a constant expression of STRING or CHAR type");
-        plan.setOffset(bindSampleByOffset(sampleByOffset(source), executionContext));
-        plan.setFrom(bindSampleByBound(source.getSampleByFrom(), timestampType, FROM_BOUND_ERROR, executionContext));
-        plan.setTo(bindSampleByBound(source.getSampleByTo(), timestampType, TO_BOUND_ERROR, executionContext));
-        final ExpressionNode unit = source.getSampleByUnit();
-        final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        if (unit == null) {
-            setPeriodLiteral(plan, sampleBy);
-            TimestampSamplerFactory.validateStride(timestampType, plan.getStride(), plan.getPeriodUnit(), sampleBy.position);
-            TimestampSamplerFactory.getSampleByInstance(driver, plan.getStride(), plan.getPeriodUnit(), plan.getPeriodUnitPosition());
-            if (hasLinearFill(source) && source.getSampleByOffset() != null && source.getSampleByFrom() == null && source.getSampleByTo() == null
-                    && isFixedWidthUnit(plan.getPeriodUnit()) && isUtcCalendar(plan)) {
-                plan.setBucket(bindLinearBucket(source, input.getOutput(), executionContext));
-            }
-        } else {
-            final BoundExpression bound = ctx.functionBinder.bind(sampleBy, ctx.emptySchema, null, executionContext);
-            if (!(bound instanceof ConstantExpression period)
-                    || bound.getDataType() != ColumnType.INT && bound.getDataType() != ColumnType.LONG) {
-                throw SqlException.$(sampleBy.position, "sample by period must be a constant expression of INT or LONG type");
-            }
-            final long stride = period.getDataType() == ColumnType.INT ? Numbers.intToLong((int) period.getLongValue()) : period.getLongValue();
-            TimestampSamplerFactory.validateStride(timestampType, stride, unit.token.charAt(0), sampleBy.position);
-            TimestampSamplerFactory.getSampleByInstance(driver, stride, unit.token.charAt(0), sampleBy.position);
-            plan.setPeriod(null, stride, sampleBy.position, unit.token.charAt(0), unit.position);
-        }
-        return plan;
-    }
-
     /**
      * The bucket a stream GROUP BY under the FILL(LINEAR) of {@code source} groups by, see {@link SampleByPlan#getBucket()}:
      * timestamp_floor of the period literal over the input's timestamp.
@@ -944,60 +964,131 @@ final class SampleByBinder {
     }
 
     /**
-     * The bucket of a SAMPLE BY that lowers to {@code aggregate}, an aggregate grouped by it: the timestamp_floor_utc
-     * call over the input's timestamp, with the period, offset, origin and time zone the clause states. Records the
-     * grid on {@code aggregate}, see {@link GroupingPlan}.
+     * The bucket the SAMPLE BY of {@code source} groups by, with its grid recorded on {@code sampleBy}: the
+     * timestamp_floor_utc call of {@link #bindSampleByFloor} or, for a clause only the SAMPLE BY cursor computes, the
+     * timestamp itself, which the cursor buckets on the stride the clause states as it reads the rows.
      */
-    BoundExpression bindSampleByBucket(
-            QueryModel model, QueryModel source, LogicalPlan sourcePlan, AggregatePlan aggregate, SqlExecutionContext executionContext
+    private BoundExpression bindSampleByBucket(
+            QueryModel source, OutputSchema input, GroupingPlan sampleBy, BoundExpression from, boolean isCursorRequired,
+            int timestampType, SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ExpressionNode period = source.getSampleBy();
+        final ExpressionNode unit = source.getSampleByUnit();
+        if (unit == null && !isCursorRequired) {
+            return bindSampleByFloor(source, input, sampleBy, from, timestampType, executionContext);
+        }
+        final int position;
+        if (unit != null) {
+            final BoundExpression bound = ctx.functionBinder.bind(period, ctx.emptySchema, null, executionContext);
+            if (!(bound instanceof ConstantExpression constant)
+                    || bound.getDataType() != ColumnType.INT && bound.getDataType() != ColumnType.LONG) {
+                throw SqlException.$(period.position, "sample by period must be a constant expression of INT or LONG type");
+            }
+            final long stride = constant.getDataType() == ColumnType.INT ? Numbers.intToLong((int) constant.getLongValue()) : constant.getLongValue();
+            sampleBy.setPeriod(null, stride, period.position, unit.token.charAt(0), unit.position);
+            position = period.position;
+        } else {
+            setPeriodLiteral(sampleBy, period);
+            position = sampleBy.getPeriodUnitPosition();
+        }
+        TimestampSamplerFactory.validateStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit(), period.position);
+        TimestampSamplerFactory.getSampleByInstance(ColumnType.getTimestampDriver(timestampType), sampleBy.getStride(),
+                sampleBy.getPeriodUnit(), position);
+        return sampleByTimestampColumn(input, period.position);
+    }
+
+    /**
+     * The timestamp_floor_utc call that buckets the input's timestamp on the grid of the SAMPLE BY of {@code source}:
+     * the period, and the offset, the FROM origin and the time zone {@code sampleBy} and {@code from} hold bound.
+     * Records the period on {@code sampleBy}.
+     */
+    private BoundExpression bindSampleByFloor(
+            QueryModel source, OutputSchema input, GroupingPlan sampleBy, BoundExpression from, int timestampType,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ExpressionNode period = source.getSampleBy();
+        final boolean isSubDay = isSubDayPeriod(period);
+        final BoundExpression timezone = sampleByZone(source, sampleBy);
+        // only calendar alignment buckets by a floor, and it always states an offset
+        assert sampleBy.getOffset() != null;
+        assert from == null || from instanceof ConstantExpression : "a FROM other than a constant literal requires the SAMPLE BY cursor";
+        final BoundExpression origin = from == null ? ctx.planNodes.constants.next().ofNull(period.position)
+                : isSubDay && timezone != null ? bindSampleByUtc(from, timezone, timestampType, executionContext) : from;
+        final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
+        final int base = arguments.size();
+        arguments.add(ctx.planNodes.constants.next().ofString(Chars.toString(period.token), period.position).markLiteral(null));
+        arguments.add(sampleByTimestampColumn(input, period.position));
+        arguments.add(origin);
+        arguments.add(sampleBy.getOffset());
+        arguments.add(timezone != null && !(isSubDay && from != null) ? timezone : ctx.planNodes.constants.next().ofNull(period.position));
+        final BoundExpression bucket = ctx.functionBinder.bindCall("timestamp_floor_utc", period.position, base, input, executionContext);
+        setPeriodLiteral(sampleBy, period);
+        // the bucket floors any stride, while a fill steps through its buckets, which a microsecond timestamp cannot do
+        // in a stride of a fraction of a microsecond
+        if (isFillPlanned(source)) {
+            TimestampSamplerFactory.validateStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit(), period.position);
+        }
+        TimestampSamplerFactory.getInstance(ColumnType.getTimestampDriver(bucket.getDataType()), sampleBy.getStride(), sampleBy.getPeriodUnit(),
+                sampleBy.getPeriodUnitPosition());
+        return bucket;
+    }
+
+    /**
+     * Binds the SAMPLE BY of {@code source} over {@code sourcePlan} onto {@code sampleBy}, the grouping it lowers to,
+     * before the grouping takes its input, and returns the bucket the grouping groups by, see
+     * {@link #bindSampleByBucket}. Records the grid and the facts from which the optimiser picks the operator; a
+     * {@link SampleByPlan} also takes the range and the reads the cursor needs. The time zone, the offset and the range
+     * bounds bind once, here, as constants that read no column; the bucket and the fill read them as bound.
+     */
+    BoundExpression bindSampleBy(
+            QueryModel model, QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, SqlExecutionContext executionContext
     ) throws SqlException {
         final BindScope scope = ctx.scope();
-        scope.sampleByTimestampColumnId = bucketTimestampColumnId(sourcePlan);
         final OutputSchema input = sourcePlan.getOutput();
-        final ExpressionNode sampleBy = source.getSampleBy();
-        validateSampleByQuery(model, source, input, true);
+        boolean isCursorRequired = requiresSampleByCursorAlignment(source);
+        // A grouping over the bucket buckets the timestamp a NULL-extending join designates none of; the cursor, which
+        // reads the rows in the order of their buckets, buckets only a designated one.
+        scope.sampleByTimestampColumnId = isCursorRequired ? input.getTimestampColumnId() : bucketTimestampColumnId(sourcePlan);
+        validateSampleByQuery(model, source, input);
         if (source.hasGroupingSets() && isDescendingInput(sourcePlan)) {
             throw SqlException.$(groupingSetsSourcePosition(source), "base query does not provide designated TIMESTAMP column");
         }
-        final ExpressionNode from = source.getSampleByFrom();
         final int timestampType = input.getColumnType(sampleByTimestampIndex(input));
         markTimestampSubqueries(source, timestampType);
-        final BoundExpression boundFrom = bindSampleByBound(from, timestampType, FROM_BOUND_ERROR, executionContext);
-        bindSampleByBound(source.getSampleByTo(), timestampType, TO_BOUND_ERROR, executionContext);
-        final ExpressionNode timezoneName = source.getSampleByTimezoneName();
-        aggregate.setTimezone(timezoneName != null ? ctx.functionBinder.bindStandalone(timezoneName, executionContext) : null);
-        validateRuntimeConstant(aggregate.getTimezone(), ColumnType.STRING, "timezone must be a constant expression of STRING or CHAR type");
-        final ExpressionNode timezone = sampleByTimezone(source);
-        final ExpressionNode offset = sampleByOffset(source);
-        final int unitIndex = TimestampSamplerFactory.periodUnitIndex(sampleBy.token);
-        final boolean isSubDay = unitIndex >= 0 && CommonUtils.isSubDayUnit(sampleBy.token.charAt(unitIndex));
-        final ExpressionNode floor = ctx.bindingExpressions.next().of(ExpressionNode.FUNCTION, "timestamp_floor_utc", 0, sampleBy.position);
-        floor.paramCount = 5;
-        floor.args.add(timezone != null && !(isSubDay && from != null) ? timezone : sampleByNull());
-        floor.args.add(offset);
-        floor.args.add(from == null ? sampleByNull() : isSubDay && timezone != null ? sampleByToUtc(from, timezone) : from);
-        floor.args.add(sampleByTimestamp(input, sampleBy.position));
-        final CharacterStoreEntry interval = ctx.characterStore.newEntry();
-        interval.put('\'').put(sampleBy.token).put('\'');
-        floor.args.add(ctx.bindingExpressions.next().of(ExpressionNode.CONSTANT, interval.toImmutable(), 0, sampleBy.position));
-        scope.sampleByBucketNode = floor;
-        final BoundExpression bucket;
-        try {
-            bucket = ctx.functionBinder.bind(floor, input, sourceAlias(source), executionContext);
-        } catch (SqlException e) {
-            validateConvertible(ctx.functionBinder.bind(offset, input, sourceAlias(source), ColumnType.STRING, executionContext), ColumnType.STRING, OFFSET_ERROR);
-            throw e;
+        final BoundExpression from = bindSampleByBound(source.getSampleByFrom(), timestampType, FROM_BOUND_ERROR, executionContext);
+        final BoundExpression to = bindSampleByBound(source.getSampleByTo(), timestampType, TO_BOUND_ERROR, executionContext);
+        scope.sampleByFrom = from;
+        scope.sampleByTo = to;
+        sampleBy.setTimezone(bindSampleByParameter(source.getSampleByTimezoneName(), ColumnType.STRING, executionContext));
+        validateRuntimeConstant(sampleBy.getTimezone(), ColumnType.STRING, TIMEZONE_ERROR);
+        validateSampleByTimezone(sampleBy.getTimezone(), timestampType, executionContext);
+        if (!isCursorRequired && hasRuntimeZonedOrigin(source, sampleBy)) {
+            // the bucket floors from a constant origin, while the cursor converts FROM with the zone execution reads
+            if (source.hasGroupingSets()) {
+                throw SqlException.$(sampleBy.getTimezone().getPosition(),
+                        "non-constant TIME ZONE with a sub-day FROM is not supported with SAMPLE BY grouping sets");
+            }
+            if (input.getTimestampColumnId() < 0) {
+                throw SqlException.$(source.getSampleBy().position, "Sample by requires a designated TIMESTAMP");
+            }
+            isCursorRequired = true;
         }
-        setPeriodLiteral(aggregate, sampleBy);
-        // the bucket floors any stride; a fill steps through its buckets, and so does a grid that starts at a FROM bound
-        // only execution knows, which a microsecond timestamp cannot do in a stride of a fraction of a microsecond
-        if (isFillPlanned(source) || boundFrom != null && !(boundFrom instanceof ConstantExpression)) {
-            TimestampSamplerFactory.validateStride(timestampType, aggregate.getStride(), aggregate.getPeriodUnit(), sampleBy.position);
+        sampleBy.setOffset(bindSampleByOffset(sampleByOffset(source), executionContext));
+        sampleBy.setTimestampColumnId(scope.sampleByTimestampColumnId);
+        final BoundExpression bucket = bindSampleByBucket(source, input, sampleBy, from, isCursorRequired, timestampType, executionContext);
+        if (sampleBy instanceof SampleByPlan sample) {
+            sample.setFrom(from);
+            sample.setTo(to);
+            // LATEST ON names its timestamp without declaring the sampled input's order.
+            sample.setTimestampRequired(source.getTimestamp() == null || !source.isExplicitTimestamp() && source.getLatestBy().size() > 0);
+            sample.setJoinInput(source.getJoinModels().size() > 1);
+            sample.setFillInput(isFillPlanned(source));
+            if (hasLinearFill(source) && source.getSampleByUnit() == null && source.getSampleByOffset() != null && from == null && to == null
+                    && isFixedWidthUnit(sample.getPeriodUnit()) && isUtcCalendar(sample)) {
+                sample.setBucket(bindLinearBucket(source, input, executionContext));
+            }
         }
-        TimestampSamplerFactory.getInstance(ColumnType.getTimestampDriver(bucket.getDataType()), aggregate.getStride(), aggregate.getPeriodUnit(),
-                aggregate.getPeriodUnitPosition());
-        aggregate.setOffset(((FunctionExpression) bucket).argumentAt(3));
-        aggregate.setTimestampColumnId(scope.sampleByTimestampColumnId);
+        setSampleByFacts(source, sourcePlan, sampleBy, isCursorRequired, timestampType);
         return bucket;
     }
 
@@ -1212,10 +1303,15 @@ final class SampleByBinder {
         return false;
     }
 
+    /**
+     * A reference to the SAMPLE BY timestamp column of {@code input}, under the qualifier of its source where the input
+     * has one. A qualifier keeps the quotes it was written with, a doubled quote included, so it goes between quotes as
+     * it is; the name takes the protective quotes of {@link SqlUtil#protectColumnAlias} where it holds a dot.
+     */
     ExpressionNode sampleByTimestamp(OutputSchema input, int position) {
         final int index = sampleByTimestampIndex(input);
         final CharSequence qualifier = input.getColumnQualifier(index);
-        CharSequence name = input.getColumnName(index);
+        CharSequence name = SqlUtil.protectColumnAlias(ctx.characterStore, input.getColumnName(index));
         if (qualifier != null) {
             final CharacterStoreEntry token = ctx.characterStore.newEntry();
             token.put('"').put(qualifier).put("\".").put(name);
@@ -1235,23 +1331,6 @@ final class SampleByBinder {
         return hasSubsampleSourceTimestamp(sourcePlan)
                 ? exception.put("the SELECT list must include it unchanged")
                 : exception.put("the query source has no designated timestamp");
-    }
-
-    void validateSampleByTimezone(SampleByPlan plan, SqlExecutionContext executionContext) throws SqlException {
-        if (plan.getTimezone() instanceof ConstantExpression timezone && CommonUtils.isSubDayUnit(plan.getPeriodUnit())) {
-            final OutputSchema input = plan.getChild().getOutput();
-            final int timestampType = input.getColumnType(input.getColumnIndexById(plan.getTimestampColumnId()));
-            try (Function zone = ctx.functionInstantiator.instantiate(timezone, ctx.emptySchema, executionContext)) {
-                final CharSequence name = zone.getStrA(null);
-                if (name != null) {
-                    try {
-                        ColumnType.getTimestampDriver(timestampType).getTimezoneRules(DateLocaleFactory.EN_LOCALE, name);
-                    } catch (CairoException e) {
-                        throw SqlException.$(plan.getTimezonePosition(), e.getFlyweightMessage());
-                    }
-                }
-            }
-        }
     }
 
     /**

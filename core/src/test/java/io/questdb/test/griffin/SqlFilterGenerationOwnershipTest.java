@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -92,6 +93,44 @@ public class SqlFilterGenerationOwnershipTest extends AbstractCairoTest {
             final RuntimeException actual = Assert.assertThrows(RuntimeException.class, factory::close);
             Assert.assertSame(primary, actual);
             fixture.assertAllClosedOnce();
+        });
+    }
+
+    @Test
+    public void testWindowJoinCompileFailureReleasesStolenMasterFilter() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WINDOW_JOIN_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE wj_trades (sym SYMBOL, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE wj_prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO wj_trades VALUES
+                        ('a', 1.0, '2024-01-01T00:01:00Z'),
+                        ('b', 0.0, '2024-01-01T00:02:00Z'),
+                        ('a', 2.0, '2024-01-01T00:03:00Z')
+                    """);
+            execute("""
+                    INSERT INTO wj_prices VALUES
+                        ('a', 10.0, '2024-01-01T00:00:30Z'),
+                        ('b', 20.0, '2024-01-01T00:01:30Z'),
+                        ('a', 30.0, '2024-01-01T00:02:30Z')
+                    """);
+            final String sql = "SELECT t.ts, t.sym, sum(p.price) s FROM wj_trades t WINDOW JOIN wj_prices p ON (t.sym = p.sym) "
+                    + "RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING WHERE t.qty > 0";
+            sqlExecutionContext.setParallelWindowJoinEnabled(true);
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.assertCompileOomSweep(compiler, sqlExecutionContext, sql);
+            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Window Fast Join", "master filter: 0<qty")
+                    .returns("""
+                            ts\tsym\ts
+                            2024-01-01T00:01:00.000000Z\ta\t10.0
+                            2024-01-01T00:03:00.000000Z\ta\t30.0
+                            """);
         });
     }
 

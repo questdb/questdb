@@ -729,23 +729,8 @@ public class LiveViewInstance implements QuietCloseable {
     // only - a restart clamps the watermark over the applied block instead (see
     // pendingReplacementLvSeqTxn). Mutated and read under the refresh latch.
     private long deferredRepairPinnedSeqTxn = Numbers.LONG_NULL;
-    // BASE space: the top seqTxn of the un-flushed leads a recovery discarded with the runtime they
-    // came from, and the timestamp of the lowest row they held; LONG_NULL and Long.MAX_VALUE while
-    // the processed watermark stands at or above every such lead. Readers saw those rows, and the
-    // refreshes after the recovery derive them again from the base WAL before they publish them,
-    // so until the watermark passes this seqTxn a lead drain, or the coupled refresh of a base
-    // that turned deduplicating since, checks the base for removals as it does behind a published
-    // lead. In-RAM only, as the lead is. Mutated and read under the refresh latch.
-    private long discardedLeadLowTs = Long.MAX_VALUE;
-    private long discardedLeadSeqTxn = Numbers.LONG_NULL;
-    // BASE space: the highest seqTxn of a commit drainBaseWal walked past that can remove base
-    // rows - a structural sequencer entry or a non-DATA commit such as DROP PARTITION, DETACH
-    // PARTITION, TRUNCATE or SET TTL - LONG_NULL before it walked one. A lead holds the output of
-    // the commits above lastProcessedSeqTxn, so one such commit above that watermark may have
-    // taken the base rows of a lead row away. Only ever raised: once the watermark passes it, it
-    // decides nothing. In-RAM only - a restart starts with no lead, and the drains that rebuild
-    // one walk every commit above the watermark again. Mutated and read under the refresh latch.
-    private long removingCommitWalkedSeqTxn = Numbers.LONG_NULL;
+    // What the refreshes keep beside the un-flushed lead to protect rows readers have seen.
+    private final LiveViewLeadState leadState = new LiveViewLeadState(this);
     // Lifetime count of refresh cycles that threw, incremented once per entry into
     // LiveViewRefreshJob.handleRefreshFailure. Unlike flushRetryCount this is never reset, because
     // most refresh faults are invisible after the fact: the job self-heals a mid-drain fault by
@@ -1502,14 +1487,6 @@ public class LiveViewInstance implements QuietCloseable {
         return definition.getDependencyColumnNames();
     }
 
-    public long getDiscardedLeadLowTs() {
-        return discardedLeadLowTs;
-    }
-
-    public long getDiscardedLeadSeqTxn() {
-        return discardedLeadSeqTxn;
-    }
-
     public int getFlushRetryCount() {
         return flushRetryCount;
     }
@@ -1862,6 +1839,10 @@ public class LiveViewInstance implements QuietCloseable {
         return leadRowCount;
     }
 
+    public LiveViewLeadState getLeadState() {
+        return leadState;
+    }
+
     /**
      * @return the highest base-row timestamp the refresh worker has fed
      * through the window pipeline since startup, or {@link Numbers#LONG_NULL}
@@ -1978,15 +1959,6 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public AtomicBoolean getRefreshCancelledFlag() {
         return refreshCancelled;
-    }
-
-    /**
-     * @return the highest base seqTxn of a commit the drain walked past that can remove base
-     * rows, or {@link Numbers#LONG_NULL} when it walked none. See
-     * {@link #removingCommitWalkedSeqTxn}.
-     */
-    public long getRemovingCommitWalkedSeqTxn() {
-        return removingCommitWalkedSeqTxn;
     }
 
     /**
@@ -2609,24 +2581,6 @@ public class LiveViewInstance implements QuietCloseable {
             cancelRefresh();
             waitForUnfrozen();
         }
-    }
-
-    /**
-     * Records the un-flushed lead a recovery discards: its top seqTxn and the timestamp of its
-     * lowest row. A lead discarded before the refreshes stored the previous one again extends it.
-     */
-    public void noteLeadDiscarded(long leadSeqTxn, long leadLowTs) {
-        discardedLeadLowTs = Math.min(discardedLeadLowTs, leadLowTs);
-        discardedLeadSeqTxn = Math.max(discardedLeadSeqTxn, leadSeqTxn);
-    }
-
-    /**
-     * Raises {@link #removingCommitWalkedSeqTxn} to the seqTxn of a commit the drain walked past
-     * that can remove base rows.
-     */
-    public void noteRemovingCommitWalked(long seqTxn) {
-        // LONG_NULL is Long.MIN_VALUE, so the first commit takes the max as well.
-        removingCommitWalkedSeqTxn = Math.max(removingCommitWalkedSeqTxn, seqTxn);
     }
 
     /**
@@ -3517,11 +3471,6 @@ public class LiveViewInstance implements QuietCloseable {
 
     public void setLastProcessedSeqTxn(long seqTxn) {
         stateReader.setLastProcessedSeqTxn(seqTxn);
-        if (seqTxn >= discardedLeadSeqTxn) {
-            // The view has stored or replaced every row of the leads a recovery discarded.
-            discardedLeadLowTs = Long.MAX_VALUE;
-            discardedLeadSeqTxn = Numbers.LONG_NULL;
-        }
     }
 
     /**

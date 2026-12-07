@@ -81,6 +81,11 @@ public class RowNumberFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isPrefixCount() {
+        return true;
+    }
+
+    @Override
     public boolean isWindow() {
         return true;
     }

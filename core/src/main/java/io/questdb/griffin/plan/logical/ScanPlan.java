@@ -43,7 +43,7 @@ import java.util.Objects;
  * {@link io.questdb.ParanoiaState#PLAN_PARANOIA_MODE} a read of an access path fact fails until the access path is
  * decided, as {@link #clearAccessPath} forgets it.
  */
-public final class ScanPlan extends LogicalPlan {
+public final class ScanPlan extends LeafPlan {
     public static final ObjectFactory<ScanPlan> FACTORY = ScanPlan::new;
     public static final int HINT_FORCE_USE_COVERING = 4;
     public static final int HINT_NO_COVERING = 2;
@@ -58,6 +58,7 @@ public final class ScanPlan extends LogicalPlan {
     private final IntList indexedColumnIds = new IntList();
     private final ObjList<BoundExpression> indexKeys = new ObjList<>();
     private final LongList joinIntervals = new LongList();
+    private final IntList latestKeyValueCounts = new IntList();
     private final IntList referencedColumnIndexes = new IntList();
     private final ObjList<CharSequence> referencedColumnNames = new ObjList<>();
     private final IntList referencedColumnPositions = new IntList();
@@ -147,6 +148,7 @@ public final class ScanPlan extends LogicalPlan {
         joinIntervalStep = null;
         keyPattern = null;
         keySubquery = null;
+        latestKeyValueCounts.clear();
         maxRowCount = Long.MAX_VALUE;
         minRowCount = 0;
         residual = null;
@@ -305,7 +307,8 @@ public final class ScanPlan extends LogicalPlan {
     }
 
     /**
-     * The conjunct whose matching symbol values the pattern access path reads from the index.
+     * The conjunct of the {@link #getResidual residual} whose matching symbol values the pattern access path reads from
+     * the index; the other conjuncts of the residual filter the rows the pattern admits.
      */
     public FunctionExpression getKeyPattern() {
         checkAccessPath("ScanPlan.keyPattern");
@@ -318,6 +321,17 @@ public final class ScanPlan extends LogicalPlan {
     public CursorExpression getKeySubquery() {
         checkAccessPath("ScanPlan.keySubquery");
         return keySubquery;
+    }
+
+    /**
+     * How many values of each LATEST BY key, in key order, the residual of a
+     * {@link AccessPath#LATEST_BY_SYMBOLS LATEST_BY_SYMBOLS} scan admits, {@link Integer#MAX_VALUE} for a key it does
+     * not bound; empty for any other access path and for a scan without residual. The factory estimates the key
+     * combinations it may find from them.
+     */
+    public IntList getLatestKeyValueCounts() {
+        checkAccessPath("ScanPlan.latestKeyValueCounts");
+        return latestKeyValueCounts;
     }
 
     /**
@@ -488,16 +502,6 @@ public final class ScanPlan extends LogicalPlan {
         return false;
     }
 
-    @Override
-    public LogicalPlan inputAt(int index) {
-        throw new IndexOutOfBoundsException("scan has no input: " + index);
-    }
-
-    @Override
-    public int inputCount() {
-        return 0;
-    }
-
     /**
      * Whether a covering index scan has no backup for a key that may be NULL, because the {@code force_use_covering}
      * hint suppresses it.
@@ -648,11 +652,6 @@ public final class ScanPlan extends LogicalPlan {
         return this;
     }
 
-    @Override
-    public void replaceInput(int index, LogicalPlan input) {
-        throw new IndexOutOfBoundsException("scan has no input: " + index);
-    }
-
     public void setAccessPath(AccessPath accessPath, BoundExpression residual) {
         this.accessPath = accessPath;
         this.residual = residual;
@@ -696,6 +695,9 @@ public final class ScanPlan extends LogicalPlan {
         joinIntervals.add(intervals);
     }
 
+    /**
+     * Records the conjunct of the residual that drives the pattern access path, see {@link #getKeyPattern}.
+     */
     public void setKeyPattern(FunctionExpression pattern) {
         keyPattern = pattern;
     }
@@ -789,6 +791,7 @@ public final class ScanPlan extends LogicalPlan {
         visitor.fact("isUpdate", isUpdate);
         visitor.facts("joinIntervals", joinIntervals);
         visitor.reference("joinIntervalStep", joinIntervalStep);
+        visitor.facts("latestKeyValueCounts", latestKeyValueCounts);
         visitor.fact("maxRowCount", maxRowCount);
         visitor.fact("metadataVersion", metadataVersion);
         visitor.fact("minRowCount", minRowCount);

@@ -44,6 +44,36 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             """;
 
     @Test
+    public void testArrayScalarArithmeticKeepsItsValueOverNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE arr_a (k INT, arr DOUBLE[])");
+            execute("INSERT INTO arr_a VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[3.0])");
+            execute("CREATE TABLE arr_b (k INT, v DOUBLE)");
+            execute("INSERT INTO arr_b VALUES (1, 10.0)");
+            final String lateral = """
+                    SELECT a.k, l.x, l.y FROM arr_a a, LATERAL (
+                        SELECT max(v) + a.arr x, a.arr * min(v) y FROM arr_b b WHERE b.k = a.k
+                    ) l ORDER BY a.k
+                    """;
+            assertQuery(lateral)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx\ty
+                            1\t[11.0,12.0]\t[10.0,20.0]
+                            2\t[null]\t[null]
+                            """);
+            assertSqlCursors(
+                    """
+                            SELECT 1 k, * FROM (SELECT max(v) + ARRAY[1.0, 2.0] x, ARRAY[1.0, 2.0] * min(v) y FROM arr_b WHERE k = 1)
+                            UNION ALL
+                            SELECT 2 k, * FROM (SELECT max(v) + ARRAY[3.0] x, ARRAY[3.0] * min(v) y FROM arr_b WHERE k = 2)
+                            """,
+                    lateral
+            );
+        });
+    }
+
+    @Test
     public void testCountNextToMarkedAggregate() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -369,6 +399,28 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                             1\t8\tfalse\t-1\t8\t9
                             2\tnull\ttrue\tnull\t0\tnull
                             3\t7\ttrue\t7\t7\t8
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullPropagatingCallsReadTheJoinNullOverNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE np_a (k INT)");
+            execute("INSERT INTO np_a VALUES (1), (2)");
+            execute("CREATE TABLE np_b (k INT, v DOUBLE, d DECIMAL(10,2), i INT)");
+            execute("INSERT INTO np_b VALUES (1, 4.0, 2.50m, 7), (1, 2.0, 1.25m, 3)");
+            assertQuery("""
+                    SELECT a.k, l.n, l.s, l.r FROM np_a a, LATERAL (
+                        SELECT -max(v) n, max(d) - min(d) s, max(i) % min(i) r FROM np_b b WHERE b.k = a.k
+                    ) l ORDER BY a.k
+                    """)
+                    .noLeakCheck()
+                    .withPlanNotContaining("__qdb_count_carrier__")
+                    .returns("""
+                            k\tn\ts\tr
+                            1\t-4.0\t1.25\t1
+                            2\tnull\t\tnull
                             """);
         });
     }

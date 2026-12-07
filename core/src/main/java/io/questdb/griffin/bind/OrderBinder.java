@@ -25,7 +25,6 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
@@ -53,14 +52,13 @@ import static io.questdb.griffin.bind.BindContext.*;
 import static io.questdb.griffin.bind.TemporalJoinBinder.designateTimestampOffset;
 
 final class OrderBinder {
-    final ObjList<ExpressionNode> selectExpressions;
     private final BindContext ctx;
     private final SampleByBinder sampleByBinder;
+    private final ObjList<ExpressionNode> selectExpressions = new ObjList<>();
 
-    OrderBinder(BindContext ctx, SampleByBinder sampleByBinder, CompilerTemporaries temporaries) {
+    OrderBinder(BindContext ctx, SampleByBinder sampleByBinder) {
         this.ctx = ctx;
         this.sampleByBinder = sampleByBinder;
-        this.selectExpressions = temporaries.nodes;
     }
 
     private static boolean isRepeatedColumn(ProjectPlan project, int columnId) {
@@ -116,7 +114,7 @@ final class OrderBinder {
                 }
                 final BoundExpression expression;
                 OutputSchema nested = null;
-                CharSequence hiddenName = order.type == ExpressionNode.LITERAL ? parsedColumnName(order.token) : order.token;
+                CharSequence hiddenName = order.type == ExpressionNode.LITERAL ? unqualified(order, sourceScope) : order.token;
                 if (ordering != null) {
                     scope.substitutionNodes.clear();
                     scope.substitutionColumns.clear();
@@ -196,16 +194,8 @@ final class OrderBinder {
             if (order.type != ExpressionNode.LITERAL || orderProjectionIndex(order, project.getOutput(), visibleCount) >= 0) {
                 continue;
             }
-            final int index = ctx.bindColumnIndex(order, input, scopeAlias);
-            final int columnId = input.getColumnId(index);
-            boolean isSelected = false;
-            for (int k = 0; k < visibleCount; k++) {
-                if (project.getExpressions().getQuick(k) instanceof ColumnExpression column && column.getColumnId() == columnId) {
-                    isSelected = true;
-                    break;
-                }
-            }
-            isAvailable &= isSelected;
+            final int projectedIndex = LogicalPlans.projectedColumnIndex(project, input.getColumnId(ctx.bindColumnIndex(order, input, scopeAlias)));
+            isAvailable &= projectedIndex >= 0 && projectedIndex < visibleCount;
         }
         return isAvailable;
     }
@@ -230,13 +220,11 @@ final class OrderBinder {
         return false;
     }
 
-    private boolean isSameInputColumn(ExpressionNode left, ExpressionNode right, QueryModel source, GroupingPlan aggregate) {
+    private boolean isSameInputColumn(ExpressionNode left, ExpressionNode right, QueryModel source, OutputSchema groupingScope) {
         if (left.type != ExpressionNode.LITERAL || right.type != ExpressionNode.LITERAL || left.isWildcard() || right.isWildcard()) {
             return false;
         }
-        final OutputSchema input = aggregate.getChild() instanceof WindowPlan
-                ? ctx.windowBindingScope(aggregate.getChild().getOutput()) : aggregate.getChild().getOutput();
-        return isSameColumn(left, right, input, source);
+        return isSameColumn(left, right, groupingScope, source);
     }
 
     private int orderAliasIndex(
@@ -363,7 +351,7 @@ final class OrderBinder {
                     throw SqlException.invalidColumn(order.position, order.token);
                 }
                 if (Chars.indexOf(order.token, '.') >= 0) {
-                    throw SqlException.$(order.position, "Invalid table name or alias");
+                    throw FunctionBinder.invalidQualifier(order.position);
                 }
                 final int index = getColumnIndexQuiet(output, order.token);
                 if (index < 0 || index >= visibleCount) {
@@ -568,7 +556,10 @@ final class OrderBinder {
 
     /**
      * Designates the projected timestamp of a projection that keeps its input's order, preferring the column at
-     * {@code orderedProjectionIndex}, the key the rows are sorted by first, or -1 for none.
+     * {@code orderedProjectionIndex}, the key the rows are sorted by first, or -1 for none. Only a column that passes
+     * the input's timestamp through with its type takes the designation. An UPDATE that assigns the timestamp to a
+     * LONG column converts it there, see {@link LogicalPlans#updateColumnType}, so that column designates nothing; one
+     * that assigns it to a TIMESTAMP_NS column passes it through unconverted and converts its precision as it writes.
      */
     void designateTimestamp(ProjectPlan project, int orderedProjectionIndex) {
         final OutputSchema input = project.getChild().getOutput();
@@ -581,12 +572,14 @@ final class OrderBinder {
             return;
         }
         final int timestampId = input.getColumnId(inputTimestampIndex);
+        final int timestampType = input.getColumnType(inputTimestampIndex);
         final CharSequence timestampName = input.getColumnName(inputTimestampIndex);
         final int preferredTimestampIndex = output.getColumnIndexById(ctx.scope().preferredTimestampColumnId);
         // A computed projection designates the last plain reference, as the virtual factory does.
         final boolean isLastReference = !LogicalPlans.isColumnReferenceProjection(project);
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (project.getExpressions().getQuick(i) instanceof ColumnExpression column && column.getColumnId() == timestampId
+                    && output.getColumnType(i) == timestampType
                     && (column.isDirectReference() || i == orderedProjectionIndex)
                     && (preferredTimestampIndex < 0 || orderedProjectionIndex >= 0 || i == preferredTimestampIndex)
                     && !ctx.scope().translatingCopyIds.contains(output.getColumnId(i))
@@ -691,11 +684,15 @@ final class OrderBinder {
      * same input column. -1 when none does.
      */
     int selectedOrderIndex(ExpressionNode order, ObjList<ExpressionNode> selected, OutputSchema input, QueryModel source, GroupingPlan aggregate) {
+        OutputSchema groupingScope = null;
         for (int pass = 0, passes = aggregate == null ? 1 : 2; pass < passes; pass++) {
+            if (pass == 1) {
+                groupingScope = AggregateBinder.groupingScope(ctx, aggregate);
+            }
             int outputIndex = 0;
             for (int k = 0, n = selected.size(); k < n; k++) {
                 final ExpressionNode expression = selected.getQuick(k);
-                if (pass == 0 ? ExpressionNode.compareNodesExact(order, expression) : isSameInputColumn(order, expression, source, aggregate)) {
+                if (pass == 0 ? ExpressionNode.compareNodesExact(order, expression) : isSameInputColumn(order, expression, source, groupingScope)) {
                     return outputIndex;
                 }
                 outputIndex += expression.isWildcard() ? ctx.wildcardExpansionCount(expression, input, source) : 1;

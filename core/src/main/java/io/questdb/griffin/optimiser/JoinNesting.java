@@ -54,7 +54,6 @@ final class JoinNesting implements OptimiserPass {
     private final ObjectPool<FilterPlan> filters;
     private final ObjectPool<JoinInput> joinInputs;
     private final ObjectPool<JoinPlan> joins;
-    private boolean isParallelGroupByEnabled;
     private int maxReadPosition;
     private int minReadPosition;
     private JoinPlan readJoin;
@@ -89,7 +88,6 @@ final class JoinNesting implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        isParallelGroupByEnabled = context.getExecutionContext().isParallelGroupByEnabled();
         return plan.rewriteBottomUp(runs);
     }
 
@@ -104,7 +102,7 @@ final class JoinNesting implements OptimiserPass {
     }
 
     private boolean isRunStep(JoinInput step) {
-        return !step.getJoinType().isBarrier() && LogicalPlans.isStableJoinStep(step, isParallelGroupByEnabled, null);
+        return !step.getJoinType().isBarrier() && LogicalPlans.isStableJoinStep(step, context.isParallelGroupByEnabled(), null);
     }
 
     /**

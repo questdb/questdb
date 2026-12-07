@@ -32,6 +32,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.pool.SqlCompilerPool;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.OperationFuture;
@@ -266,6 +267,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             final StringSink log = new StringSink();
             final int compilesBefore = COMPILER_FACTORY.getLegacyCompiles();
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final SqlCompiler delegate = ((SqlCompilerPool.C) compiler).getDelegate();
                 compiler.compileBatch("""
                         CREATE TABLE b (x INT);
                         INSERT INTO b VALUES (1), (2), (3);
@@ -274,8 +276,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                     @Override
                     public void postCompile(SqlCompiler callbackCompiler, CompiledQuery cq, CharSequence queryText) throws Exception {
                         // the callback gets the compiler it called, never the legacy compiler that compiled for it
-                        Assert.assertEquals(SqlCompilerImpl.class, callbackCompiler.getClass());
-                        Assert.assertTrue(callbackCompiler.isCompiledByLegacyPlanner());
+                        Assert.assertSame(delegate, callbackCompiler);
+                        Assert.assertFalse(cq.isCompiledByLogicalPlanner());
                         log.put('[').put(queryText).put("]\n");
                         switch (cq.getType()) {
                             case CompiledQuery.SELECT -> {
@@ -298,7 +300,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
 
                     @Override
                     public boolean preCompile(SqlCompiler callbackCompiler, CharSequence sqlText) {
-                        Assert.assertEquals(SqlCompilerImpl.class, callbackCompiler.getClass());
+                        Assert.assertSame(delegate, callbackCompiler);
                         return true;
                     }
                 });
@@ -312,6 +314,38 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                     3
                     """, log);
             Assert.assertEquals(compilesBefore + 1, COMPILER_FACTORY.getLegacyCompiles());
+        });
+    }
+
+    @Test
+    public void testCompileBatchTellsThePlannerOfEachStatement() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final StringSink log = new StringSink();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String isLegacy : new String[]{"false", "true", "false"}) {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacy);
+                    compiler.compileBatch("SELECT x FROM t; INSERT INTO t (x, ts) VALUES (1, 1);", sqlExecutionContext, new BatchCallback() {
+                        @Override
+                        public void postCompile(SqlCompiler callbackCompiler, CompiledQuery cq, CharSequence queryText) {
+                            log.put(cq.getType()).put(':').put(cq.isCompiledByLogicalPlanner()).put('\n');
+                            cq.closeAllButSelect();
+                            Misc.free(cq.getRecordCursorFactory());
+                        }
+
+                        @Override
+                        public boolean preCompile(SqlCompiler callbackCompiler, CharSequence sqlText) {
+                            return true;
+                        }
+                    });
+                }
+            }
+            TestUtils.assertEquals(
+                    CompiledQuery.SELECT + ":true\n" + CompiledQuery.INSERT + ":true\n"
+                            + CompiledQuery.SELECT + ":false\n" + CompiledQuery.INSERT + ":false\n"
+                            + CompiledQuery.SELECT + ":true\n" + CompiledQuery.INSERT + ":true\n",
+                    log
+            );
         });
     }
 
@@ -1765,10 +1799,12 @@ public class LegacyPlannerTest extends AbstractCairoTest {
 
     private static void assertLegacy(boolean expected) throws SqlException {
         final int compilesBefore = COMPILER_FACTORY.getLegacyCompiles();
-        try (SqlCompiler compiler = engine.getSqlCompiler();
-             RecordCursorFactory ignored = compiler.compile("SELECT * FROM t WHERE x > 5", sqlExecutionContext).getRecordCursorFactory()) {
-            Assert.assertEquals(expected, compiler.isCompiledByLegacyPlanner());
-            Assert.assertEquals(expected ? compilesBefore + 1 : compilesBefore, COMPILER_FACTORY.getLegacyCompiles());
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final CompiledQuery cq = compiler.compile("SELECT * FROM t WHERE x > 5", sqlExecutionContext);
+            try (RecordCursorFactory ignored = cq.getRecordCursorFactory()) {
+                Assert.assertEquals(!expected, cq.isCompiledByLogicalPlanner());
+                Assert.assertEquals(expected ? compilesBefore + 1 : compilesBefore, COMPILER_FACTORY.getLegacyCompiles());
+            }
         }
     }
 

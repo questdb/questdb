@@ -1525,6 +1525,53 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRepeatedKeyColumnFiltersItsInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ha (k INT, v INT)");
+            execute("CREATE TABLE hb (k1 INT, k2 INT, w INT)");
+            execute("INSERT INTO ha VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)");
+            execute("""
+                    INSERT INTO hb VALUES
+                        (1, 1, 100),
+                        (2, 3, 200),
+                        (3, 3, 300),
+                        (1, 1, 50),
+                        (1, 2, 70),
+                        (NULL, 1, 80)
+                    """);
+            // Two keys on one master column match the hb rows whose two key columns are equal, so the
+            // equality between them filters hb, the INNER join's probe, before the join keys on one pair.
+            assertQuery("SELECT ha.k, count(*) c, sum(hb.w) s FROM ha JOIN hb ON ha.k = hb.k1 AND ha.k = hb.k2 ORDER BY ha.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async JIT Hash Join Group By", "probeFilter: k1=k2")
+                    .returns("""
+                            k\tc\ts
+                            1\t2\t150
+                            3\t1\t300
+                            """);
+            // The LEFT join keeps every ha row and filters only the hb rows it hashes.
+            assertQuery("SELECT ha.k, count(*) c, sum(hb.w) s FROM ha LEFT JOIN hb ON ha.k = hb.k1 AND ha.k = hb.k2 ORDER BY ha.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Hash Join Group By", "buildJitFilter: k2=k1")
+                    .returns("""
+                            k\tc\ts
+                            null\t1\tnull
+                            1\t2\t150
+                            2\t1\tnull
+                            3\t1\t300
+                            """);
+            try (SqlExecutionContextImpl context = enabledContext()) {
+                for (String join : new String[]{" JOIN ", " LEFT JOIN "}) {
+                    assertDifferential("SELECT ha.k, count(*) c, sum(hb.w) s FROM ha" + join
+                            + "hb ON ha.k = hb.k1 AND ha.k = hb.k2 ORDER BY ha.k", context, true);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSerialInputFilterKeepsOrdinaryPlan() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

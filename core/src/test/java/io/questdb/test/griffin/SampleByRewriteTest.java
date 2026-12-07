@@ -37,6 +37,19 @@ import org.junit.Test;
 
 public class SampleByRewriteTest extends AbstractCairoTest {
     @Test
+    public void testBucketReadFollowsTimestampReadsOfTheLevel() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            final String sampled = " FROM lp_sample_prune SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            assertBucketRead("SELECT count() n" + sampled, false);
+            assertBucketRead("SELECT count() n" + sampled + " ORDER BY n DESC", false);
+            assertBucketRead("SELECT ts t,count() n" + sampled + " ORDER BY t DESC", true);
+            assertBucketRead("SELECT count() n" + sampled + " ORDER BY hour(ts) DESC", true);
+            assertBucketRead("SELECT count() n FROM lp_sample_prune SAMPLE BY 1h FILL(NULL) ALIGN TO FIRST OBSERVATION", true);
+        });
+    }
+
+    @Test
     public void testFillValuesKeepDistinctAggregateOccurrences() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -147,6 +160,11 @@ public class SampleByRewriteTest extends AbstractCairoTest {
             aggregates += assertPrunedBuckets(plan.inputAt(i));
         }
         return aggregates;
+    }
+
+    private void assertBucketRead(String sql, boolean isBucketRead) throws Exception {
+        PlanShape.assertPlanned(engine, sqlExecutionContext, sql, SampleByPlan.class,
+                sample -> Assert.assertEquals(sql, isBucketRead, sample.isSampleByBucketRead()));
     }
 
     private void assertPrunedSampleBy(String sql, String expected) throws Exception {

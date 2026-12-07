@@ -28,7 +28,6 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.IndexType;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
@@ -111,8 +110,7 @@ public final class HashJoinGroupByFunctions implements Closeable, SymbolTableSou
             }
             for (int i = 0; i < outputFunctions.size(); i++) {
                 Function function = outputFunctions.getQuick(i);
-                final TableColumnMetadata columnMetadata = new TableColumnMetadata(plan.getOutput().getColumnName(i).toString(), function.getType(),
-                        IndexType.NONE, 0, function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic(), function.getMetadata());
+                final TableColumnMetadata columnMetadata = TableColumnMetadata.ofFunction(plan.getOutput().getColumnName(i).toString(), function);
                 // A column key passes its column through, so it keeps the column's PARQUET(...) setting.
                 if (i < keys.size() && keys.getQuick(i) instanceof ColumnExpression column) {
                     columnMetadata.setParquetEncodingConfig(joined.getColumnMetadata(input.getColumnIndexById(column.getColumnId())).getParquetEncodingConfig());

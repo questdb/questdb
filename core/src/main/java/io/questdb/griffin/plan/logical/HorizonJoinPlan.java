@@ -149,6 +149,21 @@ public final class HorizonJoinPlan extends LogicalPlan {
         visitor.fact("masterAlias", masterAlias);
     }
 
+    /**
+     * The horizon offset, which follows the master columns, reads no column, and the horizon timestamp after it reads
+     * the timestamp of the master; a master or slave column passes on.
+     */
+    @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        final int offsetIndex = master.getOutput().getColumnCount();
+        if (outputIndex == offsetIndex + 1) {
+            final int timestampId = master.getOutput().getTimestampColumnId();
+            PlanReads.columnId(timestampId < 0 ? LogicalPlans.unorderedTimestampColumnId(master) : timestampId, -1, visitor);
+        } else if (outputIndex != offsetIndex) {
+            visitPassedRead(outputIndex, visitor);
+        }
+    }
+
     @Override
     public void visitReads(PlanExpressionVisitor visitor) {
         for (int i = 0, n = slaves.size(); i < n; i++) {

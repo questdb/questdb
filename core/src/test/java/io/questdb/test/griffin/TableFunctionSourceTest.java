@@ -27,8 +27,10 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
@@ -46,7 +48,9 @@ import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -101,6 +105,42 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                 Assert.assertTrue(sources.getQuick(1).isEmpty());
             }
             assertQuery(sql).noLeakCheck().noRandomAccess().returns("x\tc\n");
+        });
+    }
+
+    @Test
+    public void testDecorrelatedCopyOfShowSourceListsTheSameTables() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lp_a (id INT)");
+            execute("INSERT INTO lp_a VALUES (1), (2), (3), (4), (5)");
+            execute("CREATE TABLE lp_bb (id INT)");
+            execute("CREATE TABLE z (k INT)");
+            execute("INSERT INTO z VALUES (1)");
+            // the LATERAL join reads columns of both inputs, so decorrelation copies the SHOW source for its domain, and
+            // the copy lists the tables itself
+            final String sql = """
+                    SELECT s.table_name, l.c FROM (SHOW TABLES) s CROSS JOIN z
+                    JOIN LATERAL (SELECT count() c FROM lp_a WHERE length(s.table_name) > id AND id >= z.k) l
+                    ORDER BY s.table_name""";
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final ObjList<FunctionSourcePlan> sources = new ObjList<>();
+                compiler.getPlanForTesting().walkTopDown(plan -> {
+                    if (plan instanceof FunctionSourcePlan source) {
+                        sources.add(source);
+                    }
+                    return TreeWalk.CONTINUE;
+                });
+                Assert.assertEquals(2, sources.size());
+            }
+            assertQuery(sql).noLeakCheck().returns("""
+                    table_name\tc
+                    lp_a\t3
+                    lp_bb\t4
+                    z\t0
+                    """);
         });
     }
 
@@ -328,6 +368,249 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSequenceSeedsReadAsTheCountDoes() throws Exception {
+        // a constant seed reads when the call binds, as a constant count does, and a bind variable seed once per execution
+        assertMemoryLeak(() -> {
+            assertInconvertibleConstantArgument("SELECT * FROM long_sequence(2, 1, 'a')");
+            assertInconvertibleConstantArgument("SELECT * FROM long_sequence(2, 'a', 1)");
+            assertInconvertibleConstantArgument("SELECT * FROM long_sequence('a', 1, 2)");
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 1);
+            bindVariableService.setLong(1, 2);
+            // seeded draws repeat per open, not per toTop(), so each execution prints in one pass
+            try (RecordCursorFactory factory = select("SELECT rnd_long() r FROM long_sequence(2, $1, $2)")) {
+                TestUtils.assertEquals(seededLongs(1, 2), printFactory(factory));
+                bindVariableService.setLong(0, 3);
+                bindVariableService.setLong(1, 4);
+                TestUtils.assertEquals(seededLongs(3, 4), printFactory(factory));
+            }
+        });
+    }
+
+    @Test
+    public void testSequenceSeedValuesReadAlikeAsConstantsAndBindVariables() throws Exception {
+        // a NULL seed seeds the draws as the LONG NULL sentinel, and negative and zero seeds as themselves
+        assertMemoryLeak(() -> {
+            final String[][] constants = {{"NULL", "2"}, {"-1", "-5"}, {"0", "0"}, {"0", "-9_223_372_036_854_775_807"}};
+            final long[][] seeds = {{Numbers.LONG_NULL, 2}, {-1, -5}, {0, 0}, {0, Numbers.LONG_NULL + 1}};
+            final String[] plans = {"null seedHi: 2", "-1 seedHi: -5", "0 seedHi: 0", "0 seedHi: -9223372036854775807"};
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 0);
+            bindVariableService.setLong(1, 0);
+            try (RecordCursorFactory bound = select("SELECT rnd_long() r FROM long_sequence(2, $1, $2)")) {
+                for (int i = 0; i < seeds.length; i++) {
+                    final String expected = seededLongs(seeds[i][0], seeds[i][1]);
+                    final String sql = "SELECT rnd_long() r FROM long_sequence(2, " + constants[i][0] + ", " + constants[i][1] + ")";
+                    try (RecordCursorFactory constant = select(sql)) {
+                        TestUtils.assertEquals(sql, expected, printFactory(constant));
+                    }
+                    bindVariableService.setLong(0, seeds[i][0]);
+                    bindVariableService.setLong(1, seeds[i][1]);
+                    TestUtils.assertEquals(sql, expected, printFactory(bound));
+                    assertQuery("SELECT * FROM long_sequence(2, " + constants[i][0] + ", " + constants[i][1] + ")")
+                            .noLeakCheck()
+                            .assertsPlan("long_sequence count: 2 seedLo: " + plans[i] + "\n");
+                }
+            }
+            assertQuery("SELECT * FROM long_sequence(2, $1, $2)")
+                    .noLeakCheck()
+                    .assertsPlan("long_sequence count: 2 seedLo: $0::long seedHi: $1::long\n");
+        });
+    }
+
+    @Test
+    public void testSourceArgumentBindVariablesReadPerExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01', 1), ('2024-01-02', 2)");
+            execute("CREATE TABLE z (k LONG)");
+            execute("INSERT INTO z VALUES (1)");
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 3);
+            try (RecordCursorFactory factory = select("SELECT x FROM long_sequence($1)")) {
+                assertRowsOnly(factory, "x\n1\n2\n3\n");
+                bindVariableService.setLong(0, 1);
+                assertRowsOnly(factory, "x\n1\n");
+                bindVariableService.setLong(0, Numbers.LONG_NULL);
+                assertRowsOnly(factory, "x\n");
+            }
+            bindVariableService.clear();
+            bindVariableService.setTimestamp("lo", 1_704_067_200_000_000L);
+            bindVariableService.setTimestamp("hi", 1_704_153_600_000_000L);
+            try (RecordCursorFactory factory = select("SELECT * FROM generate_series(:lo, :hi, '12h')")) {
+                assertRowsOnly(factory, """
+                        generate_series
+                        2024-01-01T00:00:00.000000Z
+                        2024-01-01T12:00:00.000000Z
+                        2024-01-02T00:00:00.000000Z
+                        """);
+                bindVariableService.setTimestamp("lo", 1_704_110_400_000_000L);
+                assertRowsOnly(factory, """
+                        generate_series
+                        2024-01-01T12:00:00.000000Z
+                        2024-01-02T00:00:00.000000Z
+                        """);
+            }
+            // decorrelation copies the source, and code generation instantiates the copy from the bound call
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 2);
+            try (RecordCursorFactory factory = select("SELECT s.x, l.c FROM long_sequence($1) s CROSS JOIN z"
+                    + " JOIN LATERAL (SELECT count() c FROM t WHERE t.x = s.x AND t.x >= z.k) l")) {
+                assertRowsOnly(factory, "x\tc\n1\t1\n2\t1\n");
+                bindVariableService.setLong(0, 1);
+                assertRowsOnly(factory, "x\tc\n1\t1\n");
+            }
+        });
+    }
+
+    @Test
+    public void testSourceArgumentErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            assertError("SELECT * FROM long_sequence()", "long_sequence", "invalid arguments");
+            assertError("SELECT * FROM long_sequence(2, 3)", "long_sequence", "invalid arguments");
+            assertError("SELECT * FROM long_sequence(true)", "long_sequence", "invalid arguments");
+            assertError("SELECT * FROM long_sequence(1.5)", "long_sequence", "argument type DOUBLE is not supported");
+            assertError("SELECT * FROM long_sequence((SELECT 3))", "SELECT 3", "constant expected");
+            assertError("SELECT * FROM long_sequence(rnd_long(1, 3, 0))", "rnd_long", "constant expected");
+            assertError("SELECT * FROM long_sequence(count())", "count", "Aggregate function cannot be passed as an argument");
+            assertError("SELECT * FROM long_sequence(row_number() OVER ())", "row_number",
+                    "window function called in non-window context, make sure to add OVER clause");
+            assertError("SELECT * FROM count()", "count", "function must return CURSOR");
+            assertError("SELECT * FROM sum(1)", "sum", "function must return CURSOR");
+            assertError("SELECT * FROM now()", "now", "function must return CURSOR");
+            assertError("SELECT * FROM length('hello')", "length", "function must return CURSOR");
+            assertError("SELECT * FROM row_number()", "row_number",
+                    "window function called in non-window context, make sure to add OVER clause");
+            assertError("SELECT * FROM nope_fn(1)", "nope_fn", "unknown function name: nope_fn(INT)");
+            assertError("SELECT * FROM generate_series('2024-01-01', '2024-01-02', '1x')", "'1x'", "invalid period [period=1x]");
+            assertError("SELECT * FROM generate_series('nope', '2024-01-02', '6h')", "'nope'", "Invalid date [str=nope]");
+            assertError("SELECT * FROM generate_series('2024-01-01', 'nope', '6h')", "'nope'", "Invalid date [str=nope]");
+            assertError("SELECT * FROM generate_series(NULL, '2024-01-02', '6h')", "NULL",
+                    "start argument must be a non-null constant or bind variable constant");
+            assertError("SELECT * FROM generate_series('2024-01-01', NULL, '6h')", "NULL",
+                    "end argument must be a non-null constant or bind variable constant");
+            assertError("SELECT * FROM generate_series(1, 3, 0)", "0", "step cannot be zero");
+            assertError("SELECT * FROM table_columns(NULL)", "NULL", "table name cannot be NULL");
+            assertError("SELECT * FROM table_columns(1)", "1",
+                    "argument type mismatch for function `table_columns` at #1 expected: STRING, actual: INT");
+            assertError("SELECT * FROM table_columns('nope')", "'nope'", "table does not exist [table=nope]");
+            // no column is in scope of a FROM clause call, whatever table the name belongs to; a column of an
+            // enclosing LATERAL scope exists, but the call needs a constant
+            assertError("SELECT * FROM long_sequence(x)", "x)", "Invalid column: x");
+            assertError("SELECT * FROM generate_series(ts, '2024-01-02', '6h')", "ts", "Invalid column: ts");
+            assertError("SELECT * FROM t JOIN LATERAL (SELECT * FROM long_sequence(t.x)) l", "t.x)", "constant expected");
+            assertError("SELECT * FROM t JOIN LATERAL (SELECT * FROM long_sequence(x)) l", "x)", "constant expected");
+            assertError("SELECT * FROM t JOIN LATERAL (SELECT * FROM long_sequence(t.nosuch)) l", "t.nosuch", "Invalid column: t.nosuch");
+            assertQuery("SELECT x FROM long_sequence(2)").noLeakCheck().expectSize().returns("x\n1\n2\n");
+        });
+    }
+
+    @Test
+    public void testSourceArgumentsBindAsInSelectList() throws Exception {
+        assertMemoryLeak(() -> {
+            assertSequenceLength("1 + 2", 3);
+            assertSequenceLength("'3'", 3);
+            assertSequenceLength("NULL", 0);
+            assertSequenceLength("2::INT", 2);
+            assertSequenceLength("'2024'::TIMESTAMP - '2024'::TIMESTAMP + 2", 2);
+            assertSequenceLength("datediff('d', '2024-01-01', '2024-01-04')", 3);
+            assertSequenceLength("datediff('d', '2024-01-01'::DATE, '2024-01-04')", 3);
+            assertSequenceLength("day('2024-01-03')", 3);
+            assertSequenceLength("length('abc')", 3);
+            assertSequenceLength("CASE WHEN '2024-01-01'::TIMESTAMP < '2024-01-01T00:00:00.0000001' THEN 1 ELSE 2 END", 1);
+            assertSequenceLength("CASE WHEN '2024-01-01'::TIMESTAMP >= '2024-01-01T00:00:00.0000001' THEN 1 ELSE 2 END", 2);
+            assertSequenceLength("CASE WHEN '2024-01-01'::TIMESTAMP = '2024-01-01T00:00:00.0000001' THEN 1 ELSE 2 END", 2);
+            assertSequenceLength("CASE WHEN '2024-01-01'::DATE < '2024-01-01T00:00:00.0001' THEN 1 ELSE 2 END", 1);
+            assertSequenceLength("CASE WHEN '2024-01-01'::DATE >= '2024-01-01T00:00:00.0001' THEN 1 ELSE 2 END", 2);
+            assertSequenceLength("CASE WHEN '2024-01-01'::TIMESTAMP IN '2024-01' THEN 1 ELSE 2 END", 1);
+            assertSequenceLength("CASE WHEN '2024-01-01'::TIMESTAMP IN '2024-02' THEN 1 ELSE 2 END", 2);
+            assertSequenceLength("CASE WHEN '2024-01-01'::TIMESTAMP IN ('2024-01-01T00:00:00.0000001') THEN 1 ELSE 2 END", 2);
+            assertSequenceLength("CASE WHEN '2024-01-01'::TIMESTAMP BETWEEN '2024-01-01T00:00:00.0000001' AND '2025' THEN 1 ELSE 2 END", 2);
+            assertSequenceLength("CASE WHEN '2024-01-01'::SYMBOL = '2024-01-01'::TIMESTAMP THEN 1 ELSE 2 END", 1);
+        });
+    }
+
+    @Test
+    public void testSourceTemporalTextArgumentErrorsMatchSelectList() throws Exception {
+        assertMemoryLeak(() -> {
+            assertErrorAsInSelectList("CASE WHEN 'nope'::SYMBOL = '2024-01-01'::TIMESTAMP THEN 1 ELSE 2 END", "::SYMBOL", "Invalid date [str=nope]");
+            assertErrorAsInSelectList("CASE WHEN now() = 'nope' THEN 1 ELSE 2 END", "'nope'", "invalid timestamp");
+            assertErrorAsInSelectList("CASE WHEN now() > 'nope' THEN 1 ELSE 2 END", "'nope'", "Invalid date [str='nope']");
+            assertErrorAsInSelectList("CASE WHEN '2024-01-01'::TIMESTAMP < 'nope' THEN 1 ELSE 2 END", "'nope'", "Invalid date [str='nope']");
+            assertErrorAsInSelectList("CASE WHEN now() BETWEEN 'nope' AND '2024' THEN 1 ELSE 2 END", "'nope'", "Invalid date");
+            assertErrorAsInSelectList("CASE WHEN now() IN ('2024-01-01', 'nope') THEN 1 ELSE 2 END", "'nope'", "Invalid date: nope");
+            assertErrorAsInSelectList("CASE WHEN '2024-01-01'::TIMESTAMP = '2024-01-01;1d' THEN 1 ELSE 2 END", "'2024-01-01;1d'",
+                    "not a timestamp, use IN keyword with intervals");
+            assertErrorAsInSelectList("datediff('d', 'nope', '2024-01-04')", "'nope'", "Invalid date [str=nope]");
+            assertErrorAsInSelectList("day('nope')", "'nope'", "Invalid date [str=nope]");
+        });
+    }
+
+    @Test
+    public void testSourceTemporalTextArgumentsReadAsTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            final String series = """
+                    generate_series
+                    2024-01-01T00:00:00.000000Z
+                    2024-01-01T12:00:00.000000Z
+                    2024-01-02T00:00:00.000000Z
+                    """;
+            assertQuery("SELECT * FROM generate_series('2024-01-01', '2024-01-02', '12h')")
+                    .noLeakCheck().expectSize().timestamp("generate_series").returns(series);
+            assertQuery("SELECT * FROM generate_series('2024-01-02', '2024-01-01', '12h')")
+                    .noLeakCheck().expectSize().timestamp("generate_series").returns(series);
+            assertQuery("SELECT * FROM generate_series('2024-01-01'::DATE, '2024-01-02'::DATE, '12h')")
+                    .noLeakCheck().expectSize().timestamp("generate_series").returns(series);
+            assertQuery("SELECT * FROM generate_series(dateadd('d', -1, '2024-01-02'), '2024-01-02', '12h')")
+                    .noLeakCheck().expectSize().timestamp("generate_series").returns(series);
+            assertQuery("SELECT * FROM generate_series('2024-01-01', '2024-01-02', '-12h')")
+                    .noLeakCheck().expectSize().timestampDesc("generate_series").returns("""
+                            generate_series
+                            2024-01-02T00:00:00.000000Z
+                            2024-01-01T12:00:00.000000Z
+                            2024-01-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM generate_series(1, '3')").noLeakCheck().expectSize().returns("generate_series\n1\n2\n3\n");
+        });
+    }
+
+    @Test
+    public void testSourcesInJoinsSubqueriesAndCtes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01', 1), ('2024-01-02', 2)");
+            execute("CREATE TABLE z (k LONG)");
+            execute("INSERT INTO z VALUES (1)");
+            assertQuery("WITH s AS (SELECT x FROM long_sequence(3)) SELECT a.x, b.x FROM s a JOIN s b ON a.x = b.x")
+                    .noLeakCheck().noRandomAccess().returns("x\tx1\n1\t1\n2\t2\n3\t3\n");
+            assertQuery("SELECT * FROM long_sequence(3) a LEFT JOIN long_sequence(2) b ON a.x = b.x")
+                    .noLeakCheck().noRandomAccess().returns("x\tx1\n1\t1\n2\t2\n3\tnull\n");
+            assertQuery("SELECT * FROM (SELECT x FROM long_sequence(4) WHERE x > 1) WHERE x < 4")
+                    .noLeakCheck().returns("x\n2\n3\n");
+            assertQuery("SELECT * FROM long_sequence(3) EXCEPT SELECT * FROM long_sequence(2)")
+                    .noLeakCheck().returns("x\n3\n");
+            assertQuery("SELECT * FROM generate_series('2024-01-01', '2024-01-01T02', '1h') a"
+                    + " ASOF JOIN generate_series('2024-01-01', '2024-01-01T02', '30m') b")
+                    .noLeakCheck().noRandomAccess().expectSize().timestamp("generate_series").returns("""
+                            generate_series\tgenerate_series1
+                            2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
+                            2024-01-01T01:00:00.000000Z\t2024-01-01T01:00:00.000000Z
+                            2024-01-01T02:00:00.000000Z\t2024-01-01T02:00:00.000000Z
+                            """);
+            assertQuery("SELECT count() FROM generate_series('2024-01-01', '2024-01-01T05', '1h') SAMPLE BY 2h")
+                    .noLeakCheck().expectSize().returns("count\n2\n2\n2\n");
+            assertQuery("SELECT s.generate_series, l.c FROM generate_series('2024-01-01', '2024-01-02', '1d') s CROSS JOIN z"
+                    + " JOIN LATERAL (SELECT count() c FROM t WHERE t.ts = s.generate_series AND t.x >= z.k) l")
+                    .noLeakCheck().noRandomAccess().timestamp("generate_series").returns("""
+                            generate_series\tc
+                            2024-01-01T00:00:00.000000Z\t1
+                            2024-01-02T00:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testSubquerySourceArgumentsReportConstantExpected() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
@@ -357,6 +640,34 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
             Assert.assertEquals(expectedSourceColumnCount, source.getOutput().getColumnCount());
             assertRowsOnly(factory, expected);
         }
+    }
+
+    private void assertSequenceLength(String argument, int length) throws Exception {
+        final StringBuilder expected = new StringBuilder("x\n");
+        for (int i = 1; i <= length; i++) {
+            expected.append(i).append('\n');
+        }
+        assertQuery("SELECT x FROM long_sequence(" + argument + ")").noLeakCheck().expectSize().returns(expected);
+    }
+
+    private static void assertError(String sql, String offending, String message) {
+        final SqlException e = Assert.assertThrows(sql, SqlException.class, () -> {
+            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                cursor.hasNext();
+            }
+        });
+        Assert.assertEquals(sql, sql.indexOf(offending), e.getPosition());
+        TestUtils.assertEquals(message, e.getFlyweightMessage());
+    }
+
+    private static void assertErrorAsInSelectList(String argument, String offending, String message) {
+        assertError("SELECT * FROM long_sequence(" + argument + ")", offending, message);
+        assertError("SELECT " + argument, offending, message);
+    }
+
+    private static void assertInconvertibleConstantArgument(String sql) {
+        final ImplicitCastException e = Assert.assertThrows(sql, ImplicitCastException.class, () -> select(sql).close());
+        TestUtils.assertEquals("inconvertible value: a [CHAR -> LONG]", e.getFlyweightMessage());
     }
 
     private static void assertSourceEmpty(String sql, boolean isEmpty) throws SqlException {
@@ -392,6 +703,11 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
             }
         }));
         engine.getFunctionFactoryCache().getFactories().put("lp_fn_source", descriptors);
+    }
+
+    private static String seededLongs(long seedLo, long seedHi) {
+        final Rnd rnd = new Rnd(seedLo, seedHi);
+        return "r\n" + rnd.nextLong() + "\n" + rnd.nextLong() + "\n";
     }
 
     private static void unregisterSource() {

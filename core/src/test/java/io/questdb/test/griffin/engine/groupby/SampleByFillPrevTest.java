@@ -124,6 +124,24 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000007Z\t1
                             1970-01-01T00:00:00.000009Z\t1
                             """);
+            // A sub-query that designates the timestamp, and a FROM-TO range, bucket the rows as the table does.
+            for (String query : new String[]{
+                    "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY 2500n",
+                    "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY 2500n FILL(NONE)",
+                    "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY 2500n FROM '1970-01-01' TO '1970-01-02'"
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tc
+                                1970-01-01T00:00:00.000000Z\t3
+                                1970-01-01T00:00:00.000002Z\t2
+                                1970-01-01T00:00:00.000005Z\t3
+                                1970-01-01T00:00:00.000007Z\t2
+                                """);
+            }
             for (String mode : new String[]{" FILL(NULL)", " FILL(PREV)", " FILL(0)", " FILL(LINEAR)", " ALIGN TO FIRST OBSERVATION"}) {
                 assertSqlCursors("SELECT ts, avg(v) a FROM fu SAMPLE BY 1U" + mode, "SELECT ts, avg(v) a FROM fu SAMPLE BY 1000n" + mode);
                 assertSqlCursors("SELECT ts, k, avg(v) a FROM fu SAMPLE BY 2U" + mode, "SELECT ts, k, avg(v) a FROM fu SAMPLE BY 2000n" + mode);
@@ -135,6 +153,8 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     assertExceptionNoLeakCheck(keyless, keyless.indexOf(stride), message);
                     final String keyed = "SELECT ts, k, count() c FROM fu SAMPLE BY " + stride + mode;
                     assertExceptionNoLeakCheck(keyed, keyed.indexOf(stride), message);
+                    final String subquery = "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY " + stride + mode;
+                    assertExceptionNoLeakCheck(subquery, subquery.indexOf(stride), message);
                 }
             }
             assertSqlCursors("SELECT ts, avg(v) a FROM fu SAMPLE BY 2U FILL(LINEAR)", "SELECT ts, avg(v) a FROM fu SAMPLE BY (1999 + 1) n FILL(LINEAR)");
@@ -146,8 +166,10 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck(expressionStride, expressionStride.indexOf("+"), message);
             bindVariableService.setTimestamp(0, 1);
             for (String stride : new String[]{"999n", "1500n"}) {
-                final String boundFrom = "SELECT ts, count() c FROM fu SAMPLE BY " + stride + " FROM $1";
-                assertExceptionNoLeakCheck(boundFrom, boundFrom.indexOf(stride), message);
+                for (String from : new String[]{"$1", "now"}) {
+                    final String runtimeFrom = "SELECT ts, count() c FROM fu SAMPLE BY " + stride + " FROM " + from;
+                    assertExceptionNoLeakCheck(runtimeFrom, runtimeFrom.indexOf(stride), message);
+                }
             }
             // The table still works after the errors.
             assertQuery("SELECT count() c FROM fu")

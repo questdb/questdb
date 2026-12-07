@@ -36,7 +36,9 @@ public final class AggregatePlan extends GroupingPlan {
     public static final ObjectFactory<AggregatePlan> FACTORY = AggregatePlan::new;
     private final ObjList<IntList> groupingSets = new ObjList<>();
     private Algorithm algorithm;
+    private PlanToFactoryRules.AggregateFactory factory;
     private HashJoinAggregation hashJoin;
+    private boolean isInputOrderKept;
     private boolean isStreamBackward;
     private int readerCount;
     private SortDirection requestedDirection;
@@ -52,7 +54,9 @@ public final class AggregatePlan extends GroupingPlan {
         super.clear();
         groupingSets.clear();
         algorithm = null;
+        factory = null;
         hashJoin = null;
+        isInputOrderKept = false;
         isStreamBackward = false;
         readerCount = 0;
         requestedDirection = null;
@@ -79,6 +83,15 @@ public final class AggregatePlan extends GroupingPlan {
     public Algorithm getAlgorithm() {
         checkPhysicalRead("AggregatePlan.algorithm");
         return algorithm;
+    }
+
+    /**
+     * The factory the generator builds for the aggregate, which operator planning records with the algorithm; null
+     * before it does, when {@link PlanToFactoryRules#aggregateFactory} derives it from the shape of the aggregate.
+     */
+    public PlanToFactoryRules.AggregateFactory getFactory() {
+        checkPhysicalRead("AggregatePlan.factory");
+        return factory;
     }
 
     /**
@@ -174,6 +187,15 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
+     * Whether the aggregate keeps the ordering operators beneath it although its result does not depend on its input
+     * order: filter placement marks a later branch of a set operation whose first branch emits its rows in input
+     * order, see {@code AggregateInputOrder}, and the plan copier copies the mark.
+     */
+    public boolean isInputOrderKept() {
+        return isInputOrderKept;
+    }
+
+    /**
      * True when the aggregate groups its whole input into the one row it returns. Grouping sets return a row per set,
      * even when no set has a key.
      */
@@ -215,9 +237,25 @@ public final class AggregatePlan extends GroupingPlan {
         hashJoin = null;
     }
 
+    /**
+     * Records the factory the generator builds for the aggregate, see {@link #getFactory}.
+     */
+    public void setFactory(PlanToFactoryRules.AggregateFactory factory) {
+        this.factory = factory;
+    }
+
+    /**
+     * Records the GROUP BY fused into the hash join under it, which builds a GROUP BY, see
+     * {@link PlanToFactoryRules.AggregateFactory#GROUP_BY}, even for a count.
+     */
     public void setHashJoin(HashJoinAggregation hashJoin) {
         algorithm = Algorithm.HASH_JOIN;
+        factory = PlanToFactoryRules.AggregateFactory.GROUP_BY;
         this.hashJoin = hashJoin;
+    }
+
+    public void setInputOrderKept(boolean isInputOrderKept) {
+        this.isInputOrderKept = isInputOrderKept;
     }
 
     /**
@@ -257,7 +295,9 @@ public final class AggregatePlan extends GroupingPlan {
         super.visitFacts(visitor);
         visitor.facts("groupingSets", groupingSets);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("factory", factory);
         visitor.reference("hashJoin", hashJoin);
+        visitor.fact("isInputOrderKept", isInputOrderKept);
         visitor.fact("isStreamBackward", isStreamBackward);
         visitor.fact("readerCount", readerCount);
         visitor.fact("requestedDirection", requestedDirection);
@@ -276,6 +316,14 @@ public final class AggregatePlan extends GroupingPlan {
      * the two-input hash join under it as {@link #getHashJoin()} records.
      */
     public enum Algorithm {
-        HASH_JOIN, PARALLEL, PARALLEL_STOLEN_FILTER, SERIAL, VECTORISED
+        HASH_JOIN, PARALLEL, PARALLEL_STOLEN_FILTER, SERIAL, VECTORISED;
+
+        /**
+         * Whether the GROUP BY aggregates on several workers, each over its share of the page frames of its input or
+         * of the frames under the filter it steals.
+         */
+        public boolean isParallel() {
+            return this == PARALLEL || this == PARALLEL_STOLEN_FILTER;
+        }
     }
 }

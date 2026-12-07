@@ -260,7 +260,7 @@ final class DecorrelationContext implements Mutable {
         }
     }
 
-    private int collectNodeMasterOuterIds(LogicalPlan plan) {
+    private TreeWalk collectNodeMasterOuterIds(LogicalPlan plan) {
         final int base = tmpColumnIds.size();
         planReadIds.collectOuterIds(plan, tmpColumnIds);
         for (int i = base, n = tmpColumnIds.size(); i < n; i++) {
@@ -273,7 +273,7 @@ final class DecorrelationContext implements Mutable {
         return TreeWalk.CONTINUE;
     }
 
-    private int findOuterRefName(LogicalPlan plan) {
+    private TreeWalk findOuterRefName(LogicalPlan plan) {
         final OutputSchema output = plan.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             if (parseOuterRefSequence(output.getColumnName(i)) == outerRefSequence) {
@@ -283,7 +283,7 @@ final class DecorrelationContext implements Mutable {
         return TreeWalk.CONTINUE;
     }
 
-    private int findUnmappedOuter(BoundExpression expression) {
+    private TreeWalk findUnmappedOuter(BoundExpression expression) {
         return expression instanceof OuterColumnExpression outer && masterOuterIds.contains(outer.getColumnId())
                 && mapping.mappedColumn(outer.getColumnId(), readMappingBase) < 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     }
@@ -402,10 +402,10 @@ final class DecorrelationContext implements Mutable {
 
     /**
      * A copy of the join under fresh column ids that reads each input {@code readInputs} holds through a source read,
-     * see {@link LogicalPlanCopier#copy}.
+     * see {@link LogicalPlanCopier#copyReadingInputs}.
      */
     LogicalPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs) {
-        return copier.copy(join, readInputs);
+        return copier.copyReadingInputs(join, readInputs);
     }
 
     /**

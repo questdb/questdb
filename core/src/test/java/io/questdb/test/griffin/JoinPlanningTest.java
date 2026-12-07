@@ -884,6 +884,29 @@ public class JoinPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDisconnectedLeadingCrossTrailsKeyedJoinOverSerialGroupByWindowInput() throws Exception {
+        // A serial GROUP BY emits its groups in the same order on every evaluation, so a window over it is stable and
+        // the leading CROSS input trails the keyed join, which a parallel GROUP BY prevents.
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            execute("CREATE TABLE lp_cross_a (id INT)");
+            execute("CREATE TABLE lp_cross_b (k INT)");
+            execute("CREATE TABLE lp_cross_c (k INT)");
+            execute("INSERT INTO lp_cross_a VALUES (1), (2)");
+            execute("INSERT INTO lp_cross_b VALUES (1), (2), (3)");
+            execute("INSERT INTO lp_cross_c VALUES (2), (3)");
+            assertQuery("SELECT sum(a.id) FROM lp_cross_a a CROSS JOIN (SELECT k, row_number() OVER () rn FROM (SELECT k, count() n FROM lp_cross_b)) b "
+                    + "JOIN lp_cross_c c ON b.k=c.k WHERE b.rn > 0").noLeakCheck().noRandomAccess().expectSize().withPlanContaining("""
+                    GroupBy vectorized: false
+                      values: [sum(a.id)]
+                        Cross Join
+                            Hash Join Light
+                              condition: c.k=b.k
+                    """).returns("sum\n6\n");
+        });
+    }
+
+    @Test
     public void testDisconnectedLeadingCrossTrailsKeyedJoinOverWindowInput() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_cross_a AS (SELECT x id FROM long_sequence(1000))");

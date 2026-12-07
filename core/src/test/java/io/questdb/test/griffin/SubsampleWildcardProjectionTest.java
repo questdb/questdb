@@ -650,7 +650,10 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // Actual expansion rejects this order; do not manufacture a suffixed output alias.
-            assertException("SELECT *, -b.y AS y" + JOIN, 0, "Duplicate column [name=y]");
+            assertException("SELECT *, -b.y AS y" + JOIN, 18, "Duplicate column [name=y]");
+            // an expression without an alias takes the name the parser gives it, and the reject points at the expression
+            assertException("SELECT *, abs(x) FROM (SELECT x, x AS abs FROM ca)", 10, "Duplicate column [name=abs]");
+            assertException("SELECT *, x + 1 FROM (SELECT x, x AS \"column\" FROM ca)", 12, "Duplicate column [name=column]");
         });
     }
 

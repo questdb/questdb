@@ -136,7 +136,7 @@ final class LatestByFactoryGenerator {
             IntList columnIndexes,
             IntList columnSizeShifts,
             @Nullable Function filter,
-            @Nullable IntList symbolCounts,
+            IntList keyValueCounts,
             boolean hasOnlySymbolKeys
     ) {
         final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
@@ -145,8 +145,8 @@ final class LatestByFactoryGenerator {
             for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
                 partitionByColumnIndexes.add(listColumnFilterA.getColumnIndexFactored(i));
             }
-            return new LatestByAllSymbolsFilteredRecordCursorFactory(configuration, metadata, frames,
-                    partitionByColumnIndexes, symbolCounts, filter, columnIndexes, columnSizeShifts);
+            return new LatestByAllSymbolsFilteredRecordCursorFactory(configuration, metadata, frames, partitionByColumnIndexes,
+                    keyValueCounts.size() == 0 ? null : new IntList(keyValueCounts), filter, columnIndexes, columnSizeShifts);
         }
         final RecordSink sink;
         try {
@@ -299,7 +299,6 @@ final class LatestByFactoryGenerator {
             @Nullable Function filter,
             ObjList<Function> keys,
             ObjList<Function> excludedKeys,
-            @Nullable IntList symbolCounts,
             SqlExecutionContext executionContext
     ) {
         try {
@@ -337,7 +336,7 @@ final class LatestByFactoryGenerator {
                     configuration, queryMetadata, frames, keyIndex, filter, columnIndexes, columnSizeShifts);
             case LATEST_BY_SYMBOLS, LATEST_BY_ALL ->
                     generateLatestByAll(frame, queryMetadata, frames, columnIndexes, columnSizeShifts, filter,
-                            symbolCounts, scan.getAccessPath() == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
+                            scan.getLatestKeyValueCounts(), scan.getAccessPath() == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
             default -> {
                 final IllegalStateException failure = new IllegalStateException("scan access path is not a LATEST BY scan");
                 Misc.free(frames, failure);

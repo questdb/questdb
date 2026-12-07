@@ -47,6 +47,7 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.StaticTypeFunction;
+import io.questdb.griffin.SubqueryCompiler;
 import io.questdb.griffin.SubsampleValidator;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.TypeConstant;
@@ -122,8 +123,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private final IntList argumentPositions = new IntList();
     private final IntList argumentTypes = new IntList();
     private final ObjList<BoundExpression> arguments = new ObjList<>();
-    private final ObjList<BoundExpression> callArguments;
-    private final ObjList<Function> callFunctions;
+    private final ObjList<BoundExpression> callArguments = new ObjList<>();
+    private final ObjList<Function> callFunctions = new ObjList<>();
     private final IntList callPositions;
     /**
      * The stand-ins of the call the binder creates: a call creates its arguments before it canonicalizes its
@@ -133,7 +134,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     // the text a PIVOT IN value, or a SYMBOL constant compared with a TIMESTAMP, spells, see bindComparedValue() and
     // validateTimestampText()
     private final ComparedInstant comparedInstant = new ComparedInstant();
-    private final SqlCompilerImpl compiler;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final BindContext ctx;
     private final Decimal128 decimal128 = new Decimal128();
@@ -154,25 +154,28 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     private final LongList foldedReferences = new LongList();
     private final ExpressionVisitor foldedReferenceRecorder = expression -> {
-        switch (expression) {
-            case ColumnExpression column ->
-                    foldedReferences.add(foldedReference(column.getColumnId(), column.getPosition()));
-            case OuterColumnExpression outer ->
-                    foldedReferences.add(foldedReference(outer.getColumnId(), outer.getPosition()));
-            default -> {
-            }
+        final int columnId = ReferencedColumns.referencedColumnId(expression);
+        if (columnId > -1) {
+            foldedReferences.add(foldedReference(columnId, expression.getPosition()));
         }
         return TreeWalk.CONTINUE;
     };
+    // the frame of each root binding now, innermost last, and frames the binder reuses beyond them
+    private final ObjList<ExpressionFrame> frames = new ObjList<>();
     private final ObjList<Function> functionStack = new ObjList<>();
     private final IntList positionStack = new IntList();
+    private final FunctionResolver.Resolution resolution = new FunctionResolver.Resolution();
     private final FunctionResolver resolver;
+    private final SubqueryCompiler subqueryCompiler;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
     private final ObjList<BoundExpression> unconstructed = new ObjList<>();
     private final ObjObjHashMap<BoundExpression, BoundExpression> unconstructedIndex = new ObjObjHashMap<>();
     private int canonicalTimestampCount;
+    // the frame of the root binding now, null between bindings
+    private ExpressionFrame frame;
+    private int frameCount;
+    private boolean isCallResolving;
     private boolean isPolicyBinding;
-    private SqlExecutionContext sqlExecutionContext;
 
     /**
      * Allocates descriptions from the context's pools and hands built roots to its prepared functions.
@@ -180,17 +183,15 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     FunctionBinder(
             BindContext ctx,
             FunctionResolver resolver,
-            SqlCompilerImpl compiler,
+            SubqueryCompiler subqueryCompiler,
             PostOrderTreeTraversalAlgo traverseAlgo,
             CompilerTemporaries temporaries
     ) {
         this.ctx = ctx;
         this.resolver = resolver;
-        this.compiler = compiler;
+        this.subqueryCompiler = subqueryCompiler;
         this.traverseAlgo = traverseAlgo;
-        this.callFunctions = temporaries.functions;
-        this.callPositions = temporaries.functionPositions;
-        this.callArguments = temporaries.expressions;
+        this.callPositions = temporaries.newIntList();
     }
 
     /**
@@ -263,14 +264,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             OutputSchema input,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        return bindRoot(null, name, position, args, 0, args.size(), input, null, ColumnType.UNDEFINED, executionContext);
+        return bindCallRoot(name, position, args, 0, args.size(), input, executionContext);
     }
 
     @Override
     public BoundExpression bindCall(CharSequence name, int position, int base, OutputSchema input, SqlExecutionContext executionContext)
             throws SqlException {
         try {
-            return bindRoot(null, name, position, callArguments, base, callArguments.size(), input, null, ColumnType.UNDEFINED, executionContext);
+            return bindCallRoot(name, position, callArguments, base, callArguments.size(), input, executionContext);
         } finally {
             callArguments.setPos(base);
         }
@@ -322,11 +323,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Reads {@code value} as a comparison that reads it as {@code reading} says reads it when it compares it with a
-     * TIMESTAMP or DATE operand of {@code operandType}: STRING, VARCHAR or SYMBOL text by the rule a comparison reads text
-     * by, see {@link ComparedInstant#ofText}, constant text once, here, as the constant of the operand's type the
-     * comparison reads, and other text as its conversion, see {@link TemporalTextFunctionFactory}. The binder reads the text arguments of a comparison so, and a caller that compares values with an operand by a
-     * plan of its own, as PIVOT does, reads its values through it.
+     * Reads {@code value}, STRING, VARCHAR or SYMBOL text, as a comparison with a TIMESTAMP or DATE operand of
+     * {@code operandType} reads it under {@code reading}, by the rule of {@link ComparedInstant#ofText}: constant text
+     * once, here, as the constant of the operand's type the comparison reads, and other text as its conversion, see
+     * {@link TemporalTextFunctionFactory}. The binder reads the text arguments of a comparison this way, and a caller
+     * that compares values with an operand by a plan of its own, as PIVOT does, reads its values through it.
      *
      * @return the value read, or null for constant text an {@link TemporalReading#EXACT} reading finds equal to no value
      * of the operand's type
@@ -337,8 +338,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         assert isCaseText(type) : "text expected";
         final int position = value.getPosition();
         if (!(value instanceof ConstantExpression constant)) {
-            return ctx.planNodes.functions.next().ofConversion(TemporalTextFunctionFactory.of(type, operandType, reading), value,
-                    ctx.planNodes.types.next().of(operandType, position), position);
+            // PIVOT, the one caller, has no place in an EXPIRE ROWS policy
+            assert !isPolicyBinding : "a PIVOT bound as a part of an EXPIRE ROWS policy";
+            return ctx.planNodes.functions.next().ofConversion(TemporalTextFunctionFactory.of(type, operandType, reading),
+                    value, ctx.planNodes.types.next().of(operandType, position), position);
         }
         final TimestampDriver driver = ComparedInstant.getDriver(operandType);
         final CharSequence text = constant.getText();
@@ -441,6 +444,17 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
+     * Binds a cursor call that a FROM clause or a SELECT list reads rows from, see {@link BindingRole#TABLE_FUNCTION}:
+     * its arguments bind, fold and convert as those of any other call, except a sub-query, which compiles, see
+     * {@link #createCompiledCursorFunction}, and the prepared functions own the root, which code generation adopts or
+     * builds again through the {@link FunctionInstantiator}.
+     */
+    public BoundExpression bindTableFunction(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
+        assert node.type == ExpressionNode.FUNCTION;
+        return bind(node, BindingRole.TABLE_FUNCTION, ctx.emptySchema, null, ColumnType.UNDEFINED, null, null, null, executionContext);
+    }
+
+    /**
      * An UPDATE target type also defines weak-dimension array roots.
      */
     public BoundExpression bindUpdateAssignment(
@@ -501,6 +515,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     @Override
     public void clear() {
+        assert frameCount == 0 : "a root is binding";
         expressionStack.clear();
         expressionLeafMarks.clear();
         functionStack.clear();
@@ -510,10 +525,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         argumentPositions.clear();
         argumentTypes.clear();
         callArguments.clear();
+        callFunctions.clear();
+        callPositions.clear();
         foldedReferences.clear();
+        resolution.clear();
         clearUnconstructed(0);
         isPolicyBinding = false;
-        sqlExecutionContext = null;
     }
 
     @TestOnly
@@ -599,12 +616,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     @Override
     public boolean descend(ExpressionNode node) throws SqlException {
-        final BindScope scope = ctx.scope();
-        final ObjList<ExpressionNode> replacementNodes = scope.replacementNodes;
+        final ObjList<ExpressionNode> replacementNodes = frame.replacementNodes;
         if (replacementNodes != null) {
             for (int i = 0, n = replacementNodes.size(); i < n; i++) {
                 if (replacementNodes.getQuick(i) == node) {
-                    pushFunction(pushReplacement(scope.replacementColumns.getQuick(i), node.position), node.position);
+                    pushFunction(pushReplacement(frame.replacementColumns.getQuick(i), node.position), node.position);
                     return false;
                 }
             }
@@ -657,18 +673,19 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         if (count == 0) {
             function = switch (node.type) {
                 case ExpressionNode.LITERAL -> {
-                    if (ctx.scope().bindingRole == BindingRole.STANDALONE) {
-                        throw SqlException.invalidColumn(node.position, node.token);
+                    if (isStandaloneRole()) {
+                        throw isOuterScopeColumn(node)
+                                ? SqlException.$(node.position, "constant expected")
+                                : SqlException.invalidColumn(node.position, node.token);
                     }
-                    final int index = findColumn(node, ctx.scope().expressionInput, ctx.scope().expressionInputAlias);
-                    yield index == -1 && resolver.findNoArgFunction(node.token) && !isOuterScopeColumn(node)
-                            ? resolveCall(node, 0) : createColumn(node, index);
+                    final int index = findColumn(node, frame.input, frame.inputAlias);
+                    yield index == -1 && isNoArgCall(node) ? resolveCall(node, 0) : createColumn(node, index);
                 }
                 case ExpressionNode.BIND_VARIABLE -> createParameter(node);
                 case ExpressionNode.MEMBER_ACCESS -> captureConstant(new StrConstant(node.token), node.position, null);
                 case ExpressionNode.CONSTANT ->
-                        captureConstant(resolver.createConstant(node.position, node.token, sqlExecutionContext), node.position, node.token);
-                case ExpressionNode.QUERY -> createCursorFunction(node, sqlExecutionContext);
+                        captureConstant(resolver.createConstant(node.position, node.token, frame.executionContext), node.position, node.token);
+                case ExpressionNode.QUERY -> createCursorFunction(node, frame.executionContext);
                 default -> resolveCall(node, 0);
             };
         } else {
@@ -732,7 +749,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * {@link IntervalSearch#isSingleIntervalText}.
      */
     private static boolean isIntervalSearch(FunctionFactoryDescriptor overload, ObjList<Function> args) {
-        return overload.getFactory().isIntervalSearch() && args.size() == 2 && isTemporalType(args.getQuick(0).getType())
+        return overload.getFactory().isIntervalSearch() && args.size() == 2 && FunctionResolver.isTemporal(args.getQuick(0).getType())
                 && args.getQuick(1).isConstant() && IntervalSearch.isSingleIntervalText(2, args.getQuick(1).getType());
     }
 
@@ -757,11 +774,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * constants on the other side adopt.
      */
     private static boolean isTemporalOperand(Function function) {
-        return !function.isConstant() && isTemporalType(function.getType());
-    }
-
-    private static boolean isTemporalType(int type) {
-        return ColumnType.tagOf(type) == ColumnType.TIMESTAMP || type == ColumnType.DATE;
+        return !function.isConstant() && FunctionResolver.isTemporal(function.getType());
     }
 
     /**
@@ -769,7 +782,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * compared with.
      */
     private static boolean isTemporalConstant(Function function) {
-        return function.isConstant() && isTemporalType(function.getType());
+        return function.isConstant() && FunctionResolver.isTemporal(function.getType());
     }
 
     private static boolean isTimestampConvertible(OutputSchema output, int timestampType) {
@@ -903,7 +916,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     private void attachIntervalSearch(ObjList<Function> args, int index, IntervalSearch search) {
         final Function text = args.getQuick(index);
-        args.setQuick(index, FunctionInstantiator.constantFunction(((ConstantExpression) arguments.getQuick(index)).withIntervalSearch(search)));
+        final ConstantExpression bound = (ConstantExpression) arguments.getQuick(index);
+        final ConstantExpression searched = ctx.planNodes.constants.next().of(bound, bound.getSource()).withIntervalSearch(search);
+        arguments.setQuick(index, searched);
+        args.setQuick(index, FunctionInstantiator.constantFunction(searched));
         Misc.free(text);
     }
 
@@ -920,8 +936,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Binds the expression tree of the node in its role: the role, the replacement lists and the native timestamp
-     * ids hold for this binding only.
+     * Binds the expression tree of the node in its role, in a frame of its own: the role, the replacement lists and
+     * the native timestamp ids hold for this binding only.
      */
     private BoundExpression bind(
             ExpressionNode node,
@@ -934,20 +950,36 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             IntHashSet nativeTimestampIds,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final BindScope scope = ctx.scope();
-        assert scope.bindingRole == null && (replacementNodes == null || replacementNodes.size() == replacementColumns.size());
-        scope.bindingRole = role;
-        scope.replacementNodes = replacementNodes;
-        scope.replacementColumns = replacementColumns;
-        scope.nativeTimestampIds = nativeTimestampIds;
-        scope.nestedWindowPosition = -1;
+        assert replacementNodes == null || replacementNodes.size() == replacementColumns.size();
+        enterFrame(role, input, inputAlias, executionContext);
+        frame.replacementNodes = replacementNodes;
+        frame.replacementColumns = replacementColumns;
+        frame.nativeTimestampIds = nativeTimestampIds;
         try {
-            return bindRoot(node, null, 0, null, 0, 0, input, inputAlias, preferredType, executionContext);
+            return bindRoot(node, null, 0, null, 0, 0, preferredType);
         } finally {
-            scope.bindingRole = null;
-            scope.replacementNodes = null;
-            scope.replacementColumns = null;
-            scope.nativeTimestampIds = null;
+            exitFrame();
+        }
+    }
+
+    /**
+     * Binds the named call over the already-bound arguments {@code args} holds from {@code lo} up to {@code hi}, in a
+     * frame of its own, which has no role.
+     */
+    private BoundExpression bindCallRoot(
+            CharSequence name,
+            int position,
+            ObjList<? extends BoundExpression> args,
+            int lo,
+            int hi,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        enterFrame(null, input, null, executionContext);
+        try {
+            return bindRoot(null, name, position, args, lo, hi, ColumnType.UNDEFINED);
+        } finally {
+            exitFrame();
         }
     }
 
@@ -964,25 +996,25 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     /**
      * Reads the timestamp column the literal names through the dateadd calls of the and_offset predicates around it,
-     * innermost first, see {@link BindScope#projectedOffsetColumns}.
+     * innermost first, see {@link ExpressionFrame#projectedOffsetColumns}.
      */
     private void bindProjectedOffsets(ExpressionNode node) throws SqlException {
-        final BindScope scope = ctx.scope();
-        final ObjList<ExpressionNode> columns = scope.projectedOffsetColumns;
+        final ObjList<ExpressionNode> columns = frame.projectedOffsetColumns;
         final int position = node.position;
         for (int i = columns.size() - 1; i > -1; i--) {
             if (columns.getQuick(i) == node) {
-                pushFunction(captureConstant(IntConstant.newInstance(scope.projectedOffsetStrides.getQuick(i)), position, null), position);
-                final CharSequence unit = scope.projectedOffsetUnits.getQuick(i);
-                pushFunction(captureConstant(resolver.createConstant(position, unit, sqlExecutionContext), position, unit), position);
+                pushFunction(captureConstant(IntConstant.newInstance(frame.projectedOffsetStrides.getQuick(i)), position, null), position);
+                final CharSequence unit = frame.projectedOffsetUnits.getQuick(i);
+                pushFunction(captureConstant(resolver.createConstant(position, unit, frame.executionContext), position, unit), position);
                 pushFunction(resolveCall("dateadd", position, CallRole.PROJECTED_OFFSET, false, 3), position);
             }
         }
     }
 
     /**
-     * Binds one root, the expression tree of the node or, without a node, the named call over the already-bound
-     * arguments {@code args} holds from {@code lo} up to {@code hi}, and hands its built root to the prepared functions.
+     * Binds the root of the current frame, the expression tree of the node or, without a node, the named call over the
+     * already-bound arguments {@code args} holds from {@code lo} up to {@code hi}, and hands its built root to the
+     * prepared functions.
      */
     private BoundExpression bindRoot(
             ExpressionNode node,
@@ -991,26 +1023,19 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             ObjList<? extends BoundExpression> args,
             int lo,
             int hi,
-            OutputSchema input,
-            CharSequence inputAlias,
-            int preferredType,
-            SqlExecutionContext executionContext
+            int preferredType
     ) throws SqlException {
-        final BindScope scope = ctx.scope();
-        assert scope.currentPreparation == null;
+        final OutputSchema input = frame.input;
+        final SqlExecutionContext executionContext = frame.executionContext;
         final int preparationMark = ctx.preparedFunctions.mark();
         final PreparedFunctions.Entry entry = ctx.preparedFunctions.begin();
-        scope.currentPreparation = entry;
-        scope.expressionInput = input;
-        scope.expressionInputAlias = inputAlias;
-        final SqlExecutionContext previousContext = sqlExecutionContext;
-        sqlExecutionContext = executionContext;
+        frame.preparation = entry;
         final int expressionMark = expressionStack.size();
         final int functionMark = functionStack.size();
         final int unconstructedMark = unconstructed.size();
         final int syntheticNodeMark = ctx.syntheticNodes.getPos();
         final int staticTypeMark = ctx.planNodes.staticTypes.getPos();
-        final boolean isUpdateAssignment = scope.bindingRole == BindingRole.UPDATE_ASSIGNMENT;
+        final boolean isUpdateAssignment = frame.role == BindingRole.UPDATE_ASSIGNMENT;
         try {
             if (node == null) {
                 bindCallArguments(callName, callPosition, args, lo, hi);
@@ -1046,19 +1071,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             ctx.preparedFunctions.closeSince(preparationMark, th);
             throw th;
         } finally {
-            sqlExecutionContext = previousContext;
             functionStack.setPos(functionMark);
             positionStack.setPos(functionMark);
-            scope.bindingRoot = null;
-            scope.projectedOffsetColumns.clear();
-            scope.projectedOffsetStrides.clear();
-            scope.projectedOffsetUnits.clear();
             ctx.syntheticNodes.rewind(syntheticNodeMark);
-            scope.currentPreparation = null;
-            scope.boundLowerBound = null;
-            scope.boundLowerBoundNode = null;
-            scope.expressionInput = null;
-            scope.expressionInputAlias = null;
             arguments.clear();
             argumentLeafMarks.clear();
             argumentPositions.clear();
@@ -1080,11 +1095,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     private Subquery bindSubquery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
         if (!executionContext.isViewMetadataSubquery()) {
-            return compiler.bindSubquery(node.queryModel, node.position, executionContext);
+            return subqueryCompiler.bindSubquery(node.queryModel, node.position, executionContext);
         }
         executionContext.setViewMetadataSubquery(false);
         try {
-            return compiler.bindSubquery(node.queryModel, node.position, executionContext);
+            return subqueryCompiler.bindSubquery(node.queryModel, node.position, executionContext);
         } finally {
             executionContext.setViewMetadataSubquery(true);
         }
@@ -1096,9 +1111,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private void bindTimestampBetweenLowerBound(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
         final ExpressionNode lo = findTimestampBetweenLowerBound(node);
         if (lo != null) {
-            final BindScope scope = ctx.scope();
-            scope.boundLowerBound = bindSubquery(lo, executionContext);
-            scope.boundLowerBoundNode = lo;
+            frame.boundLowerBound = bindSubquery(lo, executionContext);
+            frame.boundLowerBoundNode = lo;
         }
     }
 
@@ -1106,15 +1120,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * Walks the expression tree of the root in post-order, after the rewrites its role applies.
      */
     private void bindTree(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
-        final BindScope scope = ctx.scope();
-        final boolean isRewritable = isAstRewritable() && (scope.bindingRole != BindingRole.WINDOW || !hasOnlyColumnArguments(node));
+        final boolean isRewritable = isAstRewritable() && (frame.role != BindingRole.WINDOW || !hasOnlyColumnArguments(node));
         if (isRewritable) {
             // DECLARE references may share parser nodes across occurrences.
             // Reassociation belongs to this binding, never to that shared AST.
             node = ExpressionNode.deepClone(ctx.syntheticNodes, node);
         }
-        scope.bindingRoot = node;
-        if (scope.bindingRole == BindingRole.PREDICATE) {
+        frame.root = node;
+        if (frame.role == BindingRole.PREDICATE) {
             if (isRewritable) {
                 rewriteAndOffsets(node);
             }
@@ -1137,12 +1150,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     private CallRole callRole(ExpressionNode node) {
-        final BindScope scope = ctx.scope();
-        if (node == scope.bindingRoot) {
-            return switch (scope.bindingRole) {
+        if (node == frame.root) {
+            return switch (frame.role) {
                 case WINDOW -> CallRole.WINDOW_ROOT;
                 case AGGREGATE, GROUP_BY_EXPRESSION -> CallRole.AGGREGATE_ROOT;
-                case STANDALONE ->
+                case STANDALONE, TABLE_FUNCTION ->
                         node.type == ExpressionNode.FUNCTION && isGroupBy(node.token) ? CallRole.AGGREGATE_ROOT : CallRole.ROOT;
                 case CLASSIFYING_ROOT -> ctx.isAggregate(node) ? CallRole.AGGREGATE_ROOT : CallRole.ROOT;
                 default -> CallRole.ROOT;
@@ -1256,7 +1268,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         int bound = -1;
         for (int i = 0; i < count; i++) {
             final int operandIndex = factory.getComparedTimestampIndex(i);
-            if (operandIndex < 0 || !isTemporalType(args.getQuick(operandIndex).getType())) {
+            if (operandIndex < 0 || !FunctionResolver.isTemporal(args.getQuick(operandIndex).getType())) {
                 continue;
             }
             final TemporalReading reading = factory.getTemporalReading(i);
@@ -1335,7 +1347,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             final int keyType = keyIndex < 0 ? ColumnType.UNDEFINED : args.getQuick(keyIndex).getType();
             final Function member = args.getQuick(i);
             final int type = member.getType();
-            if (!isTemporalType(keyType)) {
+            if (!FunctionResolver.isTemporal(keyType)) {
                 isMatchable = true;
                 continue;
             }
@@ -1367,13 +1379,13 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 }
                 memberIntervals.clear();
                 instant = argumentInstant(i);
-                if (!IntervalSearch.parseElement(keyType, sqlExecutionContext.getCairoEngine().getConfiguration(), text.getText(),
+                if (!IntervalSearch.parseElement(keyType, frame.executionContext.getCairoEngine().getConfiguration(), text.getText(),
                         text.getPosition(), instant, memberIntervals, memberSink)) {
                     attachIntervalSearch(args, i, IntervalSearch.ofElement(keyType, memberIntervals));
                     isMatchable |= memberIntervals.size() > 0;
                     continue;
                 }
-            } else if (isTemporalType(type)) {
+            } else if (FunctionResolver.isTemporal(type)) {
                 validateTemporalConstant(args, i, driver);
                 // a TIMESTAMP or DATE constant carries no text, so it reads as its value
                 instant = readTemporalConstant(args, i, driver);
@@ -1443,7 +1455,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     /**
      * Records in the bound tree the conversion the resolver inserted at the argument index, see
-     * {@link FunctionResolver#getImplicitConversion}: the call of the conversion over the bound argument and the type
+     * {@link FunctionResolver.Resolution#getConversion}: the call of the conversion over the bound argument and the type
      * it converts to, or the constant a constant conversion folds to.
      */
     private Function captureImplicitConversion(int index, Function function, int position, FunctionFactoryDescriptor overload) throws SqlException {
@@ -1456,6 +1468,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final BoundExpression argument = arguments.getQuick(index);
         final FunctionExpression conversion = MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next()
                 .ofConversion(overload, argument, ctx.planNodes.types.next().of(function.getType(), position), position), constantArguments);
+        if (isPolicyBinding) {
+            conversion.markPolicyPredicate();
+        }
         if (!unconstructedIndex.excludes(argument)) {
             addUnconstructed(conversion);
         }
@@ -1465,7 +1480,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     private void captureImplicitConversions(ObjList<Function> args, IntList positions) throws SqlException {
         for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
-            final FunctionFactoryDescriptor conversion = resolver.getImplicitConversion(i);
+            final FunctionFactoryDescriptor conversion = resolution.getConversion(i);
             if (conversion != null) {
                 try {
                     args.setQuick(i, captureImplicitConversion(i, args.getQuick(i), positions.getQuick(i), conversion));
@@ -1515,7 +1530,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     private void closeLeaves(int from, int to) {
         if (from < to) {
-            final ObjList<BindableColumn> leaves = ctx.scope().currentPreparation.leaves;
+            final ObjList<BindableColumn> leaves = frame.preparation.leaves;
             for (int i = from; i < to; i++) {
                 final BindableColumn leaf = leaves.getQuick(i);
                 if (leaf.isOpen()) {
@@ -1532,45 +1547,68 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         for (int i = 0; i < count; i++) {
             final BoundExpression argument = arguments.getQuick(i);
             if (!unconstructedIndex.excludes(argument)) {
-                final BindScope scope = ctx.scope();
                 final Function placeholder = args.getQuick(i);
-                args.setQuick(i, ctx.functionInstantiator.realize(argument, scope.expressionInput, scope.currentPreparation, executionContext));
+                args.setQuick(i, ctx.functionInstantiator.realize(argument, frame.input, frame.preparation, executionContext));
                 Misc.free(placeholder);
             }
         }
     }
 
     private Function createColumn(ExpressionNode node, int foundIndex) throws SqlException {
-        final BindScope scope = ctx.scope();
-        final OutputSchema input = scope.expressionInput;
+        final OutputSchema input = frame.input;
         if (foundIndex == -1) {
             final Function outer = createOuterColumn(node);
             if (outer != null) {
                 return outer;
             }
         }
-        final int index = checkColumn(node, foundIndex, input, scope.expressionInputAlias);
+        final int index = checkColumn(node, foundIndex, input, frame.inputAlias);
         final int type = input.getColumnType(index);
         final int columnId = input.getColumnId(index);
         final int mark = leafMark();
-        final Function leaf = scope.currentPreparation.addColumn(scope.bindingRole == BindingRole.WINDOW
+        final Function leaf = frame.preparation.addColumn(frame.role == BindingRole.WINDOW
                 ? FunctionInstantiator.createColumnFunction(node.position, index, type, input)
                 : FunctionInstantiator.createColumnLeaf(node.position, columnId, index, type, input));
         push(ctx.planNodes.columns.next().of(columnId, type, node.position), mark);
         return leaf;
     }
 
+    /**
+     * Compiles a sub-query in the arguments of a table-function call while the call binds, as a PIVOT IN sub-query
+     * compiles, and builds the call over the factory of the sub-query: the source of the call describes the factory
+     * the call builds, see {@link io.questdb.griffin.TableFunctionSources}, and one that returns the rows of its cursor
+     * argument takes the properties of the sub-query's factory. Code generation adopts the root, and with it the
+     * factory, where it takes the source first, and generates the sub-query again for every other take, such as that
+     * of a copy of the source. The sub-query compiles outside a view's PIVOT IN sub-query, as {@link #bindSubquery}
+     * binds one; code generation rejects what it admitted only where it takes the source.
+     */
+    private Function createCompiledCursorFunction(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
+        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+        executionContext.setViewMetadataSubquery(false);
+        try {
+            final CursorExpression cursor = nextCursor().of(subqueryCompiler.compileSubquery(node.queryModel, node.position, executionContext), node.position);
+            final Function function = new CursorFunction(ctx.functionInstantiator.generateSubquery(cursor, executionContext));
+            push(cursor, leafMark());
+            return function;
+        } finally {
+            executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
+        }
+    }
+
     private Function createCursorFunction(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
+        if (frame.role == BindingRole.TABLE_FUNCTION) {
+            return createCompiledCursorFunction(node, executionContext);
+        }
         final BindScope scope = ctx.scope();
         final Subquery subquery;
-        if (node == scope.boundLowerBoundNode) {
-            subquery = scope.boundLowerBound;
-            scope.boundLowerBound = null;
-            scope.boundLowerBoundNode = null;
+        if (node == frame.boundLowerBoundNode) {
+            subquery = frame.boundLowerBound;
+            frame.boundLowerBound = null;
+            frame.boundLowerBoundNode = null;
         } else {
             subquery = bindSubquery(node, executionContext);
         }
-        scope.currentPreparation.isRebuildRequired = true;
+        frame.preparation.isRebuildRequired = true;
         final CursorExpression cursor = nextCursor().of(subquery, node.position);
         if ((node.queryModel == scope.timestampFromSubquery || node.queryModel == scope.timestampToSubquery)
                 && isTimestampConvertible(subquery.getRoot().getOutput(), scope.timestampSubqueryType)) {
@@ -1595,7 +1633,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             ObjList<Function> args,
             IntList positions
     ) throws SqlException {
-        final BindScope scope = ctx.scope();
         final int staticType;
         try {
             validateTimestampText(overload, name, args);
@@ -1612,7 +1649,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                         intervalSearch = null;
                     }
                 } else {
-                    intervalSearch = IntervalSearch.parse(args.getQuick(0).getType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
+                    intervalSearch = IntervalSearch.parse(args.getQuick(0).getType(), frame.executionContext.getCairoEngine().getConfiguration(),
                             args.getQuick(1).getStrA(null), positions.getQuick(1));
                 }
                 if (intervalSearch == null) {
@@ -1644,7 +1681,6 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 final int signatureType = FunctionFactoryDescriptor.toTypeTag(signatureFlags);
                 if (tag == ColumnType.ARRAY && !FunctionFactoryDescriptor.isArray(signatureFlags)
                         && signatureType != ColumnType.VAR_ARG && !overload.isArrayElementWiseScalar()
-                        && !Chars.equals(overload.getName(), "array") && !Chars.equals(overload.getName(), "cast")
                         || arguments.getQuick(i).getDataType() != type) {
                     throw new IllegalStateException("bound argument does not match its function");
                 }
@@ -1652,12 +1688,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             if (intervalSearch != null) {
                 attachIntervalSearch(args, 1, intervalSearch);
             }
-            if (count == 2 && overload.getFactory().isMembershipTest()
-                    && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(1)) == ColumnType.CURSOR) {
-                validateSubqueryColumn();
-            }
+            validateCursorColumns(overload.getFactory(), count);
             if (requiresConditionalRebuild(overload, args)) {
-                scope.currentPreparation.isRebuildRequired = true;
+                frame.preparation.isRebuildRequired = true;
             }
             argumentPositions.clear();
             if (positions != null) {
@@ -1668,10 +1701,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                     || isPolicyBinding && resolver.hasPolicyText(overload, args) ? ColumnType.UNDEFINED
                     : staticResultType(overload, role, count);
             staticType = declaredType != ColumnType.UNDEFINED
-                    && resolver.admitUnconstructed(overload, position, name, args, positions, sqlExecutionContext)
+                    && resolver.admitUnconstructed(overload, position, name, args, positions, frame.executionContext)
                     ? declaredType : ColumnType.UNDEFINED;
             if (staticType == ColumnType.UNDEFINED) {
-                constructArguments(args, count, sqlExecutionContext);
+                constructArguments(args, count, frame.executionContext);
             }
         } catch (Throwable th) {
             Misc.freeObjList(args, th);
@@ -1693,21 +1726,21 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         materializeCanonicalTimestamps(args);
         if (isPolicyBinding) {
-            resolver.convertPolicyText(overload, args, positions);
+            resolver.convertPolicyText(resolution, overload, args, positions);
         } else {
-            resolver.convertTemporalText(overload, args, positions);
+            resolver.convertTemporalText(resolution, overload, args, positions);
         }
         captureImplicitConversions(args, positions);
         final Function first = args != null && args.size() == 2 ? args.getQuick(0) : null;
         final Function second = first != null ? args.getQuick(1) : null;
-        final Function function = resolver.createFunction(overload, position, name, args, positions, sqlExecutionContext);
+        final Function function = resolver.createFunction(overload, position, name, args, positions, frame.executionContext);
         try {
             if (role == CallRole.WINDOW_ROOT) {
                 if (!(function instanceof WindowFunction)) {
                     throw SqlException.$(position, "non-window function called in window context");
                 }
-                if (scope.nestedWindowPosition >= 0) {
-                    throw SqlException.emptyWindowContext(scope.nestedWindowPosition);
+                if (frame.nestedWindowPosition >= 0) {
+                    throw SqlException.emptyWindowContext(frame.nestedWindowPosition);
                 }
             }
             // Some factories return a folded constant and close unused children.
@@ -1728,7 +1761,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 arguments.getQuick(function == first ? 1 : 0).walk(foldedReferenceRecorder);
                 expression = arguments.getQuick(function == first ? 0 : 1);
             } else {
-                final int flags = role == CallRole.WINDOW_ROOT ? callFlags(function, arguments) | windowContextFlags(sqlExecutionContext.getWindowContext())
+                final int flags = role == CallRole.WINDOW_ROOT ? callFlags(function, arguments) | windowContextFlags(frame.executionContext.getWindowContext())
                         : callFlags(function, arguments);
                 expression = describeCall(overload, name, function.getType(), flags, position);
             }
@@ -1741,33 +1774,31 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     private Function createOuterColumn(ExpressionNode node) throws SqlException {
-        final BindScope scope = ctx.scope();
-        for (int i = scope.outerScopes.size() - 1; i > -1; i--) {
-            final OutputSchema outer = scope.outerScopes.getQuick(i);
-            final int index = findColumn(node, outer, null);
-            if (index > -1) {
-                final int columnId = outer.getColumnId(index);
-                final int type = outer.getColumnType(index);
-                scope.outerColumnIds.add(columnId);
-                scope.currentPreparation.isRebuildRequired = true;
-                push(ctx.planNodes.outerColumns.next().of(columnId, type, node.position), leafMark());
-                return FunctionInstantiator.createColumnLeaf(node.position, columnId, index, type, outer);
-            }
+        final long found = findOuterColumn(node);
+        if (found == -1) {
+            return null;
         }
-        return null;
+        final OutputSchema outer = ctx.scope().outerScopes.getQuick(Numbers.decodeHighInt(found));
+        final int index = Numbers.decodeLowInt(found);
+        final int columnId = outer.getColumnId(index);
+        final int type = outer.getColumnType(index);
+        ctx.scope().outerColumnIds.add(columnId);
+        frame.preparation.isRebuildRequired = true;
+        push(ctx.planNodes.outerColumns.next().of(columnId, type, node.position), leafMark());
+        return FunctionInstantiator.createColumnLeaf(node.position, columnId, index, type, outer);
     }
 
     private Function createParameter(ExpressionNode node) throws SqlException {
-        final BindVariableService service = sqlExecutionContext.getBindVariableService();
+        final BindVariableService service = frame.executionContext.getBindVariableService();
         final boolean isPredefined;
         final Function parameter;
         if (node.token.charAt(0) == ':') {
             isPredefined = service != null && service.getFunction(node.token) != null;
-            parameter = resolver.createBindVariable(node.position, node.token, sqlExecutionContext);
+            parameter = resolver.createBindVariable(node.position, node.token, frame.executionContext);
         } else {
             final int index = FunctionResolver.bindVariableIndex(node.position, node.token);
             isPredefined = service != null && service.getFunction(index) != null;
-            parameter = resolver.createIndexedBindVariable(index, node.position, sqlExecutionContext);
+            parameter = resolver.createIndexedBindVariable(index, node.position, frame.executionContext);
         }
         captureParameter(parameter, node, isPredefined);
         return parameter;
@@ -1784,6 +1815,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private FunctionExpression describeCall(FunctionFactoryDescriptor overload, CharSequence name, int type, int flags, int position) throws SqlException {
         final FunctionExpression call = MonotonicTimestampFunctionFactory.recordOrderFacts(
                 ctx.planNodes.functions.next().of(overload, arguments, argumentPositions, type, flags, position), constantArguments);
+        if (isPolicyBinding) {
+            call.markPolicyPredicate();
+        }
         if ((overload.getFactory().getExecutionRequirements() & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
             call.setAdministrativeFact(RequirementFact.administrative(name, resolver.getRequirementPosition(position), false));
         }
@@ -1806,7 +1840,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final Function comparison;
         try {
             comparison = overload.getFactory().newInstance(position, distinctValues, distinctPositions,
-                    sqlExecutionContext.getCairoEngine().getConfiguration(), sqlExecutionContext);
+                    frame.executionContext.getCairoEngine().getConfiguration(), frame.executionContext);
         } finally {
             distinctValues.clear();
             distinctPositions.clear();
@@ -1825,8 +1859,48 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     private void dropLeaves(int from, int to) {
         if (from < to) {
             closeLeaves(from, to);
-            ctx.scope().currentPreparation.leaves.remove(from, to - 1);
+            frame.preparation.leaves.remove(from, to - 1);
         }
+    }
+
+    /**
+     * Makes a frame current for a root that binds in {@code role} over {@code input}: a root that binds while another
+     * does, the root of a sub-query of an expression, binds in a frame above it.
+     * <p>
+     * A root begins only where no call of the enclosing root is resolving: before the enclosing root's walk, as the
+     * BETWEEN lower bound does, or at a QUERY leaf, which the walk visits before the call over it resolves. Frames share
+     * the scratch of the call resolving now, {@code arguments}, {@code argumentLeafMarks}, {@code argumentPositions},
+     * {@code callFunctions} and {@code callPositions}: each call refills it, so the calls of a nested root would
+     * overwrite the scratch of a call resolving around them.
+     */
+    private void enterFrame(BindingRole role, OutputSchema input, CharSequence inputAlias, SqlExecutionContext executionContext) {
+        assert !isCallResolving : "a root begins while a call resolves";
+        if (frameCount == frames.size()) {
+            frames.add(new ExpressionFrame());
+        }
+        frame = frames.getQuick(frameCount++).of(role, input, inputAlias, executionContext);
+    }
+
+    private void exitFrame() {
+        frame.clear();
+        frameCount--;
+        frame = frameCount > 0 ? frames.getQuick(frameCount - 1) : null;
+    }
+
+    /**
+     * The column the literal names in the innermost enclosing lateral scope that defines it, as
+     * {@link Numbers#encodeLowHighInts} of its index in that scope and the scope's index in
+     * {@link BindScope#outerScopes}, or -1.
+     */
+    private long findOuterColumn(ExpressionNode node) {
+        final ObjList<OutputSchema> outerScopes = ctx.scope().outerScopes;
+        for (int i = outerScopes.size() - 1; i > -1; i--) {
+            final int index = findColumn(node, outerScopes.getQuick(i), null);
+            if (index > -1) {
+                return Numbers.encodeLowHighInts(index, i);
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1843,9 +1917,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 && conjunct.args.getQuick(0).type == ExpressionNode.QUERY
                 && conjunct.args.getQuick(1).type == ExpressionNode.QUERY
                 && conjunct.args.getQuick(2).type == ExpressionNode.LITERAL) {
-            final BindScope scope = ctx.scope();
-            final int columnIndex = findColumn(conjunct.args.getQuick(2), scope.expressionInput, scope.expressionInputAlias);
-            if (columnIndex >= 0 && isNativeTimestampColumn(scope.expressionInput.getColumnId(columnIndex))) {
+            final int columnIndex = findColumn(conjunct.args.getQuick(2), frame.input, frame.inputAlias);
+            if (columnIndex >= 0 && isNativeTimestampColumn(frame.input.getColumnId(columnIndex))) {
                 return conjunct.args.getQuick(1);
             }
         }
@@ -1909,15 +1982,21 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     private boolean isAstRewritable() {
-        final ObjList<ExpressionNode> replacementNodes = ctx.scope().replacementNodes;
+        final ObjList<ExpressionNode> replacementNodes = frame.replacementNodes;
         return replacementNodes == null || replacementNodes.size() == 0;
     }
 
     private boolean isNativeTimestampColumn(int columnId) {
-        final BindScope scope = ctx.scope();
-        final OutputSchema input = scope.expressionInput;
-        return scope.nativeTimestampIds != null ? scope.nativeTimestampIds.contains(columnId)
+        final OutputSchema input = frame.input;
+        return frame.nativeTimestampIds != null ? frame.nativeTimestampIds.contains(columnId)
                 : input.getTimestampIndex() >= 0 && columnId == input.getColumnId(input.getTimestampIndex());
+    }
+
+    /**
+     * Whether the root binds on its own and over no columns, see {@link BindingRole#STANDALONE}.
+     */
+    private boolean isStandaloneRole() {
+        return frame.role == BindingRole.STANDALONE || frame.role == BindingRole.TABLE_FUNCTION;
     }
 
     /**
@@ -1942,8 +2021,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * The number of column leaves of the preparation, where the leaves of the next bound operand start.
      */
     private int leafMark() {
-        final PreparedFunctions.Entry currentPreparation = ctx.scope().currentPreparation;
-        return currentPreparation != null ? currentPreparation.leaves.size() : 0;
+        assert frame != null : "a leaf binds outside a root";
+        return frame.preparation.leaves.size();
     }
 
     /**
@@ -1957,10 +2036,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     /**
      * Records each column reference of the node's operands, at any depth, that names the timestamp column as read
-     * through dateadd(unit, stride, timestamp), see {@link BindScope#projectedOffsetColumns}.
+     * through dateadd(unit, stride, timestamp), see {@link ExpressionFrame#projectedOffsetColumns}.
      */
     private void markTimestampColumns(ExpressionNode node, CharSequence unit, int stride, int timestampIndex) {
-        final BindScope scope = ctx.scope();
         for (int i = 0, n = node.operandCount(); i < n; i++) {
             final ExpressionNode operand = node.operandAt(i);
             if (operand == null) {
@@ -1968,10 +2046,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             }
             if (operand.type != ExpressionNode.LITERAL) {
                 markTimestampColumns(operand, unit, stride, timestampIndex);
-            } else if (findColumn(operand, scope.expressionInput, scope.expressionInputAlias) == timestampIndex) {
-                scope.projectedOffsetColumns.add(operand);
-                scope.projectedOffsetUnits.add(unit);
-                scope.projectedOffsetStrides.add(stride);
+            } else if (findColumn(operand, frame.input, frame.inputAlias) == timestampIndex) {
+                frame.projectedOffsetColumns.add(operand);
+                frame.projectedOffsetUnits.add(unit);
+                frame.projectedOffsetStrides.add(stride);
             }
         }
     }
@@ -2008,9 +2086,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                     ctx.tmpArguments.add(call.argumentAt(i));
                     ctx.tmpPositions.add(call.getArgumentPosition(i));
                 }
-                return MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next().of(call.getOverload(), ctx.tmpArguments,
-                                ctx.tmpPositions, function.getType(), callFlags(function, ctx.tmpArguments), call.getPosition()), constantArguments)
+                final FunctionExpression normalized = MonotonicTimestampFunctionFactory.recordOrderFacts(ctx.planNodes.functions.next().of(
+                                call.getOverload(), ctx.tmpArguments, ctx.tmpPositions, function.getType(), callFlags(function, ctx.tmpArguments),
+                                call.getPosition()), constantArguments)
                         .setAdministrativeFact(call.getAdministrativeFact());
+                return call.isPolicyPredicate() ? normalized.markPolicyPredicate() : normalized;
             } finally {
                 ctx.tmpArguments.clear();
                 ctx.tmpPositions.clear();
@@ -2019,10 +2099,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         if (function instanceof ConstantFunction && !ColumnType.isArray(function.getType()) && (!(expression instanceof ConstantExpression)
                 || expression.getDataType() != function.getType())) {
             final ConstantExpression normalized = markSource(constant(function, expression.getPosition()), expression);
-            if (ColumnType.isTimestamp(function.getType()) && expression instanceof ConstantExpression original) {
-                normalized.withTimestampText(original.getText());
-            }
-            return normalized;
+            return ColumnType.isTimestamp(function.getType()) && expression instanceof ConstantExpression original
+                    ? normalized.withTimestampText(original.getText()) : normalized;
         }
         if (expression instanceof BindVariableExpression parameter && expression.getDataType() != function.getType()) {
             return ctx.planNodes.parameters.next().of(parameter.getName(), function.getType(), BoundExpression.functionFlags(function), parameter.getPosition(), parameter.isDirectReference());
@@ -2055,7 +2133,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                     args.setQuick(i, null);
                 } else if (arg instanceof BindableColumn leaf && leaf.isOpen() && argument instanceof ColumnExpression column
                         && column.getColumnId() == leaf.getColumnId() && column.getDataType() == leaf.getType()) {
-                    final ObjList<BindableColumn> leaves = ctx.scope().currentPreparation.leaves;
+                    final ObjList<BindableColumn> leaves = frame.preparation.leaves;
                     int index = leaves.size() - 1;
                     while (index >= 0 && leaves.getQuick(index) != leaf) {
                         index--;
@@ -2108,14 +2186,13 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * is built from its selected overloads.
      */
     private Function pushReplacement(BoundExpression replacement, int position) throws SqlException {
-        final BindScope scope = ctx.scope();
-        final OutputSchema input = scope.expressionInput;
+        final OutputSchema input = frame.input;
         if (!(replacement instanceof ColumnExpression column)) {
             // Leaves of a reconstructed subtree carry this layout's indexes.
             if (replacement instanceof FunctionExpression || replacement instanceof CursorExpression || replacement instanceof OuterColumnExpression) {
-                scope.currentPreparation.isRebuildRequired = true;
+                frame.preparation.isRebuildRequired = true;
             }
-            final Function function = ctx.functionInstantiator.rebuild(replacement, input, sqlExecutionContext);
+            final Function function = ctx.functionInstantiator.rebuild(replacement, input, frame.executionContext);
             push(replacement, leafMark());
             return function;
         }
@@ -2124,7 +2201,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             throw new IllegalStateException("bound expression replacement input has changed");
         }
         final int mark = leafMark();
-        final Function leaf = scope.currentPreparation.addColumn(
+        final Function leaf = frame.preparation.addColumn(
                 FunctionInstantiator.createColumnLeaf(position, column.getColumnId(), index, column.getDataType(), input));
         push(ctx.planNodes.columns.next().of(column.getColumnId(), column.getDataType(), position,
                 column.isDirectReference(), column.isCast()), mark);
@@ -2136,8 +2213,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             return false;
         }
         if (node.type == ExpressionNode.LITERAL) {
-            final BindScope scope = ctx.scope();
-            return findColumn(node, scope.expressionInput, scope.expressionInputAlias) == index;
+            return findColumn(node, frame.input, frame.inputAlias) == index;
         }
         for (int i = 0, n = node.operandCount(); i < n; i++) {
             if (referencesColumn(node.operandAt(i), index)) {
@@ -2172,10 +2248,23 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
+     * Resolves the call over its top operands, see {@link #resolveOverOperands}, during which no root may begin, see
+     * {@link #enterFrame}.
+     */
+    private Function resolveCall(CharSequence name, int position, CallRole role, boolean isSetOperation, int count) throws SqlException {
+        isCallResolving = true;
+        try {
+            return resolveOverOperands(name, position, role, isSetOperation, count);
+        } finally {
+            isCallResolving = false;
+        }
+    }
+
+    /**
      * Resolves the call over its top operands: folds constant arguments, selects the overload, applies the checks
      * of the call's place in the tree and the argument coercions, then builds its description and function.
      */
-    private Function resolveCall(CharSequence name, int position, CallRole role, boolean isSetOperation, int count) throws SqlException {
+    private Function resolveOverOperands(CharSequence name, int position, CallRole role, boolean isSetOperation, int count) throws SqlException {
         beginArguments(count);
         // A float literal's spelling selects its exact DECIMAL cast, as in SQL text.
         final CharSequence literal = count == 2 && arguments.getQuick(0) instanceof ConstantExpression constant ? constant.getLiteralText() : null;
@@ -2212,7 +2301,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         if (role == CallRole.WINDOW_ROOT) {
             try {
-                validateSubsampleArguments(ctx.scope().bindingRoot, args, positions);
+                validateSubsampleArguments(frame.root, args, positions);
             } catch (Throwable th) {
                 Misc.freeObjList(args, th);
                 throw th;
@@ -2220,13 +2309,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         final FunctionExpression symbolText = symbolText(args);
         final Function symbol = symbolText != null ? textSymbol(symbolText, args.getQuick(0)) : null;
-        final Function cast = resolver.resolveCastOrOverload(name, position, args, positions, literal, literalPosition,
-                symbol, symbol != null && isSymbolTableStatic(symbolText.argumentAt(0), symbol), sqlExecutionContext);
+        resolver.resolveCastOrOverload(resolution, name, position, args, positions, literal, literalPosition,
+                symbol, symbol != null && isSymbolTableStatic(symbolText.argumentAt(0), symbol), frame.executionContext);
+        final Function cast = resolution.getCast();
         if (cast != null) {
             assert args != null : "a CAST resolves with its arguments";
             return cast == args.getQuick(0) ? returnCastArgument(cast, args, position) : captureConstant(cast, position, null);
         }
-        if (resolver.isSymbolTextDropped()) {
+        if (resolution.isSymbolTextDropped()) {
             // The call reads the SYMBOL in place of its text. The function of a text the binder built wraps the
             // SYMBOL's and holds nothing else; a text it left unconstructed leaves the SYMBOL to be built with the call.
             arguments.setQuick(0, symbolText.argumentAt(0));
@@ -2234,10 +2324,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 addUnconstructed(symbolText.argumentAt(0));
             }
         }
-        final FunctionFactoryDescriptor selected = resolver.getSelectedOverload();
+        final FunctionFactoryDescriptor selected = resolution.getOverload();
         final FunctionFactoryDescriptor overload = isPolicyBinding ? selected.getPolicyVariant() : selected;
         validateFactory(overload, role, position, args);
-        resolver.coerceArguments(overload, position, name, args, positions, this, sqlExecutionContext);
+        resolver.coerceArguments(resolution, overload, position, name, args, positions, this, frame.executionContext);
         captureImplicitConversions(args, positions);
         return createFunction(overload, name, position, role, isSetOperation, args, positions);
     }
@@ -2274,7 +2364,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
 
     /**
      * Rewrites a well-formed and_offset(predicate, unit, offset) into the predicate, whose timestamp column references
-     * bind as dateadd(unit, -offset, timestamp), see {@link BindScope#projectedOffsetColumns}, which interval
+     * bind as dateadd(unit, -offset, timestamp), see {@link ExpressionFrame#projectedOffsetColumns}, which interval
      * extraction inverts as a projected offset. Any other and_offset stays unknown to the function parser.
      */
     private void rewriteAndOffsets(ExpressionNode node) {
@@ -2288,7 +2378,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             return;
         }
         final ExpressionNode predicate = node.args.getQuick(2);
-        final int timestampIndex = ctx.scope().expressionInput.getTimestampIndex();
+        final int timestampIndex = frame.input.getTimestampIndex();
         final ExpressionNode unit = node.args.getQuick(1);
         final int unitLength = unit.token == null ? 0 : unit.token.length();
         if (timestampIndex < 0 || !referencesColumn(predicate, timestampIndex) || unit.type != ExpressionNode.CONSTANT
@@ -2441,7 +2531,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             return symbolFunction.isSymbolTableStatic();
         }
         if (symbol instanceof ColumnExpression column) {
-            final OutputSchema input = ctx.scope().expressionInput;
+            final OutputSchema input = frame.input;
             return input.isSymbolTableStatic(input.getColumnIndexById(column.getColumnId()));
         }
         return false;
@@ -2489,7 +2579,20 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         for (int i = 0; i < count; i++) {
             if (args.getQuick(i).isUndefined()) {
-                args.getQuick(i).assignType(type, sqlExecutionContext.getBindVariableService());
+                args.getQuick(i).assignType(type, frame.executionContext.getBindVariableService());
+            }
+        }
+    }
+
+    /**
+     * Has the factory check the first column of each sub-query among the first {@code count} arguments, see
+     * {@link FunctionFactory#validateCursorColumn}.
+     */
+    private void validateCursorColumns(FunctionFactory factory, int count) throws SqlException {
+        for (int i = 0; i < count; i++) {
+            if (arguments.getQuick(i) instanceof CursorExpression cursor) {
+                factory.validateCursorColumn(i, cursor.getPlan().getOutput().getColumnType(0),
+                        SqlBinder.getOutputColumnPosition(cursor.getPlan(), 0));
             }
         }
     }
@@ -2500,12 +2603,11 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * the window root is reported where the window is constructed.
      */
     private void validateFactory(FunctionFactoryDescriptor overload, CallRole role, int position, ObjList<Function> args) throws SqlException {
-        final BindScope scope = ctx.scope();
         final FunctionFactory factory = overload.getFactory();
         if (role != CallRole.AGGREGATE_ROOT && role != CallRole.WINDOW_ROOT && factory.isGroupBy()) {
             final SqlException exception = role != CallRole.ROOT
                     ? SqlException.$(position, "Aggregate function cannot be passed as an argument")
-                    : scope.bindingRole == BindingRole.PREDICATE ? SqlException.$(position, "boolean expression expected")
+                    : frame.role == BindingRole.PREDICATE ? SqlException.$(position, "boolean expression expected")
                       : SqlException.$(position, "aggregate functions are not allowed in this context");
             Misc.freeObjList(args, exception);
             throw exception;
@@ -2517,8 +2619,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         if (role != CallRole.WINDOW_ROOT && role != CallRole.AGGREGATE_ROOT && factory.isWindow()) {
             if (role == CallRole.WINDOW_ARGUMENT) {
-                if (scope.nestedWindowPosition < 0) {
-                    scope.nestedWindowPosition = position;
+                if (frame.nestedWindowPosition < 0) {
+                    frame.nestedWindowPosition = position;
                 }
                 return;
             }
@@ -2526,31 +2628,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             Misc.freeObjList(args, exception);
             throw exception;
         }
-        if (role == CallRole.AGGREGATE_ROOT && !factory.isGroupBy() && scope.bindingRole != BindingRole.STANDALONE
-                && scope.bindingRole != BindingRole.CLASSIFYING_ROOT
-                && !(scope.bindingRole == BindingRole.GROUP_BY_EXPRESSION && overload.isArrayElementWiseScalar())) {
+        if (role == CallRole.AGGREGATE_ROOT && !factory.isGroupBy() && !isStandaloneRole()
+                && frame.role != BindingRole.CLASSIFYING_ROOT
+                && !(frame.role == BindingRole.GROUP_BY_EXPRESSION && overload.isArrayElementWiseScalar())) {
             final IllegalStateException exception = new IllegalStateException("aggregate root is bound to a non-aggregate factory");
             Misc.freeObjList(args, exception);
             throw exception;
-        }
-    }
-
-    /**
-     * Rejects a sub-query of SYMBOL IN whose first column holds no text, at that column. The index, LATEST ON and
-     * the function read the column as text, and only NULL matches a column of untyped NULLs. The other IN overloads
-     * take no sub-query and reject one themselves.
-     */
-    private void validateSubqueryColumn() throws SqlException {
-        if (!(arguments.getQuick(1) instanceof CursorExpression cursor)) {
-            return;
-        }
-        final int type = cursor.getPlan().getOutput().getColumnType(0);
-        switch (ColumnType.tagOf(type)) {
-            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.NULL -> {
-            }
-            default -> throw SqlException.position(SqlBinder.getOutputColumnPosition(cursor.getPlan(), 0))
-                    .put("supported column types are VARCHAR, SYMBOL and STRING, found: ")
-                    .put(ColumnType.nameOf(type));
         }
     }
 
@@ -2558,7 +2641,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         if (node.type == ExpressionNode.QUERY) {
             return;
         }
-        if (node.windowExpression != null && node != windowRoot() && ctx.scope().bindingRole != BindingRole.STANDALONE
+        if (node.windowExpression != null && node != windowRoot() && !isStandaloneRole()
                 || node.type != ExpressionNode.LITERAL && node.type != ExpressionNode.CONSTANT
                 && node.type != ExpressionNode.FUNCTION && node.type != ExpressionNode.OPERATION
                 && node.type != ExpressionNode.BIND_VARIABLE && node.type != ExpressionNode.MEMBER_ACCESS
@@ -2656,8 +2739,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     private ExpressionNode windowRoot() {
-        final BindScope scope = ctx.scope();
-        return scope.bindingRole == BindingRole.WINDOW ? scope.bindingRoot : null;
+        return frame.role == BindingRole.WINDOW ? frame.root : null;
     }
 
     static int callFlags(Function function, ObjList<BoundExpression> arguments) {
@@ -2669,16 +2751,17 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * The index {@link #findColumn} found for the column the node names, or the error of a column it did not find.
+     * The index {@link #findColumn} found for the column the node names, or the error of a column it did not find. An
+     * input of no columns, which a clause that reads none binds over, has no table that a qualifier could name, so any
+     * name it does not find is an unknown column.
      */
     static int checkColumn(ExpressionNode node, int index, OutputSchema input, CharSequence inputAlias) throws SqlException {
         if (index == OutputSchema.COLUMN_AMBIGUOUS) {
             throw SqlException.ambiguousColumn(node.position, node.token);
         }
         if (index < 0) {
-            final int dot = qualifierEnd(node, input);
-            if (dot > -1 && isUnknownQualifier(GenericLexer.unquote(node.token.subSequence(0, dot)), input, inputAlias)) {
-                throw SqlException.$(node.position, "Invalid table name or alias");
+            if (input.getColumnCount() > 0 && hasUnknownQualifier(node, input, inputAlias)) {
+                throw invalidQualifier(node.position);
             }
             throw SqlException.invalidColumn(node.position, node.token);
         }
@@ -2701,6 +2784,21 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             return getColumnIndexQuiet(input, qualifier, name, dot + 1, name.length());
         }
         return Chars.equalsIgnoreCaseNc(qualifier, inputAlias) ? getColumnIndexQuiet(input, null, name, dot + 1, name.length()) : -1;
+    }
+
+    /**
+     * Whether the literal qualifies its name with a table that is not {@code input}'s, see {@link #isUnknownQualifier}.
+     */
+    static boolean hasUnknownQualifier(ExpressionNode node, OutputSchema input, CharSequence inputAlias) {
+        final int dot = qualifierEnd(node, input);
+        return dot > -1 && isUnknownQualifier(GenericLexer.unquote(node.token.subSequence(0, dot)), input, inputAlias);
+    }
+
+    /**
+     * The error of a name whose table qualifier names no table of its input.
+     */
+    static SqlException invalidQualifier(int position) {
+        return SqlException.$(position, "Invalid table name or alias");
     }
 
     static boolean isUnknownQualifier(CharSequence qualifier, OutputSchema input, CharSequence inputAlias) {
@@ -2761,6 +2859,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
+     * Whether a bare name that names no column of its input reads as a call to the zero-argument function of that
+     * name: such a function exists and no enclosing lateral scope defines the name.
+     */
+    boolean isNoArgCall(ExpressionNode node) {
+        return resolver.findNoArgFunction(node.token) && !isOuterScopeColumn(node);
+    }
+
+    /**
      * True when the name does not resolve in the input but does in an enclosing lateral scope, see
      * {@link #outerColumnId}.
      */
@@ -2791,15 +2897,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * The id of the column the name reads in the innermost enclosing lateral scope that defines it, or -1.
      */
     int outerScopeColumnId(ExpressionNode node) {
-        final ObjList<OutputSchema> outerScopes = ctx.scope().outerScopes;
-        for (int i = outerScopes.size() - 1; i > -1; i--) {
-            final OutputSchema outer = outerScopes.getQuick(i);
-            final int index = findColumn(node, outer, null);
-            if (index > -1) {
-                return outer.getColumnId(index);
-            }
-        }
-        return -1;
+        final long found = findOuterColumn(node);
+        return found == -1 ? -1 : ctx.scope().outerScopes.getQuick(Numbers.decodeHighInt(found)).getColumnId(Numbers.decodeLowInt(found));
     }
 
     BoundExpression toBooleanSubquery(BoundExpression expression) {
@@ -2845,10 +2944,17 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         SCALAR,
         /**
          * An expression a clause evaluates once, on its own and over no columns, such as a frame bound or a SUBSAMPLE
-         * argument: every name is an unknown column, an aggregate call binds as the aggregate it is, which no constant
-         * is, and a window call, its OVER clause aside, binds as a call outside any window.
+         * argument: a column of an enclosing LATERAL scope is no constant, every other name is an unknown column, an
+         * aggregate call binds as the aggregate it is, which no constant is, and a window call, its OVER clause aside,
+         * binds as a call outside any window.
          */
         STANDALONE,
+        /**
+         * The cursor call of a table function, which a FROM clause or a SELECT list reads rows from: it binds as a
+         * {@link #STANDALONE} expression does, except that a sub-query argument compiles, see
+         * {@link FunctionBinder#createCompiledCursorFunction}.
+         */
+        TABLE_FUNCTION,
         UPDATE_ASSIGNMENT,
         WINDOW
     }
@@ -2863,5 +2969,62 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         ROOT,
         WINDOW_ARGUMENT,
         WINDOW_ROOT
+    }
+
+    /**
+     * The state of one root the binder binds: its role, its input, the preparation that owns its built root and what
+     * the rewrites of its role record.
+     */
+    private static final class ExpressionFrame implements Mutable {
+        /**
+         * The timestamp column references of the root's and_offset predicates: each reads as dateadd of the unit and
+         * stride at the same index over the column, and a reference listed more than once nests those calls, the one
+         * listed last innermost.
+         */
+        final ObjList<ExpressionNode> projectedOffsetColumns = new ObjList<>();
+        final IntList projectedOffsetStrides = new IntList();
+        final ObjList<CharSequence> projectedOffsetUnits = new ObjList<>();
+        // the sub-query low bound of a BETWEEN over a native timestamp, which binds before the rest of the root
+        Subquery boundLowerBound;
+        ExpressionNode boundLowerBoundNode;
+        SqlExecutionContext executionContext;
+        OutputSchema input;
+        CharSequence inputAlias;
+        IntHashSet nativeTimestampIds;
+        // the position of the first window call among the arguments of the window root, -1 for none
+        int nestedWindowPosition;
+        PreparedFunctions.Entry preparation;
+        ObjList<? extends BoundExpression> replacementColumns;
+        ObjList<ExpressionNode> replacementNodes;
+        // null for a call over bound arguments
+        BindingRole role;
+        ExpressionNode root;
+
+        @Override
+        public void clear() {
+            projectedOffsetColumns.clear();
+            projectedOffsetStrides.clear();
+            projectedOffsetUnits.clear();
+            boundLowerBound = null;
+            boundLowerBoundNode = null;
+            executionContext = null;
+            input = null;
+            inputAlias = null;
+            nativeTimestampIds = null;
+            preparation = null;
+            replacementColumns = null;
+            replacementNodes = null;
+            role = null;
+            root = null;
+        }
+
+        ExpressionFrame of(BindingRole role, OutputSchema input, CharSequence inputAlias, SqlExecutionContext executionContext) {
+            this.role = role;
+            this.input = input;
+            this.inputAlias = inputAlias;
+            this.executionContext = executionContext;
+            this.nestedWindowPosition = -1;
+            return this;
+        }
     }
 }

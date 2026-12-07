@@ -228,10 +228,7 @@ final class UpdateBinder implements Mutable {
             final boolean isSequenced = !executionContext.isWalApplication() && executionContext.getCairoEngine().isWalTable(metadata.getTableToken());
             target.of(tableName.token, tableName.position, metadata.getTableToken(), metadata.getTableId(), metadata.getMetadataVersion(), isSequenced);
             final ScanPlan scan = binder.bindScan(source, tableName, metadata.getTableToken(), metadata.getMetadataVersion(), executionContext);
-            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                binder.bindScanColumn(scan, i, metadata.getColumnName(i), metadata.getColumnType(i), metadata.isSymbolTableStatic(i),
-                        metadata.isColumnIndexed(i), i == metadata.getTimestampIndex());
-            }
+            binder.bindScanColumns(scan, metadata);
             if (!isSequenced) {
                 ctx.planTables.acquire(metadata.getTableToken(), metadata.getMetadataVersion(), tableName.position, executionContext)
                         .markReadByPlan();

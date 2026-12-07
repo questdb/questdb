@@ -467,7 +467,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             samplingIntervalUnit = sampleBy.getPeriodUnit();
             intervalPos = sampleBy.getPeriodPosition();
             readSampleByAlignment(sampleBy.getTimezone(), sampleBy.getOffset(), selectTextPosition);
-            if (sampleBy instanceof AggregatePlan && timestamp == null && bucketIndex >= 0) {
+            if (timestamp == null && bucketIndex >= 0) {
                 createTableOperation.setTimestampColumnName(Chars.toString(columns.getColumnName(bucketIndex)));
                 createTableOperation.setTimestampColumnNamePosition(positions.getQuick(bucketIndex));
             }

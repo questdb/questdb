@@ -42,7 +42,7 @@ import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpResponseArrayWriteState;
 import io.questdb.cutlass.text.Utf8Exception;
-import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
@@ -149,9 +149,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private long recordCountNanos;
     private RecordCursorFactory recordCursorFactory;
     private Rnd rnd;
-    // The key getSelectCacheKey() built for the lookup, which clear() returns the factory to, or null for clear() to
-    // build it, see setSelectCacheCompiledBy().
-    private CharSequence selectCacheLookupKey;
     private long skip;
     private long stop;
     private boolean timings = false;
@@ -208,9 +205,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             if (recordCursorFactory != null) {
                 if (queryCacheable && ownerEndFailure == null) {
                     httpConnectionContext.getSelectCache().put(
-                            selectCacheLookupKey != null
-                                    ? selectCacheLookupKey
-                                    : httpConnectionContext.getSelectCacheKey(selectCacheKey, query, queryVariables.getText()),
+                            httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, query, queryVariables.getText()),
                             recordCursorFactory
                     );
                 } else {
@@ -218,7 +213,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                 }
                 recordCursorFactory = null;
             }
-            selectCacheLookupKey = null;
             selectCacheKey.clear();
             query.clear();
             queryVariables.clear();
@@ -363,13 +357,12 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     }
 
     /**
-     * Returns the select cache key of the query and its variables for the principal it runs for and the planner the
-     * server names now, and remembers it, so that clear() returns a cached factory to the key it came from. The
-     * query, the variables and the key stay intact until then.
+     * Returns the select cache key of the query and its variables for the principal it runs for, which clear()
+     * returns a cached factory to, see {@link #ofCompiled(CompiledQuery)}. The query, the variables and the key stay
+     * intact until then.
      */
     public CharSequence getSelectCacheKey(SqlExecutionContext executionContext) {
-        selectCacheLookupKey = httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), query, queryVariables.getText());
-        return selectCacheLookupKey;
+        return httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), query, queryVariables.getText());
     }
 
     public long getStatementTimeout() {
@@ -413,6 +406,14 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void mountSqlExecutionOwner() {
         sqlExecutionOwner.mount();
+    }
+
+    /**
+     * Qualifies the select cache key, which clear() returns the factory to, by the compiled query, see
+     * {@link SelectCacheKey#ofCompiled(CompiledQuery)}.
+     */
+    public void ofCompiled(CompiledQuery compiledQuery) {
+        selectCacheKey.ofCompiled(compiledQuery);
     }
 
     public void onResumeConfirmation(HttpChunkedResponse response) throws PeerIsSlowToReadException, PeerDisconnectedException {
@@ -525,17 +526,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     public void setRnd(Rnd rnd) {
         this.rnd = rnd;
     }
-
-    /**
-     * Remembers the planner that compiled the query, whose select cache key clear() returns the factory to.
-     */
-    public void setSelectCacheCompiledBy(SqlCompiler compiler) {
-        if (selectCacheKey.setCompiledBy(compiler)) {
-            // the key the lookup built reaches the other planner's plans, clear() builds the compiling planner's
-            selectCacheLookupKey = null;
-        }
-    }
-
 
     public void startExecutionTimer() {
         this.executeStartNanos = nanosecondClock.getTicks();

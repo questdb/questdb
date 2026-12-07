@@ -1038,6 +1038,33 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             """);
             final String functionSource = "SELECT o.id, d.x FROM o JOIN LATERAL (SELECT x FROM long_sequence(o.id)) d";
             assertQuery(functionSource).noLeakCheck().fails(functionSource.indexOf("o.id)"), "constant expected");
+            final String unknownSource = "SELECT o.id, d.x FROM o JOIN LATERAL (SELECT x FROM long_sequence(o.nosuch)) d";
+            assertQuery(unknownSource).noLeakCheck().fails(unknownSource.indexOf("o.nosuch"), "Invalid column: o.nosuch");
+        });
+    }
+
+    @Test
+    public void testCorrelatedStandaloneClauseArgumentsAreNoConstants() throws Exception {
+        // A frame bound, a SUBSAMPLE argument and a SAMPLE BY time zone evaluate once, over no columns, so a column of
+        // the enclosing query is no constant there, as in the arguments of a FROM call. The time zone reports this
+        // as it reports any time zone that is no constant; an unknown name stays unknown.
+        assertMemoryLeak(() -> {
+            createCorrelationPointTables();
+            execute("CREATE TABLE z (id INT, back INT, points INT, tz STRING)");
+            execute("INSERT INTO z VALUES (1, 1, 2, 'Europe/London')");
+            final String[] sqls = {
+                    "SELECT z.id, d.s FROM z JOIN LATERAL (SELECT sum(x) OVER (ORDER BY ts ROWS BETWEEN %s PRECEDING AND CURRENT ROW) s FROM e) d",
+                    "SELECT z.id, d.x FROM z JOIN LATERAL (SELECT ts, x FROM e SUBSAMPLE uniform(%s + 0)) d",
+                    "SELECT z.id, d.c FROM z JOIN LATERAL (SELECT ts, count() c FROM e SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE %s) d"
+            };
+            final String[] outerColumns = {"z.back", "z.points", "z.tz"};
+            final String[] errors = {"constant expected", "constant expected", "timezone must be a constant expression of STRING or CHAR type"};
+            for (int i = 0; i < sqls.length; i++) {
+                final String correlated = sqls[i].formatted(outerColumns[i]);
+                assertQuery(correlated).noLeakCheck().fails(correlated.indexOf(outerColumns[i]), errors[i]);
+                final String unknown = sqls[i].formatted("z.nosuch");
+                assertQuery(unknown).noLeakCheck().fails(unknown.indexOf("z.nosuch"), "Invalid column: z.nosuch");
+            }
         });
     }
 

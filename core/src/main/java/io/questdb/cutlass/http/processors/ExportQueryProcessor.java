@@ -177,7 +177,6 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             if (state.recordCursorFactory == null) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     CompiledQuery cc = compile(compiler, state, sqlExecutionContext);
-                    state.setSelectCacheCompiledBy(compiler);
                     if (cc.getType() == CompiledQuery.SELECT || cc.getType() == CompiledQuery.EXPLAIN) {
                         state.recordCursorFactory = cc.getRecordCursorFactory();
                     } else if (isExpRequest) {
@@ -269,7 +268,6 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                             CompiledQuery cc;
                             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                                 cc = compile(compiler, state, sqlExecutionContext);
-                                state.setSelectCacheCompiledBy(compiler);
                                 if (cc.getType() != CompiledQuery.SELECT && cc.getType() != CompiledQuery.EXPLAIN && isExpRequest) {
                                     // Close CompiledQuery to prevent memory leak for INSERT/UPDATE/ALTER unsupported operations
                                     cc.closeAllButSelect();
@@ -407,18 +405,22 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
     }
 
-    // compiles the query with the variables the client declared, see QueryVariablesParameter
+    // compiles the query with the variables the client declared, see QueryVariablesParameter, and qualifies the
+    // state's select cache key by it
     private static CompiledQuery compile(
             SqlCompiler compiler,
             ExportQueryProcessorState state,
             SqlExecutionContextImpl sqlExecutionContext
     ) throws SqlException {
         sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+        final CompiledQuery cq;
         try {
-            return compiler.compile(state.sqlText, sqlExecutionContext);
+            cq = compiler.compile(state.sqlText, sqlExecutionContext);
         } finally {
             sqlExecutionContext.setQueryVariables(null, null);
         }
+        state.ofCompiled(cq);
+        return cq;
     }
 
     private static boolean hasControlChar(CharSequence text) {

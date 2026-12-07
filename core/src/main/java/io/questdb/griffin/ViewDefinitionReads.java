@@ -69,26 +69,19 @@ import io.questdb.std.str.StringSink;
  * table keeps a column under one name: the plain name of a column another scan lends every read replaces its marked
  * name. The authorization, in turn, asks about the columns the view lends as it is defined at the time of the check.
  */
-final class ViewDefinitionReads implements PlanVisitor {
+final class ViewDefinitionReads {
     // the columns of a table the view a scan reads through lends to every read
     private final LowerCaseCharSequenceHashSet lentColumns = new LowerCaseCharSequenceHashSet();
     // the marked name of a column, to look up
     private final StringSink markedColumn = new StringSink();
     // and the ones it lends to the reads that set none of its OVERRIDABLE variables
     private final LowerCaseCharSequenceHashSet otherReadLentColumns = new LowerCaseCharSequenceHashSet();
+    // collects the scans of the query level the walk visits
+    private final PlanVisitor scanCollector = this::visitNode;
     // the scans of the query level the walk visits
     private final ObjList<ScanPlan> scans = new ObjList<>();
     // the number of nodes the walks have visited over the life of this object, for the tests of their cost
     private long visitCount;
-
-    @Override
-    public int visit(LogicalPlan plan) {
-        visitCount++;
-        if (plan instanceof ScanPlan scan) {
-            scans.add(scan);
-        }
-        return TreeWalk.CONTINUE;
-    }
 
     private static LowerCaseCharSequenceHashSet addTable(
             LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
@@ -161,9 +154,17 @@ final class ViewDefinitionReads implements PlanVisitor {
         return markedColumn;
     }
 
+    private TreeWalk visitNode(LogicalPlan plan) {
+        visitCount++;
+        if (plan instanceof ScanPlan scan) {
+            scans.add(scan);
+        }
+        return TreeWalk.CONTINUE;
+    }
+
     private void walk(LogicalPlan plan) {
         scans.clear();
-        plan.walkTopDown(this);
+        plan.walkTopDown(scanCollector);
     }
 
     /**

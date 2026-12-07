@@ -33,7 +33,6 @@ import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -110,15 +109,14 @@ final class BranchPrecisionRewrite {
     }
 
     private static boolean isComparison(FunctionExpression call) {
-        final String name = call.getName();
-        return ComparisonOperator.of(name) != null || SqlKeywords.isInKeyword(name) || SqlKeywords.isBetweenKeyword(name);
+        return call.getComparisonOperator() != null || call.isMembershipTest() || SqlKeywords.isBetweenKeyword(call.getName());
     }
 
 
     // A cast to DATE or a timestamp; a cast returns its target type.
     private static boolean isTemporalCast(FunctionExpression call) {
         final int target = call.getDataType();
-        return SqlKeywords.isCastKeyword(call.getName()) && (target == ColumnType.DATE || ColumnType.isTimestamp(target));
+        return call.isCast() && (target == ColumnType.DATE || ColumnType.isTimestamp(target));
     }
 
     /**

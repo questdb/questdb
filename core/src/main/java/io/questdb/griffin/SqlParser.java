@@ -2057,19 +2057,11 @@ public class SqlParser {
     }
 
     private void expectTok(GenericLexer lexer, CharSequence expected) throws SqlException {
-        final CharSequence tok = SqlUtil.fetchNext(lexer);
-        if (tok == null || isSubQueryEnd(tok)) {
-            throw SqlException.position(tok == null ? lexer.getPosition() : lexer.lastTokenPosition()).put('\'').put(expected).put("' expected");
-        }
-        expectTok(lexer, tok, expected);
+        expectTok(lexer, requiredTok(lexer, false, expected, true), expected);
     }
 
     private void expectTok(GenericLexer lexer, char expected) throws SqlException {
-        CharSequence tok = optTok(lexer);
-        if (tok == null) {
-            throw SqlException.position(lexer.getPosition()).put('\'').put(expected).put("' expected");
-        }
-        expectTok(tok, lexer.lastTokenPosition(), expected);
+        expectTok(requiredTok(lexer, false, Chars.toString(expected), true), lexer.lastTokenPosition(), expected);
     }
 
     private void expectTok(CharSequence tok, int pos, char expected) throws SqlException {
@@ -3194,8 +3186,28 @@ public class SqlParser {
         builder.setViewName(liveViewName);
         builder.setViewNamePosition(lexer.lastTokenPosition());
 
+        parseCreateLiveViewClauses(lexer, builder);
+        final QueryModel queryModel = parseCreateLiveViewSelect(lexer, builder, sqlParserCallback);
+
+        // Hand any trailing token to the edition grammar hook, as CREATE TABLE / VIEW /
+        // MATERIALIZED VIEW already do. Enterprise consumes OWNED BY '<principal>' here; the OSS
+        // default rejects whatever is left over, which is what a bare trailing token did before
+        // this hook existed. SHOW CREATE LIVE VIEW emits no OWNED BY clause: QuestDB records no owner.
+        // The hook runs before the rules on the SELECT, so a statement that does not parse fails as such.
+        tok = optTok(lexer);
+        final CreateLiveViewOperationBuilder operationBuilder = parseCreateLiveViewExt(lexer, executionContext, sqlParserCallback, tok, builder);
+
+        validateLiveViewSelect(queryModel, builder);
+        return operationBuilder;
+    }
+
+    /**
+     * Parses the clauses between the name of a live view and its SELECT: FLUSH EVERY, then IN MEMORY, PARTITION BY and
+     * START FROM in any order, each at most once, then AS.
+     */
+    private void parseCreateLiveViewClauses(GenericLexer lexer, CreateLiveViewOperationBuilderImpl builder) throws SqlException {
         // FLUSH EVERY <duration> -- required
-        tok = tok(lexer, "'flush'");
+        CharSequence tok = tok(lexer, "'flush'");
         if (!isFlushKeyword(tok)) {
             throw SqlException.position(lexer.lastTokenPosition()).put("'flush every <duration>' expected");
         }
@@ -3357,10 +3369,20 @@ public class SqlParser {
             throw SqlException.$(lexer.lastTokenPosition(),
                     "live view requires a START FROM clause, one of 'START FROM NOW', 'START FROM BEGINNING' or 'START FROM <timestamp>'");
         }
+    }
 
+    /**
+     * Parses the SELECT of a live view, with or without parentheses around it, and records its text, which the view
+     * persists and compiles, and where the text starts in the statement.
+     */
+    private QueryModel parseCreateLiveViewSelect(
+            GenericLexer lexer,
+            CreateLiveViewOperationBuilderImpl builder,
+            SqlParserCallback sqlParserCallback
+    ) throws SqlException {
         // parse SELECT
         int selectStart = lexer.getPosition();
-        tok = tok(lexer, "'(' or 'select'");
+        CharSequence tok = tok(lexer, "'(' or 'select'");
         boolean hasParens = Chars.equals(tok, '(');
         if (hasParens) {
             // Skip past the opening parenthesis so the captured SELECT text stays
@@ -3400,15 +3422,126 @@ public class SqlParser {
         }
         builder.setSelectSql(Chars.toString(content, selectTextStart, selectTextEnd), selectTextStart);
         builder.setSelectModel(queryModel);
+        return queryModel;
+    }
 
-        // Hand any trailing token to the edition grammar hook, as CREATE TABLE / VIEW /
-        // MATERIALIZED VIEW already do. Enterprise consumes OWNED BY '<principal>' here; the OSS
-        // default rejects whatever is left over, which is what a bare trailing token did before
-        // this hook existed. SHOW CREATE LIVE VIEW emits no OWNED BY clause: QuestDB records no owner.
-        // The hook runs before the checks below, so a statement that does not parse fails as such.
-        tok = optTok(lexer);
-        final CreateLiveViewOperationBuilder operationBuilder = parseCreateLiveViewExt(lexer, executionContext, sqlParserCallback, tok, builder);
+    /**
+     * Renders a duration in microseconds onto an asserted-wording error message,
+     * picking the largest unit that divides cleanly. Mirrors the user-facing
+     * grammar units accepted by {@link LiveViewDefinition#parseDurationUnit} so
+     * the rendered string can be copy-pasted back into a CREATE.
+     */
+    private static void appendDurationFromMicros(SqlException ex, long micros) {
+        if (micros > 0 && micros % Micros.HOUR_MICROS == 0) {
+            ex.put(micros / Micros.HOUR_MICROS).put('h');
+        } else if (micros > 0 && micros % Micros.MINUTE_MICROS == 0) {
+            ex.put(micros / Micros.MINUTE_MICROS).put('m');
+        } else if (micros > 0 && micros % Micros.SECOND_MICROS == 0) {
+            ex.put(micros / Micros.SECOND_MICROS).put('s');
+        } else if (micros > 0 && micros % Micros.MILLI_MICROS == 0) {
+            ex.put(micros / Micros.MILLI_MICROS).put("ms");
+        } else {
+            ex.put(micros).put("us");
+        }
+    }
 
+    /**
+     * The anchored named WINDOW of a live view's SELECT, which the view's definition persists for the legacy planner's
+     * fallback to compile, or null. The binder rejects a second anchored window and a PARTITION BY key that is not a
+     * column before the definition persists, see {@code LiveViewWindowRules}.
+     */
+    private static LiveViewDefinition.LvAnchorSpec captureAnchoredWindow(QueryModel queryModel) {
+        final LowerCaseCharSequenceObjHashMap<WindowExpression> windows = queryModel.getNamedWindows();
+        final ObjList<CharSequence> names = windows.keys();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            final WindowExpression window = windows.get(names.getQuick(i));
+            if (window.getAnchorKind() == WindowExpression.ANCHOR_KIND_NONE) {
+                continue;
+            }
+            final ExpressionNode anchor = window.getAnchorExpression();
+            final StringSink sink = Misc.getThreadLocalSink();
+            anchor.toSqlSink(sink);
+            final String anchorExpressionSql = sink.toString();
+            final ObjList<ExpressionNode> partitionBy = window.getPartitionBy();
+            final ObjList<String> partitionColumnNames = new ObjList<>(partitionBy.size());
+            for (int j = 0, k = partitionBy.size(); j < k; j++) {
+                partitionColumnNames.add(Chars.toString(partitionBy.getQuick(j).token));
+            }
+            final CharSequence timeZone = window.getAnchorDailyTimeZone();
+            return new LiveViewDefinition.LvAnchorSpec(
+                    Chars.toString(names.getQuick(i)),
+                    window.getAnchorKind(),
+                    anchorExpressionSql,
+                    anchor.position,
+                    window.getAnchorDailyTimeUs(),
+                    timeZone == null ? null : Chars.toString(timeZone),
+                    window.getAnchorPosition(),
+                    partitionColumnNames
+            );
+        }
+        return null;
+    }
+
+    /**
+     * Maps the internal duration-unit char ({@code 's'}, {@code 'm'}, {@code 'h'},
+     * {@code 'd'}, {@code 'T'} for milliseconds) back to the grammar string a user
+     * would type. Used to render values in CREATE-time error messages.
+     */
+    private static String displayDurationUnit(char unit) {
+        return switch (unit) {
+            case 's' -> "s";
+            case 'm' -> "m";
+            case 'h' -> "h";
+            case 'd' -> "d";
+            case 'T' -> "ms";
+            default -> String.valueOf(unit);
+        };
+    }
+
+    private static void validateInlineWindow(WindowExpression window) throws SqlException {
+        if (!window.isNamedWindowReference() && window.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
+            throw SqlException.$(window.getAnchorPosition(),
+                    "ANCHOR is only supported on named WINDOW clauses; declare the window with WINDOW <name> AS (...) and reference it from the SELECT");
+        }
+    }
+
+    /**
+     * Rejects an ANCHOR the text of a live view's SELECT puts where the view cannot read it: in an inline OVER (...)
+     * clause, since the view's definition persists the anchor of a named WINDOW only, and in a named WINDOW that names
+     * another window, which cannot declare the PARTITION BY the persisted anchor keys on. Rejects as well what only the
+     * text of an ANCHOR EXPRESSION shows: a sub-query or a bind variable. The binder rejects the rest of what an anchor
+     * cannot be, see {@code WindowBinder.bindAnchor} and {@code LiveViewWindowRules}.
+     */
+    private static void validateLiveViewAnchors(QueryModel queryModel) throws SqlException {
+        final LowerCaseCharSequenceObjHashMap<WindowExpression> windows = queryModel.getNamedWindows();
+        final ObjList<CharSequence> names = windows.keys();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            final WindowExpression window = windows.get(names.getQuick(i));
+            if (window.getAnchorKind() == WindowExpression.ANCHOR_KIND_NONE) {
+                continue;
+            }
+            if (window.hasBaseWindow()) {
+                throw SqlException.$(window.getAnchorPosition(), "live view anchored WINDOW requires PARTITION BY");
+            }
+            if (window.getAnchorKind() == WindowExpression.ANCHOR_KIND_EXPRESSION) {
+                walkAnchorExpressionForPurity(window.getAnchorExpression());
+            }
+        }
+        final ObjList<QueryColumn> columns = queryModel.getColumns();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final QueryColumn column = columns.getQuick(i);
+            if (column.isWindowExpression()) {
+                validateInlineWindow((WindowExpression) column);
+            }
+            walkInlineWindows(column.getAst());
+        }
+    }
+
+    /**
+     * Rejects the rules on a live view's SELECT that its text shows, and records on {@code builder} where each output
+     * column sits in the statement, the base table and the anchored window.
+     */
+    private static void validateLiveViewSelect(QueryModel queryModel, CreateLiveViewOperationBuilderImpl builder) throws SqlException {
         // A live view freezes its output schema at CREATE, but persists the SELECT text
         // verbatim and recompiles it whenever the base metadata drifts. A wildcard in the
         // top-level projection would re-expand against the new base metadata, so a base
@@ -3453,281 +3586,10 @@ public class SqlParser {
         // missing designated timestamp, live-on-live) point at this offset.
         builder.setBaseTableNamePosition(from.getTableNameExpr().position);
 
-        // Validate ANCHOR usage on each named window. Inline anchor expressions
-        // attached to anonymous OVER (...) clauses inside SELECT columns are also
-        // captured by the parser but live in the SELECT-column WindowExpressions;
-        // we walk the named-window map here. The rules on what a window call may
-        // keep across rows read the bound windows, see
-        // LiveViewCheckpointFunctionCompiler.validateCall.
         validateLiveViewAnchors(queryModel);
-
-        // Capture the (at most one) anchored named WINDOW for persistence in _lv.
-        // The runtime side reads this back to compile the anchor expression and
-        // build the LiveViewWindow without re-parsing the SELECT.
         builder.setAnchorSpec(captureAnchoredWindow(queryModel));
-
-        return operationBuilder;
     }
 
-    private LiveViewDefinition.LvAnchorSpec captureAnchoredWindow(QueryModel queryModel) throws SqlException {
-        LowerCaseCharSequenceObjHashMap<WindowExpression> named = queryModel.getNamedWindows();
-        ObjList<CharSequence> keys = named.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            CharSequence keyCs = keys.getQuick(i);
-            WindowExpression w = named.get(keyCs);
-            if (w == null || w.getAnchorKind() == WindowExpression.ANCHOR_KIND_NONE) {
-                continue;
-            }
-            // Per validateLiveViewAnchors, at most one anchored window survives.
-            String windowName = Chars.toString(keyCs);
-            byte anchorKind = w.getAnchorKind();
-            String anchorExpressionSql = null;
-            int anchorExpressionPosition = w.getAnchorPosition();
-            if (anchorKind == WindowExpression.ANCHOR_KIND_EXPRESSION) {
-                ExpressionNode expr = w.getAnchorExpression();
-                if (expr != null) {
-                    StringSink anchorSink = Misc.getThreadLocalSink();
-                    expr.toSqlSink(anchorSink);
-                    anchorExpressionSql = anchorSink.toString();
-                    anchorExpressionPosition = expr.position;
-                }
-            } else if (anchorKind == WindowExpression.ANCHOR_KIND_DAILY) {
-                // Desugar ANCHOR DAILY 'HH:MM' [tz] into the equivalent
-                // timestamp_floor / timestamp_floor_utc expression so the runtime
-                // path that compiles ANCHOR EXPRESSION can drive resetPartition
-                // dispatch identically. The original DAILY fields stay persisted
-                // for round-tripping in SHOW CREATE LIVE VIEW.
-                anchorExpressionSql = desugarDailyAnchor(w);
-            }
-            ObjList<String> partitionColumnNames = new ObjList<>(w.getPartitionBy().size());
-            for (int j = 0, k = w.getPartitionBy().size(); j < k; j++) {
-                ExpressionNode pNode = w.getPartitionBy().getQuick(j);
-                if (pNode.type != ExpressionNode.LITERAL) {
-                    throw SqlException.$(pNode.position,
-                            "live view ANCHOR currently requires PARTITION BY to reference base columns directly");
-                }
-                partitionColumnNames.add(Chars.toString(pNode.token));
-            }
-            return new LiveViewDefinition.LvAnchorSpec(
-                    windowName,
-                    anchorKind,
-                    anchorExpressionSql,
-                    anchorExpressionPosition,
-                    w.getAnchorDailyTimeUs(),
-                    w.getAnchorDailyTimeZone() == null ? null : Chars.toString(w.getAnchorDailyTimeZone()),
-                    w.getAnchorPosition(),
-                    partitionColumnNames
-            );
-        }
-        return null;
-    }
-
-    /**
-     * Builds the desugared {@code timestamp_floor} / {@code timestamp_floor_utc}
-     * expression text equivalent to {@code ANCHOR DAILY 'HH:MM' [tz]}. The runtime
-     * side feeds this through the same {@code ensureAnchorFunction} path that
-     * {@code ANCHOR EXPRESSION} uses, so the actual reset dispatch is identical.
-     * <ul>
-     *     <li>UTC midnight (no tz or {@code 'UTC'}): {@code timestamp_floor('1d', <ts>)} — a UTC tz at zero offset adds no information, so the two forms collapse into the same desugared expression.</li>
-     *     <li>No-tz non-midnight: {@code timestamp_floor('1d', <ts>, '1970-01-01THH:MM:00.000000Z'::timestamp)}.</li>
-     *     <li>Tz-aware: {@code timestamp_floor_utc('1d', <ts>, '1970-01-01THH:MM:00.000000Z'::timestamp, '+00:00', '<tz>')}
-     *     using the UTC-encoded variant so DST fall-back keeps bucket distinctness.</li>
-     * </ul>
-     * <p>
-     * A day-or-larger period keeps the wall clock's highest reading through a DST fall-back,
-     * so the hour the fall-back repeats stays in the bucket it started in: under
-     * {@code ANCHOR DAILY '02:30' 'Europe/Berlin'} the rows that read 02:00 to 02:29 CET after
-     * the 03:00 CEST fall-back keep that day's anchor value. The floor never decreases, so a
-     * live view segment, one maximal run of adjacent rows sharing an anchor value, holds every
-     * row of its bucket, as a SAMPLE BY bucket over the same floor does.
-     */
-    private static String desugarDailyAnchor(WindowExpression w) throws SqlException {
-        ObjList<ExpressionNode> orderBy = w.getOrderBy();
-        if (orderBy.size() == 0) {
-            throw SqlException.$(w.getAnchorPosition(), "ANCHOR DAILY requires ORDER BY <timestamp column>");
-        }
-        ExpressionNode tsNode = orderBy.getQuick(0);
-        if (tsNode.type != ExpressionNode.LITERAL) {
-            throw SqlException.$(tsNode.position, "ANCHOR DAILY requires ORDER BY a base timestamp column");
-        }
-        long timeUs = w.getAnchorDailyTimeUs();
-        CharSequence tz = w.getAnchorDailyTimeZone();
-        // A 'UTC' tz at zero offset is a no-op: tz='UTC' and tz=null produce
-        // the same buckets and the same desugared form. Collapse the UTC
-        // case into the no-tz branch so the persisted anchor expression
-        // skips the unnecessary timestamp_floor_utc call on the hot path.
-        final boolean tzIsUtc = tz != null && Chars.equalsIgnoreCase("UTC", tz);
-        StringSink sink = Misc.getThreadLocalSink();
-        final boolean isFloorAtUtcMidnight = (tz == null || tzIsUtc) && timeUs == 0;
-        sink.put(isFloorAtUtcMidnight || tz == null ? "timestamp_floor('1d', " : "timestamp_floor_utc('1d', ");
-        tsNode.toSqlSink(sink);
-        if (isFloorAtUtcMidnight) {
-            sink.put(')');
-        } else if (tz == null) {
-            sink.put(", '1970-01-01T");
-            putHHMM(sink, timeUs);
-            sink.put(":00.000000Z'::timestamp)");
-        } else {
-            sink.put(", '1970-01-01T");
-            putHHMM(sink, timeUs);
-            sink.put(":00.000000Z'::timestamp, '+00:00', '").put(tz).put("')");
-        }
-        return sink.toString();
-    }
-
-    /**
-     * Renders a duration in microseconds onto an asserted-wording error message,
-     * picking the largest unit that divides cleanly. Mirrors the user-facing
-     * grammar units accepted by {@link LiveViewDefinition#parseDurationUnit} so
-     * the rendered string can be copy-pasted back into a CREATE.
-     */
-    private static void appendDurationFromMicros(SqlException ex, long micros) {
-        if (micros > 0 && micros % Micros.HOUR_MICROS == 0) {
-            ex.put(micros / Micros.HOUR_MICROS).put('h');
-        } else if (micros > 0 && micros % Micros.MINUTE_MICROS == 0) {
-            ex.put(micros / Micros.MINUTE_MICROS).put('m');
-        } else if (micros > 0 && micros % Micros.SECOND_MICROS == 0) {
-            ex.put(micros / Micros.SECOND_MICROS).put('s');
-        } else if (micros > 0 && micros % Micros.MILLI_MICROS == 0) {
-            ex.put(micros / Micros.MILLI_MICROS).put("ms");
-        } else {
-            ex.put(micros).put("us");
-        }
-    }
-
-    /**
-     * Maps the internal duration-unit char ({@code 's'}, {@code 'm'}, {@code 'h'},
-     * {@code 'd'}, {@code 'T'} for milliseconds) back to the grammar string a user
-     * would type. Used to render values in CREATE-time error messages.
-     */
-    private static String displayDurationUnit(char unit) {
-        return switch (unit) {
-            case 's' -> "s";
-            case 'm' -> "m";
-            case 'h' -> "h";
-            case 'd' -> "d";
-            case 'T' -> "ms";
-            default -> String.valueOf(unit);
-        };
-    }
-
-    private static int positionOfWindow(WindowExpression w, ExpressionNode fallback) {
-        if (w.getAnchorPosition() > 0) {
-            return w.getAnchorPosition();
-        }
-        if (w.getPartitionBy().size() > 0) {
-            return w.getPartitionBy().getQuick(0).position;
-        }
-        if (w.getOrderBy().size() > 0) {
-            return w.getOrderBy().getQuick(0).position;
-        }
-        return fallback != null ? fallback.position : 0;
-    }
-
-    private static void putHHMM(StringSink sink, long timeUs) {
-        long totalSeconds = timeUs / 1_000_000;
-        long hours = totalSeconds / 3600;
-        long minutes = (totalSeconds % 3600) / 60;
-        if (hours < 10) {
-            sink.put('0');
-        }
-        sink.put(hours);
-        sink.put(':');
-        if (minutes < 10) {
-            sink.put('0');
-        }
-        sink.put(minutes);
-    }
-
-
-    private static void validateLiveViewAnchors(QueryModel queryModel) throws SqlException {
-        LowerCaseCharSequenceObjHashMap<WindowExpression> named = queryModel.getNamedWindows();
-        ObjList<CharSequence> keys = named.keys();
-        int anchoredCount = 0;
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            WindowExpression w = named.get(keys.getQuick(i));
-            if (w == null) {
-                continue;
-            }
-            if (w.getAnchorKind() == WindowExpression.ANCHOR_KIND_NONE) {
-                // An unanchored window is this validator's business only through the
-                // bare-unbounded rule, which reads the calls over the window rather
-                // than the definition and so runs on the bound windows, see
-                // LiveViewCheckpointFunctionCompiler.validateCall.
-                continue;
-            }
-            anchoredCount++;
-            if (anchoredCount > 1) {
-                // The LiveViewWindow runtime supports a single anchored WINDOW per
-                // LV. Multi-window LVs with different anchors would need per-WINDOW
-                // dispatch of resetPartition, which is not implemented yet.
-                throw SqlException.$(w.getAnchorPosition(),
-                        "live view supports at most one anchored WINDOW in V1");
-            }
-            if (w.getPartitionBy().size() == 0) {
-                // resetPartition is keyed on the partition; the LiveViewWindow
-                // anchor map cannot be built without at least one partition
-                // column, so the per-partition reset would never dispatch and
-                // window state would silently never reset at anchor boundaries.
-                throw SqlException.$(w.getAnchorPosition(),
-                        "live view anchored WINDOW requires PARTITION BY");
-            }
-            if (w.isNonDefaultFrame()) {
-                throw SqlException.$(w.getAnchorPosition(),
-                        "ANCHOR is incompatible with bounded frames; use a separate WINDOW without ANCHOR for ROWS / RANGE windows");
-            }
-            if (w.getAnchorKind() == WindowExpression.ANCHOR_KIND_EXPRESSION) {
-                ExpressionNode expr = w.getAnchorExpression();
-                if (expr != null && expr.type == ExpressionNode.CONSTANT) {
-                    throw SqlException.$(expr.position,
-                            "ANCHOR EXPRESSION must not be a constant");
-                }
-                walkAnchorExpressionForPurity(expr);
-            }
-        }
-
-        // Inline OVER (...) clauses attached to SELECT-column function calls.
-        // A column may either be an inline WindowExpression itself (e.g. SELECT
-        // sum(price) OVER (...) FROM t) or carry a nested inline OVER inside an
-        // arithmetic / function tree (e.g. sum(price) OVER (...) + 1). Walk both.
-        // One check fires here, the inline-ANCHOR reject: the runtime AnchorSpec
-        // is captured only from named WINDOW clauses, so an inline anchor parses
-        // but never wires through to the reset path - reject up front and
-        // point the user at the named-window form.
-        ObjList<QueryColumn> columns = queryModel.getColumns();
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            QueryColumn qc = columns.getQuick(i);
-            if (qc.isWindowExpression()) {
-                validateInlineWindow((WindowExpression) qc, qc.getAst());
-            }
-            walkInlineWindows(qc.getAst());
-        }
-    }
-
-
-    private static void validateInlineWindow(WindowExpression w, ExpressionNode fallback) throws SqlException {
-        // An OVER <named-window> reference inherits all checks from the named
-        // definition (already validated upstream in this method).
-        if (w.isNamedWindowReference()) {
-            return;
-        }
-        // Inline OVER (... ANCHOR ...) parses but the runtime AnchorSpec is
-        // captured only from named WINDOW clauses, so an inline anchor would
-        // silently never reset. Reject up front and direct the user at the
-        // named-window form.
-        if (w.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
-            throw SqlException.$(positionOfWindow(w, fallback),
-                    "ANCHOR is only supported on named WINDOW clauses; declare the window with WINDOW <name> AS (...) and reference it from the SELECT");
-        }
-        // The bare-unbounded reject an inline window also answers to reads the
-        // bound window of the call, see LiveViewCheckpointFunctionCompiler.validateCall.
-    }
-
-    /**
-     * Recursive AST walk rejecting the sub-queries and bind variables of an anchor expression,
-     * which only the text of the expression shows. The binder rejects the rest of what an
-     * anchor cannot be, non-deterministic calls included, see {@code WindowBinder.bindAnchor}.
-     */
     private static void walkAnchorExpressionForPurity(ExpressionNode node) throws SqlException {
         if (node == null) {
             return;
@@ -3738,34 +3600,20 @@ public class SqlParser {
         if (node.type == ExpressionNode.BIND_VARIABLE) {
             throw SqlException.$(node.position, "ANCHOR EXPRESSION must not reference bind variables");
         }
-        if (node.lhs != null) {
-            walkAnchorExpressionForPurity(node.lhs);
-        }
-        if (node.rhs != null) {
-            walkAnchorExpressionForPurity(node.rhs);
-        }
-        if (node.args != null) {
-            for (int i = 0, n = node.args.size(); i < n; i++) {
-                walkAnchorExpressionForPurity(node.args.getQuick(i));
-            }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            walkAnchorExpressionForPurity(node.operandAt(i));
         }
     }
-
 
     private static void walkInlineWindows(ExpressionNode node) throws SqlException {
         if (node == null) {
             return;
         }
         if (node.windowExpression != null) {
-            validateInlineWindow(node.windowExpression, node);
+            validateInlineWindow(node.windowExpression);
         }
-        if (node.paramCount < 3) {
-            walkInlineWindows(node.lhs);
-            walkInlineWindows(node.rhs);
-        } else if (node.args != null) {
-            for (int i = 0, n = node.paramCount; i < n; i++) {
-                walkInlineWindows(node.args.getQuick(i));
-            }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            walkInlineWindows(node.operandAt(i));
         }
     }
 
@@ -8566,6 +8414,32 @@ public class SqlParser {
         }
     }
 
+    /**
+     * Returns the next token, or rejects its absence with "{@code expected} expected", in quotes when
+     * {@code isQuoted}. The token is missing at the end of the input, where the error points at the place the last
+     * token left the lexer, and, unless {@code isLocalBraceAccepted}, at the ')' that ends the sub-query, where the
+     * error points at that ')'.
+     */
+    private @NotNull CharSequence requiredTok(
+            GenericLexer lexer,
+            boolean isLocalBraceAccepted,
+            CharSequence expected,
+            boolean isQuoted
+    ) throws SqlException {
+        final int pos = lexer.getPosition();
+        final CharSequence tok = SqlUtil.fetchNext(lexer);
+        if (tok == null || (!isLocalBraceAccepted && isSubQueryEnd(tok))) {
+            final SqlException e = SqlException.position(tok == null ? pos : lexer.lastTokenPosition());
+            if (isQuoted) {
+                e.put('\'').put(expected).put('\'');
+            } else {
+                e.put(expected);
+            }
+            throw e.put(" expected");
+        }
+        return tok;
+    }
+
     private void rewriteCase(ExpressionNode node) {
         if (node.type == ExpressionNode.FUNCTION && isCaseKeyword(node.token)) {
             tempExprNodes.clear();
@@ -9322,22 +9196,11 @@ public class SqlParser {
     }
 
     private @NotNull CharSequence tok(GenericLexer lexer, String expectedList) throws SqlException {
-        final int pos = lexer.getPosition();
-        final CharSequence tok = SqlUtil.fetchNext(lexer);
-        if (tok == null || isSubQueryEnd(tok)) {
-            // the token is missing at the end of the input, or at the ')' that ends the sub-query
-            throw SqlException.position(tok == null ? pos : lexer.lastTokenPosition()).put(expectedList).put(" expected");
-        }
-        return tok;
+        return requiredTok(lexer, false, expectedList, false);
     }
 
     private @NotNull CharSequence tokIncludingLocalBrace(GenericLexer lexer, String expectedList) throws SqlException {
-        final int pos = lexer.getPosition();
-        final CharSequence tok = SqlUtil.fetchNext(lexer);
-        if (tok == null) {
-            throw SqlException.position(pos).put(expectedList).put(" expected");
-        }
-        return tok;
+        return requiredTok(lexer, true, expectedList, false);
     }
 
     private void validateMatViewQuery(QueryModel model, String baseTableName) throws SqlException {

@@ -39,7 +39,6 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -91,7 +90,6 @@ final class HashJoinAggregationPlanning implements Mutable {
     private final ObjList<ProjectPlan> projections = new ObjList<>();
     private final ObjList<BoundExpression> rowFilters = new ObjList<>();
     private BoundExpression gate;
-    private BoundExpression keyFilter;
     private OutputSchema masterOutput;
     private BoundExpression onFilter;
     private IntList payloadColumns;
@@ -119,7 +117,6 @@ final class HashJoinAggregationPlanning implements Mutable {
         joined.clear();
         joinedMetadata.clear();
         gate = null;
-        keyFilter = null;
         masterOutput = null;
         onFilter = null;
         payloadColumns = null;
@@ -148,7 +145,7 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     private static boolean isBooleanOperation(FunctionExpression call) {
-        return call.isAnd() || call.isOr() || call.isNot() || ComparisonOperator.of(call.getName()) != null;
+        return call.isAnd() || call.isOr() || call.isNot() || call.getComparisonOperator() != null;
     }
 
     /**
@@ -167,7 +164,7 @@ final class HashJoinAggregationPlanning implements Mutable {
             }
             return true;
         }
-        if (call.getArgumentCount() != 2 || ComparisonOperator.of(call.getName()) == null) {
+        if (call.getArgumentCount() != 2 || call.getComparisonOperator() == null) {
             return false;
         }
         for (int i = 0; i < 2; i++) {
@@ -364,10 +361,6 @@ final class HashJoinAggregationPlanning implements Mutable {
                 return null;
             }
         }
-        // A slave-only key constraint is a build predicate only when the physical build is that slave.
-        if (keyFilter != null && (!isParallelStable(keyFilter) || !onlyReads(keyFilter, buildOutput))) {
-            return null;
-        }
         final boolean isPresized = BuildSide.smaller(masterRows, slaveRows, side) == side;
         if (onFilter != null && (!isParallelStable(onFilter) || !onlyReads(onFilter, buildOutput) || !isPresized && isExpensive(onFilter))) {
             return null;
@@ -389,25 +382,23 @@ final class HashJoinAggregationPlanning implements Mutable {
      * as the ordinary join applies it to the rows it hashed: false, every probe row comes out NULL-extended. Every
      * other filter runs over the joined rows and reads each conjunct from one input. Returns false for a filter the
      * fused operator cannot run.
+     * <p>
+     * Operator planning planned the join before the aggregate over it, so the join step's ON residual comes from the
+     * filters it recorded there: the step's match filter, see {@link JoinInput#getMatchFilter}, and the filter of the
+     * rows it joins, see {@link JoinInput#getJoinedRowFilter}. The step has no key filter: filter placement moved it
+     * into the step's input, see {@link FilterPushdown}, and no later pass records one.
      */
-    private boolean planFilters(JoinPlan join, JoinKind kind) throws SqlException {
+    private boolean planFilters(JoinPlan join) throws SqlException {
         final BoundExpressionRewriter rewriter = context.getRewriter();
         final JoinInput second = join.getOrderedInputs().getQuick(1);
         if (!addFilter(join.getOrderedInputs().getQuick(0).getPostJoinFilter())) {
             return false;
         }
-        BoundExpression on = second.getOnResidual();
         if (second.getKeyFilter() != null) {
-            if ((keyFilter = resolve(second.getKeyFilter())) == null) {
-                return false;
-            }
-            on = rewriter.combineConjunction(on, second.getKeyFilter(), on != null ? on.getPosition() : second.getKeyFilter().getPosition());
+            throw new IllegalStateException("join step key filter outlived filter placement");
         }
-        if (kind == JoinKind.INNER) {
-            if (!addFilter(on == null ? second.getPostJoinFilter() : rewriter.combineConjunction(on, second.getPostJoinFilter(), on.getPosition()))) {
-                return false;
-            }
-        } else if (on != null && (onFilter = resolve(on)) == null || !addFilter(second.getPostJoinFilter())) {
+        final BoundExpression on = second.getMatchFilter();
+        if (on != null && (onFilter = resolve(on)) == null || !addFilter(second.getJoinedRowFilter())) {
             return false;
         }
         for (int i = filters.size() - 1; i >= 0; i--) {
@@ -444,7 +435,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         return expression.walk(frameReads) ? expression : null;
     }
 
-    private int visitCast(BoundExpression node) {
+    private TreeWalk visitCast(BoundExpression node) {
         if (node instanceof ColumnExpression column && column.isCast()) {
             final int index = projection.getOutput().getColumnIndexById(column.getColumnId());
             if (index >= 0 && projection.getExpressions().getQuick(index).getDataType() != column.getDataType()) {
@@ -454,7 +445,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         return TreeWalk.CONTINUE;
     }
 
-    private int visitFrameRead(BoundExpression node) {
+    private TreeWalk visitFrameRead(BoundExpression node) {
         if (node instanceof ColumnExpression column) {
             final int columnId = column.getColumnId();
             final OutputSchema output = masterOutput.getColumnIndexById(columnId) >= 0 ? masterOutput : slaveOutput;
@@ -466,7 +457,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         return TreeWalk.CONTINUE;
     }
 
-    private int visitPayloadRead(BoundExpression node) {
+    private TreeWalk visitPayloadRead(BoundExpression node) {
         if (node instanceof ColumnExpression column && payloadOutput.getColumnIndexById(column.getColumnId()) >= 0) {
             if (!HashJoinGroupByMetadata.isSupportedValueType(column.getDataType())) {
                 return TreeWalk.STOP;
@@ -478,7 +469,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         return TreeWalk.CONTINUE;
     }
 
-    private int visitSchemaRead(BoundExpression node) {
+    private TreeWalk visitSchemaRead(BoundExpression node) {
         return node instanceof ColumnExpression column && readSchema.getColumnIndexById(column.getColumnId()) < 0
                 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     }
@@ -570,7 +561,7 @@ final class HashJoinAggregationPlanning implements Mutable {
         }
         masterOutput = HashJoinAggregation.frameOutput(master);
         slaveOutput = HashJoinAggregation.frameOutput(slave);
-        if (!planFilters(join, kind)) {
+        if (!planFilters(join)) {
             return null;
         }
         final BuildSide side = switch (kind) {

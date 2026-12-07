@@ -690,8 +690,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         responseUtf8Sink.sendBufferAndReset();
     }
 
-    // Returns the insert cache key of the SQL text for the planner the server names now, which the pipeline entry
-    // remembers, so that a cached insert returns to the key it came from.
+    // Returns the insert cache key of the SQL text, which the pipeline entry remembers, so that a cached insert
+    // returns to the key it came from.
     private CharSequence insertCacheKey(PGPipelineEntry entry, CharSequence sqlText) {
         return entry.getSelectCacheKey().of(sqlExecutionContext).insertKey(sqlText);
     }
@@ -1433,9 +1433,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
     }
 
-    // Returns the select cache key of the SQL text for the current principal and the planner the server names now.
-    // The pipeline entry remembers both, so that it returns a cached statement to the same key, even when the
-    // principal changes before the statement closes, e.g. by assuming a service account.
+    // Returns the select cache key of the SQL text for the current principal. The pipeline entry remembers the key,
+    // so that it returns a cached statement to the same key, even when the principal changes before the statement
+    // closes, e.g. by assuming a service account.
     private CharSequence selectCacheKey(PGPipelineEntry entry, CharSequence sqlText) {
         return entry.getSelectCacheKey().of(sqlExecutionContext).key(sqlText);
     }
@@ -1694,7 +1694,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         @Override
         public void postCompile(SqlCompiler compiler, CompiledQuery cq, CharSequence queryText) throws Exception {
-            pipelineCurrentEntry.getSelectCacheKey().setCompiledBy(compiler);
             try {
                 CharacterStoreEntry entry = sqlTextCharacterStore.newEntry();
                 entry.put(queryText);

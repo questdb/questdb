@@ -95,9 +95,18 @@ public final class TimestampSamplerFactory {
         return cs.length() - 1;
     }
 
+    /**
+     * True when a sampler steps through the buckets of {@code interval} units of {@code timeUnit} on a timestamp of
+     * {@code timestampType}: any stride but a nanosecond stride on a microsecond timestamp that is neither a multiple
+     * nor a divisor of a microsecond.
+     */
+    public static boolean isSteppableStride(int timestampType, long interval, char timeUnit) {
+        return timeUnit != 'n' || !ColumnType.isTimestampMicro(timestampType)
+                || interval % Micros.MICRO_NANOS == 0 || Micros.MICRO_NANOS % interval == 0;
+    }
+
     public static void validateStride(int timestampType, long interval, char timeUnit, int position) throws SqlException {
-        if (timeUnit == 'n' && ColumnType.isTimestampMicro(timestampType)
-                && interval % Micros.MICRO_NANOS != 0 && Micros.MICRO_NANOS % interval != 0) {
+        if (!isSteppableStride(timestampType, interval, timeUnit)) {
             throw SqlException.$(position, "SAMPLE BY does not support this stride on a microsecond timestamp, use a whole number of microseconds");
         }
     }

@@ -34,10 +34,12 @@ public final class SortPlan extends ForwardingPlan {
     private final IntList columnIds = new IntList();
     private final ObjList<SortDirection> directions = new ObjList<>();
     private Algorithm algorithm;
+    private boolean isEncoded;
     private boolean isLimited = true;
     private boolean isMarkoutHorizon;
     private boolean isReversal;
     private boolean isRowIdRead;
+    private boolean isSampleByBucketOrder;
     private boolean isScanAgainstOrder;
     private LogicalPlan rowIdFrameReader;
 
@@ -47,10 +49,12 @@ public final class SortPlan extends ForwardingPlan {
         columnIds.clear();
         directions.clear();
         algorithm = null;
+        isEncoded = false;
         isLimited = true;
         isMarkoutHorizon = false;
         isReversal = false;
         isRowIdRead = false;
+        isSampleByBucketOrder = false;
         isScanAgainstOrder = false;
         rowIdFrameReader = null;
     }
@@ -81,6 +85,17 @@ public final class SortPlan extends ForwardingPlan {
 
     public ObjList<SortDirection> getDirections() {
         return directions;
+    }
+
+    /**
+     * Whether the sort compares its rows by keys it encodes into bytes, see
+     * {@link io.questdb.griffin.engine.orderby.SortKeyEncoder}: sorting by encoded keys is enabled and every key has a
+     * type that encodes, as operator planning records with the algorithm. Operator planning picks a sort that keeps
+     * copies of the rows the LIMIT selects, see {@link Algorithm#COPIED_LIMITED}, only where it does.
+     */
+    public boolean isEncoded() {
+        checkPhysicalRead("SortPlan.isEncoded");
+        return isEncoded;
     }
 
     /**
@@ -123,6 +138,15 @@ public final class SortPlan extends ForwardingPlan {
     }
 
     /**
+     * True when the sort orders the rows of a SAMPLE BY by its bucket where the query states no order: a GROUP BY over
+     * the bucket emits its groups in no order, while the SAMPLE BY cursor emits them in this one, so the optimiser drops
+     * the sort over the cursor.
+     */
+    public boolean isSampleByBucketOrder() {
+        return isSampleByBucketOrder;
+    }
+
+    /**
      * True when the input of a sort that stops early by its first key, see {@link Algorithm#PRESORTED_COPIED_LIMITED},
      * emits that key, its designated timestamp, in the direction opposite to the sort's: operator planning records it
      * with the algorithm from the order the plan proves, and the generator hands it to the sort, which then keeps the
@@ -144,6 +168,10 @@ public final class SortPlan extends ForwardingPlan {
     public void markRowIdRead(LogicalPlan frameReader) {
         isRowIdRead = true;
         rowIdFrameReader = frameReader;
+    }
+
+    public void markSampleByBucketOrder() {
+        isSampleByBucketOrder = true;
     }
 
     public void markUnlimited() {
@@ -169,15 +197,24 @@ public final class SortPlan extends ForwardingPlan {
         this.isScanAgainstOrder = isScanAgainstOrder;
     }
 
+    /**
+     * Records whether the sort compares encoded keys, see {@link #isEncoded}.
+     */
+    public void setEncoded(boolean isEncoded) {
+        this.isEncoded = isEncoded;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.facts("directions", directions);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("isEncoded", isEncoded);
         visitor.fact("isLimited", isLimited);
         visitor.fact("isMarkoutHorizon", isMarkoutHorizon);
         visitor.fact("isReversal", isReversal);
         visitor.fact("isRowIdRead", isRowIdRead);
+        visitor.fact("isSampleByBucketOrder", isSampleByBucketOrder);
         visitor.fact("isScanAgainstOrder", isScanAgainstOrder);
         visitor.fact("rowIdFrameReader", rowIdFrameReader);
     }

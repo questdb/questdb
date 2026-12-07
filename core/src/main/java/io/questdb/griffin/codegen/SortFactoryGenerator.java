@@ -173,26 +173,18 @@ final class SortFactoryGenerator {
             switch (algorithm) {
                 case LONG_TOP_K, PARALLEL_FILTERED_TOP_K, PARALLEL_TOP_K ->
                         throw new IllegalStateException("top-K generates under its LIMIT");
-                case LIMITED, PRESORTED_LIMITED -> {
+                case LIMITED, PRESORTED_LIMITED, COPIED_LIMITED, PRESORTED_COPIED_LIMITED -> {
                     assert bounds != null;
+                    final boolean isPresorted = algorithm == SortPlan.Algorithm.PRESORTED_LIMITED
+                            || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED;
                     isInputTransferred = true;
                     isLimitTransferred = true;
-                    return generateSort(metadata, base, keys, bounds,
-                            algorithm == SortPlan.Algorithm.PRESORTED_LIMITED ? Math.abs(firstKey) - 1 : -1, false,
-                            configuration.isSqlOrderBySortEnabled(), false, valueMaxBytes);
-                }
-                case COPIED_LIMITED, PRESORTED_COPIED_LIMITED -> {
-                    assert bounds != null;
-                    isInputTransferred = true;
-                    isLimitTransferred = true;
-                    return generateSort(metadata, base, keys, bounds,
-                            algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED ? Math.abs(firstKey) - 1 : -1,
-                            sort.isScanAgainstOrder(), true, true, valueMaxBytes);
+                    return generateSort(metadata, base, keys, algorithm, sort.isEncoded(), bounds, isPresorted ? Math.abs(firstKey) - 1 : -1,
+                            sort.isScanAgainstOrder(), valueMaxBytes);
                 }
                 default -> {
                     isInputTransferred = true;
-                    final RecordCursorFactory sorted = generateSort(metadata, base, keys, null, -1, false, configuration.isSqlOrderBySortEnabled(),
-                            algorithm == SortPlan.Algorithm.MATERIALIZED, valueMaxBytes);
+                    final RecordCursorFactory sorted = generateSort(metadata, base, keys, algorithm, sort.isEncoded(), valueMaxBytes);
                     isLimitTransferred = true;
                     return applyLimit(sorted, bounds);
                 }
@@ -252,35 +244,77 @@ final class SortFactoryGenerator {
             if (!isLeafTransferred) {
                 Misc.free(leaf, th);
             }
-            frame.popPreparedFilter(prepared, th);
+            if (isFilterStolen) {
+                frame.popPreparedFilter(th);
+            }
             throw th;
         }
-        frame.popPreparedFilter(prepared);
+        if (isFilterStolen) {
+            frame.popPreparedFilter(null);
+        }
         return projection != null ? projectionGenerator.generateProjection(frame, projection, topK,
                 PhysicalProperties.timestampIndex(sort), executionContext) : topK;
     }
 
     /**
-     * Consumes the input and optional LIMIT bounds. The bounds select the bounded sort of a random-access input;
-     * without them, the sort copies the rows of the input when {@code isMaterialized}. The sort compares encoded keys
-     * when {@code isEncodingEnabled} and the encoder supports the keys. A bounded sort whose input emits its first key,
-     * at {@code preSortedTimestampIndex}, in order reads it against its own order when {@code isScanAgainstOrder}, as
-     * operator planning records, see {@link SortPlan#isScanAgainstOrder}.
-     * The column filter is borrowed; retained factories receive a private copy.
+     * Consumes the input. Sorts the rows of the input whole by {@code algorithm}: by row id of a random-access input,
+     * {@link SortPlan.Algorithm#LIGHT}, or copies of its rows, {@link SortPlan.Algorithm#MATERIALIZED}, comparing encoded
+     * keys when {@code isEncoded}, as operator planning records, see {@link SortPlan#isEncoded}. The column filter is
+     * borrowed; retained factories receive a private copy.
      */
     RecordCursorFactory generateSort(
             RecordMetadata orderedMetadata,
             RecordCursorFactory base,
             ListColumnFilter keys,
+            SortPlan.Algorithm algorithm,
+            boolean isEncoded,
+            long valueMaxBytes
+    ) throws SqlException {
+        assert algorithm == SortPlan.Algorithm.LIGHT || algorithm == SortPlan.Algorithm.MATERIALIZED : "sort of whole input is not planned";
+        return generateSort(orderedMetadata, base, keys, algorithm, isEncoded, null, -1, false, valueMaxBytes);
+    }
+
+    RecordCursorFactory generateSortedLimit(GenerationFrame frame, LogicalPlan plan, LimitPlan limit, SqlExecutionContext executionContext) throws SqlException {
+        if (plan instanceof ProjectPlan project) {
+            final RecordCursorFactory base = generateSortedLimit(frame, project.getChild(), limit, executionContext);
+            return projectionGenerator.generateProjection(frame, project, base, executionContext);
+        }
+        if (!(plan instanceof SortPlan sort)) {
+            throw new IllegalStateException("sorted limit requires a sort under stable projections");
+        }
+        if (sort.getAlgorithm() == SortPlan.Algorithm.PARALLEL_TOP_K || sort.getAlgorithm() == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K) {
+            return generateParallelTopK(frame, sort, limit, executionContext);
+        }
+        final RecordCursorFactory base = codeGenerator.generate(frame, sort.getChild(), executionContext);
+        if (limit.getApplication() == LimitPlan.Application.INPUT) {
+            return generate(frame, sort, base, null);
+        }
+        if (sort.getAlgorithm() == SortPlan.Algorithm.LONG_TOP_K) {
+            return generateLongTopK(sort, base, LogicalPlans.limitValue((ConstantExpression) limit.getLo()));
+        }
+        return generate(frame, sort, base, codeGenerator.instantiateLimit(limit, base, executionContext));
+    }
+
+    /**
+     * Consumes the input and optional LIMIT bounds. The bounds select the bounded sort of the rows the LIMIT keeps;
+     * without them, the sort sorts the input whole. The sort copies the rows of the input when the algorithm keeps
+     * copies, see {@link SortPlan.Algorithm#isRowCopied}, and compares encoded keys when {@code isEncoded}. A bounded
+     * sort whose input emits its first key, at {@code preSortedTimestampIndex}, in order reads it against its own order
+     * when {@code isScanAgainstOrder}, as operator planning records, see {@link SortPlan#isScanAgainstOrder}.
+     */
+    private RecordCursorFactory generateSort(
+            RecordMetadata orderedMetadata,
+            RecordCursorFactory base,
+            ListColumnFilter keys,
+            SortPlan.Algorithm algorithm,
+            boolean isEncoded,
             @Nullable LimitBounds bounds,
             int preSortedTimestampIndex,
             boolean isScanAgainstOrder,
-            boolean isEncodingEnabled,
-            boolean isMaterialized,
             long valueMaxBytes
     ) throws SqlException {
         final ListColumnFilter retainedKeys;
-        final boolean isEncoded;
+        final boolean isMaterialized = algorithm.isRowCopied();
         RecordComparator comparator = null;
         RecordSink sink = null;
         IntList indexes = null;
@@ -288,7 +322,7 @@ final class SortFactoryGenerator {
         try {
             final RecordMetadata metadata = base.getMetadata();
             retainedKeys = keys.copy();
-            isEncoded = isEncodingEnabled && SortKeyEncoder.isSupported(metadata, keys);
+            assert !isEncoded || SortKeyEncoder.isSupported(metadata, keys) : "encoded sort keys do not encode";
             if (isMaterialized) {
                 entityColumnFilter.of(orderedMetadata.getColumnCount());
                 sink = RecordSinkFactory.getInstance(configuration, asm, orderedMetadata, entityColumnFilter);
@@ -338,26 +372,4 @@ final class SortFactoryGenerator {
                 indexes == null ? base : new SortKeyMaterializingRecordCursorFactory(configuration, orderedMetadata, base, indexes, types),
                 comparator, retainedKeys);
     }
-
-    RecordCursorFactory generateSortedLimit(GenerationFrame frame, LogicalPlan plan, LimitPlan limit, SqlExecutionContext executionContext) throws SqlException {
-        if (plan instanceof ProjectPlan project) {
-            final RecordCursorFactory base = generateSortedLimit(frame, project.getChild(), limit, executionContext);
-            return projectionGenerator.generateProjection(frame, project, base, executionContext);
-        }
-        if (!(plan instanceof SortPlan sort)) {
-            throw new IllegalStateException("sorted limit requires a sort under stable projections");
-        }
-        if (sort.getAlgorithm() == SortPlan.Algorithm.PARALLEL_TOP_K || sort.getAlgorithm() == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K) {
-            return generateParallelTopK(frame, sort, limit, executionContext);
-        }
-        final RecordCursorFactory base = codeGenerator.generate(frame, sort.getChild(), executionContext);
-        if (limit.getApplication() == LimitPlan.Application.INPUT) {
-            return generate(frame, sort, base, null);
-        }
-        if (sort.getAlgorithm() == SortPlan.Algorithm.LONG_TOP_K) {
-            return generateLongTopK(sort, base, LogicalPlans.limitValue((ConstantExpression) limit.getLo()));
-        }
-        return generate(frame, sort, base, codeGenerator.instantiateLimit(limit, base, executionContext));
-    }
-
 }

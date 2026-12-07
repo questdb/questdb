@@ -334,11 +334,6 @@ public class ExpressionNode implements Mutable, Sinkable {
     }
 
     /**
-     * An operand of this call or operator, for {@code index} below {@link #operandCount()}: the left operand for 0 and
-     * the right one for 1 below three parameters, otherwise the argument {@code index} places from the last, as the
-     * parser stores them; null where the node has no left or right operand.
-     */
-    /**
      * Makes this node a reference to the column {@code name}. Unlike {@link #of}, which reads a dollar sign followed
      * by digits as a bind variable, it keeps the node a LITERAL whatever the name, as a column named "$1" needs.
      */
@@ -348,6 +343,11 @@ public class ExpressionNode implements Mutable, Sinkable {
         return this;
     }
 
+    /**
+     * An operand of this call or operator, for {@code index} below {@link #operandCount()}: the left operand for 0 and
+     * the right one for 1 below three parameters, otherwise the argument {@code index} places from the last, as the
+     * parser stores them; null where the node has no left or right operand.
+     */
     public ExpressionNode operandAt(int index) {
         return paramCount < 3 ? (index == 0 ? lhs : rhs) : args.getQuick(index);
     }

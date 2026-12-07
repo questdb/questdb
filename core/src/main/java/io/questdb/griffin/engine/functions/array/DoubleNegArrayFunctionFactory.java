@@ -55,6 +55,11 @@ public class DoubleNegArrayFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             @Transient ObjList<Function> args,

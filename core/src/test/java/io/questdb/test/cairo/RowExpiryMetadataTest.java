@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
@@ -100,7 +101,7 @@ public class RowExpiryMetadataTest extends AbstractCairoTest {
         assertEquals(sink.toString(), RowExpiryUtil.keepLatestKeys(keepLatest).toString());
 
         sink.clear();
-        RowExpiryUtil.appendQuotedIdentifier(sink, "a\"b");
+        SqlUtil.putQuotedName(sink, "a\"b", 0, 3);
         assertEquals("\"a\"\"b\"", sink.toString());
         assertEquals(sink.toString(), RowExpiryUtil.quoteIdentifier("a\"b"));
     }

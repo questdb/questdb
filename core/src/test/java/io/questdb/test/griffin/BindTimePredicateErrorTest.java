@@ -38,6 +38,19 @@ public class BindTimePredicateErrorTest extends AbstractCairoTest {
     private static final String MISMATCH_ERROR = "expression type mismatch, expected: BOOLEAN, actual: INT";
 
     @Test
+    public void testAggregateAsAWholePredicate() throws Exception {
+        // an aggregate a filter tests whole is no boolean, as a numeric column is not; inside an operation it is an
+        // aggregate passed as an argument
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT * FROM x WHERE sum(v)").noLeakCheck().fails(22, "boolean expression expected");
+            assertQuery("SELECT * FROM x WHERE count()").noLeakCheck().fails(22, "boolean expression expected");
+            assertQuery("SELECT * FROM x a JOIN x b ON sum(a.v)").noLeakCheck().fails(30, "boolean expression expected");
+            assertQuery("SELECT * FROM x WHERE sum(v) > 0").noLeakCheck().fails(22, "Aggregate function cannot be passed as an argument");
+        });
+    }
+
+    @Test
     public void testColumnErrorsFollowBinderOrder() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

@@ -57,6 +57,11 @@ public class LeadDateFunctionFactory extends AbstractWindowFunctionFactory {
     }
 
     @Override
+    public boolean isLookingAhead() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

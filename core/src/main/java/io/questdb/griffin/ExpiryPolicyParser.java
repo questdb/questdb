@@ -85,7 +85,8 @@ public final class ExpiryPolicyParser implements Mutable {
      */
     public QueryModel parseKeepLatest(MetadataCache.ExpiryPolicyInfo policy, int position) throws SqlException {
         final StringSink text = texts.next();
-        RowExpiryUtil.appendQuotedIdentifier(text, policy.getTimestampName());
+        final CharSequence timestampName = policy.getTimestampName();
+        SqlUtil.putQuotedName(text, timestampName, 0, timestampName.length());
         text.putAscii(" PARTITION BY ");
         RowExpiryUtil.appendKeepLatestKeys(text, policy.getPredicate());
         return parser.parseExpiryLatestBy(text, position);
@@ -108,7 +109,8 @@ public final class ExpiryPolicyParser implements Mutable {
         text.putAscii("SELECT *, ");
         RowExpiryUtil.appendWindowKeepCase(text, policy.getPredicate(), policy.getTimestampName());
         text.putAscii(' ').putAscii(RowExpiryUtil.KEEP_COLUMN).putAscii(" FROM ");
-        RowExpiryUtil.appendQuotedIdentifier(text, token.getTableName());
+        final String tableName = token.getTableName();
+        SqlUtil.putQuotedName(text, tableName, 0, tableName.length());
         final QueryModel query = parser.parseExpiryQuery(text, parserCallback);
         query.setArtificialStar(true);
         return query;

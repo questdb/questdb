@@ -624,6 +624,9 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertDependencies("SELECT u.* FROM (SELECT * FROM x) s JOIN y u ON (k)", "{x=[k], y=[*]}");
             // PIVOT selects the columns it groups and aggregates, not the ones of its source
             assertDependencies("SELECT * FROM (SELECT * FROM x) PIVOT (sum(a) FOR k IN ('k1'))", "{x=[a, k]}");
+            // a key the PIVOT computes passes on no column of the wildcard, only the column its expression reads
+            assertDependencies("SELECT \"upper(k)\" AS u, k1 FROM (SELECT * FROM x) PIVOT (sum(a) FOR k IN ('k1') GROUP BY upper(k))", "{x=[a, k]}");
+            assertDependencies("SELECT * FROM (SELECT upper(k) u, sum(a) s FROM (SELECT * FROM x))", "{x=[a, k]}");
             // A sub-query in an expression selects no column into the view, and its scan of y authorizes
             // as the reader, so the view lists no column of y, and a principal without permission on y
             // does not read the view. The new planner authorizes a read of a table by the columns its text
@@ -2285,14 +2288,14 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     3\t12
                     """;
             // Binding runs the PIVOT IN sub-query once, and the plan keeps the values it returned, so each statement
-            // reads z once.
+            // reads z once, and checks the read twice: as it compiles the sub-query, and as binding opens its cursor.
             final String viewSql = "SELECT x.a, pv.* FROM x CROSS JOIN ((SELECT k, c FROM y) PIVOT (sum(c) FOR k IN (SELECT zk FROM z))) pv";
             final ReadCountingSecurityContext securityContext = new ReadCountingSecurityContext("z");
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext, bindVariableService, null, -1, null)) {
                 forEachViewStatement(viewSql, context, statement -> {
                     // the plan of the view reads the values, not z
                     Assert.assertEquals(statement, "{x=[a], y=[c, k]}", dependenciesOf("v"));
-                    Assert.assertEquals(statement, 1, securityContext.takeReadCount());
+                    Assert.assertEquals(statement, 2, securityContext.takeReadCount());
                     assertQuery("SELECT * FROM v")
                             .noLeakCheck()
                             .inferTimestamp()
@@ -2308,7 +2311,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext, bindVariableService, null, -1, null)) {
                 forEachViewStatement(viewSql2, context, statement -> {
                     Assert.assertEquals(statement, "{x=[a], y=[c, d, k]}", dependenciesOf("v"));
-                    Assert.assertEquals(statement, 2, securityContext.takeReadCount());
+                    Assert.assertEquals(statement, 4, securityContext.takeReadCount());
                     assertQuery("SELECT * FROM v")
                             .noLeakCheck()
                             .inferTimestamp()

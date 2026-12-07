@@ -174,6 +174,58 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testColumnConjunctsCrossTimestampCastProjection() throws Exception {
+        assertMemoryLeak(() -> {
+            createCastRows();
+            final String sql = "SELECT id FROM (SELECT id,ts::timestamp AS renamed FROM lp_cast_ts) WHERE renamed>'2020-01-01T12:00:00.000000Z' AND id>2";
+            assertQuery(sql)
+                    .withPlan("""
+                            SelectedRecord
+                                Filter filter: 2020-01-01T12:00:00.000000Z<renamed
+                                    VirtualRecord
+                                      functions: [id,ts]
+                                        Async JIT Filter workers: 1
+                                          filter: 2<id
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_cast_ts
+                            """)
+                    .returns("id\n3\n");
+            assertSqlCursors("SELECT id FROM lp_cast_ts WHERE ts>'2020-01-01T12:00:00.000000Z' AND id>2", sql);
+            final String sorted = "SELECT id,renamed FROM (SELECT id,ts::timestamp AS renamed FROM lp_cast_ts ORDER BY id DESC)"
+                    + " WHERE renamed>'2020-01-01T12:00:00.000000Z' AND id<3";
+            assertQuery(sorted)
+                    .withPlan("""
+                            Filter filter: 2020-01-01T12:00:00.000000Z<renamed
+                                VirtualRecord
+                                  functions: [id,ts]
+                                    Encode sort light
+                                      keys: [id desc]
+                                        Async JIT Filter workers: 1
+                                          filter: id<3
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_cast_ts
+                            """)
+                    .returns("id\trenamed\n2\t2020-01-02T00:00:00.000000Z\n");
+            assertSqlCursors("SELECT id,ts renamed FROM lp_cast_ts WHERE ts>'2020-01-01T12:00:00.000000Z' AND id<3 ORDER BY id DESC", sorted);
+            final String unstable = "SELECT id FROM (SELECT id,ts::timestamp AS renamed FROM lp_cast_ts)"
+                    + " WHERE renamed>'2020-01-01T12:00:00.000000Z' AND id>2 AND rnd_int(1,2,0)>0";
+            assertQuery(unstable)
+                    .withPlan("""
+                            SelectedRecord
+                                Filter filter: (2020-01-01T12:00:00.000000Z<renamed and 2<id and 0<rnd_int(1,2,0))
+                                    VirtualRecord
+                                      functions: [id,ts]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_cast_ts
+                            """)
+                    .returns("id\n3\n");
+        });
+    }
+
+    @Test
     public void testComputedProjectionPushesColumnFilter() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -219,6 +271,27 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                     SELECT id FROM (SELECT id FROM lp_pushdown ORDER BY id LIMIT 2) q
                     WHERE q.id>1
                     """, "id\n2\n", LimitPlan.class);
+        });
+    }
+
+    @Test
+    public void testOrderIndependentConjunctsCrossSortUnderUnstableFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            final String sql = "SELECT id FROM (SELECT id FROM lp_pushdown ORDER BY id) WHERE id>1 AND rnd_int(1,2,0)>0";
+            assertQuery(sql)
+                    .withPlan("""
+                            Filter filter: 0<rnd_int(1,2,0)
+                                Encode sort light
+                                  keys: [id]
+                                    Async JIT Filter workers: 1
+                                      filter: 1<id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_pushdown
+                            """)
+                    .returns("id\n2\n3\n4\n");
+            assertSqlCursors("SELECT id FROM lp_pushdown WHERE id>1 ORDER BY id", sql);
         });
     }
 
@@ -442,6 +515,11 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                     (NULL, NULL, 0, 4, '2024-01-02T01:00:00.000000Z'),
                     ('d', 'd', 0, NULL, '2024-01-03T00:00:00.000000Z')
                 """);
+    }
+
+    private void createCastRows() throws Exception {
+        execute("CREATE TABLE lp_cast_ts (id INT,ts TIMESTAMP) TIMESTAMP(ts)");
+        execute("INSERT INTO lp_cast_ts VALUES (1,'2020-01-01'),(2,'2020-01-02'),(3,'2020-01-03')");
     }
 
     private void createRows() throws Exception {

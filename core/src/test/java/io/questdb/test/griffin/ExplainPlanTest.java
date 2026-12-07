@@ -5098,6 +5098,35 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestOn17() throws Exception {
+        // The scan stops once it has seen as many key combinations as the filter admits: an equality with a constant or
+        // bind variable admits one value of its key and IN lists one per value. A comparison it cannot count, of a key
+        // with another column, a NOT of a key, an IN over a sub-query or an OR, admits any value of every key.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT, s1 SYMBOL INDEX, s2 SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts)");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "S1");
+            final String[][] cases = {
+                    {"s1 = $1 AND s2 IN ('S2', 'S3') AND i > 0", "2"},
+                    {"'S1' = s1 AND s2 IN ('S2', 'S3')", "2"},
+                    {"s1 = 'S1' AND NOT (i IN (1, 2))", "2147483647"},
+                    {"s1 = 'S1' AND i != 3", "2147483647"},
+                    {"s1 = 'S1' AND s2 != 'S3'", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 <> 'S3'", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 NOT IN ('S3', 'S4')", "4611686014132420609"},
+                    {"s1 = 'S1' AND (s2 = 'S3' OR i > 0)", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 = s1", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 IN (SELECT s1 FROM a)", "4611686014132420609"}
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT s1, s2, i, ts FROM a WHERE " + c[0] + " LATEST ON ts PARTITION BY s1, s2")
+                        .noLeakCheck()
+                        .assertsPlanContaining("LatestByAllSymbolsFiltered", "expectedSymbolsCount: " + c[1] + "\n");
+            }
+        });
+    }
+
+    @Test
     public void testLatestOn1a() throws Exception {
         assertQuery("select * from (select ts, i as i1, i as i2 from a ) where 0 < i1 and i2 < 10 latest on ts partition by i1")
                 .ddl("create table a ( i int, ts timestamp) timestamp(ts);")

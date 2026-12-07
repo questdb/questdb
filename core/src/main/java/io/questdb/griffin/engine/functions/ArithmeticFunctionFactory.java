@@ -25,18 +25,19 @@
 package io.questdb.griffin.engine.functions;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 
 /**
  * Declared by a factory of integer arithmetic whose built function computes one operation over its arguments, in their
- * order, and returns NULL when one is NULL: answers, from a bound call alone, which operation the call computes and,
- * for a LONG result, the order its values keep until they wrap around, see {@link #orderArgumentIndexBeforeWrap}. The
- * order facts of a call, see {@link FunctionExpression#getOrderArgumentIndex}, never read it: integer arithmetic wraps
- * around at the bounds of its type.
+ * order, and returns NULL when one is NULL, see {@link #isNullPropagating()}: answers, from a bound call alone, which
+ * operation the call computes and, for a LONG result, the order its values keep until they wrap around, see
+ * {@link #orderArgumentIndexBeforeWrap}. The order facts of a call, see {@link FunctionExpression#getOrderArgumentIndex},
+ * never read it: integer arithmetic wraps around at the bounds of its type.
  */
-public interface ArithmeticFunctionFactory {
+public interface ArithmeticFunctionFactory extends FunctionFactory {
 
     /**
      * The factory of a bound call that declares this interface, null for any other expression.
@@ -94,6 +95,11 @@ public interface ArithmeticFunctionFactory {
      * The operation the built function computes.
      */
     Operation getArithmeticOperation();
+
+    @Override
+    default boolean isNullPropagating() {
+        return true;
+    }
 
     /**
      * An arithmetic operation: the negation of one argument, or an operation over two, the left one first.

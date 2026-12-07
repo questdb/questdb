@@ -24613,6 +24613,29 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testDailyAnchorRequiresAnOrderByColumn() throws Exception {
+        // ANCHOR DAILY floors the first ORDER BY column of its window, which the parser reads as it builds the
+        // call the clause stands for. A window without one, or ordered by an expression, fails as the clause
+        // parses, before the rules on the window it sits in, once its time and time zone have parsed.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String prefix = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, sum(x) OVER ";
+            final String noOrder = "ANCHOR DAILY requires ORDER BY <timestamp column>";
+            String sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ANCHOR DAILY '00:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "w s FROM base WINDOW w AS (ANCHOR DAILY '00:00' 'Europe/London')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "(PARTITION BY x ANCHOR DAILY '00:00') s FROM base";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ORDER BY ts::long ANCHOR DAILY '00:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("::long"), "ANCHOR DAILY requires ORDER BY a base timestamp column");
+            sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ANCHOR DAILY '24:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("'24:00'"), "ANCHOR DAILY 'HH:MM' out of range");
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
+        });
+    }
+
+    @Test
     public void testDailyUtcMidnightDesugarsToTimestampFloor() throws Exception {
         // ANCHOR DAILY '00:00' 'UTC' produces the same buckets as the
         // unqualified ANCHOR DAILY '00:00' since a UTC tz at zero offset

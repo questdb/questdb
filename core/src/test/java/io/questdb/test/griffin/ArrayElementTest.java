@@ -809,11 +809,11 @@ public class ArrayElementTest extends AbstractCairoTest {
             createRows();
             {
                 final String sql = "SELECT array_elem_sum(a,b) FROM lp_array_element GROUP BY id";
-                assertQuery(sql).noLeakCheck().fails(0, "not enough columns in group by");
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf("array_elem_sum"), "not enough columns in group by");
             }
             {
                 final String sql = "SELECT id,array_elem_sum(a,b),count() FROM lp_array_element GROUP BY id";
-                assertQuery(sql).noLeakCheck().fails(0, "not enough columns in group by");
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf("array_elem_sum"), "not enough columns in group by");
             }
             {
                 final String sql = "SELECT array_elem_sum(a,b),count() FROM lp_array_element GROUP BY array_elem_sum(a,b)";
@@ -825,15 +825,15 @@ public class ArrayElementTest extends AbstractCairoTest {
             }
             {
                 final String sql = "SELECT array_elem_sum(a,b) FROM lp_array_element GROUP BY a,b";
-                assertQuery(sql).noLeakCheck().fails(0, "not enough columns in group by");
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf("array_elem_sum"), "not enough columns in group by");
             }
             {
                 final String sql = "SELECT a,b,array_elem_sum(a,b) FROM lp_array_element GROUP BY a,b";
-                assertQuery(sql).noLeakCheck().fails(0, "not enough columns in group by");
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf("array_elem_sum"), "not enough columns in group by");
             }
             {
                 final String sql = "SELECT array_elem_sum(ARRAY[1.0],ARRAY[2.0]) FROM lp_array_element GROUP BY id";
-                assertQuery(sql).noLeakCheck().fails(0, "not enough columns in group by");
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf("array_elem_sum"), "not enough columns in group by");
             }
             {
                 final String sql = "SELECT array_elem_sum(a,b) s FROM lp_array_element ORDER BY s";

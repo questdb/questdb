@@ -732,10 +732,10 @@ public class MaxMinWindowFunctionFactoryHelper {
             //
             // Three of those routes CREATE refuses before any factory. An unanchored unbounded
             // frame start trips the finite-influence and bare-unbounded rules
-            // (LiveViewCheckpointFunctionCompiler.validateCall), and an anchored window spelling the frame out
+            // (LiveViewWindowRules.validateCall), and an anchored window spelling the frame out
             // - ROWS BETWEEN UNBOUNDED PRECEDING AND anything, or RANGE ... AND k
-            // PRECEDING - trips validateLiveViewAnchors, which refuses an ANCHOR on a
-            // non-default frame.
+            // PRECEDING - trips LiveViewWindowRules.validateAnchor, which refuses an ANCHOR
+            // on a non-default frame.
             //
             // The fourth is the one to keep in mind, because it is what makes every OTHER
             // ring-shaped family anchorable: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT

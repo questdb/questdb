@@ -1581,8 +1581,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // present so factories compiled under different bind signatures
             // occupy different cache slots. A SQL-only key can otherwise
             // return a factory whose bind signature does not match the
-            // current request. Mirrors pgwire's TypesAndSelect design. The principal's
-            // select cache scope and the planner qualify the key, see SelectCacheKey.
+            // current request. Mirrors pgwire's TypesAndSelect design. SelectCacheKey
+            // qualifies the key further, e.g. by the principal's select cache scope.
             final CharSequence typedSql = decoder.buildSelectCacheKey(state.getBindVariableService());
             final CharSequence lookupKey = selectCacheKey.of(sqlCtx).key(typedSql);
             short compiledQueryType = CompiledQuery.SELECT;
@@ -1603,7 +1603,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                             final long compileStartNanos = nanosecondClock.getTicks();
                             CompiledQuery cq = compiler.compile(decoder.sql, sqlCtx);
                             state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
-                            selectCacheKey.setCompiledBy(compiler);
+                            selectCacheKey.ofCompiled(cq);
                             short type = cq.getType();
                             compiledQueryType = type;
                             queryCacheable = type == CompiledQuery.SELECT && cq.isCacheable();
@@ -1693,9 +1693,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i));
             }
             // Hand the composite cache key to beginStreaming so cache-back
-            // on successful completion writes under the [types]sql key of the
-            // planner that compiled the factory, or the one it was polled
-            // from. State stringifies the CharSequence into its own heap copy,
+            // on successful completion writes under the [types]sql key that
+            // SelectCacheKey qualifies by the compiled query, or the one the
+            // factory was polled from. State stringifies the CharSequence into its own heap copy,
             // so the decoder's scratch is free to be overwritten by the next
             // request on this connection.
             final CharSequence cacheKey = selectCacheKey.key(typedSql);

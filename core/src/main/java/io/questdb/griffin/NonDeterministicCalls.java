@@ -24,6 +24,7 @@
 
 package io.questdb.griffin;
 
+import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -31,9 +32,7 @@ import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
-import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.RequirementFact;
-import io.questdb.griffin.plan.logical.TreeWalk;
 
 /**
  * Rejects, for a context that refuses non-deterministic functions, the non-deterministic calls an optimised plan keeps
@@ -41,18 +40,25 @@ import io.questdb.griffin.plan.logical.TreeWalk;
  * table-function sources, its expressions and the sub-queries those hold in the order generation creates their
  * functions, a call's arguments last to first before the call, so it reports the call generation would create first.
  */
-public final class NonDeterministicCalls implements PlanExpressionVisitor, PlanVisitor {
+public final class NonDeterministicCalls implements BottomUpPlanVisitor, PlanExpressionVisitor {
+    private int offenderFlags = BoundExpression.NON_DETERMINISTIC;
     private CharSequence offenderName;
     private int offenderPosition = -1;
 
     /**
-     * Finds the first non-deterministic call the expression holds, in the order {@link #reject} searches; returns its
-     * name, or null when the expression holds none. {@link #getOffenderPosition()} then gives the position of the call.
+     * Finds the first call the expression holds that has any of the {@link BoundExpression} function flags
+     * {@code flags}, in the order {@link #reject} searches for a non-deterministic one; returns its name, or null when
+     * the expression holds none. {@link #getOffenderPosition()} then gives the position of the call.
      */
-    public CharSequence findOffender(BoundExpression expression) {
+    public CharSequence findOffender(BoundExpression expression, int flags) {
         offenderName = null;
         offenderPosition = -1;
-        findOffender0(expression);
+        offenderFlags = flags;
+        try {
+            findOffender0(expression);
+        } finally {
+            offenderFlags = BoundExpression.NON_DETERMINISTIC;
+        }
         return offenderName;
     }
 
@@ -97,15 +103,18 @@ public final class NonDeterministicCalls implements PlanExpressionVisitor, PlanV
     }
 
     @Override
-    public int visit(LogicalPlan plan) {
+    public boolean visit(LogicalPlan plan) {
+        // a plan is reached from reject() or through a sub-query, and SqlParser refuses a sub-query in the ANCHOR, the
+        // one expression findOffender() searches for other flags
+        assert (offenderFlags & BoundExpression.NON_DETERMINISTIC) != 0 : "a plan searched for other flags than NON_DETERMINISTIC";
         final RequirementFact sourceCall = plan instanceof FunctionSourcePlan source ? source.getNonDeterministicFact() : null;
         if (sourceCall != null) {
             offenderName = sourceCall.getName();
             offenderPosition = sourceCall.getPosition();
-            return TreeWalk.STOP;
+            return false;
         }
         plan.visitReads(this);
-        return offenderName == null ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        return offenderName == null;
     }
 
     @Override
@@ -135,7 +144,7 @@ public final class NonDeterministicCalls implements PlanExpressionVisitor, PlanV
                     return true;
                 }
             }
-            if ((call.getFunctionFlags() & BoundExpression.NON_DETERMINISTIC) != 0) {
+            if ((call.getFunctionFlags() & offenderFlags) != 0) {
                 offenderName = call.getName();
                 offenderPosition = call.getPosition();
             }

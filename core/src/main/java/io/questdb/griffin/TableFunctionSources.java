@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.bind.FunctionBinder;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.catalogue.AllTablesFunctionFactory;
 import io.questdb.griffin.engine.functions.catalogue.ShowDateStyleCursorFactory;
@@ -51,6 +52,8 @@ import io.questdb.griffin.engine.table.ShowColumnsRecordCursorFactory;
 import io.questdb.griffin.engine.table.ShowPartitionsRecordCursorFactory;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
@@ -67,14 +70,18 @@ import org.jetbrains.annotations.Nullable;
 import java.io.Closeable;
 
 /**
- * Owns prepared table-function roots independently of pooled logical descriptions.
+ * Prepares the sources of the rows of table functions and SHOW statements, and hands each to code generation. A table
+ * function binds as a call, whose root the prepared functions own until code generation adopts it or builds it again
+ * through the {@link FunctionInstantiator}; this owns the factory of a SHOW statement until code generation takes it.
  */
 public final class TableFunctionSources implements Closeable, Mutable {
-    private final SqlCompilerImpl compiler;
-    private final ObjList<ExpressionNode> expressions = new ObjList<>();
-    private final FunctionParser parser;
+    private final ObjList<FunctionExpression> calls = new ObjList<>();
+    private final OutputSchema emptySchema = new OutputSchema();
+    private final FunctionInstantiator instantiator;
     private final PlanNodePools planNodes;
     private final ObjList<FunctionSourcePlan> prepared = new ObjList<>();
+    private final PreparedFunctions preparedFunctions;
+    private final FunctionResolver resolver;
     private final ResourceScope resources = new ResourceScope();
     private final ObjList<QueryModel> showModels = new ObjList<>();
     private final IntList slots = new IntList();
@@ -82,22 +89,28 @@ public final class TableFunctionSources implements Closeable, Mutable {
     private SqlParserCallback callback;
     private Path path;
 
-    public TableFunctionSources(SqlCompilerImpl compiler, FunctionParser parser, PlanNodePools planNodes) {
-        this.compiler = compiler;
-        this.parser = parser;
+    public TableFunctionSources(
+            FunctionResolver resolver,
+            PreparedFunctions preparedFunctions,
+            FunctionInstantiator instantiator,
+            PlanNodePools planNodes
+    ) {
+        this.resolver = resolver;
+        this.preparedFunctions = preparedFunctions;
+        this.instantiator = instantiator;
         this.planNodes = planNodes;
     }
 
-    public FunctionSourcePlan bind(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
-        final FunctionSourcePlan plan = reserveSource(expression, expression.position, executionContext);
-        final int slot = slots.getLast();
+    public FunctionSourcePlan bind(ExpressionNode expression, FunctionBinder binder, SqlExecutionContext executionContext) throws SqlException {
+        final FunctionSourcePlan plan = reserveSource(expression.position, -1, executionContext);
+        final int index = prepared.size() - 1;
+        final RecordCursorFactory factory = bindCall(plan, index, expression, binder, executionContext);
         try {
-            final RecordCursorFactory factory = parseCursorSource(plan, expression, slot, executionContext);
             describe(plan, factory);
             plan.setProjectable(factory instanceof ProjectableRecordCursorFactory);
             return plan;
         } catch (Throwable th) {
-            closeSlot(slot, th);
+            closeRoot(calls.getQuick(index), th);
             throw th;
         }
     }
@@ -105,11 +118,12 @@ public final class TableFunctionSources implements Closeable, Mutable {
     /**
      * Binds a SELECT-list cursor call as one RECORD column that carries each row of the call.
      */
-    public FunctionSourcePlan bindRecord(ExpressionNode expression, CharSequence name, SqlExecutionContext executionContext) throws SqlException {
-        final FunctionSourcePlan plan = reserveSource(expression, expression.position, executionContext);
-        final int slot = slots.getLast();
+    public FunctionSourcePlan bindRecord(ExpressionNode expression, CharSequence name, FunctionBinder binder, SqlExecutionContext executionContext)
+            throws SqlException {
+        final FunctionSourcePlan plan = reserveSource(expression.position, -1, executionContext);
+        final int index = prepared.size() - 1;
+        final RecordCursorFactory factory = bindCall(plan, index, expression, binder, executionContext);
         try {
-            final RecordCursorFactory factory = parseCursorSource(plan, expression, slot, executionContext);
             final RecordMetadata metadata = factory.getMetadata();
             describeSource(plan, factory);
             final OutputSchema record = plan.getRecordSchema();
@@ -121,42 +135,37 @@ public final class TableFunctionSources implements Closeable, Mutable {
             plan.setRecordName(name);
             return plan;
         } catch (Throwable th) {
-            closeSlot(slot, th);
+            closeRoot(calls.getQuick(index), th);
             throw th;
         }
     }
 
     public FunctionSourcePlan bindShow(QueryModel model, SqlExecutionContext executionContext, SqlParserCallback callback) throws SqlException {
-        final FunctionSourcePlan plan = reserveSource(null, model.getModelPosition(), executionContext);
-        final int slot = slots.getLast();
+        final int slot = resources.reserve();
+        final FunctionSourcePlan plan = reserveSource(model.getModelPosition(), slot, executionContext);
         showModels.extendAndSet(prepared.size() - 1, model);
         this.callback = callback;
-        try {
-            final CharSequence statement = objectDisclosingStatement(model.getShowKind());
-            if (statement != null) {
-                final FunctionResolver resolver = parser.getFunctionResolver();
-                // the callback adds what its own factory for the statement requires
-                final int requirements = SqlExecutionRequirements.DISCLOSES_OBJECTS | callback.getShowExecutionRequirements(model);
-                resolver.addStatementRequirements(model.getModelPosition(), statement, requirements, executionContext);
-                if ((requirements & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
-                    plan.setAdministrativeFact(RequirementFact.administrative(statement,
-                            resolver.getRequirementPosition(model.getModelPosition()), true));
-                }
+        final CharSequence statement = objectDisclosingStatement(model.getShowKind());
+        if (statement != null) {
+            // the callback adds what its own factory for the statement requires
+            final int requirements = SqlExecutionRequirements.DISCLOSES_OBJECTS | callback.getShowExecutionRequirements(model);
+            resolver.addStatementRequirements(model.getModelPosition(), statement, requirements, executionContext);
+            if ((requirements & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
+                plan.setAdministrativeFact(RequirementFact.administrative(statement,
+                        resolver.getRequirementPosition(model.getModelPosition()), true));
             }
-            resources.own(slot, new CursorFunction(createShowFactory(model, executionContext, callback, path())));
-            parser.getFunctionResolver().markCursorFunctionInstantiated();
-            describe(plan, resources.function(slot).getRecordCursorFactory());
-            return plan;
-        } catch (Throwable th) {
-            closeSlot(slot, th);
-            throw th;
         }
+        // the slot owns the function from here on, and closePrepared() or clear() frees it on any failure
+        resources.own(slot, new CursorFunction(createShowFactory(model, executionContext, callback, path())));
+        resolver.markCursorFunctionInstantiated();
+        describe(plan, resources.function(slot).getRecordCursorFactory());
+        return plan;
     }
 
     @Override
     public void clear() {
         prepared.clear();
-        expressions.clear();
+        calls.clear();
         views.clear();
         showModels.clear();
         callback = null;
@@ -177,8 +186,8 @@ public final class TableFunctionSources implements Closeable, Mutable {
     }
 
     /**
-     * Copies a prepared source without its output, which the caller fills. The copy creates its own
-     * function from the same call when generated, over the sub-queries binding compiled for the call.
+     * Copies a prepared source without its output, which the caller fills. Code generation builds the copy from the
+     * same bound call or SHOW statement as the source.
      */
     public FunctionSourcePlan copy(FunctionSourcePlan plan) {
         final int index = prepared.indexOf(plan);
@@ -196,12 +205,13 @@ public final class TableFunctionSources implements Closeable, Mutable {
         copy.setNonDeterministicFact(plan.getNonDeterministicFact());
         copy.setAdministrativeFact(plan.getAdministrativeFact());
         prepared.add(copy);
-        expressions.add(expressions.getQuick(index));
+        calls.add(calls.getQuick(index));
         views.add(views.getQuick(index));
-        if (index < showModels.size()) {
-            showModels.extendAndSet(prepared.size() - 1, showModels.getQuick(index));
+        final QueryModel show = showModel(index);
+        if (show != null) {
+            showModels.extendAndSet(prepared.size() - 1, show);
         }
-        slots.add(resources.reserve());
+        slots.add(show != null ? resources.reserve() : -1);
         return copy;
     }
 
@@ -221,8 +231,10 @@ public final class TableFunctionSources implements Closeable, Mutable {
     private static void describeSource(FunctionSourcePlan plan, RecordCursorFactory factory) {
         plan.setExternalDataSource(factory.usesExternalDataSource());
         plan.setDeterministic(!factory.isNonDeterministic());
-        plan.setPhysicalProperties(factory.isEmpty(), factory.recordCursorSupportsRandomAccess(),
-                factory.supportsPageFrameCursor(), PhysicalProperties.ScanDirection.of(factory.getScanDirection()), factory.getOrderedColumnIndex());
+        plan.setEmpty(factory.isEmpty());
+        plan.setRandomAccess(factory.recordCursorSupportsRandomAccess());
+        plan.setPageFrameSupported(factory.supportsPageFrameCursor());
+        plan.setScanOrder(PhysicalProperties.ScanDirection.of(factory.getScanDirection()), factory.getOrderedColumnIndex());
     }
 
     private static TableToken existingShowTable(QueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
@@ -278,34 +290,60 @@ public final class TableFunctionSources implements Closeable, Mutable {
         };
     }
 
-    private void closeSlot(int slot, Throwable primary) {
-        if (resources.isOwned(slot)) {
-            Misc.free(resources.detach(slot), primary);
+    /**
+     * Binds the cursor call of the source and records on the source the first call or SHOW statement binding admitted
+     * that needs the Enterprise security context of the caller, and the first non-deterministic function it created
+     * for a context that refuses them: in the call, its arguments, a sub-query among them, which binds through the same
+     * resolver, and a table function or SHOW statement in that sub-query. Returns the factory of the root the prepared
+     * functions own.
+     */
+    private RecordCursorFactory bindCall(FunctionSourcePlan plan, int index, ExpressionNode expression, FunctionBinder binder,
+                                         SqlExecutionContext executionContext) throws SqlException {
+        final SqlExecutionRequirements requirements = resolver.getExecutionRequirements();
+        final int deferredCount = requirements.getDeferredCount();
+        final int capture = resolver.beginRequirementCapture();
+        final BoundExpression call;
+        try {
+            call = binder.bindTableFunction(expression, executionContext);
+            requirements.markSources(deferredCount);
+            plan.setNonDeterministicFact(resolver.getCapturedNonDeterministicFact(capture));
+            plan.setAdministrativeFact(resolver.getCapturedAdministrativeFact(capture));
+        } finally {
+            resolver.endRequirementCapture(capture);
+        }
+        if (!(call instanceof FunctionExpression cursorCall) || !ColumnType.isCursor(call.getDataType())) {
+            final SqlException exception = SqlException.$(expression.position, "function must return CURSOR");
+            closeRoot(call, exception);
+            throw exception;
+        }
+        calls.setQuick(index, cursorCall);
+        final PreparedFunctions.Entry entry = preparedFunctions.findOwned(call);
+        if (entry == null) {
+            throw new AssertionError("bound cursor call has no prepared root [function=" + cursorCall.getOverload().getName() + ']');
+        }
+        return preparedFunctions.root(entry).getRecordCursorFactory();
+    }
+
+    /**
+     * Closes the root binding prepared for the call, which code generation would otherwise adopt.
+     */
+    private void closeRoot(BoundExpression call, Throwable primary) {
+        final PreparedFunctions.Entry entry = preparedFunctions.findOwned(call);
+        if (entry != null) {
+            Misc.free(preparedFunctions.detach(entry), primary);
         }
     }
 
-    private RecordCursorFactory createSourceFactory(FunctionSourcePlan plan, int index, SqlExecutionContext executionContext) throws SqlException {
-        final QueryModel show = index < showModels.size() ? showModels.getQuick(index) : null;
-        if (show != null) {
-            return createShowFactory(show, executionContext, callback, path());
-        }
-        final ExpressionNode expression = expressions.getQuick(index);
-        final SqlCompilerImpl previous = parser.swapCompiler(compiler);
-        final Function function;
+    private RecordCursorFactory createCallFactory(FunctionSourcePlan plan, FunctionExpression call, SqlExecutionContext executionContext)
+            throws SqlException {
+        final Function function = instantiator.instantiate(call, emptySchema, executionContext);
         try {
-            function = parser.parseFunction(expression, AnyRecordMetadata.INSTANCE, executionContext);
-        } finally {
-            parser.swapCompiler(previous);
-        }
-        if (!(function instanceof CursorFunction)) {
-            final SqlException exception = SqlException.$(plan.getPosition(), "function must return CURSOR");
-            Misc.free(function, exception);
-            throw exception;
-        }
-        if (!hasBoundColumnTypes(plan, function.getRecordCursorFactory().getMetadata())) {
-            final TableReferenceOutOfDateException exception = TableReferenceOutOfDateException.of(expression.token);
-            Misc.free(function, exception);
-            throw exception;
+            if (!hasBoundColumnTypes(plan, function.getRecordCursorFactory().getMetadata())) {
+                throw TableReferenceOutOfDateException.of(call.getOverload().getName());
+            }
+        } catch (Throwable th) {
+            Misc.free(function, th);
+            throw th;
         }
         return function.getRecordCursorFactory();
     }
@@ -324,42 +362,6 @@ public final class TableFunctionSources implements Closeable, Mutable {
         describeSource(plan, factory);
     }
 
-    /**
-     * Parses the cursor call into the source's slot, which owns the function from then on, and returns its factory.
-     */
-    private RecordCursorFactory parseCursorSource(FunctionSourcePlan plan, ExpressionNode expression, int slot, SqlExecutionContext executionContext)
-            throws SqlException {
-        assert expression.type == ExpressionNode.FUNCTION;
-        final Function function = parseSource(plan, expression, executionContext);
-        resources.own(slot, function);
-        if (!(function instanceof CursorFunction)) {
-            throw SqlException.$(expression.position, "function must return CURSOR");
-        }
-        return function.getRecordCursorFactory();
-    }
-
-    /**
-     * Builds the call of the source and records on the source the first call or SHOW statement building it admitted
-     * that needs the Enterprise security context of the caller, and the first non-deterministic function it created
-     * for a context that refuses them: in the call, its arguments, a sub-query among them, which binding compiles
-     * through the same resolver, and a table function or SHOW statement in that sub-query.
-     */
-    private Function parseSource(FunctionSourcePlan plan, ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
-        final FunctionResolver resolver = parser.getFunctionResolver();
-        final SqlExecutionRequirements requirements = resolver.getExecutionRequirements();
-        final int deferredCount = requirements.getDeferredCount();
-        final int capture = resolver.beginRequirementCapture();
-        try {
-            final Function function = parser.parseFunction(expression, AnyRecordMetadata.INSTANCE, executionContext);
-            requirements.markSources(deferredCount);
-            plan.setNonDeterministicFact(resolver.getCapturedNonDeterministicFact(capture));
-            plan.setAdministrativeFact(resolver.getCapturedAdministrativeFact(capture));
-            return function;
-        } finally {
-            resolver.endRequirementCapture(capture);
-        }
-    }
-
     private Path path() {
         if (path == null) {
             path = new Path(255, MemoryTag.NATIVE_SQL_COMPILER);
@@ -368,17 +370,20 @@ public final class TableFunctionSources implements Closeable, Mutable {
     }
 
     /**
-     * Reserves the slot of a prepared source and records what creates its function again, an expression, or null for a
-     * SHOW statement, which records its model.
+     * Reserves a prepared source, with the slot that owns the factory of a SHOW statement, or -1 for a cursor call,
+     * which the binding of the call records.
      */
-    private FunctionSourcePlan reserveSource(@Nullable ExpressionNode expression, int position, SqlExecutionContext executionContext) {
+    private FunctionSourcePlan reserveSource(int position, int slot, SqlExecutionContext executionContext) {
         final FunctionSourcePlan plan = planNodes.functionSources.next().of(position);
-        final int slot = resources.reserve();
         prepared.add(plan);
-        expressions.add(expression);
+        calls.add(null);
         views.add(executionContext.getTableFunctionView());
         slots.add(slot);
         return plan;
+    }
+
+    private @Nullable QueryModel showModel(int index) {
+        return index < showModels.size() ? showModels.getQuick(index) : null;
     }
 
     private RecordCursorFactory takeSourceFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
@@ -393,17 +398,19 @@ public final class TableFunctionSources implements Closeable, Mutable {
             SqlExecutionRequirements.checkViewMetadataSubquery(plan.getAdministrativeFact());
         }
         final int slot = slots.getQuick(index);
-        if (!resources.isOwned(slot)) {
-            final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
-            executionContext.setTableFunctionView(views.getQuick(index));
-            try {
-                return createSourceFactory(plan, index, executionContext);
-            } finally {
-                executionContext.setTableFunctionView(previousView);
-            }
+        if (slot >= 0 && resources.isOwned(slot)) {
+            final Function function = (Function) resources.detach(slot);
+            return function.getRecordCursorFactory();
         }
-        final Function function = (Function) resources.detach(slot);
-        return function.getRecordCursorFactory();
+        final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
+        executionContext.setTableFunctionView(views.getQuick(index));
+        try {
+            final QueryModel show = showModel(index);
+            return show != null ? createShowFactory(show, executionContext, callback, path())
+                    : createCallFactory(plan, calls.getQuick(index), executionContext);
+        } finally {
+            executionContext.setTableFunctionView(previousView);
+        }
     }
 
     static RecordCursorFactory createShowFactory(

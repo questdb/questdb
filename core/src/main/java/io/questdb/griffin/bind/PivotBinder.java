@@ -32,13 +32,12 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.CharacterStoreEntry;
-import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionResolver;
-import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.SubqueryCompiler;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.conditional.DoubleKeyIndex;
 import io.questdb.griffin.model.ExpressionNode;
@@ -75,7 +74,6 @@ import static io.questdb.griffin.bind.TemporalJoinBinder.joinIndex;
 final class PivotBinder implements Mutable {
     private final AggregateBinder aggregateBinder;
     private final SqlBinder binder;
-    private final SqlCompilerImpl compiler;
     private final CairoConfiguration configuration;
     private final BindContext ctx;
     // the FOR columns of each PIVOT this compile binds, with their IN values; a PIVOT nested in another takes its own
@@ -85,8 +83,9 @@ final class PivotBinder implements Mutable {
     // the floating-point values of an IN sub-query that = tells apart, see addPivotSubqueryValues()
     private final DoubleKeyIndex inKeys = new DoubleKeyIndex();
     private final JoinBinder joinBinder;
-    private final StringSink pivotValueSink;
-    private final CharSequenceHashSet pivotValues;
+    private final StringSink pivotValueSink = new StringSink();
+    private final CharSequenceHashSet pivotValues = new CharSequenceHashSet();
+    private final SubqueryCompiler subqueryCompiler;
     private final TemporalJoinBinder temporalJoinBinder;
     private final WindowBinder windowBinder;
     private final ObjectPool<WindowJoinPivotAggregate> windowJoinPivotAggregatePool;
@@ -99,8 +98,7 @@ final class PivotBinder implements Mutable {
             TemporalJoinBinder temporalJoinBinder,
             AggregateBinder aggregateBinder,
             JoinBinder joinBinder,
-            CompilerTemporaries temporaries,
-            SqlCompilerImpl compiler
+            SubqueryCompiler subqueryCompiler
     ) {
         this.ctx = ctx;
         this.binder = binder;
@@ -110,9 +108,7 @@ final class PivotBinder implements Mutable {
         this.temporalJoinBinder = temporalJoinBinder;
         this.aggregateBinder = aggregateBinder;
         this.joinBinder = joinBinder;
-        this.pivotValueSink = temporaries.sink;
-        this.pivotValues = temporaries.tokens;
-        this.compiler = compiler;
+        this.subqueryCompiler = subqueryCompiler;
         this.callArguments = ctx.functionBinder.getCallArguments();
     }
 
@@ -227,7 +223,6 @@ final class PivotBinder implements Mutable {
         bindScope.pivotKeyIndexes.add(grouped.getGroupingExpressions().size());
         final OutputSchema scope = grouped.getChild().getOutput();
         BoundExpression bound = bindPivotKey(key, scope, sourceAlias(input), executionContext);
-        final int index = bound instanceof ColumnExpression column ? scope.getColumnIndexById(column.getColumnId()) : -1;
         final int keyType = ColumnType.tagOf(bound.getDataType());
         if (forColumn >= 0) {
             columns.readValuesAs(forColumn, bound);
@@ -236,9 +231,7 @@ final class PivotBinder implements Mutable {
             }
         }
         bindScope.groupingNodes.add(key);
-        grouped.getGroupingExpressions().add(bound);
-        grouped.getOutput().add(ctx.planNodes.nextColumnId(), name, bound.getDataType(), index < 0 ? null : scope.getMetadata(index), true);
-        grouped.getOutput().setSymbolTableStatic(grouped.getOutput().getColumnCount() - 1, index >= 0 && scope.isSymbolTableStatic(index));
+        aggregateBinder.addGroupingKey(grouped, bound, name, true, key.position);
     }
 
     private void addPivotKeyProjection(ProjectPlan project, AggregatePlan grouped, int key, int position) {
@@ -324,7 +317,7 @@ final class PivotBinder implements Mutable {
             throws SqlException {
         ctx.valueSubqueryDepth++;
         try {
-            return compiler.compileSubqueryFactory(subquery.queryModel, position, executionContext);
+            return subqueryCompiler.compileSubqueryFactory(subquery.queryModel, position, executionContext);
         } finally {
             ctx.valueSubqueryDepth--;
         }
@@ -631,8 +624,8 @@ final class PivotBinder implements Mutable {
                 }
                 final int position = call.position;
                 final CharSequence name = pivotAggregateName(call, measures);
-                final FunctionExpression measure = (FunctionExpression) ctx.functionBinder.bindGroupByExpression(ctx.rowCountCall(call, executionContext), scope, null,
-                        executionContext);
+                final FunctionExpression measure = AggregateBinder.checkAggregate(aggregateBinder.bindAggregateCall(call, scope, null, null, null, executionContext),
+                        call);
                 final FunctionFactory.PartialMerge merge = measure.getPartialMerge();
                 final WindowJoinPivotAggregate aggregate = bindScope.windowJoinPivotAggregates.getQuick(i);
                 switch (merge) {
@@ -674,11 +667,7 @@ final class PivotBinder implements Mutable {
                     : windowJoinPivotFirstLastValue(aggregate, position, input, executionContext);
             default -> copyColumn(aggregate.value, position);
         };
-        final BoundExpression bound = bindUnaryCall(merge, position, argument, input, executionContext);
-        if (!(bound instanceof FunctionExpression function) || !function.isAggregate()) {
-            throw SqlException.$(position, "expected aggregate function [col=").put(call).put(']');
-        }
-        return function;
+        return AggregateBinder.checkAggregate(bindUnaryCall(merge, position, argument, input, executionContext), call);
     }
 
     private BoundExpression castTo(BoundExpression value, int type, int position, OutputSchema input, SqlExecutionContext executionContext)
@@ -896,9 +885,10 @@ final class PivotBinder implements Mutable {
         }
         final ObjList<QueryColumn> measures = pivot.getPivotGroupByColumns();
         for (int i = 0, n = measures.size(); i < n; i++) {
-            final CharSequence name = measures.getQuick(i).getName();
+            final QueryColumn measure = measures.getQuick(i);
+            final CharSequence name = measure.getName();
             if (scope.aliases.contains(name)) {
-                throw SqlException.duplicateColumn(0, name);
+                throw SqlException.duplicateColumn(measure.getAliasPosition(), name);
             }
             scope.aliases.add(name);
         }
@@ -1040,14 +1030,10 @@ final class PivotBinder implements Mutable {
         }
         for (int i = 0, n = scope.aggregateNodes.size(); i < n; i++) {
             final ExpressionNode call = scope.aggregateNodes.getQuick(i);
-            final BoundExpression bound = windowJoin != null
+            grouped.getAggregates().add(windowJoin != null
                     ? bindWindowJoinPivotMerge(call, scope.windowJoinPivotAggregates.getQuick(i), false, source.getOutput(), executionContext)
-                    : ctx.functionBinder.bindGroupByExpression(ctx.rowCountCall(call, executionContext), source.getOutput(), sourceAlias(input),
-                    columns.windowNodes, columns.windowColumns, executionContext);
-            if (!(bound instanceof FunctionExpression function) || !function.isAggregate()) {
-                throw SqlException.$(call.position, "expected aggregate function [col=").put(call).put(']');
-            }
-            grouped.getAggregates().add(function);
+                    : AggregateBinder.checkAggregate(aggregateBinder.bindAggregateCall(call, source.getOutput(), sourceAlias(input), columns.windowNodes,
+                    columns.windowColumns, executionContext), call));
         }
         boolean isDirect = scope.aggregateNodes.size() == measures.size() && scope.pivotKeyIndexes.size() == keyCount;
         for (int i = 0, n = measures.size(); i < n && isDirect; i++) {
@@ -1083,8 +1069,9 @@ final class PivotBinder implements Mutable {
         pivoted.setExplicitGrouping(groupBy.size() > 0);
         final OutputSchema measuredOutput = measured.getOutput();
         for (int i = 0, n = groupBy.size(); i < n; i++) {
-            pivoted.getGroupingExpressions().add(ctx.planNodes.columns.next().of(measuredOutput.getColumnId(i), measuredOutput.getColumnType(i), groupBy.getQuick(i).position));
-            pivoted.getOutput().add(ctx.planNodes.nextColumnId(), measuredOutput.getColumnName(i), measuredOutput.getColumnType(i), measuredOutput.getMetadata(i), true);
+            final int position = groupBy.getQuick(i).position;
+            aggregateBinder.addGroupingKey(pivoted, ctx.planNodes.columns.next().of(measuredOutput.getColumnId(i), measuredOutput.getColumnType(i), position),
+                    measuredOutput.getColumnName(i), true, position);
         }
         columns.measureFillers.setAll(measures.size(), null);
         boolean hasFiller = false;

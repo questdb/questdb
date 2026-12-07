@@ -1541,6 +1541,77 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinMapsSeveralVarcharKeysOntoSlaveSymbols() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp(
+                    """
+                            CREATE TABLE vk_master (
+                                v1 VARCHAR,
+                                v2 VARCHAR,
+                                x INT,
+                                ts #TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    leftTableTimestampType.getTypeName()
+            );
+            executeWithRewriteTimestamp(
+                    """
+                            CREATE TABLE vk_slave (
+                                s1 SYMBOL,
+                                s2 SYMBOL,
+                                k INT,
+                                y INT,
+                                ts #TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    rightTableTimestampType.getTypeName()
+            );
+            execute("""
+                    INSERT INTO vk_master VALUES
+                        ('a', 'x', 1, '2024-01-01T00:00:02.000000Z'),
+                        ('a', 'y', 2, '2024-01-01T00:00:03.000000Z'),
+                        ('b', 'x', 3, '2024-01-01T00:00:04.000000Z'),
+                        ('c', 'x', 4, '2024-01-01T00:00:05.000000Z'),
+                        ('a', 'z', 5, '2024-01-01T00:00:06.000000Z'),
+                        (NULL, 'x', 6, '2024-01-01T00:00:07.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO vk_slave VALUES
+                        ('a', 'x', 1, 10, '2024-01-01T00:00:01.000000Z'),
+                        ('a', 'y', 2, 20, '2024-01-01T00:00:01.000000Z'),
+                        ('b', 'y', 3, 30, '2024-01-01T00:00:01.000000Z'),
+                        (NULL, 'x', 6, 60, '2024-01-01T00:00:01.000000Z')
+                    """);
+            assertQuery("SELECT m.x, s.y FROM vk_master m ASOF JOIN vk_slave s ON (m.v1 = s.s1 AND m.v2 = s.s2)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("AsOf Join Fast")
+                    .returns("""
+                            x\ty
+                            1\t10
+                            2\t20
+                            3\tnull
+                            4\tnull
+                            5\tnull
+                            6\t60
+                            """);
+            assertQuery("SELECT m.x, s.y FROM vk_master m ASOF JOIN vk_slave s ON (m.x = s.k AND m.v1 = s.s1)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("AsOf Join Fast")
+                    .returns("""
+                            x\ty
+                            1\t10
+                            2\t20
+                            3\t30
+                            4\tnull
+                            5\tnull
+                            6\t60
+                            """);
+        });
+    }
+
+    @Test
     public void testAsOfJoinMasterKeyOnTwoSlaveColumnsFiltersSlave() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE s (a SYMBOL, c SYMBOL, cv VARCHAR, d1 DOUBLE, d2 DOUBLE, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -7237,6 +7308,81 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSelfJoinOnSymbolKeyOfAliasedColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createSelfJoinSymbolTables();
+            assertQuery("""
+                    SELECT t1.s, t1.ts, w.sa, w.ts ts1, w.v
+                    FROM t t1
+                    ASOF JOIN (
+                        SELECT t.s sa, t.ts, sum(p.v) v
+                        FROM t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING
+                    ) w ON t1.s = w.sa
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async Window Fast Join")
+                    .returns("""
+                            s\tts\tsa\tts1\tv
+                            a\t2024-01-01T00:00:00.000000Z\ta\t2024-01-01T00:00:00.000000Z\t1.0
+                            b\t2024-01-01T00:00:01.000000Z\tb\t2024-01-01T00:00:01.000000Z\t2.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSelfJoinOnSymbolKeyOfOneColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createSelfJoinSymbolTables();
+            assertQuery("""
+                    SELECT t1.s, t1.ts, w.s s1, w.ts ts1, w.v
+                    FROM t t1
+                    ASOF JOIN (
+                        SELECT t.s, t.ts, sum(p.v) v
+                        FROM t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING
+                    ) w ON t1.s = w.s
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async Window Fast Join")
+                    .returns("""
+                            s\tts\ts1\tts1\tv
+                            a\t2024-01-01T00:00:00.000000Z\ta\t2024-01-01T00:00:00.000000Z\t1.0
+                            b\t2024-01-01T00:00:01.000000Z\tb\t2024-01-01T00:00:01.000000Z\t2.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSelfJoinOnSymbolKeysOfOneNameAndTwoColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createSelfJoinSymbolTables();
+            assertQuery("""
+                    SELECT t1.s, t1.ts, w.s s1, w.ts ts1, w.v
+                    FROM t t1
+                    ASOF JOIN (
+                        SELECT t.s2 s, t.ts, sum(p.v) v
+                        FROM t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING
+                    ) w ON t1.s = w.s
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async Window Fast Join")
+                    .returns("""
+                            s\tts\ts1\tts1\tv
+                            a\t2024-01-01T00:00:00.000000Z\t\t\tnull
+                            b\t2024-01-01T00:00:01.000000Z\tb\t2024-01-01T00:00:00.000000Z\t1.0
+                            """);
+        });
+    }
+
+    @Test
     public void testSelfJoinWithTimeOffsetGetsOptimizedOnHint() throws Exception {
         String tsSuffix = getTimestampSuffix(leftTableTimestampType.getTypeName());
         assertMemoryLeak(() -> {
@@ -7642,6 +7788,21 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     ('A', 1.0, '2024-01-01T09:00:00.000000Z'),
                     ('B', 2.0, '2024-01-01T09:30:00.000000Z'),
                     (NULL, 9.0, '2024-01-01T09:45:00.000000Z')
+                """);
+    }
+
+    private void createSelfJoinSymbolTables() throws SqlException {
+        execute("CREATE TABLE t (s SYMBOL, s2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                ('a', 'b', '2024-01-01T00:00:00.000000Z'),
+                ('b', 'a', '2024-01-01T00:00:01.000000Z')
+                """);
+        execute("CREATE TABLE p (s SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO p VALUES
+                ('a', 1.0, '2024-01-01T00:00:00.000000Z'),
+                ('b', 2.0, '2024-01-01T00:00:01.000000Z')
                 """);
     }
 

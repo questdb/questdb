@@ -5432,11 +5432,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testCreateTableWithInvalidColumnNameShouldFail() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
         assertSyntaxError("create table x as (select rnd_str('a', 'b', 'c') from long_sequence(10))",
-                13,
+                26,
                 "invalid column name [name=rnd_str('a', 'b', 'c'), position=0]"
         );
         assertSyntaxError("create table x as (select 1 \"rnd_str('a', 'b', 'c')\" from long_sequence(10))",
-                13,
+                26,
                 "invalid column name [name=rnd_str('a', 'b', 'c'), position=0]"
         );
     }
@@ -8007,7 +8007,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t1 (ts TIMESTAMP, x INT)");
             assertQuery("(t1 group by x)")
                     .noLeakCheck()
-                    .fails(0, "not enough columns in group by");
+                    .fails(1, "not enough columns in group by");
         });
     }
 
@@ -12202,22 +12202,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testLexerReset() throws Exception {
         assertMemoryLeak(() -> {
+            final String sql = """
+                    select\s
+                    -- ltod(Date)
+                    count()\s
+                    -- from acc
+                    from acc(Date) sample by 1d
+                    -- where x = 10
+                    """;
             for (int i = 0; i < 10; i++) {
                 try {
-                    select(
-                            """
-                                    select\s
-                                    -- ltod(Date)
-                                    count()\s
-                                    -- from acc
-                                    from acc(Date) sample by 1d
-                                    -- where x = 10
-                                    """
-                    ).close();
+                    select(sql).close();
                     Assert.fail();
                 } catch (SqlException e) {
-                    // we now allow column reference from SQL although column access will fail
-                    TestUtils.assertEquals("unknown function name: acc(LONG)", e.getFlyweightMessage());
+                    // the argument binds before the call, as an argument in the SELECT list does
+                    Assert.assertEquals(sql.indexOf("acc(Date)") + "acc(".length(), e.getPosition());
+                    TestUtils.assertEquals("Invalid column: Date", e.getFlyweightMessage());
                 }
             }
         });
@@ -12423,6 +12423,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     {"SELECT * FROM (SELECT * FROM x LATEST ON ts PARTITION ", ")", "'by' expected"},
                     {"SELECT * FROM x LATEST ON ts PARTITION", "", "'by' expected"},
                     {"SELECT * FROM (SELECT * FROM x PIVOT (sum(a) FOR a", "))", "'in' expected"},
+                    {"SELECT * FROM (SELECT ts, count() FROM x SAMPLE BY 1h FILL", ")", "'(' expected"},
+                    {"SELECT * FROM (SELECT ts, count() FROM x SAMPLE BY 1h FILL", "", "'(' expected"},
+                    {"SELECT * FROM (SELECT a, count() FROM x GROUP BY GROUPING SETS", ")", "'(' expected"},
+                    {"SELECT * FROM ((SELECT * FROM x) TIMESTAMP", ")", "'(' expected"},
+                    {"SELECT * FROM (WITH w AS", ")", "'(' expected"},
+                    {"INSERT INTO x VALUES (1, 0),", "", "'(' expected"},
+                    {"INSERT INTO x VALUES (1, 0),", " -- c\n", "'(' expected"},
+                    {"WITH \"w\"", " -- c\n", "'as' expected"},
                     {"WITH w AS (SELECT 1 x)", "", "'select', 'update' or 'insert' expected"},
                     {"WITH w AS (SELECT 1 x) ", ")", "'select', 'update' or 'insert' expected"},
                     {"WITH w AS (SELECT 1 x) ", "w", "'select', 'update' or 'insert' expected"},
@@ -17103,7 +17111,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   keys: [ts]
                                     Async Group By workers: 1
                                       keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('5m',ts,null,$0::string,null)]
+                                      keyFunctions: [timestamp_floor_utc('5m',ts,null,coalesce($0::string,'00:00'),null)]
                                       values: [avg(price)]
                                       filter: null
                                         PageFrame

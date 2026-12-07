@@ -100,6 +100,14 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         }
     }
 
+    /**
+     * The call over swapped arguments is NULL wherever the delegate's call over them is.
+     */
+    @Override
+    public boolean isNullPropagating() {
+        return delegate.isNullPropagating();
+    }
+
     @Override
     public Function newInstance(
             int position,

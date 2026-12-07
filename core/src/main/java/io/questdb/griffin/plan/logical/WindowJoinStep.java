@@ -48,6 +48,7 @@ public final class WindowJoinStep implements PlanFactSource {
     private int hiSign;
     private char hiTimeUnit;
     private boolean isIncludePrevailing;
+    private boolean isSymbolKeyPlanned;
     private boolean isTableSource;
     private long lo;
     private BoundExpression loExpression;
@@ -55,9 +56,12 @@ public final class WindowJoinStep implements PlanFactSource {
     private int loSign;
     private char loTimeUnit;
     private CharSequence masterAlias;
+    private int masterSymbolKeyColumnId = -1;
     private int position;
+    private BoundExpression residualFilter;
     private LogicalPlan slave;
     private CharSequence slaveAlias;
+    private int slaveSymbolKeyColumnId = -1;
 
     @Override
     public void clear() {
@@ -73,6 +77,7 @@ public final class WindowJoinStep implements PlanFactSource {
         hiSign = 0;
         hiTimeUnit = 0;
         isIncludePrevailing = false;
+        isSymbolKeyPlanned = false;
         isTableSource = false;
         lo = 0;
         loExpression = null;
@@ -80,9 +85,12 @@ public final class WindowJoinStep implements PlanFactSource {
         loSign = 0;
         loTimeUnit = 0;
         masterAlias = null;
+        masterSymbolKeyColumnId = -1;
         position = 0;
+        residualFilter = null;
         slave = null;
         slaveAlias = null;
+        slaveSymbolKeyColumnId = -1;
     }
 
     public IntList getAggregateColumnIds() {
@@ -173,6 +181,17 @@ public final class WindowJoinStep implements PlanFactSource {
     }
 
     /**
+     * The master column of the symbol key the step matches slave rows by, which operator planning records: a SYMBOL
+     * column with a static symbol table that a conjunct of the filter of a step with constant window bounds equates
+     * with a slave SYMBOL column with one, {@link #getSlaveSymbolKeyColumnId}; -1 when the step matches slave rows by
+     * its filter alone. Read only once operator planning recorded it.
+     */
+    public int getMasterSymbolKeyColumnId() {
+        PlanFacts.checkDecided(isSymbolKeyPlanned, "WindowJoinStep.masterSymbolKeyColumnId");
+        return masterSymbolKeyColumnId;
+    }
+
+    /**
      * How the step null-extends its master instead of joining, see {@link NullExtension#of}.
      */
     public NullExtension getNullExtension() {
@@ -181,6 +200,17 @@ public final class WindowJoinStep implements PlanFactSource {
 
     public int getPosition() {
         return position;
+    }
+
+    /**
+     * The filter the step evaluates on each pair of a master row and a slave row in its window, which operator planning
+     * records: the filter without the conjunct of the symbol key, see {@link #getMasterSymbolKeyColumnId}, which the
+     * step matches by symbol key instead, null when no other conjunct remains; the whole filter when the step has no
+     * symbol key. Read only once operator planning recorded it.
+     */
+    public BoundExpression getResidualFilter() {
+        PlanFacts.checkDecided(isSymbolKeyPlanned, "WindowJoinStep.residualFilter");
+        return residualFilter;
     }
 
     public OutputSchema getScope() {
@@ -195,12 +225,28 @@ public final class WindowJoinStep implements PlanFactSource {
         return slaveAlias;
     }
 
+    /**
+     * The slave column of the symbol key the step matches slave rows by, see {@link #getMasterSymbolKeyColumnId}; -1
+     * when it has none.
+     */
+    public int getSlaveSymbolKeyColumnId() {
+        PlanFacts.checkDecided(isSymbolKeyPlanned, "WindowJoinStep.slaveSymbolKeyColumnId");
+        return slaveSymbolKeyColumnId;
+    }
+
     public boolean isDynamic() {
         return loExpression != null || hiExpression != null;
     }
 
     public boolean isIncludePrevailing() {
         return isIncludePrevailing;
+    }
+
+    /**
+     * True once operator planning recorded the symbol key of the step, see {@link #getMasterSymbolKeyColumnId}.
+     */
+    public boolean isSymbolKeyPlanned() {
+        return isSymbolKeyPlanned;
     }
 
     public boolean isTableSource() {
@@ -240,6 +286,17 @@ public final class WindowJoinStep implements PlanFactSource {
         this.loPosition = position;
     }
 
+    /**
+     * Records the symbol key the step matches slave rows by, -1 for both columns when it has none, and the filter it
+     * evaluates besides, see {@link #getResidualFilter}.
+     */
+    public void setSymbolKey(int masterColumnId, int slaveColumnId, BoundExpression residualFilter) {
+        this.masterSymbolKeyColumnId = masterColumnId;
+        this.slaveSymbolKeyColumnId = slaveColumnId;
+        this.residualFilter = residualFilter;
+        isSymbolKeyPlanned = true;
+    }
+
     public void setTableSource(boolean isTableSource) {
         this.isTableSource = isTableSource;
     }
@@ -265,8 +322,10 @@ public final class WindowJoinStep implements PlanFactSource {
         visitor.fact("loSign", loSign);
         visitor.fact("loTimeUnit", loTimeUnit);
         visitor.fact("masterAlias", masterAlias);
+        visitor.columnId("masterSymbolKeyColumnId", masterSymbolKeyColumnId);
         visitor.fact("position", position);
         visitor.fact("slaveAlias", slaveAlias);
+        visitor.columnId("slaveSymbolKeyColumnId", slaveSymbolKeyColumnId);
     }
 
     @Override
@@ -275,6 +334,9 @@ public final class WindowJoinStep implements PlanFactSource {
         filter = PlanReads.expression(filter, visitor);
         loExpression = PlanReads.expression(loExpression, visitor);
         hiExpression = PlanReads.expression(hiExpression, visitor);
+        residualFilter = PlanReads.expression(residualFilter, visitor);
+        masterSymbolKeyColumnId = PlanReads.columnId(masterSymbolKeyColumnId, position, visitor);
+        slaveSymbolKeyColumnId = PlanReads.columnId(slaveSymbolKeyColumnId, position, visitor);
     }
 
     /**

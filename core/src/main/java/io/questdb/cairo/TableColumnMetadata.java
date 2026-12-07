@@ -24,10 +24,12 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.std.IntList;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
+import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.std.IntList;
 import org.jetbrains.annotations.Nullable;
 
 public class TableColumnMetadata implements Plannable {
@@ -166,7 +168,8 @@ public class TableColumnMetadata implements Plannable {
     /**
      * A copy of column {@code index} of {@code metadata} named {@code name}, which a metadata owner that changes its
      * columns in place cannot change. The copy describes the column to the factory that reads it, so it leaves out the
-     * columns a covering index of the column covers, which only table metadata lists.
+     * columns a covering index of the column covers, which only table metadata lists. It keeps the storage identity of
+     * the column, so a Parquet export of a scan that renames a table column keeps the table's field id for it.
      */
     public static TableColumnMetadata copyOf(RecordMetadata metadata, int index, String name) {
         final TableColumnMetadata source = metadata.getColumnMetadata(index);
@@ -186,6 +189,15 @@ public class TableColumnMetadata implements Plannable {
         );
         copy.setParquetEncodingConfig(source.getParquetEncodingConfig());
         return copy;
+    }
+
+    /**
+     * The column a factory computes with {@code function}, named {@code name}: the type, the static symbol table and
+     * the nested metadata of the function, no index, and the default PARQUET(...) setting of the type.
+     */
+    public static TableColumnMetadata ofFunction(String name, Function function) {
+        return new TableColumnMetadata(name, function.getType(), IndexType.NONE, 0,
+                function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic(), function.getMetadata());
     }
 
     /**

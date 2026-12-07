@@ -47,7 +47,9 @@ import org.jetbrains.annotations.TestOnly;
 
 /**
  * The scratch collections the components of one compiler share. A component picks the members it uses in its
- * constructor; a user fills a member and consumes it before another user of the same member runs.
+ * constructor; a user fills a member and consumes it before another user of the same member runs. A component whose
+ * list must hold its values across the work of another component takes a list of its own, see {@link #newIntList()}
+ * and {@link #newLongList()}, which {@link #clear()} trims as it trims the shared ones.
  */
 public final class CompilerTemporaries implements Mutable {
     public final ObjList<BoundExpression> arguments = new ObjList<>(2);
@@ -78,9 +80,10 @@ public final class CompilerTemporaries implements Mutable {
     private final IntList intListCapacities = new IntList();
     private final ObjList<RetainedCapacity> intListRetainedCapacities = new ObjList<>();
     private final ObjList<IntList> intLists = new ObjList<>();
-    private final RetainedCapacity longsRetainedCapacity = new RetainedCapacity(longs.capacity());
-    // the room the long list had when its statement began
-    private int longsCapacity = longs.capacity();
+    // the room each long list had when its statement began
+    private final IntList longListCapacities = new IntList();
+    private final ObjList<RetainedCapacity> longListRetainedCapacities = new ObjList<>();
+    private final ObjList<LongList> longLists = new ObjList<>();
 
     public CompilerTemporaries(int minRetainedJoinNodes) {
         this.joinChildrenPool = new ObjectPool<>(IntHashSet::new, 4, minRetainedJoinNodes);
@@ -90,12 +93,13 @@ public final class CompilerTemporaries implements Mutable {
         retain(positions);
         retain(slaveKeys);
         retain(values);
+        retain(longs);
     }
 
     /**
      * Empties the functions, the join children with their pool and the names, which the compiler releases between
-     * statements, and the int and long lists, which keep the room their recent statements needed, see
-     * {@link RetainedCapacity}.
+     * statements, and the int and long lists, the shared ones and those of {@link #newIntList()} and
+     * {@link #newLongList()}, which keep the room their recent statements needed, see {@link RetainedCapacity}.
      * A statement that grew a list needed about its new room; one that did not needed no more than the room the list
      * had, and at least the values the list holds at the end.
      */
@@ -110,8 +114,32 @@ public final class CompilerTemporaries implements Mutable {
             list.clearAndTrim(intListRetainedCapacities.getQuick(i).endUse(used(list.capacity(), intListCapacities.getQuick(i), list.size())));
             intListCapacities.setQuick(i, list.capacity());
         }
-        longs.clearAndTrim(longsRetainedCapacity.endUse(used(longs.capacity(), longsCapacity, longs.size())));
-        longsCapacity = longs.capacity();
+        for (int i = 0, n = longLists.size(); i < n; i++) {
+            final LongList list = longLists.getQuick(i);
+            list.clearAndTrim(longListRetainedCapacities.getQuick(i).endUse(used(list.capacity(), longListCapacities.getQuick(i), list.size())));
+            longListCapacities.setQuick(i, list.capacity());
+        }
+    }
+
+    /**
+     * A new int list that the caller owns and no other component uses; {@link #clear()} trims it. The temporaries
+     * keep every list they hand out for their own lifetime, so only a constructor of a component that lives as long
+     * as they do takes one.
+     */
+    public IntList newIntList() {
+        final IntList list = new IntList();
+        retain(list);
+        return list;
+    }
+
+    /**
+     * A new long list that the caller owns and no other component uses; {@link #clear()} trims it. Only a constructor
+     * of a component that lives as long as the temporaries takes one, see {@link #newIntList()}.
+     */
+    public LongList newLongList() {
+        final LongList list = new LongList();
+        retain(list);
+        return list;
     }
 
     /**
@@ -119,9 +147,12 @@ public final class CompilerTemporaries implements Mutable {
      */
     @TestOnly
     int getListCapacity() {
-        int capacity = longs.capacity();
+        int capacity = 0;
         for (int i = 0, n = intLists.size(); i < n; i++) {
             capacity = Math.max(capacity, intLists.getQuick(i).capacity());
+        }
+        for (int i = 0, n = longLists.size(); i < n; i++) {
+            capacity = Math.max(capacity, longLists.getQuick(i).capacity());
         }
         return capacity;
     }
@@ -136,5 +167,11 @@ public final class CompilerTemporaries implements Mutable {
         intLists.add(list);
         intListCapacities.add(list.capacity());
         intListRetainedCapacities.add(new RetainedCapacity(list.capacity()));
+    }
+
+    private void retain(LongList list) {
+        longLists.add(list);
+        longListCapacities.add(list.capacity());
+        longListRetainedCapacities.add(new RetainedCapacity(list.capacity()));
     }
 }

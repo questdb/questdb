@@ -190,7 +190,7 @@ public final class PlanFactRecorder implements PlanExpressionVisitor, Expression
     }
 
     @Override
-    public int visit(BoundExpression expression) {
+    public TreeWalk visit(BoundExpression expression) {
         switch (expression) {
             case ColumnExpression column -> {
                 add(COLUMN, renamedId(column.getColumnId()), null);

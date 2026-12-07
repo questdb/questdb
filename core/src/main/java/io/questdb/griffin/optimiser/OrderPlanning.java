@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -47,7 +48,6 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
-import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
@@ -56,7 +56,6 @@ import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
-import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
@@ -76,11 +75,11 @@ import io.questdb.std.ObjectPool;
  * {@link OperatorPlanning} the operators over the scans.
  */
 final class OrderPlanning implements OptimiserPass {
-    private static final PlanVisitor MARKOUT_HORIZONS = plan -> {
+    private static final BottomUpPlanVisitor MARKOUT_HORIZONS = plan -> {
         if (plan instanceof SortPlan sort) {
             markMarkoutHorizon(sort);
         }
-        return TreeWalk.CONTINUE;
+        return true;
     };
     private final IntHashSet columnIds;
     private final CairoConfiguration configuration;
@@ -347,7 +346,7 @@ final class OrderPlanning implements OptimiserPass {
             final WindowSpec spec = window.getSpecs().getQuick(i);
             if ((window.getFunctions().getQuick(i).getFunctionFlags() & BoundExpression.ORDERED_INPUT) != 0
                     && (spec.getOrderByColumnIds().getQuick(0) != orderColumnId || spec.getOrderByDirections().getQuick(0) != direction)
-                    || !isOwnOrder && LogicalPlans.isInputOrderRead(window, i, functionFactoryCache)) {
+                    || !isOwnOrder && LogicalPlans.isInputOrderRead(window, i)) {
                 return false;
             }
         }
@@ -368,31 +367,30 @@ final class OrderPlanning implements OptimiserPass {
      * designated timestamp; a window's own ORDER BY and a markout sort stay.
      */
     private LogicalPlan removeReorderedSorts(LogicalPlan root) {
-        return removeReorderedSorts0(root, false, false, false, null);
+        return removeReorderedSorts0(root, Reordering.NONE, false, null);
     }
 
     /**
-     * {@code isReordered}: a consumer above re-sorts or discards the order of {@code plan};
-     * {@code isSetBranchReordered}: that consumer is a set operation, whose branch order never survives;
+     * {@code reordering}: what a consumer above does with the order of {@code plan}, see {@link Reordering};
      * {@code isTimestampRead}: the sort that re-sorts {@code plan}, or a window between them, reads the designated
      * timestamp of {@code plan}: a markout sort reads its input in that order, any other sort designates its own key;
      * {@code resortedAggregate}: the aggregate under that sort whose every grouping key it orders by, or null.
      */
-    private LogicalPlan removeReorderedSorts0(LogicalPlan plan, boolean isReordered, boolean isSetBranchReordered, boolean isTimestampRead,
-                                              AggregatePlan resortedAggregate) {
+    private LogicalPlan removeReorderedSorts0(LogicalPlan plan, Reordering reordering, boolean isTimestampRead, AggregatePlan resortedAggregate) {
         switch (plan) {
             case SortPlan sort -> {
                 final LogicalPlan source = LogicalPlans.skipProjects(sort.getChild());
                 final AggregatePlan sortedAggregate = LogicalPlans.skipProjectsAndFilters(sort.getChild()) instanceof AggregatePlan aggregate
                         && isGroupingKeySorted(sort, aggregate) ? aggregate : null;
-                final LogicalPlan input = removeReorderedSorts0(sort.getChild(), true, false, sort.isMarkoutHorizon(), sortedAggregate);
+                final LogicalPlan input = removeReorderedSorts0(sort.getChild(), Reordering.RESORTED, sort.isMarkoutHorizon(), sortedAggregate);
                 if (source instanceof WindowPlan) {
                     sort.replaceInput(0, input);
                     return sort;
                 }
-                if (isReordered && !sort.isMarkoutHorizon() && (isSetBranchReordered && !(source instanceof FillPlan) || sort.getOutput().getTimestampIndex() < 0
+                if (reordering.isReordered() && !sort.isMarkoutHorizon() && (reordering == Reordering.SET_BRANCH && !(source instanceof FillPlan)
+                        || sort.getOutput().getTimestampIndex() < 0
                         || sort.getOutput().getTimestampIndex() == input.getOutput().getTimestampIndex()
-                        || !isSetBranchReordered && !isTimestampRead)) {
+                        || reordering == Reordering.RESORTED && !isTimestampRead)) {
                     return input;
                 }
                 if (isSingleRow(input) && sort.getOutput().getTimestampIndex() == input.getOutput().getTimestampIndex()) {
@@ -403,7 +401,7 @@ final class OrderPlanning implements OptimiserPass {
             }
             case ProjectPlan project -> {
                 final boolean isSorted = project.getChild() instanceof SortPlan;
-                replaceReorderedInput(project, isReordered && LogicalPlans.isOrderTransparent(project), isSetBranchReordered, isTimestampRead,
+                replaceReorderedInput(project, LogicalPlans.isOrderTransparent(project) ? reordering : Reordering.NONE, isTimestampRead,
                         resortedAggregate);
                 if (isSorted && project.getChild() instanceof ProjectPlan inner && isHiddenSortKeyPrefix(project, inner)) {
                     inner.getExpressions().setPos(project.getExpressions().size());
@@ -411,54 +409,57 @@ final class OrderPlanning implements OptimiserPass {
                     return inner;
                 }
             }
-            case FilterPlan filter ->
-                    replaceReorderedInput(filter, isReordered && LogicalPlans.isOrderTransparent(filter), isSetBranchReordered,
-                            isTimestampRead, resortedAggregate);
-            case WindowPlan window ->
-                    replaceReorderedInput(window, isReordered && LogicalPlans.isInputOrderIgnored(window, functionFactoryCache), false,
-                            isTimestampRead || hasTimestampWindowFunction(window), resortedAggregate);
+            case FilterPlan filter -> replaceReorderedInput(filter, reordering, isTimestampRead, resortedAggregate);
+            case WindowPlan window -> replaceReorderedInput(window,
+                    reordering.isReordered() && LogicalPlans.isInputOrderIgnored(window) ? Reordering.RESORTED : Reordering.NONE,
+                    isTimestampRead || hasTimestampWindowFunction(window), resortedAggregate);
             case JoinPlan join -> {
-                if (isReordered && !isTimestampRead) {
+                if (reordering.isReordered() && !isTimestampRead) {
                     removeUnreadTemporalOrder(join);
                 }
                 final ObjList<JoinInput> ordered = join.getOrderedInputs();
-                final boolean isMasterReordered = isReordered && LogicalPlans.isMasterOrderPreserved(join);
+                final boolean isMasterReordered = reordering.isReordered() && LogicalPlans.isMasterOrderPreserved(join);
                 for (int i = 0, n = ordered.size(); i < n; i++) {
                     final JoinInput input = ordered.getQuick(i);
                     if (input.getInput() != null) {
-                        input.setInput(removeReorderedSorts0(input.getInput(), i == 0 && isMasterReordered, false, isTimestampRead, resortedAggregate));
+                        input.setInput(removeReorderedSorts0(input.getInput(), i == 0 && isMasterReordered ? Reordering.RESORTED : Reordering.NONE,
+                                isTimestampRead, resortedAggregate));
                     }
                 }
                 deriveJoinTimestamps(join);
             }
             case HorizonJoinPlan horizon -> {
-                if (isReordered && !isTimestampRead) {
+                if (reordering.isReordered() && !isTimestampRead) {
                     removeUnreadTemporalOrder(horizon);
                 }
                 for (int i = 0, n = horizon.inputCount(); i < n; i++) {
-                    horizon.replaceInput(i, removeReorderedSorts0(horizon.inputAt(i), false, false, isTimestampRead, resortedAggregate));
+                    final LogicalPlan input = horizon.inputAt(i);
+                    horizon.replaceInput(input, removeReorderedSorts0(input, Reordering.NONE, isTimestampRead, resortedAggregate));
                 }
             }
             case AggregatePlan aggregate when aggregate == resortedAggregate && LogicalPlans.isAggregateOrderIndependent(aggregate) ->
-                    replaceReorderedInput(aggregate, isReordered, false, isTimestampRead, resortedAggregate);
+                    replaceReorderedInput(aggregate, reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE, isTimestampRead,
+                            resortedAggregate);
             case SetOperationPlan _ -> {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
-                    plan.replaceInput(i, removeReorderedSorts0(plan.inputAt(i), isReordered, isReordered, isTimestampRead, resortedAggregate));
+                    final LogicalPlan input = plan.inputAt(i);
+                    plan.replaceInput(input, removeReorderedSorts0(input, reordering.isReordered() ? Reordering.SET_BRANCH : Reordering.NONE,
+                            isTimestampRead, resortedAggregate));
                 }
             }
             default -> {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
-                    plan.replaceInput(i, removeReorderedSorts0(plan.inputAt(i), false, false, isTimestampRead, resortedAggregate));
+                    final LogicalPlan input = plan.inputAt(i);
+                    plan.replaceInput(input, removeReorderedSorts0(input, Reordering.NONE, isTimestampRead, resortedAggregate));
                 }
             }
         }
         return plan;
     }
 
-    private void replaceReorderedInput(LogicalPlan plan, boolean isReordered, boolean isSetBranchReordered, boolean isTimestampRead,
-                                       AggregatePlan resortedAggregate) {
+    private void replaceReorderedInput(LogicalPlan plan, Reordering reordering, boolean isTimestampRead, AggregatePlan resortedAggregate) {
         final int previousTimestampId = plan.inputAt(0).getOutput().getTimestampColumnId();
-        final LogicalPlan replacement = removeReorderedSorts0(plan.inputAt(0), isReordered, isSetBranchReordered, isTimestampRead, resortedAggregate);
+        final LogicalPlan replacement = removeReorderedSorts0(plan.inputAt(0), reordering, isTimestampRead, resortedAggregate);
         plan.replaceInput(0, replacement);
         final int timestampId = replacement.getOutput().getTimestampColumnId();
         if (timestampId == previousTimestampId || plan.getOutput().getTimestampIndex() >= 0) {
@@ -828,5 +829,27 @@ final class OrderPlanning implements OptimiserPass {
             horizon.replaceInput(i, removeUnreadOrder(horizon.inputAt(i)));
         }
         horizon.getOutput().setTimestampIndex(horizon.getMaster().getOutput().getTimestampIndex());
+    }
+
+    /**
+     * What the consumer above a plan does with the order of the plan's rows, see {@link #removeReorderedSorts0}.
+     */
+    private enum Reordering {
+        /**
+         * The consumer reads the order.
+         */
+        NONE,
+        /**
+         * A sort above re-sorts the rows, or the consumer discards their order.
+         */
+        RESORTED,
+        /**
+         * The consumer is a set operation, whose branch order never survives.
+         */
+        SET_BRANCH;
+
+        boolean isReordered() {
+            return this != NONE;
+        }
     }
 }

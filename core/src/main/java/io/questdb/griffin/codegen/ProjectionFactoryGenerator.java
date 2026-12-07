@@ -235,9 +235,11 @@ final class ProjectionFactoryGenerator {
                     priorityMetadata.add(columnMetadata);
                 }
             }
-            if (timestampIndex >= 0 && !ColumnType.isTimestamp(metadata.getColumnType(timestampIndex))) {
-                throw SqlException.$(project.getExpressions().getQuick(timestampIndex).getPosition(), "TIMESTAMP column is required but not provided");
-            }
+            // the binder, see OrderBinder.designateTimestamp, and a requested order designate only a column that
+            // passes the input's designated timestamp through unconverted, see PlanVerifier.TIMESTAMP_TYPE and
+            // PlanVerifier.PROJECT_TYPE
+            assert timestampIndex < 0 || ColumnType.isTimestamp(metadata.getColumnType(timestampIndex))
+                    : "projection designates a column that is not a TIMESTAMP";
             metadata.setTimestampIndex(timestampIndex);
         } catch (Throwable th) {
             Misc.freeObjList(functions, th);

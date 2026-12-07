@@ -366,12 +366,8 @@ public final class RowExpiryUtil {
      */
     public static String quoteIdentifier(CharSequence identifier) {
         final StringSink sink = new StringSink();
-        appendQuotedIdentifier(sink, identifier);
-        return sink.toString();
-    }
-
-    public static void appendQuotedIdentifier(CharSink<?> sink, CharSequence identifier) {
         SqlUtil.putQuotedName(sink, identifier, 0, identifier.length());
+        return sink.toString();
     }
 
     /**
@@ -507,7 +503,7 @@ public final class RowExpiryUtil {
             sink.putAscii(isHighest ? " DESC" : " ASC");
             if (designatedTs != null) {
                 sink.putAscii(", ");
-                appendQuotedIdentifier(sink, designatedTs);
+                SqlUtil.putQuotedName(sink, designatedTs, 0, designatedTs.length());
                 sink.putAscii(" DESC");
             }
             sink.putAscii(") > ").put(n);

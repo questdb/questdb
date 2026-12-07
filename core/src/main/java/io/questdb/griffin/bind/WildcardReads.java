@@ -31,6 +31,7 @@ import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -39,7 +40,6 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
-import io.questdb.std.ObjList;
 
 /**
  * Finds the tables a bound statement reads every column of, whatever columns the table has, see
@@ -66,35 +66,48 @@ final class WildcardReads implements PlanVisitor {
     private final LowerCaseCharSequenceHashSet everyColumnReadTables = new LowerCaseCharSequenceHashSet();
     // the column ids whose values the plan keeps whole
     private final IntHashSet keptColumnIds = new IntHashSet();
+    // keeps the input column an output column passes on, see keepInput()
+    private final PlanExpressionVisitor passedColumnReads = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            keep(columnId, isPassedWildcardRead);
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            if (expression instanceof ColumnExpression column) {
+                keep(column.getColumnId(), isPassedWildcardRead);
+            }
+            return expression;
+        }
+    };
     // the kept column ids a kept wildcard column selects, directly or through other kept columns
     private final IntHashSet wildcardReadIds = new IntHashSet();
+    private boolean isPassedWildcardRead;
     private IntHashSet wildcardColumnIds;
 
     @Override
-    public int visit(LogicalPlan plan) {
+    public TreeWalk visit(LogicalPlan plan) {
         switch (plan) {
             case ProjectPlan project -> {
                 final OutputSchema output = project.getOutput();
-                final ObjList<BoundExpression> expressions = project.getExpressions();
                 for (int i = 0, n = output.getColumnCount(); i < n; i++) {
                     final int columnId = output.getColumnId(i);
                     if (wildcardColumnIds.contains(columnId) && keptColumnIds.contains(columnId)) {
                         // binding expands a wildcard into references of the columns it selects
-                        keep(((ColumnExpression) expressions.getQuick(i)).getColumnId(), true);
+                        keepInput(project, i, true);
                     }
                 }
             }
             case GroupingPlan grouping -> {
                 final OutputSchema output = grouping.getOutput();
-                final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
-                for (int i = 0, n = keys.size(); i < n; i++) {
+                for (int i = 0, n = grouping.getGroupingExpressions().size(); i < n; i++) {
                     final int columnId = output.getColumnId(i);
-                    if (keys.getQuick(i) instanceof ColumnExpression key) {
-                        if (wildcardColumnIds.contains(columnId)) {
-                            keep(key.getColumnId(), true);
-                        } else if (keptColumnIds.contains(columnId)) {
-                            keep(key.getColumnId(), wildcardReadIds.contains(columnId));
-                        }
+                    if (wildcardColumnIds.contains(columnId)) {
+                        keepInput(grouping, i, true);
+                    } else if (keptColumnIds.contains(columnId)) {
+                        keepInput(grouping, i, wildcardReadIds.contains(columnId));
                     }
                 }
             }
@@ -110,10 +123,7 @@ final class WildcardReads implements PlanVisitor {
                 for (int i = 0, n = output.getColumnCount(); i < n; i++) {
                     final int columnId = output.getColumnId(i);
                     if (isEveryRowCompared || keptColumnIds.contains(columnId)) {
-                        final boolean isWildcardRead = wildcardReadIds.contains(columnId);
-                        for (int k = 0, m = operation.inputCount(); k < m; k++) {
-                            keep(operation.inputAt(k).getOutput().getColumnId(i), isWildcardRead);
-                        }
+                        keepInput(operation, i, wildcardReadIds.contains(columnId));
                     }
                 }
             }
@@ -162,5 +172,14 @@ final class WildcardReads implements PlanVisitor {
         if (isWildcardRead) {
             wildcardReadIds.add(columnId);
         }
+    }
+
+    /**
+     * Keeps each input column the output column at {@code outputIndex} passes on, see
+     * {@link LogicalPlan#visitOutputReads}: a column it computes keeps nothing.
+     */
+    private void keepInput(LogicalPlan plan, int outputIndex, boolean isWildcardRead) {
+        isPassedWildcardRead = isWildcardRead;
+        plan.visitOutputReads(outputIndex, passedColumnReads);
     }
 }

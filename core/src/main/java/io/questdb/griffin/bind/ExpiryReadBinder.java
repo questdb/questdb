@@ -37,13 +37,10 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ExpressionVisitor;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ScanPlan;
-import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Mutable;
 import io.questdb.std.str.StringSink;
@@ -60,12 +57,6 @@ import org.jetbrains.annotations.Nullable;
  * compile, see {@link #predicateAt}.
  */
 final class ExpiryReadBinder implements Mutable {
-    private static final ExpressionVisitor POLICY_CALLS = expression -> {
-        if (expression instanceof FunctionExpression call) {
-            call.markPolicyPredicate();
-        }
-        return TreeWalk.CONTINUE;
-    };
     private final SqlBinder binder;
     private final BindContext ctx;
     private final StringSink failure = new StringSink();
@@ -223,15 +214,12 @@ final class ExpiryReadBinder implements Mutable {
             CharSequence alias,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final BoundExpression bound;
         final boolean wasPolicyBinding = ctx.functionBinder.enterPolicy();
         try {
-            bound = binder.bindPredicate(SqlUtil.optimiseBooleanNot(keepFilter, ctx.bindingExpressions), input, source, alias, executionContext);
+            return binder.bindPredicate(SqlUtil.optimiseBooleanNot(keepFilter, ctx.bindingExpressions), input, source, alias, executionContext);
         } finally {
             ctx.functionBinder.exitPolicy(wasPolicyBinding);
         }
-        bound.walk(POLICY_CALLS);
-        return bound;
     }
 
     /**

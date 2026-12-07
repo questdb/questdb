@@ -91,6 +91,7 @@ import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.InsertRowImpl;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.OperatorRegistry;
 import io.questdb.griffin.QueryRegistry;
@@ -297,7 +298,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             this.queryModelPool = new ObjectPool<>(QueryModel.FACTORY, configuration.getSqlModelPoolCapacity());
             this.queryModelWrapperPool = new ObjectPool<>(QueryModelWrapper.FACTORY, 2);
             ObjectPool<WindowExpression> windowExpressionPool = new ObjectPool<>(WindowExpression.FACTORY, configuration.getWindowColumnPoolCapacity());
-            this.compiledQuery = new CompiledQueryImpl(engine);
+            this.compiledQuery = new CompiledQueryImpl(engine, false);
             this.characterStore = new CharacterStore(
                     configuration.getSqlCharacterStoreCapacity(),
                     configuration.getSqlCharacterStoreSequencePoolCapacity()
@@ -7036,11 +7037,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // arming it only around optimise() in compileExplainExecutionModel0 left it false here
             // and printed a plan the real CREATE never generates (an indexed symbol scan). Mirrors
             // the arm CairoEngine.createLiveView wraps its compile() in.
-            executionContext.setLiveViewCompile(true);
+            executionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
             try {
                 factory = generateSelectOneShot(queryModel, executionContext, false);
             } finally {
-                executionContext.setLiveViewCompile(false);
+                executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         } else {
             factory = generateSelectOneShot(queryModel, executionContext, false);

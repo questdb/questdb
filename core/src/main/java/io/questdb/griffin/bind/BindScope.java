@@ -26,7 +26,6 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.griffin.CharacterStore;
-import io.questdb.griffin.PreparedFunctions;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
@@ -36,7 +35,6 @@ import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
-import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
@@ -51,35 +49,31 @@ import io.questdb.std.ObjObjHashMap;
 
 /**
  * The binding state of one nesting depth: what the query binding at that depth holds while a sub-query of it binds
- * one depth deeper, namely the column-id counter and the scope facts of its query blocks, the block lists its area
- * binders fill and read across expression binding, and the state of the expression {@link FunctionBinder} binds
- * now. {@link BindScopeStack} keeps one per depth; the binder services read the current one. Lists of areas whose
- * windows never overlap within a depth are one list under several names: a block binds its join conditions, then its
- * windows, then its aggregation, DISTINCT and cursor columns, each starting from an empty list; a PIVOT and a WINDOW
- * JOIN bind their keys, aggregates and combinations outside windows; no substitution spans the cursor columns;
- * only a block without windows translates its projection's aliases; a block looks up its SELECT aliases outside the
- * translation of its aliases; and its window calls bind before its projection reads earlier aliases.
+ * one depth deeper, namely the scope facts of its query blocks and the block lists its area binders fill and read
+ * across expression binding. {@link BindScopeStack} keeps one per depth; the binder services read the current one.
+ * Each list belongs to one area, such as aggregation or the join conditions, and the binder that fills it empties it
+ * first.
  */
 final class BindScope implements Mutable {
     final IntIntHashMap aggregateColumnMappings = new IntIntHashMap();
-    final ObjList<ExpressionNode> aggregateNodes;
-    final ObjList<ExpressionNode> aggregateOrderExpressions;
+    final ObjList<ExpressionNode> aggregateNodes = new ObjList<>();
+    final ObjList<ExpressionNode> aggregateOrderExpressions = new ObjList<>();
     final ObjObjHashMap<ExpressionNode, BoundExpression> aggregateProjectionExpressions = new ObjObjHashMap<>();
-    final IntList aggregateProjectionIndexes;
-    final ObjList<ExpressionNode> aggregateSelectExpressions;
+    final IntList aggregateProjectionIndexes = new IntList();
+    final ObjList<ExpressionNode> aggregateSelectExpressions = new ObjList<>();
     final ObjList<BoundExpression> aggregateSubstitutions = new ObjList<>();
     final LowerCaseCharSequenceIntHashMap aliasSequences = new LowerCaseCharSequenceIntHashMap();
     final LowerCaseCharSequenceHashSet aliases = new LowerCaseCharSequenceHashSet();
-    final ObjList<ColumnExpression> cursorColumns;
-    final ObjList<CharSequence> cursorNames;
-    final ObjList<ExpressionNode> cursorNodes;
-    final IntList cursorProjectionSources;
-    final IntList cursorSourceIndexes;
+    final ObjList<ColumnExpression> cursorColumns = new ObjList<>();
+    final ObjList<CharSequence> cursorNames = new ObjList<>();
+    final ObjList<ExpressionNode> cursorNodes = new ObjList<>();
+    final IntList cursorProjectionSources = new IntList();
+    final IntList cursorSourceIndexes = new IntList();
     final ObjList<ExpressionNode> cursorSources = new ObjList<>();
     final ObjList<BoundExpression> fillBindings = new ObjList<>();
     // the plan key of each GROUP BY list position of a ROLLUP, CUBE or GROUPING SETS block, -1 for the SAMPLE BY bucket
     final IntList groupingKeyIndexes = new IntList();
-    final ObjList<ExpressionNode> groupingNodes;
+    final ObjList<ExpressionNode> groupingNodes = new ObjList<>();
     final ObjList<QueryModel> hintAliasModels = new ObjList<>();
     final ObjList<CharSequence> hintAliases = new ObjList<>();
     final IntHashSet intrinsicTimestampColumnIds = new IntHashSet();
@@ -93,32 +87,24 @@ final class BindScope implements Mutable {
      * inner one, which filter the input's own step when the join has an outer or temporal step, and the last step
      * otherwise.
      */
-    final ObjList<ExpressionNode> joinOnNodes;
-    final ObjList<ExpressionNode> joinResidualNodes;
-    final IntList joinResidualOrigins;
+    final ObjList<ExpressionNode> joinOnNodes = new ObjList<>();
+    final ObjList<ExpressionNode> joinResidualNodes = new ObjList<>();
+    final IntList joinResidualOrigins = new IntList();
     final IntHashSet nonTimestampReferenceIds = new IntHashSet();
     final IntList orderOutputIndexes = new IntList();
     final IntList outerColumnIds = new IntList();
     final ObjList<OutputSchema> outerScopes = new ObjList<>();
     final ObjList<CharSequence> pivotForAliases = new ObjList<>();
-    final IntList pivotIndexes;
-    final ObjList<CharSequence> pivotKeyAliases;
-    final IntList pivotKeyIndexes;
-    /**
-     * The timestamp column references of the binding root's and_offset predicates: each reads as dateadd of the unit
-     * and stride at the same index over the column, and a reference listed more than once nests those calls, the one
-     * listed last innermost.
-     */
-    final ObjList<ExpressionNode> projectedOffsetColumns = new ObjList<>();
-    final IntList projectedOffsetStrides = new IntList();
-    final ObjList<CharSequence> projectedOffsetUnits = new ObjList<>();
+    final IntList pivotIndexes = new IntList();
+    final ObjList<CharSequence> pivotKeyAliases = new ObjList<>();
+    final IntList pivotKeyIndexes = new IntList();
     final IntList projectionAliasIndexes = new IntList();
     final OutputSchema referenceScope = new OutputSchema();
     final LowerCaseCharSequenceIntHashMap selectAliasIndexes = new LowerCaseCharSequenceIntHashMap();
     final IntList sourceProjectionIndexes = new IntList();
     final ObjList<ColumnExpression> substitutionColumns = new ObjList<>();
     final ObjList<ExpressionNode> substitutionNodes = new ObjList<>();
-    final TranslatingAliases translatingAliases;
+    final TranslatingAliases translatingAliases = new TranslatingAliases();
     final IntHashSet translatingCopyIds = new IntHashSet();
     final ObjList<ExpressionNode> windowAliasCopies = new ObjList<>();
     final IntList windowAliasCopyColumns = new IntList();
@@ -128,8 +114,8 @@ final class BindScope implements Mutable {
     final ObjList<ExpressionNode> windowAliasResolutions = new ObjList<>();
     final OutputSchema windowBindingSchema = new OutputSchema();
     final IntList windowColumnIds = new IntList();
-    final OutputSchema windowInputScope;
-    final IntList windowJoinAggregateSteps;
+    final OutputSchema windowInputScope = new OutputSchema();
+    final IntList windowJoinAggregateSteps = new IntList();
     final ObjList<PivotBinder.WindowJoinPivotAggregate> windowJoinPivotAggregates = new ObjList<>();
     final ArrayColumnTypes windowKeyTypes = new ArrayColumnTypes();
     final ObjList<WindowSpec> windowLevelSpecs = new ObjList<>();
@@ -147,79 +133,59 @@ final class BindScope implements Mutable {
     final ObjList<ExpressionNode> windowOrderExpressions = new ObjList<>();
     final ObjList<ExpressionNode> windowSelectExpressions = new ObjList<>();
     final ObjIntHashMap<ExpressionNode> windowSelectIndexes = new ObjIntHashMap<>();
-    private final IntList aggregateHashes;
-    FunctionBinder.BindingRole bindingRole;
-    ExpressionNode bindingRoot;
-    Subquery boundLowerBound;
-    ExpressionNode boundLowerBoundNode;
+    private final IntList aggregateHashes = new IntList();
     LowerCaseCharSequenceObjHashMap<CharSequence> currentHints;
-    PreparedFunctions.Entry currentPreparation;
-    OutputSchema expressionInput;
-    CharSequence expressionInputAlias;
     boolean hasWithin;
     boolean isImplicitAggregation;
     boolean isInsideJoin;
     QueryModel namedWindowScope;
-    IntHashSet nativeTimestampIds;
-    int nestedWindowPosition;
     // A horizon projection prefers exact source spelling, otherwise its first resolved timestamp.
     int preferredTimestampColumnId = -1;
-    ObjList<? extends BoundExpression> replacementColumns;
-    ObjList<ExpressionNode> replacementNodes;
-    ExpressionNode sampleByBucketNode;
+    // the FROM and TO bounds the SAMPLE BY of this level binds, which its fill reads
+    BoundExpression sampleByFrom;
     int sampleByTimestampColumnId = -1;
+    BoundExpression sampleByTo;
     QueryModel timestampFromSubquery;
     int timestampSubqueryType;
     QueryModel timestampToSubquery;
     LogicalPlan windowInput;
     LogicalPlan windowInputScopePlan;
 
-    BindScope() {
-        aggregateHashes = windowAliasIds;
-        aggregateNodes = windowAliasResolutions;
-        aggregateOrderExpressions = windowAliasCopies;
-        aggregateProjectionIndexes = windowLevels;
-        aggregateSelectExpressions = windowAliasReferences;
-        cursorColumns = substitutionColumns;
-        cursorNames = windowNames;
-        cursorNodes = substitutionNodes;
-        cursorProjectionSources = windowAliasCopyColumns;
-        cursorSourceIndexes = windowAliasReferenceColumns;
-        groupingNodes = windowNodes;
-        joinOnNodes = windowNodes;
-        joinResidualNodes = substitutionNodes;
-        joinResidualOrigins = windowColumnIds;
-        pivotIndexes = projectionAliasIndexes;
-        pivotKeyAliases = windowNames;
-        pivotKeyIndexes = sourceProjectionIndexes;
-        translatingAliases = new TranslatingAliases(joinNativeTimestampIds, windowColumnIds, selectAliasIndexes);
-        windowInputScope = referenceScope;
-        windowJoinAggregateSteps = windowColumnIds;
-    }
-
     @Override
     public void clear() {
         clearAggregateNodes();
         aggregateColumnMappings.clear();
+        aggregateOrderExpressions.clear();
         aggregateProjectionExpressions.clear();
+        aggregateProjectionIndexes.clear();
+        aggregateSelectExpressions.clear();
         aggregateSubstitutions.clear();
         aliasSequences.clear();
         aliases.clear();
+        cursorColumns.clear();
+        cursorNames.clear();
+        cursorNodes.clear();
+        cursorProjectionSources.clear();
+        cursorSourceIndexes.clear();
         cursorSources.clear();
         fillBindings.clear();
         groupingKeyIndexes.clear();
+        groupingNodes.clear();
         hintAliasModels.clear();
         hintAliases.clear();
         intrinsicTimestampColumnIds.clear();
         joinDerivedEqualities.clear();
         joinNativeTimestampIds.clear();
+        joinOnNodes.clear();
+        joinResidualNodes.clear();
+        joinResidualOrigins.clear();
         orderOutputIndexes.clear();
         outerColumnIds.clear();
         outerScopes.clear();
         pivotForAliases.clear();
-        projectedOffsetColumns.clear();
-        projectedOffsetStrides.clear();
-        projectedOffsetUnits.clear();
+        pivotIndexes.clear();
+        pivotKeyAliases.clear();
+        pivotKeyIndexes.clear();
         projectionAliasIndexes.clear();
         referenceScope.clear();
         selectAliasIndexes.clear();
@@ -238,6 +204,8 @@ final class BindScope implements Mutable {
         windowAliasResolutions.clear();
         windowBindingSchema.clear();
         windowColumnIds.clear();
+        windowInputScope.clear();
+        windowJoinAggregateSteps.clear();
         windowJoinPivotAggregates.clear();
         windowKeyTypes.clear();
         windowLevelSpecs.clear();
@@ -251,24 +219,14 @@ final class BindScope implements Mutable {
         windowOrderExpressions.clear();
         windowSelectExpressions.clear();
         windowSelectIndexes.clear();
-        bindingRole = null;
-        bindingRoot = null;
-        boundLowerBound = null;
-        boundLowerBoundNode = null;
         currentHints = null;
-        currentPreparation = null;
-        expressionInput = null;
-        expressionInputAlias = null;
         hasWithin = false;
         isImplicitAggregation = false;
         isInsideJoin = false;
         namedWindowScope = null;
-        nativeTimestampIds = null;
-        nestedWindowPosition = 0;
-        replacementColumns = null;
-        replacementNodes = null;
-        sampleByBucketNode = null;
+        sampleByFrom = null;
         sampleByTimestampColumnId = -1;
+        sampleByTo = null;
         timestampFromSubquery = null;
         timestampSubqueryType = 0;
         timestampToSubquery = null;
@@ -334,20 +292,15 @@ final class BindScope implements Mutable {
      * Projection aliases: the first reference to a column fixes its alias.
      */
     static final class TranslatingAliases implements Mutable {
-        private final IntHashSet columnIds;
-        private final IntList inputColumnIds;
+        private final IntHashSet columnIds = new IntHashSet();
+        private final IntList inputColumnIds = new IntList();
         private final LowerCaseCharSequenceHashSet names = new LowerCaseCharSequenceHashSet();
-        private final LowerCaseCharSequenceIntHashMap sequences;
-
-        private TranslatingAliases(IntHashSet columnIds, IntList inputColumnIds, LowerCaseCharSequenceIntHashMap sequences) {
-            this.columnIds = columnIds;
-            this.inputColumnIds = inputColumnIds;
-            this.sequences = sequences;
-        }
+        private final LowerCaseCharSequenceIntHashMap sequences = new LowerCaseCharSequenceIntHashMap();
 
         @Override
         public void clear() {
             columnIds.clear();
+            inputColumnIds.clear();
             names.clear();
             sequences.clear();
         }

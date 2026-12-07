@@ -90,6 +90,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
     }
 
     @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.LIKE;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

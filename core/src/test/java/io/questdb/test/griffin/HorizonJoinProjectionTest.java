@@ -1784,6 +1784,41 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectionKeepsTimestampOfTheExactSpelling() throws Exception {
+        // Of two references to the master's timestamp, the projection designates the later one only when it spells
+        // the column as the master names it, qualifier included; otherwise the first reference keeps it.
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            execute("CREATE TABLE TaqBid (bid_ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(bid_ts) PARTITION BY DAY");
+            execute("INSERT INTO TaqBid SELECT ts, sym, bid FROM TaqQuote");
+            final String rows = """
+                    2026-01-01T00:00:00.000000Z\t2026-01-01T00:00:00.000000Z\t10.0
+                    2026-01-01T00:00:00.000000Z\t2026-01-01T00:00:00.000000Z\t10.0
+                    2026-01-01T00:00:02.000000Z\t2026-01-01T00:00:02.000000Z\t10.0
+                    2026-01-01T00:00:02.000000Z\t2026-01-01T00:00:02.000000Z\t20.0
+                    2026-01-01T00:00:02.000000Z\t2026-01-01T00:00:02.000000Z\tnull
+                    2026-01-01T00:00:02.000000Z\t2026-01-01T00:00:02.000000Z\tnull
+                    """;
+            // {select list, designated column, master}
+            final String[][] cases = {
+                    {"t.TS a, t.ts b", "b", "TaqTrade t"},
+                    {"t.ts a, t.TS b", "a", "TaqTrade t"},
+                    {"t.ts a, T.ts b", "a", "TaqTrade t"},
+                    {"t.ts a, ts b", "a", "TaqTrade t"},
+                    {"TS a, ts b", "b", "(SELECT ts, sym FROM TaqTrade)"},
+                    {"ts a, TS b", "a", "(SELECT ts, sym FROM TaqTrade)"},
+            };
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String[] c : cases) {
+                    assertQuery("SELECT " + c[0] + ", q.bid FROM " + c[2] + " HORIZON JOIN TaqBid q ON (sym) LIST (0s) AS h")
+                            .noRandomAccess().expectSize().timestamp(c[1]).returns("a\tb\tbid\n" + rows);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testProjectionKeyMissReopenAfterInsert() throws Exception {
         setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, 1);

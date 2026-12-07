@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoError;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
@@ -131,6 +132,37 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
                             ts\tv
                             2024-01-01T00:00:00.000000Z\t42
                             """);
+        });
+    }
+
+    @Test
+    public void testCreateAsSelectRejectsAnInvalidColumnNameAtItsColumn() throws Exception {
+        // The table takes the names of the SELECT's columns, so a name no column may take fails the statement at the
+        // column of the SELECT that gives it, and leaves no table behind.
+        setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            final String longName = "c".repeat(256);
+            final String[][] cases = {
+                    {"CREATE TABLE dest AS (SELECT x, x " + longName + " FROM long_sequence(1))", "x " + longName, longName + ", position=1"},
+                    {"CREATE TABLE dest AS (SELECT x, 2 \"a.b\" FROM long_sequence(1))", "2 \"a.b\"", "a.b, position=1"},
+                    {"CREATE TABLE dest AS (SELECT x * 10 FROM long_sequence(1))", "* 10", "x * 10, position=0"},
+                    {"CREATE TABLE dest AS (  SELECT 'a' \"a(b\" FROM long_sequence(1))", "'a'", "a(b, position=0"},
+                    {"CREATE TABLE dest AS (WITH q AS (SELECT 3 \"a/b\", x FROM long_sequence(1)) SELECT * FROM q)", "*", "a/b, position=0"},
+                    {"CREATE TABLE dest AS (SELECT max(x) \"a:b\" FROM long_sequence(1))", "max(x)", "a:b, position=0"},
+                    {"CREATE TABLE dest AS (SELECT x::timestamp ts, x \"a-b\" FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY", "x \"a-b\"", "a-b, position=1"}
+            };
+            for (String[] c : cases) {
+                final String sql = c[0];
+                assertExceptionNoLeakCheck(sql, sql.indexOf(c[1]), "invalid column name [name=" + c[2] + ']');
+                Assert.assertNull(sql, engine.getTableTokenIfExists("dest"));
+            }
+
+            final String name = "c".repeat(128);
+            execute("CREATE TABLE dest AS (SELECT x " + name + " FROM long_sequence(2))");
+            assertQuery("SELECT * FROM dest")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(name + "\n1\n2\n");
         });
     }
 

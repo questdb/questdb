@@ -50,45 +50,12 @@ public final class TableReadAuthorizer {
     }
 
     /**
-     * Checks the principal on the read of {@code columnNames} of the table, which it removes the columns the view lends
-     * to the read from. A read through a view needs the permission on the view, and on the columns the view does not
-     * lend, see {@link #removeLentColumns}; that includes every column of a table the dependency maps do not record,
-     * which a dependency-collector gap or a rename of the table after the view was created can cause. A read of the
-     * table itself needs the permission on the columns, or on any column of the table when it names none, as a scan
-     * that counts the rows does, but in an UPDATE, which checks the columns it writes itself.
-     *
-     * @param viewRead    the read's view, or null for a read of the table itself
-     * @param columnNames the names of the columns of the table the read reads, as the table names them
-     */
-    public static void authorizeSelect(
-            SqlExecutionContext executionContext,
-            TableToken tableToken,
-            @Nullable ViewRead viewRead,
-            ObjList<CharSequence> columnNames,
-            boolean isUpdate
-    ) throws SqlException {
-        final SecurityContext securityContext = executionContext.getSecurityContext();
-        if (viewRead != null) {
-            final CairoEngine engine = executionContext.getCairoEngine();
-            final ViewDefinition view = engine.getViewGraph().getViewDefinition(engine.verifyTableName(viewRead.getName()));
-            if (view == null) {
-                throw SqlException.viewDoesNotExist(viewRead.getPosition(), viewRead.getName());
-            }
-            securityContext.authorizeSelect(view);
-            removeLentColumns(engine, securityContext, view, viewRead, tableToken.getTableName(), columnNames);
-            if (columnNames.size() > 0) {
-                securityContext.authorizeSelect(tableToken, columnNames);
-            }
-        } else if (columnNames.size() > 0) {
-            securityContext.authorizeSelect(tableToken, columnNames);
-        } else if (!isUpdate) {
-            securityContext.authorizeSelectOnAnyColumn(tableToken);
-        }
-    }
-
-    /**
-     * Checks the principal on the read of the columns of the table at {@code columnIndexes}, which {@code table} names,
-     * as {@link #authorizeSelect(SqlExecutionContext, TableToken, ViewRead, ObjList, boolean)} does with their names.
+     * Checks the principal on the read of the columns of the table at {@code columnIndexes}, which {@code table} names.
+     * A read through a view needs the permission on the view, and on the columns the view does not lend, see
+     * {@link #removeLentColumns}; that includes every column of a table the dependency maps do not record, which a
+     * dependency-collector gap or a rename of the table after the view was created can cause. A read of the table
+     * itself needs the permission on the columns, or on any column of the table when it reads none, as a scan that
+     * counts the rows does, but in an UPDATE, which checks the columns it writes itself.
      *
      * @param viewRead      the read's view, or null for a read of the table itself
      * @param columnIndexes the indexes of the columns of the table the read reads, in the table's column order
@@ -111,6 +78,34 @@ public final class TableReadAuthorizer {
             authorizeSelect(executionContext, tableToken, viewRead, columnNames, isUpdate);
         } finally {
             columnNames.clear();
+        }
+    }
+
+    // columnNames holds the names of the columns the read reads, as the table names them; the check removes the ones
+    // the view lends from it
+    private static void authorizeSelect(
+            SqlExecutionContext executionContext,
+            TableToken tableToken,
+            @Nullable ViewRead viewRead,
+            ObjList<CharSequence> columnNames,
+            boolean isUpdate
+    ) throws SqlException {
+        final SecurityContext securityContext = executionContext.getSecurityContext();
+        if (viewRead != null) {
+            final CairoEngine engine = executionContext.getCairoEngine();
+            final ViewDefinition view = engine.getViewGraph().getViewDefinition(engine.verifyTableName(viewRead.getName()));
+            if (view == null) {
+                throw SqlException.viewDoesNotExist(viewRead.getPosition(), viewRead.getName());
+            }
+            securityContext.authorizeSelect(view);
+            removeLentColumns(engine, securityContext, view, viewRead, tableToken.getTableName(), columnNames);
+            if (columnNames.size() > 0) {
+                securityContext.authorizeSelect(tableToken, columnNames);
+            }
+        } else if (columnNames.size() > 0) {
+            securityContext.authorizeSelect(tableToken, columnNames);
+        } else if (!isUpdate) {
+            securityContext.authorizeSelectOnAnyColumn(tableToken);
         }
     }
 

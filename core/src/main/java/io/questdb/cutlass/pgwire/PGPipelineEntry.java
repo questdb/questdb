@@ -525,7 +525,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     msgParseDefineBindVariableTypes(sqlExecutionContext.getBindVariableService());
                 }
                 CompiledQuery cq = compiler.compile(sqlText, sqlExecutionContext);
-                selectCacheKey.setCompiledBy(compiler);
                 // copy actual bind variable types as supplied by the client + defined by the SQL compiler
                 msgParseCopyOutTypeDescriptionTypeOIDs(sqlExecutionContext.getBindVariableService());
                 setupEntryAfterSQLCompilation(sqlExecutionContext, taiPool, cq);
@@ -1492,7 +1491,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     private void ensureCompiledQuery() {
         if (compiledQuery == null) {
-            compiledQuery = new CompiledQueryImpl(engine);
+            compiledQuery = new CompiledQueryImpl(engine, false);
         }
     }
 
@@ -3402,6 +3401,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             WeakSelfReturningObjectPool<TypesAndInsert> taiPool,
             CompiledQuery cq
     ) throws PGMessageProcessingException {
+        selectCacheKey.ofCompiled(cq);
         sqlExecutionContext.storeTelemetry(cq.getType(), TelemetryOrigin.POSTGRES);
         this.sqlType = cq.getType();
         selectIsCacheable = true;

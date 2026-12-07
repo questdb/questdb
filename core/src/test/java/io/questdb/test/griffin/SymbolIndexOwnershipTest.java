@@ -148,6 +148,26 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParallelCoveredFilterInstantiationFailureClosesInputsOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE covered_filter (s SYMBOL INDEX TYPE POSTING INCLUDE (id), id INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO covered_filter VALUES ('A', 1, 1), ('A', 2, 2), ('B', 3, 3), ('A', 3, 4)");
+            final String sql = "SELECT s, id FROM covered_filter WHERE s = 'A' AND owned_long(id::LONG) > 1 AND id::STRING ~ '[13]'";
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Async Filter", "CoveringIndex on: s")
+                        .returns("""
+                                s\tid
+                                A\t3
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testSingleKeyFilteredConstructionFailureClosesInputsOnce() throws Exception {
         assertMemoryLeak(() -> {
             try (ConstructionFailureEngine failing = new ConstructionFailureEngine(temp.newFolder().getAbsolutePath())) {

@@ -89,6 +89,11 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
     }
 
     @Override
+    public boolean isFrameEndValue() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

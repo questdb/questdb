@@ -103,7 +103,7 @@ final class JoinOrdering implements OptimiserPass {
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
         columnReads.of(plan, readColumnIds);
-        orderJoins(plan, context.getExecutionContext().isTimestampRequired());
+        orderJoins(plan, context.isTimestampRequired());
         return plan;
     }
 

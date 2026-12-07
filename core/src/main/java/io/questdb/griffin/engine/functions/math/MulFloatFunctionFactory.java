@@ -54,6 +54,11 @@ public class MulFloatFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function left = args.getQuick(0);
         final Function right = args.getQuick(1);

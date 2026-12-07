@@ -2438,46 +2438,59 @@ public class SampleByFillTest extends AbstractCairoTest {
                         (2, 'q', 20.0, '2024-01-01T03:30'),
                         (4, 'r', 40.0, '2024-01-01T04:00')
                     """);
-            final String rightJoin = " FROM c l RIGHT JOIN d r ON l.k = r.k";
+            // A sub-query over c designates the same timestamp, so it NULL-extends and buckets the same rows.
+            for (String left : new String[]{"c", "(SELECT * FROM c)"}) {
+                final String rightJoin = " FROM " + left + " l RIGHT JOIN d r ON l.k = r.k";
 
-            assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h")
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            ts\tc\tv
-                            \t2\t70.0
-                            2024-01-01T00:00:00.000000Z\t1\t10.0
-                            2024-01-01T03:00:00.000000Z\t1\t20.0
-                            """);
+                assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h")
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tc\tv
+                                \t2\t70.0
+                                2024-01-01T00:00:00.000000Z\t1\t10.0
+                                2024-01-01T03:00:00.000000Z\t1\t20.0
+                                """);
 
-            final String error = "SAMPLE BY designated timestamp cannot be NULL";
-            for (String fill : new String[]{"FILL(NULL)", "FILL(PREV)", "FILL(0, 0)"}) {
-                assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h " + fill)
+                final String error = "SAMPLE BY designated timestamp cannot be NULL";
+                for (String fill : new String[]{"FILL(NULL)", "FILL(PREV)", "FILL(0, 0)"}) {
+                    assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h " + fill)
+                            .failsWith(error);
+                    assertQuery("SELECT l.ts, r.s, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h " + fill + " ORDER BY l.ts, r.s")
+                            .failsWith(error);
+                    assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " WHERE l.ts IS NULL SAMPLE BY 1h " + fill)
+                            .failsWith(error);
+                }
+                assertQuery("SELECT l.ts, count() c, sum(r.v) v FROM " + left + " l FULL JOIN d r ON l.k = r.k SAMPLE BY 1h FILL(NULL)")
                         .failsWith(error);
-                assertQuery("SELECT l.ts, r.s, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h " + fill + " ORDER BY l.ts, r.s")
+                assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '00:15'")
                         .failsWith(error);
-                assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " WHERE l.ts IS NULL SAMPLE BY 1h " + fill)
+                assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1d FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                         .failsWith(error);
+
+                // FROM-TO filters on l.ts, which excludes the NULL-timestamp rows
+                assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T05:00' FILL(NULL)")
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tc\tv
+                                2024-01-01T00:00:00.000000Z\t1\t10.0
+                                2024-01-01T01:00:00.000000Z\tnull\tnull
+                                2024-01-01T02:00:00.000000Z\tnull\tnull
+                                2024-01-01T03:00:00.000000Z\t1\t20.0
+                                2024-01-01T04:00:00.000000Z\tnull\tnull
+                                """);
+
+                // a time zone only execution knows converts a sub-day FROM in the SAMPLE BY cursor, which buckets
+                // only a designated timestamp
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "Asia/Kolkata");
+                for (String join : new String[]{rightJoin, " FROM " + left + " l FULL JOIN d r ON l.k = r.k"}) {
+                    final String query = "SELECT l.ts, count() c, sum(r.v) v" + join + " SAMPLE BY 1h FROM '2024-01-01' ALIGN TO CALENDAR TIME ZONE $1";
+                    assertQuery(query).fails(query.indexOf("1h"), "Sample by requires a designated TIMESTAMP");
+                }
+                bindVariableService.clear();
             }
-            assertQuery("SELECT l.ts, count() c, sum(r.v) v FROM c l FULL JOIN d r ON l.k = r.k SAMPLE BY 1h FILL(NULL)")
-                    .failsWith(error);
-            assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '00:15'")
-                    .failsWith(error);
-            assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1d FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
-                    .failsWith(error);
-
-            // FROM-TO filters on l.ts, which excludes the NULL-timestamp rows
-            assertQuery("SELECT l.ts, count() c, sum(r.v) v" + rightJoin + " SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T05:00' FILL(NULL)")
-                    .timestamp("ts")
-                    .noRandomAccess()
-                    .returns("""
-                            ts\tc\tv
-                            2024-01-01T00:00:00.000000Z\t1\t10.0
-                            2024-01-01T01:00:00.000000Z\tnull\tnull
-                            2024-01-01T02:00:00.000000Z\tnull\tnull
-                            2024-01-01T03:00:00.000000Z\t1\t20.0
-                            2024-01-01T04:00:00.000000Z\tnull\tnull
-                            """);
         });
     }
 
@@ -4236,7 +4249,7 @@ public class SampleByFillTest extends AbstractCairoTest {
     public void testRoutingFromBindVariableKeepsSampleByCursor() throws Exception {
         assertMemoryLeak(() -> {
             // A bind variable as the FROM lower bound keeps the Sample By cursor
-            // (SampleByBinder.requiresSampleByCursor); the unified fill cursor fills it.
+            // (GroupingPlan.isSampleByCursorRequired); the unified fill cursor fills it.
             execute("CREATE TABLE x (val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO x VALUES " +
                     "(1.0, '2024-01-01T00:00:00.000000Z')," +

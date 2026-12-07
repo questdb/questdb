@@ -31,7 +31,7 @@ import io.questdb.griffin.SqlException;
  * Clearing a node releases its own references, never its inputs or expressions.
  */
 public abstract sealed class LogicalPlan implements PlanFactSource
-        permits UnaryPlan, FunctionSourcePlan, HorizonJoinPlan, JoinPlan, ReadPlan, ScanPlan, SetOperationPlan, WindowJoinPlan {
+        permits HorizonJoinPlan, JoinPlan, LeafPlan, SetOperationPlan, UnaryPlan, WindowJoinPlan {
     private final OutputSchema output = new OutputSchema();
     private RowCopy outputCopy;
     private int position = -1;
@@ -80,11 +80,33 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         return stage == null || stage.isRewritten();
     }
 
+    /**
+     * The input at {@code index}, from 0 to {@link #inputCount()} exclusive, never null: each plan requires its inputs
+     * on entry, and a join counts only the steps that read an input.
+     */
     public abstract LogicalPlan inputAt(int index);
 
     public abstract int inputCount();
 
     public abstract void replaceInput(int index, LogicalPlan input);
+
+    /**
+     * Replaces the input {@code input}, which the plan holds by identity, with {@code replacement}, and leaves the plan
+     * as it is when they are the same node, so a {@link ForwardingPlan} derives its output again only over a new input.
+     */
+    public final void replaceInput(LogicalPlan input, LogicalPlan replacement) {
+        if (replacement == input) {
+            return;
+        }
+        boolean isReplaced = false;
+        for (int i = 0, n = inputCount(); i < n; i++) {
+            if (inputAt(i) == input) {
+                replaceInput(i, replacement);
+                isReplaced = true;
+            }
+        }
+        assert isReplaced : "not an input of the plan";
+    }
 
     /**
      * Rewrites the inputs of the plan, depth first, replacing each input the rewriter replaces, and then the plan;
@@ -93,14 +115,27 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     public final LogicalPlan rewriteBottomUp(PlanRewriter rewriter) throws SqlException {
         for (int i = 0, n = inputCount(); i < n; i++) {
             final LogicalPlan input = inputAt(i);
-            if (input != null) {
-                final LogicalPlan rewritten = input.rewriteBottomUp(rewriter);
-                if (rewritten != input) {
-                    replaceInput(i, rewritten);
-                }
+            final LogicalPlan rewritten = input.rewriteBottomUp(rewriter);
+            if (rewritten != input) {
+                replaceInput(i, rewritten);
             }
         }
         return rewriter.rewrite(this);
+    }
+
+    /**
+     * Replaces each input of the plan with the node the rewriter returns for it, and keeps an input the rewriter
+     * returns itself for, see {@link #replaceInput(LogicalPlan, LogicalPlan)}; the rewriter sees each input once, in
+     * input order, and never the plan itself.
+     */
+    public final void rewriteInputs(PlanRewriter rewriter) throws SqlException {
+        for (int i = 0, n = inputCount(); i < n; i++) {
+            final LogicalPlan input = inputAt(i);
+            final LogicalPlan rewritten = rewriter.rewrite(input);
+            if (rewritten != input) {
+                replaceInput(i, rewritten);
+            }
+        }
     }
 
     public void setOutputCopy(RowCopy outputCopy) {
@@ -123,23 +158,30 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         visitor.fact("position", position);
     }
 
+    /**
+     * Visits what the plan reads to compute its output column at {@code outputIndex}: the expression that computes the
+     * column, or the input column it passes on under the same id. What the plan reads for all of its columns alike, such
+     * as the predicate of a filter, the keys of a sort or the grid of a SAMPLE BY, see {@link #visitReads}, is no read
+     * of one column. The visit only reads: the visitor returns what it visits, see {@link PlanExpressionVisitor}.
+     */
+    public abstract void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor);
+
     @Override
     public void visitReads(PlanExpressionVisitor visitor) {
     }
 
     /**
      * Visits the inputs of the plan, depth first, and then the plan, so a visitor may rewrite a node whose inputs it
-     * has visited; returns false when the visitor stops the walk. A visitor's {@link TreeWalk#SKIP_CHILDREN} acts as
-     * {@link TreeWalk#CONTINUE}: the children are visited first.
+     * has visited; returns false when the visitor stops the walk.
      */
-    public final boolean walkBottomUp(PlanVisitor visitor) {
+    public final boolean walkBottomUp(BottomUpPlanVisitor visitor) {
         for (int i = 0, n = inputCount(); i < n; i++) {
             final LogicalPlan input = inputAt(i);
             if (input != null && !input.walkBottomUp(visitor)) {
                 return false;
             }
         }
-        return visitor.visit(this) != TreeWalk.STOP;
+        return visitor.visit(this);
     }
 
     /**
@@ -147,7 +189,7 @@ public abstract sealed class LogicalPlan implements PlanFactSource
      * visitor stops the walk.
      */
     public final boolean walkTopDown(PlanVisitor visitor) {
-        final int action = visitor.visit(this);
+        final TreeWalk action = visitor.visit(this);
         if (action == TreeWalk.STOP) {
             return false;
         }
@@ -176,5 +218,13 @@ public abstract sealed class LogicalPlan implements PlanFactSource
      */
     protected final void checkRewritable(String rewrite) {
         PlanFacts.checkRewritable(stage, rewrite);
+    }
+
+    /**
+     * Visits the read of the output column at {@code outputIndex} that the plan passes on from an input, which reads
+     * the input column of the same id, see {@link #visitOutputReads}.
+     */
+    protected final void visitPassedRead(int outputIndex, PlanExpressionVisitor visitor) {
+        visitor.visitColumnId(getOutput().getColumnId(outputIndex), -1);
     }
 }

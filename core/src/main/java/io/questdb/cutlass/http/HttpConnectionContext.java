@@ -475,8 +475,8 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     }
 
     /**
-     * Returns the select cache key of the SQL text and the variables the client declared outside it, in the scope and
-     * for the planner the key holds, see {@link SelectCacheKey#key(CharSequence, CharSequence)}.
+     * Returns the select cache key of the SQL text and the variables the client declared outside it, see
+     * {@link SelectCacheKey#key(CharSequence, CharSequence)}.
      */
     public CharSequence getSelectCacheKey(SelectCacheKey key, CharSequence sqlText, CharSequence variables) {
         if (getSelectCache() == HttpServer.NO_OP_CACHE) {
@@ -484,6 +484,16 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             return sqlText;
         }
         return key.key(sqlText, variables);
+    }
+
+    /**
+     * Returns the select cache key a statement's factory goes back to the cache under: the key the lookup of the
+     * statement built, see {@link SelectCacheKey#builtKey()}, else the key of the SQL text and the variables, see
+     * {@link #getSelectCacheKey}.
+     */
+    public CharSequence getSelectCacheReturnKey(SelectCacheKey key, CharSequence sqlText, CharSequence variables) {
+        final CharSequence builtKey = key.builtKey();
+        return builtKey != null ? builtKey : getSelectCacheKey(key, sqlText, variables);
     }
 
     public @NotNull StringSink getSessionIdSink() {

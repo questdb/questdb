@@ -74,11 +74,11 @@ public class WindowJoinOnClauseTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             assertExceptionNoLeakCheck("SELECT t.x, sum(y) s FROM t WINDOW JOIN (SELECT ts, k m, y FROM v) ON (zz)" + RANGE,
-                    71, "Invalid column: t.zz");
+                    71, "Invalid column: zz");
             assertExceptionNoLeakCheck("SELECT sum(y) s FROM t WINDOW JOIN (SELECT ts, k m, y FROM v) ON (x)" + RANGE,
-                    66, "Invalid column: _xQdbA1.x");
+                    66, "Invalid column: x");
             assertExceptionNoLeakCheck("SELECT t.x, sum(y) s FROM t WINDOW JOIN (SELECT ts, k m, y FROM v) ON (y)" + RANGE,
-                    71, "Invalid column: t.y");
+                    71, "Invalid column: y");
         });
     }
 
@@ -119,6 +119,34 @@ public class WindowJoinOnClauseTest extends AbstractCairoTest {
                     "SELECT x, sum(y) s FROM t WINDOW JOIN (SELECT ts, k m, y FROM v) w ON (m)",
                     "SELECT x, sum(y) s FROM (SELECT ts, x, m FROM t) WINDOW JOIN (SELECT ts, k m, y FROM v) ON (m)",
                     "SELECT x, sum(y) s FROM (SELECT ts, x, m FROM t) WINDOW JOIN v ON (m)",
+            };
+            for (String query : queries) {
+                assertQuery(query + RANGE)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testShorthandUnderAnyNames() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String expected = """
+                    x\ts
+                    1\t10
+                    2\t20
+                    """;
+            final String[] queries = {
+                    "SELECT x, sum(y) s FROM t \"a\"\"b\" WINDOW JOIN v \"c\"\"d\" ON (m)",
+                    "SELECT x, sum(y) s FROM t \"\"\"a\"\"\" WINDOW JOIN v \"\"\"c\"\"\" ON (m)",
+                    "SELECT x, sum(y) s FROM t \"a.b\" WINDOW JOIN v \"c.d\" ON (m)",
+                    "SELECT x, sum(y) s FROM t \"Select\" WINDOW JOIN v \"From\" ON (m)",
+                    "SELECT x, sum(y) s FROM t \"$1\" WINDOW JOIN v \"$2\" ON (\"M\")",
+                    "SELECT x, sum(y) s FROM (SELECT ts, x, m \"m.m\" FROM t) a WINDOW JOIN (SELECT ts, m \"m.m\", y FROM v) b ON (\"m.m\")",
+                    "SELECT x, sum(y) s FROM (SELECT ts, x, m \"m\"\"m\" FROM t) a WINDOW JOIN (SELECT ts, m \"m\"\"m\", y FROM v) b ON (\"m\"\"m\")",
+                    "SELECT x, sum(y) s FROM (SELECT ts, x, m \"$1\" FROM t) \"a\"\"b\" WINDOW JOIN (SELECT ts, m \"$1\", y FROM v) ON (\"$1\")",
             };
             for (String query : queries) {
                 assertQuery(query + RANGE)

@@ -121,6 +121,38 @@ public final class TableFunctionTestUtils {
         engine.getFunctionFactoryCache().getFactories().put(functionName, descriptors);
     }
 
+    /**
+     * Registers {@code pass_cursor(C)}, a table function that returns the rows of its cursor argument, a sub-query
+     * binding compiles.
+     */
+    public static void registerPassCursor(CairoEngine engine) throws SqlException {
+        final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return "pass_cursor(C)";
+            }
+
+            @Override
+            public boolean isCursor() {
+                return true;
+            }
+
+            @Override
+            public Function newInstance(
+                    int position,
+                    ObjList<Function> args,
+                    IntList argPositions,
+                    CairoConfiguration configuration,
+                    SqlExecutionContext executionContext
+            ) {
+                return args.getQuick(0);
+            }
+        }));
+        Assert.assertNull(engine.getFunctionFactoryCache().getFactories().get("pass_cursor"));
+        engine.getFunctionFactoryCache().getFactories().put("pass_cursor", descriptors);
+    }
+
     public static void unregister(CairoEngine engine, String functionName) {
         engine.getFunctionFactoryCache().getFactories().remove(functionName);
     }

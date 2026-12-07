@@ -104,7 +104,7 @@ final class DecorrelationVerifier {
         return source < 0 ? -1 : steps.indexOf(join.getInputs().getQuick(source));
     }
 
-    private int checkCarriers(LogicalPlan plan) {
+    private TreeWalk checkCarriers(LogicalPlan plan) {
         if (plan instanceof JoinPlan join) {
             reachedSteps.addAll(join.getInputs());
             final ObjList<JoinInput> steps = LogicalPlans.orderedSteps(join);
@@ -137,7 +137,7 @@ final class DecorrelationVerifier {
         recordedSteps.clear();
     }
 
-    private int recordSteps(LogicalPlan plan) {
+    private TreeWalk recordSteps(LogicalPlan plan) {
         if (plan instanceof JoinPlan join) {
             for (int i = 0, n = join.getInputs().size(); i < n; i++) {
                 final JoinInput step = join.getInputs().getQuick(i);

@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.LongFunction;
@@ -70,6 +71,36 @@ public class SqlWindowGenerationOwnershipTest extends AbstractCairoTest {
                 Assert.assertEquals(1, base.closeCount);
                 Assert.assertEquals(1, ordered.closeCount);
                 Assert.assertEquals(1, natural.closeCount);
+            }
+        });
+    }
+
+    @Test
+    public void testInstantiationFailureFreesFunctionsOfEarlierSortGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE wt (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO wt VALUES
+                        ('a', 1, '2024-01-01'),
+                        ('a', 3, '2024-01-02'),
+                        ('b', 2, '2024-01-03'),
+                        ('a', 2, '2024-01-04')
+                    """);
+            final String sql = "SELECT s, v, row_number() OVER (PARTITION BY s ORDER BY v DESC) rn, "
+                    + "sum(owned_long(v)) OVER (PARTITION BY s) total FROM wt";
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                s\tv\trn\ttotal
+                                a\t1\t3\t6.0
+                                a\t3\t1\t6.0
+                                b\t2\t1\t2.0
+                                a\t2\t2\t6.0
+                                """);
             }
         });
     }

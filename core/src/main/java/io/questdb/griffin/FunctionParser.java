@@ -26,9 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.std.IntList;
@@ -50,9 +48,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private final IntList mutableArgPositions;
     private final ObjList<Function> mutableArgs;
     private final IntStack positionStack;
+    private final FunctionResolver.Resolution resolution = new FunctionResolver.Resolution();
     private final FunctionResolver resolver;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
-    private SqlCompilerImpl compiler;
     private RecordMetadata metadata;
     private SqlExecutionContext sqlExecutionContext;
 
@@ -97,6 +95,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     @Override
     public void clear() {
         resolver.clear();
+        resolution.clear();
         this.positionStack.clear();
         this.functionStack.clear();
         this.sqlExecutionContext = null;
@@ -122,9 +121,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
      * When node type is {@link ExpressionNode#CONSTANT} a constant function is returned. Type of constant is
      * inferred from value of node token.
      * <p>
-     * When node type is {@link ExpressionNode#QUERY} a cursor function is returned. Cursor function can be wrapping
-     * stateful instance of {@link RecordCursorFactory} that has to be closed when disposed of.
-     * Such instances are added to the supplied list of {@link java.io.Closeable} items.
+     * A sub-query, an {@link ExpressionNode#QUERY} node, is not supported.
      * <p>
      * For any other node type a function instance is created using {@link FunctionFactory}
      *
@@ -138,7 +135,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
      *                      <li>parameter not found</li>
      *                      <li>unknown function name</li>
      *                      <li>function argument mismatch</li>
-     *                      <li>sql compilation errors in case of lambda</li>
+     *                      <li>sub-query</li>
      *                      </ul>
      */
     public Function parseFunction(
@@ -198,8 +195,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     functionStack.push(resolver.createConstant(node.position, node.token, sqlExecutionContext));
                     break;
                 case ExpressionNode.QUERY:
-                    functionStack.push(createCursorFunction(node));
-                    break;
+                    throw SqlException.$(node.position, "sub-query is not supported in this context");
                 default:
                     // lookup zero arg function from symbol table
                     functionStack.push(createFunction(node, null, null));
@@ -234,40 +230,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         positionStack.push(node.position);
     }
 
-    private Function createCursorFunction(ExpressionNode node) throws SqlException {
-        assert node.queryModel != null;
-        if (compiler == null) {
-            throw SqlException.$(node.position, "sub-query is not supported in this context");
-        }
-        return new CursorFunction(compiler.compileSubqueryFactory(node.queryModel, node.position, sqlExecutionContext));
-    }
-
     private Function createFunction(
             ExpressionNode node,
             @Transient ObjList<Function> args,
             @Transient IntList argPositions
     ) throws SqlException {
         final ExpressionNode literal = node.paramCount == 2 && node.lhs.type == ExpressionNode.CONSTANT ? node.lhs : null;
-        final Function cast = resolver.resolveCastOrOverload(node.token, node.position, args, argPositions,
+        return resolver.createCall(resolution, node.token, node.position, args, argPositions,
                 literal != null ? literal.token : null, literal != null ? literal.position : 0, sqlExecutionContext);
-        if (cast != null) {
-            return cast;
-        }
-        final FunctionFactoryDescriptor overload = resolver.getSelectedOverload();
-        resolver.coerceArguments(overload, node.position, node.token, args, argPositions, FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
-        resolver.convertTemporalText(overload, args, argPositions);
-        return resolver.createFunction(overload, node.position, node.token, args, argPositions, sqlExecutionContext);
-    }
-
-    /**
-     * Installs the compiler that compiles the sub-queries met outside function binding while it binds a statement,
-     * e.g. in table-function arguments, or while code generation re-creates a table-function source, and returns the
-     * previous one for the caller to restore.
-     */
-    SqlCompilerImpl swapCompiler(SqlCompilerImpl compiler) {
-        final SqlCompilerImpl previous = this.compiler;
-        this.compiler = compiler;
-        return previous;
     }
 
     static {

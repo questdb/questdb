@@ -30,7 +30,7 @@ import io.questdb.std.ObjectFactory;
 /**
  * A prepared table-function relation; executable ownership belongs to the compiler.
  */
-public final class FunctionSourcePlan extends LogicalPlan {
+public final class FunctionSourcePlan extends LeafPlan {
     public static final ObjectFactory<FunctionSourcePlan> FACTORY = FunctionSourcePlan::new;
     private final OutputSchema recordSchema = new OutputSchema();
     private final IntList sourceColumnIndexes = new IntList();
@@ -131,16 +131,6 @@ public final class FunctionSourcePlan extends LogicalPlan {
         return hasExternalDataSource;
     }
 
-    @Override
-    public LogicalPlan inputAt(int index) {
-        throw new IndexOutOfBoundsException("function source has no input: " + index);
-    }
-
-    @Override
-    public int inputCount() {
-        return 0;
-    }
-
     /**
      * True when every cursor the source opens within one execution yields the same rows in the same order.
      */
@@ -181,17 +171,16 @@ public final class FunctionSourcePlan extends LogicalPlan {
         return this;
     }
 
-    @Override
-    public void replaceInput(int index, LogicalPlan input) {
-        throw new IndexOutOfBoundsException("function source has no input: " + index);
-    }
-
     public void setAdministrativeFact(RequirementFact fact) {
         administrativeFact = fact;
     }
 
     public void setDeterministic(boolean isDeterministic) {
         this.isDeterministic = isDeterministic;
+    }
+
+    public void setEmpty(boolean isEmpty) {
+        this.isEmpty = isEmpty;
     }
 
     public void setExternalDataSource(boolean hasExternalDataSource) {
@@ -202,24 +191,29 @@ public final class FunctionSourcePlan extends LogicalPlan {
         nonDeterministicFact = fact;
     }
 
-    /**
-     * Records the physical properties of the source factory.
-     */
-    public void setPhysicalProperties(boolean isEmpty, boolean isRandomAccess, boolean isPageFrameSupported,
-                                      PhysicalProperties.ScanDirection scanDirection, int orderedColumnIndex) {
-        this.isEmpty = isEmpty;
-        this.isRandomAccess = isRandomAccess;
+    public void setPageFrameSupported(boolean isPageFrameSupported) {
         this.isPageFrameSupported = isPageFrameSupported;
-        this.scanDirection = scanDirection;
-        this.orderedColumnIndex = orderedColumnIndex;
     }
 
     public void setProjectable(boolean isProjectable) {
         this.isProjectable = isProjectable;
     }
 
+    public void setRandomAccess(boolean isRandomAccess) {
+        this.isRandomAccess = isRandomAccess;
+    }
+
     public void setRecordName(CharSequence recordName) {
         this.recordName = recordName;
+    }
+
+    /**
+     * Records the order the source factory emits its rows in, see {@link #getScanDirection()}, and the column whose
+     * values follow it, see {@link #getOrderedColumnIndex()}.
+     */
+    public void setScanOrder(PhysicalProperties.ScanDirection scanDirection, int orderedColumnIndex) {
+        this.scanDirection = scanDirection;
+        this.orderedColumnIndex = orderedColumnIndex;
     }
 
     @Override

@@ -166,7 +166,7 @@ public class LiveViewValidationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
 
-            // Single-partition OVER () - the O(1)-state hole validateLiveViewAnchors
+            // Single-partition OVER () - the O(1)-state hole the bare-unbounded rule
             // leaves open for non-ranking shapes.
             assertUnanchoredRankingRejected("SELECT ts, x, row_number() OVER () AS rn FROM base", "row_number");
             assertUnanchoredRankingRejected("SELECT ts, x, row_number() OVER (ORDER BY ts) AS rn FROM base", "row_number");
@@ -209,9 +209,9 @@ public class LiveViewValidationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, y DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
 
-            // The single-partition hole validateLiveViewAnchors leaves open for
-            // O(1)-state windows: no PARTITION BY, so its bare-unbounded rule
-            // never fires, and the frame is the unbounded default.
+            // The single-partition hole the bare-unbounded rule leaves open for
+            // O(1)-state windows: no PARTITION BY, so it never fires, and the
+            // frame is the unbounded default.
             assertUnboundedFrameStartRejected("SELECT ts, x, sum(x) OVER () AS s FROM base", "sum");
             assertUnboundedFrameStartRejected("SELECT ts, x, avg(x) OVER (ORDER BY ts) AS a FROM base", "avg");
             // Case-insensitive token match.

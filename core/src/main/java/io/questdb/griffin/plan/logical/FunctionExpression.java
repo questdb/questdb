@@ -108,6 +108,14 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     /**
+     * The binary comparison the call computes, as its overload declares it, see
+     * {@link FunctionFactoryDescriptor#getComparisonOperator()}; null for any other call.
+     */
+    public ComparisonOperator getComparisonOperator() {
+        return overload.getComparisonOperator();
+    }
+
+    /**
      * The value the aggregate reports over a group of no rows, as its factory declares it.
      */
     public FunctionFactory.EmptyGroupValue getEmptyGroupValue() {
@@ -141,6 +149,14 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     /**
+     * The match the call tests between its first argument and its second, as its factory declares it, see
+     * {@link FunctionFactory#getPatternMatch()}.
+     */
+    public FunctionFactory.PatternMatch getPatternMatch() {
+        return overload.getFactory().getPatternMatch();
+    }
+
+    /**
      * The argument the function built for the call reads its timestamp from, -1 when that function is no monotonic
      * timestamp function, as the factory declares it, see
      * {@link io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory#getTimestampArgumentIndex}.
@@ -168,6 +184,14 @@ public final class FunctionExpression extends BoundExpression {
         return overload.isAnd();
     }
 
+    /**
+     * Whether the overload of the call is a cast, see {@link FunctionFactoryDescriptor#isCast()}, whether the query
+     * spells it or the resolver inserted it as a conversion, see {@link #isConversion()}.
+     */
+    public boolean isCast() {
+        return overload.isCast();
+    }
+
     public boolean isEquality() {
         return overload.isEquality();
     }
@@ -182,6 +206,14 @@ public final class FunctionExpression extends BoundExpression {
 
     public boolean isNot() {
         return overload.isNot();
+    }
+
+    /**
+     * Whether the call is NULL whenever an argument is NULL, as its factory declares it, see
+     * {@link FunctionFactory#isNullPropagating()}.
+     */
+    public boolean isNullPropagating() {
+        return overload.getFactory().isNullPropagating();
     }
 
     public boolean isOr() {
@@ -240,8 +272,9 @@ public final class FunctionExpression extends BoundExpression {
         return overload.getFactory().isWindow();
     }
 
-    public void markPolicyPredicate() {
+    public FunctionExpression markPolicyPredicate() {
         isPolicyPredicate = true;
+        return this;
     }
 
     public FunctionExpression markProjectedOffset() {

@@ -28,15 +28,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.NotFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
-import io.questdb.griffin.engine.functions.array.DoubleArrayElemAvgFunctionFactory;
-import io.questdb.griffin.engine.functions.array.DoubleArrayElemMaxFunctionFactory;
-import io.questdb.griffin.engine.functions.array.DoubleArrayElemMinFunctionFactory;
-import io.questdb.griffin.engine.functions.array.DoubleArrayElemSumFunctionFactory;
-import io.questdb.griffin.engine.functions.array.ArrayDimLengthFunctionFactory;
-import io.questdb.griffin.engine.functions.array.DoubleArrayAccessFunctionFactory;
-import io.questdb.griffin.engine.functions.array.DoubleArraySliceFunctionFactory;
 import io.questdb.griffin.engine.functions.conditional.CaseFunctionFactory;
 import io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.str.StringSink;
@@ -47,12 +41,13 @@ public class FunctionFactoryDescriptor {
     private static final int TYPE_MASK = ~(ARRAY_MASK | CONST_MASK);
     private static final IntObjHashMap<String> typeNameMap = new IntObjHashMap<>();
     private final long[] argTypes;
-    private FunctionFactoryDescriptor commutedEquality;
+    private final ComparisonOperator comparisonOperator;
     private final FunctionFactory factory;
     private final boolean isAnd;
     private final boolean isArrayColumnLayoutSensitive;
     private final boolean isArrayElementWiseScalar;
     private final boolean isCase;
+    private final boolean isCast;
     private final boolean isEquality;
     private final boolean isListed;
     private final boolean isNot;
@@ -65,6 +60,7 @@ public class FunctionFactoryDescriptor {
     private final FunctionFactory.OrderDependence orderDependence;
     private final FunctionFactoryDescriptor policyVariant;
     private final int sigArgCount;
+    private FunctionFactoryDescriptor commutedEquality;
 
     public FunctionFactoryDescriptor(FunctionFactory factory) throws SqlException {
         this(factory, RelocatableScalarFactories.contains(factory), FunctionFactoryScanner.isListed(factory));
@@ -85,13 +81,8 @@ public class FunctionFactoryDescriptor {
         this.factory = factory;
         final Class<?> factoryClass = factory.getClass();
         this.isAnd = factoryClass == AndFunctionFactory.class;
-        this.isArrayColumnLayoutSensitive = factoryClass == DoubleArrayAccessFunctionFactory.class
-                || factoryClass == DoubleArraySliceFunctionFactory.class
-                || factoryClass == ArrayDimLengthFunctionFactory.class;
-        this.isArrayElementWiseScalar = factoryClass == DoubleArrayElemAvgFunctionFactory.class
-                || factoryClass == DoubleArrayElemMaxFunctionFactory.class
-                || factoryClass == DoubleArrayElemMinFunctionFactory.class
-                || factoryClass == DoubleArrayElemSumFunctionFactory.class;
+        this.isArrayColumnLayoutSensitive = factory.isArrayColumnLayoutSensitive();
+        this.isArrayElementWiseScalar = factory.isArrayElementWiseScalar();
         this.isCase = factoryClass == CaseFunctionFactory.class;
         this.isListed = isListed;
         this.isNot = factoryClass == NotFunctionFactory.class;
@@ -148,7 +139,9 @@ public class FunctionFactoryDescriptor {
         }
         this.argTypes = types;
         this.sigArgCount = typeCount;
-        this.isEquality = sigArgCount == 2 && "=".equals(name);
+        this.comparisonOperator = sigArgCount == 2 ? ComparisonOperator.of(name) : null;
+        this.isCast = "cast".equals(name);
+        this.isEquality = comparisonOperator == ComparisonOperator.EQUAL;
         this.isRowCount = sigArgCount == 0 && factory.isGroupBy() && factory.isNonNullRowCount();
         final FunctionFactory variant = factory.getPolicyVariant();
         this.policyVariant = variant == factory ? this : new FunctionFactoryDescriptor(variant, isRelocatableScalar, isListed);
@@ -317,6 +310,15 @@ public class FunctionFactoryDescriptor {
         return commutedEquality;
     }
 
+    /**
+     * The binary comparison the overload computes, {@code =}, {@code !=}, {@code <}, {@code <=}, {@code >} or
+     * {@code >=}, which the function list registers under its operator, the aliases the cache derives from a
+     * comparison included; null for any other overload.
+     */
+    public ComparisonOperator getComparisonOperator() {
+        return comparisonOperator;
+    }
+
     void setCommutedEquality(FunctionFactoryDescriptor descriptor) {
         commutedEquality = descriptor;
         if (policyVariant != this) {
@@ -366,6 +368,14 @@ public class FunctionFactoryDescriptor {
 
     public boolean isCase() {
         return isCase;
+    }
+
+    /**
+     * Whether the overload is a cast, which the function list registers under {@code cast}: the call converts its
+     * first argument to the type its second names.
+     */
+    public boolean isCast() {
+        return isCast;
     }
 
     public boolean isEquality() {

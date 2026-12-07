@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -106,7 +107,7 @@ public final class LiveViewLegacyAnchor {
             }
             partitionColumnIndexes.add(index);
         }
-        final Function function = parseFunction(configuration, functionFactoryCache, anchorNode, windowInputMetadata, executionContext);
+        final Function function = parseFunction(configuration, functionFactoryCache, anchorNode, windowInputMetadata, LiveViewCompileMode.REFRESH, executionContext);
         try {
             final int timestampIndex = windowInputMetadata.getTimestampIndex();
             return new LiveViewAnchor(
@@ -141,7 +142,7 @@ public final class LiveViewLegacyAnchor {
             final ExpressionNode anchorNode = compiler.parseExpression(anchor.anchorExpressionSql);
             // ExpressionNode.toSqlSink() quotes every name that had quotes, so the text holds a token
             assert anchorNode != null : anchor.anchorExpressionSql;
-            anchorFn = parseFunction(configuration, functionFactoryCache, anchorNode, baseScanMetadata, executionContext);
+            anchorFn = parseFunction(configuration, functionFactoryCache, anchorNode, baseScanMetadata, LiveViewCompileMode.CREATE, executionContext);
         } catch (SqlException e) {
             e.setPosition(anchor.anchorExpressionPosition);
             throw e;
@@ -352,15 +353,16 @@ public final class LiveViewLegacyAnchor {
             FunctionFactoryCache functionFactoryCache,
             ExpressionNode anchorNode,
             RecordMetadata metadata,
+            LiveViewCompileMode mode,
             SqlExecutionContext executionContext
     ) throws SqlException {
         final FunctionParser functionParser = new FunctionParser(configuration, functionFactoryCache);
-        final boolean isLiveViewCompile = executionContext.isLiveViewCompile();
-        executionContext.setLiveViewCompile(true);
+        final LiveViewCompileMode previousMode = executionContext.getLiveViewCompileMode();
+        executionContext.setLiveViewCompileMode(mode);
         try {
             return functionParser.parseFunction(anchorNode, metadata, executionContext);
         } finally {
-            executionContext.setLiveViewCompile(isLiveViewCompile);
+            executionContext.setLiveViewCompileMode(previousMode);
         }
     }
 

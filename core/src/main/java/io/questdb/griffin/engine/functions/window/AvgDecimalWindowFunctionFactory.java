@@ -127,6 +127,11 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
     }
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

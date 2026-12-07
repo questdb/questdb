@@ -26,10 +26,9 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
-import io.questdb.griffin.FunctionFactoryCache;
-import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
@@ -626,10 +625,11 @@ public final class LogicalPlans {
     }
 
     /**
-     * True when the call is GROUPING() or GROUPING_ID(), whose value the grouping set of the row decides.
+     * True when the call is GROUPING() or GROUPING_ID(), whose value the grouping set of the row decides: only their
+     * factories indicate grouping sets.
      */
     public static boolean isGroupingCall(FunctionExpression call) {
-        return call.isAggregate() && (SqlKeywords.isGroupingKeyword(call.getName()) || SqlKeywords.isGroupingIdKeyword(call.getName()));
+        return call.getOverload().getFactory().isGroupingSetIndicator();
     }
 
     /**
@@ -637,9 +637,9 @@ public final class LogicalPlans {
      * {@link #isInputOrderRead}, and no window is a SUBSAMPLE keep flag, which selects among rows of equal timestamp in
      * their input order.
      */
-    public static boolean isInputOrderIgnored(WindowPlan window, FunctionFactoryCache functionFactoryCache) {
+    public static boolean isInputOrderIgnored(WindowPlan window) {
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
-            if (window.getSpecs().getQuick(i).isSubsampleKeepFlag() || isInputOrderRead(window, i, functionFactoryCache)) {
+            if (window.getSpecs().getQuick(i).isSubsampleKeepFlag() || isInputOrderRead(window, i)) {
                 return false;
             }
         }
@@ -649,15 +649,14 @@ public final class LogicalPlans {
     /**
      * True when the value of the window function at {@code index} depends on the order its input delivers its rows in,
      * the input's own order: its window has no ORDER BY, and the function reads rows by their position, as
-     * {@code row_number()} and {@code lag()} do, rather than ranking them among peers, or aggregates a frame narrower
-     * than the partition.
+     * {@code row_number()} and {@code lag()} do, rather than ranking them among peers or aggregating its frame, see
+     * {@link FunctionFactory#isFrameAggregate()}, or aggregates a frame narrower than the partition.
      */
-    public static boolean isInputOrderRead(WindowPlan window, int index, FunctionFactoryCache functionFactoryCache) {
+    public static boolean isInputOrderRead(WindowPlan window, int index) {
         final WindowSpec spec = window.getSpecs().getQuick(index);
-        final FunctionExpression function = window.getFunctions().getQuick(index);
+        final FunctionFactory factory = window.getFunctions().getQuick(index).getOverload().getFactory();
         return spec.getOrderByColumnIds().size() == 0
-                && (functionFactoryCache.isPureWindowFunction(function.getName()) && !function.getOverload().getFactory().isPeerRanking()
-                || !spec.isPartitionFrame());
+                && (!factory.isFrameAggregate() && !factory.isPeerRanking() || !spec.isPartitionFrame());
     }
 
     /**
@@ -1282,7 +1281,7 @@ public final class LogicalPlans {
      * {@link #SELF_COMPARISON_NONE}.
      */
     public static int selfComparison(FunctionExpression call) {
-        final ComparisonOperator operator = ComparisonOperator.of(call.getName());
+        final ComparisonOperator operator = call.getComparisonOperator();
         if (operator != null && call.getArgumentCount() == 2 && call.argumentAt(0) instanceof ColumnExpression left
                 && call.argumentAt(1) instanceof ColumnExpression right && left.isDirectReference() && right.isDirectReference()
                 && left.getColumnId() == right.getColumnId()) {
@@ -1421,6 +1420,26 @@ public final class LogicalPlans {
         }
         return grouping.hasDirectTableInput() && !(grouping instanceof SampleByPlan sampleBy && sampleBy.getFillModes().size() > 0)
                 ? grouping : null;
+    }
+
+    /**
+     * The column that a timestamp offset, see {@link TimestampOffsetFunctionFactory}, with a constant unit and an INT
+     * literal stride shifts: the column {@code timestampColumnId} by any unit, or another column by a unit that adds a
+     * fixed duration, see {@link #isFixedDurationDateaddUnit}; null for any other expression. A
+     * {@code timestampColumnId} of -1 admits only a fixed-duration unit.
+     */
+    public static @Nullable ColumnExpression timestampOffsetColumn(BoundExpression expression, int timestampColumnId) {
+        final TimestampOffsetFunctionFactory offset = TimestampOffsetFunctionFactory.of(expression);
+        if (offset == null) {
+            return null;
+        }
+        final FunctionExpression call = (FunctionExpression) expression;
+        final BoundExpression unit = call.argumentAt(offset.getOffsetUnitIndex());
+        return unit instanceof ConstantExpression
+                && call.argumentAt(offset.getOffsetStrideIndex()) instanceof ConstantExpression stride && stride.isLiteral()
+                && stride.getDataType() == ColumnType.INT
+                && call.argumentAt(offset.getOffsetTimestampIndex()) instanceof ColumnExpression column
+                && (column.getColumnId() == timestampColumnId || isFixedDurationDateaddUnit(unit)) ? column : null;
     }
 
     /**

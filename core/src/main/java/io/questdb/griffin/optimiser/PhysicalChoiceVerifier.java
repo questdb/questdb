@@ -207,23 +207,15 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the hints of the keyed ASOF step ask for the time-frame scan operator planning records: the dense scan
-     * the {@code asof_dense} hint asks for, else the index or memoized scan of a single key their hints ask for, which
-     * the memoized drive-by hint refines, or the fast scan.
+     * Whether the keyed ASOF step at {@code position} records the time-frame scan operator planning chooses from the
+     * step's hints and the symbol key it records with the scan, see {@link OperatorPlanning#timeFrameScan}, and whether
+     * the mapping recorded on the step's key maps the master's key onto that symbol key, see
+     * {@link OperatorPlanning#isSymbolKeyMapped}.
      */
-    private static boolean isHintedTimeFrameScan(JoinInput.TimeFrameScan scan, JoinInput step) {
-        final int hints = step.getHints();
-        final boolean isDense = (hints & JoinInput.HINT_ASOF_DENSE) != 0;
-        final boolean isSingleKey = JoinKey.lookupKeyCount(step.getKeys()) == 1;
-        return switch (scan) {
-            case DENSE -> isDense;
-            case DENSE_SINGLE_SYMBOL -> isDense && isSingleKey;
-            case INDEXED -> !isDense && isSingleKey && (hints & JoinInput.HINT_ASOF_INDEX) != 0;
-            case MEMOIZED ->
-                    !isDense && isSingleKey && (hints & JoinInput.HINT_ASOF_MEMOIZED) != 0 && (hints & JoinInput.HINT_ASOF_MEMOIZED_DRIVEBY) == 0;
-            case MEMOIZED_DRIVEBY -> !isDense && isSingleKey && (hints & JoinInput.HINT_ASOF_MEMOIZED_DRIVEBY) != 0;
-            case FAST -> !isDense;
-        };
+    private static boolean isHintedTimeFrameScan(JoinPlan join, int position, JoinInput step, JoinInput.TimeFrameScan scan) {
+        final JoinInput.SymbolKey key = step.getTimeFrameKey();
+        return (key == JoinInput.SymbolKey.NONE || OperatorPlanning.isSymbolKeyMapped(step))
+                && scan == OperatorPlanning.timeFrameScan(step.getHints(), key);
     }
 
     private static boolean isLinear(JoinInput step) {
@@ -296,7 +288,7 @@ final class PhysicalChoiceVerifier {
         if (keyIndex < 0) {
             return !aggregate.isStreamBackward();
         }
-        final boolean isParallel = algorithm == AggregatePlan.Algorithm.PARALLEL || algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER;
+        final boolean isParallel = algorithm.isParallel();
         if (factory != PlanToFactoryRules.AggregateFactory.GROUP_BY || aggregate.hasGroupingSets() || !isParallel && algorithm != AggregatePlan.Algorithm.SERIAL
                 || keyIndex >= aggregate.getGroupingExpressions().size() || aggregate.isStreamBackward() && !isParallel) {
             return false;
@@ -437,8 +429,17 @@ final class PhysicalChoiceVerifier {
         if (aggregate.hasGroupingSets() && aggregate.getSharedConsumerCount() > 0) {
             return PlanVerifier.GROUPING_SET_SHARED;
         }
+        if (aggregate.getTimestampColumnId() >= 0 && SampleByLowering.isCursor(aggregate)) {
+            return PlanVerifier.SAMPLE_BY_SHAPE;
+        }
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
-        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
+        final PlanToFactoryRules.AggregateFactory factory = aggregate.getFactory();
+        if (factory == null) {
+            return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        if (factory != PlanToFactoryRules.derivedAggregateFactory(aggregate)) {
+            return PlanVerifier.AGGREGATE_ALGORITHM;
+        }
         final boolean isHorizon = factory == PlanToFactoryRules.AggregateFactory.HORIZON;
         final boolean hasChoice = isHorizon || factory == PlanToFactoryRules.AggregateFactory.GROUP_BY;
         if (algorithm == null) {
@@ -655,6 +656,9 @@ final class PhysicalChoiceVerifier {
                 || (step.getSlaveNullKeyCheck() != null) != PlanToFactoryRules.isSlaveNullKeyChecked(step)) {
             return PlanVerifier.JOIN_NULL_KEY_CHECK;
         }
+        if (step.getMatchFilter() != (PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual())) {
+            return PlanVerifier.JOIN_MATCH_FILTER;
+        }
         if (step.getFilterAlgorithm() != OperatorPlanning.joinFilterAlgorithm(step)) {
             return PlanVerifier.FILTER_ALGORITHM;
         }
@@ -673,7 +677,7 @@ final class PhysicalChoiceVerifier {
         if (scan == null && isPlanned && hasScanChoice) {
             return PlanVerifier.CHOICE_UNPLANNED;
         }
-        if (scan != null && (!hasScanChoice || !isHintedTimeFrameScan(scan, step))) {
+        if (scan != null && (!hasScanChoice || !isHintedTimeFrameScan(join, position, step, scan))) {
             return PlanVerifier.JOIN_ALGORITHM;
         }
         if (!isBuildSideSettled(join, position, step)) {
@@ -735,6 +739,9 @@ final class PhysicalChoiceVerifier {
     }
 
     static String sampleBy(SampleByPlan sample, boolean isPlanned) {
+        if (!SampleByLowering.isCursor(sample)) {
+            return PlanVerifier.SAMPLE_BY_SHAPE;
+        }
         final SampleByPlan.Algorithm algorithm = sample.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;

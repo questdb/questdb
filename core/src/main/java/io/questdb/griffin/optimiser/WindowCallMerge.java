@@ -101,7 +101,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     }
 
     @Override
-    public int visit(BoundExpression expression) {
+    public TreeWalk visit(BoundExpression expression) {
         return expression instanceof ColumnExpression column && tmpColumnMap.keyIndex(column.getColumnId()) < 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     }
 
@@ -369,12 +369,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
             }
         }
         if (window.getFunctions().size() == 0 && ancestors.size() > 0) {
-            final LogicalPlan parent = ancestors.getLast();
-            for (int i = 0, n = parent.inputCount(); i < n; i++) {
-                if (parent.inputAt(i) == window) {
-                    parent.replaceInput(i, window.getChild());
-                }
-            }
+            ancestors.getLast().replaceInput(window, window.getChild());
         }
     }
 

@@ -234,6 +234,38 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByTimestampUnderAnyName() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sbn_t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO sbn_t VALUES ('2024-01-01T00:00:00Z', 1), ('2024-01-01T00:00:01Z', 2)");
+            execute("CREATE TABLE sbn_v (ts TIMESTAMP, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO sbn_v VALUES ('2023-12-31T00:00:00Z', 10)");
+            final String[] sources = {
+                    "sbn_t a ASOF JOIN sbn_v b",
+                    "sbn_t \"\"\"a\"\"\" ASOF JOIN sbn_v b",
+                    "sbn_t \"a\"\"b\" ASOF JOIN sbn_v b",
+                    "sbn_t \"a.b\" ASOF JOIN sbn_v b",
+                    "sbn_t \"Select\" ASOF JOIN sbn_v b",
+                    "(SELECT * FROM sbn_t) \"a\"\"b\"",
+                    "(SELECT ts \"t.s\", x FROM sbn_t) a ASOF JOIN sbn_v b",
+                    "(SELECT ts \"t.s\", x FROM sbn_t) a",
+            };
+            for (String source : sources) {
+                assertQuery("SELECT count() c FROM " + source + " SAMPLE BY 1d")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("c\n2\n");
+                assertQuery("SELECT count() c FROM " + source + " SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-03' FILL(0)")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("c\n2\n0\n");
+            }
+        });
+    }
+
+    @Test
     public void testBadFunction() throws Exception {
         assertQuery("select b, sum(a), sum(c), k from x sample by 3h fill(20.56)")
                 .ddl("create table x as " +
@@ -264,6 +296,23 @@ public class SampleByTest extends AbstractCairoTest {
         // ends in the nanosecond unit 'n', but must not pass as a 1-nanosecond stride
         assertQuery("select b, sum(a), k from x sample by 1min")
                 .fails(37, "Invalid unit: 1min");
+    }
+
+    @Test
+    public void testBadTimezoneFailsBeforeOffset() throws Exception {
+        // TIME ZONE binds before WITH OFFSET, whatever the source and the stride.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String source : new String[]{"x", "(SELECT i, ts FROM x WHERE i > 0)"}) {
+                for (String stride : new String[]{"1h", "1d"}) {
+                    for (String offset : new String[]{"", " WITH OFFSET rnd_str('00:10', '00:20')"}) {
+                        final String query = "SELECT count(), ts FROM " + source + " SAMPLE BY " + stride
+                                + " ALIGN TO CALENDAR TIME ZONE 'Invalid/TZ'" + offset;
+                        assertExceptionNoLeakCheck(query, query.indexOf("'Invalid/TZ'"), "invalid timezone: Invalid/TZ");
+                    }
+                }
+            }
+        });
     }
 
     @Test
@@ -6027,6 +6076,13 @@ public class SampleByTest extends AbstractCairoTest {
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM '2021-10-29' ALIGN TO CALENDAR TIME ZONE :tz
                     """, ":tz", "'+02:00'");
+            // over the table, only the cursor converts FROM with the zone the execution reads
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "+02:00");
+            assertBindMatchesLiteral("""
+                    SELECT ts, count() c FROM trades
+                    SAMPLE BY 5h FROM '2021-10-29' TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE $1
+                    """, "$1", "'+02:00'");
             // no value bound yet, as when a client prepares the statement before it binds the values
             bindVariableService.clear();
             select("""
@@ -6306,6 +6362,33 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByAlignmentReadsNoColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', '2024-03-31T00:05:00Z'), ('b', '2024-03-31T01:10:00Z')");
+            // The time zone, the offset and the range bounds are constants of the clause, whatever computes it.
+            for (String source : new String[]{"t", "(SELECT * FROM t)"}) {
+                final String prefix = "SELECT ts, count() FROM " + source + " SAMPLE BY 1h ";
+                final String aggregate = "Aggregate function cannot be passed as an argument";
+                String query = prefix + "ALIGN TO CALENDAR TIME ZONE max(k)";
+                assertExceptionNoLeakCheck(query, query.indexOf("max"), aggregate);
+                query = prefix + "ALIGN TO CALENDAR WITH OFFSET max(k)";
+                assertExceptionNoLeakCheck(query, query.indexOf("max"), aggregate);
+                query = prefix + "ALIGN TO CALENDAR TIME ZONE k";
+                assertExceptionNoLeakCheck(query, query.length() - 1, "Invalid column: k");
+                query = prefix + "ALIGN TO CALENDAR WITH OFFSET k";
+                assertExceptionNoLeakCheck(query, query.length() - 1, "Invalid column: k");
+                query = prefix + "FROM k";
+                assertExceptionNoLeakCheck(query, query.length() - 1, "Invalid column: k");
+                query = prefix + "FROM 'abc'";
+                assertExceptionNoLeakCheck(query, query.indexOf("'abc'"), "Invalid date [str=abc]");
+            }
+            final String query = "SELECT ts, count() FROM (SELECT * FROM t ORDER BY ts DESC) SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET 'abc'";
+            assertExceptionNoLeakCheck(query, query.indexOf("'abc'"), "invalid offset: abc");
+        });
+    }
+
+    @Test
     public void testSampleByAllTypesAndInvalidTimestampColumn() throws Exception {
         assertQuery("""
                 select\s
@@ -6485,6 +6568,34 @@ public class SampleByTest extends AbstractCairoTest {
                     "ORDER BY hour ASC;")
                     .noLeakCheck()
                     .fails(65, "unknown function name: timestamp(TIMESTAMP)");
+        });
+    }
+
+    @Test
+    public void testSampleByCastBucketIsDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('a', '2024-03-31T00:05:00Z'), ('b', '2024-03-31T00:20:00Z'), ('a', '2024-03-31T01:10:00Z'),
+                        ('b', '2024-03-31T01:50:00Z'), ('a', '2024-03-31T04:00:00Z'), ('b', '2024-03-31T04:30:00Z'),
+                        ('a', '2024-04-01T02:00:00Z')
+                    """);
+            // A same-type cast of the bucket designates the timestamp of the SAMPLE BY output whatever its source, so
+            // the outer SAMPLE BY buckets the hours into days.
+            for (String source : new String[]{"t", "(SELECT * FROM t)"}) {
+                for (String fill : new String[]{"", " FILL(NULL)"}) {
+                    assertQuery("SELECT ts2, sum(c) s FROM (SELECT ts::TIMESTAMP ts2, count() c FROM " + source + " SAMPLE BY 1h" + fill + ") SAMPLE BY 1d")
+                            .noLeakCheck()
+                            .timestamp("ts2")
+                            .noRandomAccess()
+                            .returns("""
+                                    ts2\ts
+                                    2024-03-31T00:00:00.000000Z\t6
+                                    2024-04-01T00:00:00.000000Z\t1
+                                    """);
+                }
+            }
         });
     }
 
@@ -8129,6 +8240,34 @@ public class SampleByTest extends AbstractCairoTest {
                       cnt
                     from sq;""")
                     .fails(530, "not enough fill values");
+        });
+    }
+
+    @Test
+    public void testSampleByFillNoneComputesRepeatedAggregateOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('a', 1, '2024-03-31T00:05:00Z'), ('b', 2, '2024-03-31T00:20:00Z'),
+                        ('a', 3, '2024-03-31T01:10:00Z'), ('b', NULL, '2024-03-31T01:50:00Z')
+                    """);
+            for (String query : new String[]{
+                    "SELECT k, first(i) f1, first(i) f2 FROM (SELECT * FROM t) SAMPLE BY 1h FILL(NONE)",
+                    "SELECT k, first(i) f1, first(i) f2 FROM t SAMPLE BY 1h FILL(NONE) ALIGN TO FIRST OBSERVATION"
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Sample By\n", "values: [first(i)]\n")
+                        .returns("""
+                                k\tf1\tf2
+                                a\t1\t1
+                                b\t2\t2
+                                a\t3\t3
+                                b\tnull\tnull
+                                """);
+            }
         });
     }
 
@@ -13902,7 +14041,7 @@ public class SampleByTest extends AbstractCairoTest {
                 bindVariableService.setTimestamp(0, 30);
                 assertException(bound, prefix.length(), message);
                 bindVariableService.clear();
-                assertException(prefix + "i", prefix.length(), clause.contains("LINEAR") ? "Invalid column: i" : message);
+                assertException(prefix + "i", prefix.length(), "Invalid column: i");
             }
         });
     }
@@ -16466,6 +16605,7 @@ public class SampleByTest extends AbstractCairoTest {
                         expected
                 );
                 assertSampleByCursorFrom("DECLARE @tz := " + overNow + ' ' + filtered + fromTo + noneZone + "@tz", "fill: none\n", expected);
+                assertSampleByCursorFrom("SELECT ts, count() c, sum(v) s FROM t" + fromTo + noneZone + overNow, "fill: none\n", expected);
                 // FROM that is not a constant keeps the table alone on the cursor
                 assertSampleByCursorFrom(
                         "SELECT ts, count() c, sum(v) s FROM t SAMPLE BY 1h FROM dateadd('h', 0, '2021-03-14T00:00'::timestamp)"
@@ -27010,6 +27150,19 @@ public class SampleByTest extends AbstractCairoTest {
                             ts\tsum
                             1970-01-01T00:00:00.000000Z\t3.0
                             """);
+        });
+    }
+
+    @Test
+    public void testSamplePeriodZeroLiteral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String source : new String[]{"x", "(SELECT * FROM x)"}) {
+                for (String fill : new String[]{"", " FILL(NONE)", " FILL(NULL)", " FILL(PREV)", " FILL(0)"}) {
+                    final String query = "SELECT ts, sum(v) FROM " + source + " SAMPLE BY 0h" + fill;
+                    assertExceptionNoLeakCheck(query, query.indexOf("0h"), "positive number expected: 0h");
+                }
+            }
         });
     }
 

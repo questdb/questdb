@@ -31,6 +31,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -98,8 +99,8 @@ public final class LiveViewPlanShape {
             node = filter.getChild();
         }
         if (!(node instanceof ScanPlan scan)) {
-            throw SqlException.$(node.getPosition(), "live view select must be a simple scan of a single WAL base table; " +
-                    "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
+            throw SqlException.$(node.getPosition(), "live view select must be a plain windowed scan of the base table; ")
+                    .put(describe(node)).put(" is not supported yet");
         }
         if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE) {
             // The intervals hold the predicate on the designated timestamp in the scan rather than in a residual filter,
@@ -133,6 +134,7 @@ public final class LiveViewPlanShape {
             case LimitPlan _ -> "LIMIT over a window function";
             case DistinctPlan _ -> "DISTINCT over a window function";
             case AggregatePlan _ -> "GROUP BY over a window function";
+            case LatestByPlan _ -> "LATEST ON";
             default -> "this query shape";
         };
     }

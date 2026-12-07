@@ -40,6 +40,11 @@ import io.questdb.std.ObjList;
 
 public class MatchCharFunctionFactory implements FunctionFactory {
     @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.REGEX;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

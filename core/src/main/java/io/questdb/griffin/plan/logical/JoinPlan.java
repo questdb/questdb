@@ -218,6 +218,22 @@ public final class JoinPlan extends LogicalPlan {
         visitor.fact("isLeadingCrossJoinFixed", isLeadingCrossJoinFixed);
     }
 
+    /**
+     * A column an UNNEST step defines reads the expressions the step unnests; a column of an input passes on.
+     */
+    @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        final int columnId = getOutput().getColumnId(outputIndex);
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final UnnestSpec unnest = inputs.getQuick(i).getUnnest();
+            if (unnest != null && unnest.getOutput().getColumnIndexById(columnId) >= 0) {
+                unnest.visitReads(visitor);
+                return;
+            }
+        }
+        visitPassedRead(outputIndex, visitor);
+    }
+
     @Override
     public void visitReads(PlanExpressionVisitor visitor) {
         PlanReads.expressions(filterConjuncts, visitor);

@@ -37,12 +37,14 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.test.cairo.security.NoSystemAdminSecurityContext;
+import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -225,6 +227,92 @@ public class ViewAuthorizationTest extends AbstractViewTest {
     }
 
     @Test
+    public void testViewStatementsCheckReadsOfTableFunctionArgumentSubqueries() throws Exception {
+        assertMemoryLeak(() -> {
+            createTableWithRows("x");
+            execute("CREATE TABLE lt (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableFunctionTestUtils.registerPassCursor(engine);
+            try (
+                    SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1)
+                            .with(new DenyTableSelectSecurityContext("x"), bindVariableService, null, -1, null)
+            ) {
+                final String denial = "permission denied [table=x]";
+                final String[] viewSqls = {
+                        "SELECT a FROM pass_cursor((SELECT a + 1 a FROM x))",
+                        "SELECT x FROM pass_cursor((SELECT x FROM long_sequence(2) WHERE x > (SELECT min(a) FROM x)))"
+                };
+                execute("CREATE VIEW v AS (SELECT x FROM long_sequence(1))", context);
+                drainWalAndViewQueues();
+                for (String viewSql : viewSqls) {
+                    assertQuery(viewSql).withContext(context).noLeakCheck().failsWith(denial);
+                    assertDenied("CREATE VIEW v2 AS (" + viewSql + ")", context, denial);
+                    assertDenied("ALTER VIEW v AS (" + viewSql + ")", context, denial);
+                    assertDenied("CREATE OR REPLACE VIEW v AS (" + viewSql + ")", context, denial);
+                }
+                assertDenied("""
+                        CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS (
+                            SELECT ts, a, sum(a) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s
+                            FROM lt WHERE a IN (SELECT a FROM pass_cursor((SELECT a FROM x)))
+                        )""", context, denial);
+                drainWalAndViewQueues();
+                assertNull(engine.getTableTokenIfExists("v2"));
+                assertNull(engine.getTableTokenIfExists("lv"));
+                assertEquals("SELECT x FROM long_sequence(1)", getViewDefinition("v").getViewSql());
+                execute("CREATE VIEW v2 AS (" + viewSqls[1] + ")");
+                drainWalAndViewQueues();
+                assertQuery("SELECT * FROM v2")
+                        .noLeakCheck()
+                        .returns("""
+                                x
+                                2
+                                """);
+            } finally {
+                TableFunctionTestUtils.unregister(engine, "pass_cursor");
+            }
+        });
+    }
+
+    @Test
+    public void testViewStatementsCheckReadsOfPivotInSubqueries() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (cat VARCHAR, val INT)");
+            execute("INSERT INTO data VALUES ('a', 1), ('b', 2)");
+            execute("CREATE TABLE secret (s VARCHAR)");
+            execute("INSERT INTO secret VALUES ('b')");
+            try (
+                    SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1)
+                            .with(new DenyTableSelectSecurityContext("secret"), bindVariableService, null, -1, null)
+            ) {
+                final String denial = "permission denied [table=secret]";
+                final String[] viewSqls = {
+                        "SELECT * FROM data PIVOT (sum(val) FOR cat IN (SELECT s FROM secret))",
+                        "SELECT * FROM data PIVOT (sum(val) FOR cat IN (SELECT cat FROM data WHERE cat = 'a' OR false AND cat = (SELECT s FROM secret)))"
+                };
+                execute("CREATE VIEW v AS (SELECT cat FROM data)", context);
+                drainWalAndViewQueues();
+                for (String viewSql : viewSqls) {
+                    assertDenied("CREATE VIEW v2 AS (" + viewSql + ")", context, denial);
+                    assertDenied("ALTER VIEW v AS (" + viewSql + ")", context, denial);
+                    assertDenied("CREATE OR REPLACE VIEW v AS (" + viewSql + ")", context, denial);
+                }
+                drainWalAndViewQueues();
+                assertNull(engine.getTableTokenIfExists("v2"));
+                assertEquals("SELECT cat FROM data", getViewDefinition("v").getViewSql());
+                execute("CREATE VIEW v2 AS (" + viewSqls[1] + ")");
+                drainWalAndViewQueues();
+                assertQuery("SELECT * FROM v2")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                a
+                                1
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testViewOverAdminOnlySourceChecksEachReader() throws Exception {
         assertMemoryLeak(() -> {
             // reader_pool() lists the pooled readers to admins only, and checks the reader as its cursor opens. The
@@ -249,6 +337,16 @@ public class ViewAuthorizationTest extends AbstractViewTest {
                             0
                             """);
         });
+    }
+
+    private static void assertDenied(String sql, SqlExecutionContext context, String message) throws Exception {
+        try {
+            execute(sql, context);
+            fail("expected the statement to be denied: " + sql);
+        } catch (CairoException e) {
+            assertTrue(sql, e.isAuthorizationError());
+            TestUtils.assertEquals(message, e.getFlyweightMessage());
+        }
     }
 
     private static SqlExecutionContext denyAlterViewContext() {
@@ -316,6 +414,24 @@ public class ViewAuthorizationTest extends AbstractViewTest {
         @Override
         public void authorizeAlterView(TableToken tableToken) {
             throw CairoException.authorization().put("permission denied [view=").put(tableToken.getTableName()).put(']');
+        }
+    }
+
+    /**
+     * Grants everything except SELECT on the table of the name, denied with an authorization CairoException.
+     */
+    private static final class DenyTableSelectSecurityContext extends AllowAllSecurityContext {
+        private final String tableName;
+
+        private DenyTableSelectSecurityContext(String tableName) {
+            this.tableName = tableName;
+        }
+
+        @Override
+        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+            if (tableName.equals(tableToken.getTableName())) {
+                throw CairoException.authorization().put("permission denied [table=").put(tableName).put(']');
+            }
         }
     }
 }

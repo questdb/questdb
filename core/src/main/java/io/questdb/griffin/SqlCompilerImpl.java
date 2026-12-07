@@ -80,12 +80,9 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
-import io.questdb.griffin.bind.BindScopeStack;
 import io.questdb.griffin.bind.ExpiryPolicyBinder;
-import io.questdb.griffin.bind.JoinGraphBuilder;
 import io.questdb.griffin.bind.SqlBinder;
 import io.questdb.griffin.bind.UpdateTarget;
-import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
@@ -117,18 +114,8 @@ import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.RenameTableModel;
 import io.questdb.griffin.model.WindowExpression;
-import io.questdb.griffin.optimiser.LiveViewPlanShape;
-import io.questdb.griffin.optimiser.SqlOptimiser;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
-import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
-import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
-import io.questdb.griffin.plan.logical.PlanReadIds;
-import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -198,7 +185,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private static volatile Runnable insertSelectFactoryGenerationBarrier;
     private static volatile Runnable viewFactoryGenerationBarrier;
     protected final AlterOperationBuilder alterOperationBuilder;
-    protected final SqlCodeGenerator codeGenerator;
     protected final CompiledQueryImpl compiledQuery;
     protected final CairoConfiguration configuration;
     protected final GenericDropOperationBuilder dropOperationBuilder;
@@ -208,66 +194,38 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     protected final Path path;
     protected final QueryRegistry queryRegistry;
     private final BytecodeAssembler asm = new BytecodeAssembler();
-    private final SqlBinder binder;
     private final BlockFileWriter blockFileWriter;
     private final CharacterStore characterStore;
-    private final ObjList<Subquery> compiledSubqueries = new ObjList<>();
-    private final ObjList<QueryModel> compiledSubqueryModels = new ObjList<>();
     private final ViewCompilerExecutionContext compileViewContext;
     private final StringSink expiryPolicySql = new StringSink();
     private final CharSequenceObjHashMap<String> dropAllTablesFailures = new CharSequenceObjHashMap<>();
-    private final OutputSchema emptySchema = new OutputSchema();
     private final EntityColumnFilter entityColumnFilter = new EntityColumnFilter();
-    private final BoundExpressionRewriter expressionRewriter;
-    private final OutputSchema expressionScope = new OutputSchema();
     private final FilesFacade ff;
-    private final FunctionInstantiator functionInstantiator;
     private final FunctionParser functionParser;
     private final FunctionResolver functionResolver;
-    private final TableFunctionSources functionSources;
-    private final JoinGraphBuilder joinGraphBuilder;
     private final ListColumnFilter listColumnFilter = new ListColumnFilter();
-    private final LiveViewPlanShape liveViewPlanShape = new LiveViewPlanShape();
-    // Name and position of each bare name in the last materialized view query compiled by compileMatViewQuery()
-    // that binding read as a call to a zero-argument function, such as `version`; see
-    // buildStoredMatViewSql().
-    private final ObjList<String> matViewBareNoArgCallNames = new ObjList<>();
-    private final IntList matViewBareNoArgCallPositions = new IntList();
     // (projection index, start, end) of each top-level wildcard in the last materialized view query parsed
     // by compileMatViewQuery(); see captureMatViewWildcards().
     private final IntList matViewWildcards = new IntList();
     private final int maxRecompileAttempts;
     private final MemoryMARW mem = Vm.getCMARWInstance();
     private final MessageBus messageBus;
-    private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
-    private final SqlOptimiser optimiser;
     private final SqlParser parser;
     private final TimestampValueRecord partitionFunctionRec = new TimestampValueRecord();
     private final GenericRecordMetadata partitionWhereMetadata = new GenericRecordMetadata();
-    private final PlanNodePools planNodePools;
-    private final PlanReadIds planReadIds = new PlanReadIds();
-    private final PlanTables planTables = new PlanTables();
-    private final PreparedFunctions preparedFunctions;
+    private final QueryPlanner planner;
     private final QueryBuilder queryBuilder;
     private final ObjectPool<QueryColumn> queryColumnPool;
     private final ObjectPool<QueryModel> queryModelPool;
     private final Path renamePath;
-    private final BindScopeStack scopes = new BindScopeStack();
     private final ObjectPool<ExpressionNode> sqlNodePool;
-    private final StatementExpressionStep<Boolean> statementExpressionNull = this::isNullBoundStatementExpression;
-    private final StatementExpressionStep<Integer> statementExpressionType = this::boundStatementExpressionType;
-    private final StatementExpressionStep<Function> statementFunction = this::instantiateStatementExpression;
-    private final ObjList<Subquery> subqueries = new ObjList<>();
     private final ObjHashSet<TableToken> tableTokenBucket = new ObjHashSet<>();
     private final ObjList<TableWriterAPI> tableWriters = new ObjList<>();
     private final CompilerTemporaries temporaries;
     private final PostOrderTreeTraversalAlgo traversalAlgo = new PostOrderTreeTraversalAlgo();
-    private final UpdateTarget updateTarget;
     private final VacuumColumnVersions vacuumColumnVersions;
-    private final ViewDefinitionReads viewDefinitionReads = new ViewDefinitionReads();
     protected CharSequence sqlText;
     private boolean closed = false;
-    private boolean isCompiledByLegacyPlanner;
     // True when the wildcard of the last materialized view query parsed by compileMatViewQuery() is one the
     // parser added to a query written without SELECT, such as `base WHERE v > 0`.
     private boolean isMatViewWildcardArtificial;
@@ -279,13 +237,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private LegacySqlCompiler legacyCompiler;
     // The re-parses of the statement left to absorb a table going out of date, shared by binding and code generation.
     private int remainingRecompileAttempts;
-    private LogicalPlan root;
     // Number of items in the top-level select list of the last materialized view query parsed by
     // compileMatViewQuery(), wildcards counted as one item each.
     private int matViewProjectionSize;
-    // The dependency map of the view whose SELECT the statement records, which optimise() fills, or null when the
-    // statement records no view definition.
-    private @Nullable LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> viewDefinitionDependencies;
 
     public SqlCompilerImpl(CairoEngine engine) {
         try {
@@ -304,12 +258,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             this.queryColumnPool = new ObjectPool<>(QueryColumn.FACTORY, columnPoolCapacity, columnPoolCapacity);
             final int modelPoolCapacity = configuration.getSqlModelPoolCapacity();
             this.queryModelPool = new ObjectPool<>(QueryModel.FACTORY, modelPoolCapacity, modelPoolCapacity);
-            this.planNodePools = new PlanNodePools(configuration);
-            this.temporaries = new CompilerTemporaries(planNodePools.minRetainedJoinNodes);
-            this.updateTarget = new UpdateTarget(temporaries.names);
+            this.temporaries = new CompilerTemporaries(PlanNodePools.minRetainedJoinNodes(configuration));
             final int windowColumnPoolCapacity = configuration.getWindowColumnPoolCapacity();
             ObjectPool<WindowExpression> windowExpressionPool = new ObjectPool<>(WindowExpression.FACTORY, windowColumnPoolCapacity, columnPoolCapacity);
-            this.compiledQuery = new CompiledQueryImpl(engine);
+            this.compiledQuery = new CompiledQueryImpl(engine, true);
             this.characterStore = new CharacterStore(
                     configuration.getSqlCharacterStoreCapacity(),
                     configuration.getSqlCharacterStoreSequencePoolCapacity(),
@@ -320,13 +272,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             this.functionResolver = new FunctionResolver(configuration, engine.getFunctionFactoryCache());
             this.functionParser = new FunctionParser(configuration, functionResolver, traversalAlgo, temporaries.functions,
                     temporaries.functionPositions, temporaries.stack);
-            this.preparedFunctions = new PreparedFunctions(expressionPoolCapacity);
-            this.functionSources = new TableFunctionSources(this, functionParser, planNodePools);
-            this.expressionRewriter = newExpressionRewriter(functionParser);
-            this.functionInstantiator = newFunctionInstantiator(functionParser);
-            this.joinGraphBuilder = new JoinGraphBuilder(planNodePools, temporaries);
-            this.codeGenerator = new SqlCodeGenerator(configuration, characterStore, asm,
-                    entityColumnFilter, emptySchema, planTables, expressionRewriter, functionInstantiator, functionSources, temporaries);
             this.vacuumColumnVersions = new VacuumColumnVersions(engine);
 
             registerKeywordBasedExecutors();
@@ -357,9 +302,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // we can pass 1 as worker count because actual query plan does not matter
             // for COMPILE VIEW, what we care about is validating view dependencies
             compileViewContext = new ViewCompilerExecutionContext(engine, 1);
-            binder = newBinder(functionParser, scopes, expressionRewriter, functionInstantiator);
-            optimiser = new SqlOptimiser(configuration, characterStore, engine.getFunctionFactoryCache(), planNodePools, temporaries,
-                    planReadIds, expressionRewriter, binder.getCallBinder(), functionInstantiator, functionSources, planTables);
+            planner = new QueryPlanner(configuration, new Host(), this, parser, functionParser, sqlNodePool, characterStore, traversalAlgo,
+                    temporaries, asm, entityColumnFilter);
         } catch (Throwable th) {
             close();
             throw th;
@@ -460,51 +404,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    /**
-     * Binds a stand-alone expression of a statement over a schema built from {@code metadata}, optimises its
-     * sub-queries and returns the function it instantiates, owned by the caller, or null for no expression. No plan
-     * is created. What the binding prepared and the function did not adopt closes before this returns.
-     */
-    public Function bindStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType, SqlExecutionContext executionContext)
-            throws SqlException {
-        return expression == null ? null : bindStatementExpression(expression, metadata, preferredType, statementFunction, executionContext);
-    }
-
-    /**
-     * Binds a stand-alone expression of a statement over a schema built from {@code metadata}, as
-     * {@link #bindStatementExpression} does, and returns its type, or {@link ColumnType#UNDEFINED} for no expression.
-     * The root binds as the overload it selects: an aggregate root fails, since the statement evaluates the expression
-     * as an argument of a row filter, where an aggregate is illegal, while a scalar call that shares its name with an
-     * aggregate binds as the scalar it is. Nothing instantiates the bound expression; what its binding prepared closes
-     * before this returns.
-     */
-    public int bindStatementExpressionType(ExpressionNode expression, RecordMetadata metadata, SqlExecutionContext executionContext)
-            throws SqlException {
-        return expression == null ? ColumnType.UNDEFINED
-                : bindStatementExpression(expression, metadata, ColumnType.UNDEFINED, statementExpressionType, executionContext);
-    }
-
-    /**
-     * Binds a sub-query of the query binding now with the scope one depth deeper and returns it. The statement
-     * optimises it, in the order binding finished, before the statement itself.
-     */
-    public Subquery bindSubquery(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException {
-        final int depth = scopes.depth();
-        final int subqueryDepth = depth + 1;
-        final boolean isWindowContextPushed = enterSubquery(SubqueryPhase.BIND, subqueryDepth, executionContext);
-        final LogicalPlan subqueryRoot;
-        try {
-            subqueryRoot = binder.bind(model, binder.getParserCallback(), executionContext);
-        } finally {
-            exitSubquery(SubqueryPhase.BIND, depth, executionContext, isWindowContextPushed);
-        }
-        nonDeterministicCalls.rejectExternalSource(subqueryRoot, position, executionContext);
-        final Subquery subquery = planNodePools.subqueries.next().of(subqueryRoot, subqueryDepth,
-                LogicalPlans.isResultStable(subqueryRoot, executionContext.isParallelGroupByEnabled(), null));
-        subqueries.add(subquery);
-        return subquery;
-    }
-
     @TestOnly
     public static void removeExpiryRowOnlyFunctionForTesting(CharSequence name) {
         ExpiryPolicyBinder.removeRowOnlyFunctionForTesting(name);
@@ -541,24 +440,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         failure = Misc.freeBestEffort(failure, vacuumColumnVersions);
         failure = Misc.freeBestEffort(failure, path);
         failure = Misc.freeBestEffort(failure, renamePath);
-        failure = Misc.freeBestEffort(failure, codeGenerator);
         failure = Misc.freeBestEffort(failure, mem);
         failure = Misc.freeObjListBestEffort(failure, tableWriters);
         failure = Misc.freeBestEffort(failure, blockFileWriter);
         failure = Misc.freeBestEffort(failure, compileViewContext);
-        if (functionSources != null) {
-            failure = clearPlan(failure);
-        }
-        failure = Misc.freeBestEffort(failure, functionSources);
-        failure = clearBinding(failure);
+        failure = Misc.freeBestEffort(failure, planner);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     @NotNull
     public CompiledQuery compile(@NotNull CharSequence sqlText, @NotNull SqlExecutionContext executionContext) throws SqlException {
-        isCompiledByLegacyPlanner = configuration.isSqlLegacyPlannerEnabled();
-        if (isCompiledByLegacyPlanner) {
+        if (configuration.isSqlLegacyPlannerEnabled()) {
             return legacyCompiler().compile(sqlText, executionContext);
         }
         clear();
@@ -605,8 +498,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             @NotNull SqlExecutionContext executionContext,
             BatchCallback batchCallback
     ) throws Exception {
-        isCompiledByLegacyPlanner = configuration.isSqlLegacyPlannerEnabled();
-        if (isCompiledByLegacyPlanner) {
+        if (configuration.isSqlLegacyPlannerEnabled()) {
             legacyCompiler().compileBatch(batchText, executionContext, batchCallback, this);
             return;
         }
@@ -664,38 +556,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
-     * Binds a sub-query whose rows binding consumes, optimises and authorizes it after the sub-queries it contains,
-     * and generates it; the caller owns the factory. For a sub-query the statement compiled already, it generates the
-     * existing plan again, so a table-function source that code generation creates anew reads the sub-queries binding
-     * read.
-     */
-    public RecordCursorFactory compileSubqueryFactory(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException {
-        final int compiled = compiledSubqueryModels.indexOf(model);
-        if (compiled >= 0) {
-            return generateSelectOneShot(model, compiledSubqueries.getQuick(compiled), executionContext, false);
-        }
-        final int first = subqueries.size();
-        final int keyMark = binder.keyMark();
-        final Subquery subquery;
-        binder.enterConsumedSubquery();
-        try {
-            subquery = bindSubquery(model, position, executionContext);
-        } finally {
-            binder.exitConsumedSubquery();
-        }
-        binder.validateKeys(keyMark);
-        for (int i = first, n = subqueries.size(); i < n; i++) {
-            optimiseSubquery(subqueries.getQuick(i), executionContext);
-        }
-        subqueries.setPos(first);
-        nonDeterministicCalls.reject(subquery.getRoot(), executionContext);
-        optimiser.planAccessPaths(subquery.getRoot(), codeGenerator.getGenerationDepth(), false, executionContext);
-        compiledSubqueryModels.add(model);
-        compiledSubqueries.add(subquery);
-        return generateSelectOneShot(model, subquery, executionContext, false);
-    }
-
-    /**
      * {@inheritDoc}
      * <p>
      * Dispatches the operation to a type-specific {@code execute*} method based on its operation code.
@@ -745,7 +605,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     ) {
         try {
             clear();
-            return binder.getExpiryPolicyBinder().timestampThreshold(metadata, predicate, timestampColumn, this, executionContext);
+            return planner.getExpiryPolicyBinder().timestampThreshold(metadata, predicate, timestampColumn, this, executionContext);
         } catch (Exception e) {
             return Numbers.LONG_NULL; // any issue -> no fast path; the caller scans (still correct)
         }
@@ -753,7 +613,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     @Override
     public void freeResourcesInFlight() {
-        final Throwable failure = closePrepared(null);
+        final Throwable failure = planner.closePrepared(null);
         if (failure != null) {
             LOG.error().$("could not free in-flight compilation resources [error=").$(failure).I$();
         }
@@ -826,12 +686,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     @TestOnly
     public long getViewDependencyVisitCountForTesting() {
-        return viewDefinitionReads.getVisitCount();
+        return planner.getViewDependencyVisitCount();
     }
 
     @TestOnly
     public int getBindScopeCount() {
-        return scopes.scopeCount();
+        return planner.getBindScopeCount();
     }
 
     @TestOnly
@@ -859,17 +719,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     @TestOnly
     public ExpiryPolicyBinder getExpiryPolicyBinderForTesting() {
-        return binder.getExpiryPolicyBinder();
+        return planner.getExpiryPolicyBinder();
+    }
+
+    @TestOnly
+    public int getGenerationDepth() {
+        return planner.getGenerationDepth();
     }
 
     @TestOnly
     public int getGenerationFrameCount() {
-        return codeGenerator.getGenerationFrameCount();
-    }
-
-    @Override
-    public boolean isCompiledByLegacyPlanner() {
-        return isCompiledByLegacyPlanner;
+        return planner.getGenerationFrameCount();
     }
 
     @Override
@@ -898,20 +758,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    /**
-     * Binds a stand-alone expression of a statement over a schema built from {@code metadata}, as
-     * {@link #bindStatementExpression} does, and returns whether it binds to a constant NULL of its type, see
-     * {@link ConstantExpression#isNull()}. Nothing instantiates the bound expression; what its binding prepared closes
-     * before this returns.
-     */
-    public boolean isNullStatementExpression(ExpressionNode expression, RecordMetadata metadata, SqlExecutionContext executionContext)
-            throws SqlException {
-        return bindStatementExpression(expression, metadata, ColumnType.UNDEFINED, statementExpressionNull, executionContext);
-    }
-
     @TestOnly
     public int getJoinEqualityCapacity() {
-        return planNodePools.joinEqualities.getCapacity();
+        return planner.getJoinEqualityCapacity();
     }
 
     /**
@@ -919,11 +768,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     @TestOnly
     public int getJoinGraphCapacity() {
-        int capacity = 0;
-        for (int i = 0, n = planNodePools.joinGraphs.getCapacity(); i < n; i++) {
-            capacity = Math.max(capacity, planNodePools.joinGraphs.peekQuick(i).getCapacity());
-        }
-        return capacity;
+        return planner.getJoinGraphCapacity();
     }
 
     /**
@@ -931,14 +776,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     @TestOnly
     public int getJoinSchemaCapacity() {
-        int capacity = 0;
-        for (int i = 0, n = planNodePools.joins.getCapacity(); i < n; i++) {
-            capacity = Math.max(capacity, planNodePools.joins.peekQuick(i).getOutput().getCapacity());
-        }
-        for (int i = 0, n = planNodePools.joinInputs.getCapacity(); i < n; i++) {
-            capacity = Math.max(capacity, planNodePools.joinInputs.peekQuick(i).getOutput().getCapacity());
-        }
-        return capacity;
+        return planner.getJoinSchemaCapacity();
     }
 
     @TestOnly
@@ -948,7 +786,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     @TestOnly
     public int getPlanColumnPoolCapacity() {
-        return planNodePools.columns.getCapacity();
+        return planner.getPlanColumnPoolCapacity();
     }
 
     /**
@@ -956,12 +794,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     @TestOnly
     public LogicalPlan getPlanForTesting() {
-        return root;
+        return planner.getRoot();
     }
 
     @TestOnly
     public int getPreparedFunctionCapacity() {
-        return preparedFunctions.getEntryCapacity();
+        return planner.getPreparedFunctionCapacity();
     }
 
     /**
@@ -969,7 +807,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     @TestOnly
     public int getPreparedFunctionCount() {
-        return preparedFunctions.mark();
+        return planner.getPreparedFunctionCount();
     }
 
     @TestOnly
@@ -982,9 +820,26 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return sqlNodePool.getCapacity();
     }
 
+    /**
+     * The binder of the stand-alone expressions of the statements this compiler plans, for a test that binds one.
+     */
+    @TestOnly
+    public StatementExpressionBinder getStatementExpressionBinderForTesting() {
+        return planner;
+    }
+
+    /**
+     * The compiler of the sub-queries of the statements this compiler plans, for a {@link FunctionInstantiator} that a
+     * test builds.
+     */
+    @TestOnly
+    public SubqueryCompiler getSubqueryCompilerForTesting() {
+        return planner;
+    }
+
     @TestOnly
     public int getSubqueryPoolCapacity() {
-        return planNodePools.subqueries.getCapacity();
+        return planner.getSubqueryPoolCapacity();
     }
 
     /**
@@ -1007,7 +862,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     @TestOnly
     public long getWindowCallComparisonCount() {
-        return optimiser.getWindowCallComparisonCount();
+        return planner.getWindowCallComparisonCount();
     }
 
     @TestOnly
@@ -1022,11 +877,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     /**
      * A stand-alone binder over its own expression stages that shares this compiler's statement structures; the
-     * compiler must outlive it.
+     * compiler must outlive it. The compiler's temporaries keep the scratch lists of every such binder.
      */
     @TestOnly
     public SqlBinder newStandaloneBinder(FunctionParser parser) {
-        return newBinder(parser, new BindScopeStack(), newExpressionRewriter(parser), newFunctionInstantiator(parser));
+        return planner.newStandaloneBinder(parser);
+    }
+
+    @Override
+    public ExecutionModel parseExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
+        clear();
+        lexer.of(sqlText);
+        return parser.parse(lexer, executionContext, this);
     }
 
     @Override
@@ -1059,13 +921,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     @Override
     public void setEnableJitNullChecks(boolean value) {
-        codeGenerator.setEnableJitNullChecks(value);
+        planner.setEnableJitNullChecks(value);
     }
 
     @TestOnly
     @Override
     public void setFullFatJoins(boolean value) {
-        optimiser.setFullFatJoins(value);
+        planner.setFullFatJoins(value);
     }
 
     @TestOnly
@@ -1098,21 +960,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             CharSequence predicate,
             int position
     ) throws SqlException {
-        final ExpiryPolicyBinder policyBinder = binder.getExpiryPolicyBinder();
+        final ExpiryPolicyBinder policyBinder = planner.getExpiryPolicyBinder();
         clear();
         final ExpiryValidationResult result = policyBinder.validate(viewMetadata, predicate, position, this, executionContext);
         if (viewName != null) {
-            // Last, because it rewrites the parsed policy. It binds in a fresh scope, as a read binds its scan.
-            clearExpressions();
-            scopes.clearCurrent();
-            final SqlCompilerImpl previous = functionParser.swapCompiler(this);
-            try {
-                policyBinder.bindKeepFilter(viewMetadata, viewName, position, this, executionContext);
-            } finally {
-                functionParser.swapCompiler(previous);
-                // Nothing generates the bound filter, so the functions its binding prepared close here.
-                CairoException.rethrowCleanupFailure(closePrepared(null));
-            }
+            // Last, because it rewrites the parsed policy.
+            planner.bindExpiryKeepFilter(viewMetadata, viewName, position, executionContext);
         }
         return result;
     }
@@ -1468,20 +1321,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 || executionContext.isWalApplication()
                 || engine.isReadOnlyMode()
                 || engine.getConfiguration().isAllPartitionOperationsAllowed();
-    }
-
-    private static void popSubqueryWindowContext(SqlExecutionContext executionContext, boolean isWindowContextPushed) {
-        if (isWindowContextPushed) {
-            executionContext.popWindowContext();
-        }
-    }
-
-    private static boolean pushSubqueryWindowContext(SqlExecutionContext executionContext) {
-        if (executionContext.getWindowContext().isEmpty()) {
-            return false;
-        }
-        executionContext.pushWindowContext();
-        return true;
     }
 
     /**
@@ -3003,7 +2842,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             RecordMetadata metadata
     ) throws SqlException {
         final boolean expandWildcard = createMatViewOp.isPassthrough() && matViewWildcards.size() > 0;
-        final int callCount = matViewBareNoArgCallPositions.size();
+        final ObjList<String> callNames = planner.getBareNoArgCallNames();
+        final IntList callPositions = planner.getBareNoArgCallPositions();
+        final int callCount = callPositions.size();
         final CreateTableOperation createTableOp = createMatViewOp.getCreateTableOperation();
         final int selectTextPosition = createTableOp.getSelectTextPosition();
         final String selectText = createTableOp.getSelectText();
@@ -3038,8 +2879,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             edits.add(-1);
         }
         for (int i = 0; i < callCount; i++) {
-            final String name = matViewBareNoArgCallNames.getQuick(i);
-            final int pos = matViewBareNoArgCallPositions.getQuick(i);
+            final String name = callNames.getQuick(i);
+            final int pos = callPositions.getQuick(i);
             final int end = findBareNameEnd(selectText, pos, name);
             if (end < 0) {
                 throw SqlException.$(selectTextPosition + Math.max(pos, 0),
@@ -3071,7 +2912,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (call < 0) {
                 appendMatViewWildcardExpansion(sink, selectText, wildcardLo, wildcardHi, metadata, wildcardIndex, expandedCount);
             } else {
-                sink.put(matViewBareNoArgCallNames.getQuick(call)).putAscii("()");
+                sink.put(callNames.getQuick(call)).putAscii("()");
             }
             prevLo = lo;
             copied = hi;
@@ -3104,7 +2945,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 e = SqlException.$(selectTextPosition + wildcardLo,
                         "could not expand the wildcard of the materialized view query, list the columns explicitly");
             } else if (callCount > 0) {
-                e = SqlException.$(selectTextPosition + matViewBareNoArgCallPositions.getQuick(0),
+                e = SqlException.$(selectTextPosition + callPositions.getQuick(0),
                         "could not store the function calls of the materialized view query, write them with parentheses");
             } else {
                 e = SqlException.$(selectTextPosition, "could not store the materialized view query");
@@ -3143,6 +2984,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     private void authorizeUpdate(SqlExecutionContext executionContext) throws SqlException {
+        final UpdateTarget updateTarget = planner.getUpdateTarget();
         final TableToken tableToken = updateTarget.getTableToken();
         final CharSequence tableName = updateTarget.getTableName();
         try {
@@ -3159,36 +3001,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     private void bindInsertAsSelect(SqlExecutionContext executionContext, InsertModel model) throws SqlException {
-        compileQuery(model.getQueryModel(), executionContext);
+        planner.compileQuery(model.getQueryModel(), executionContext);
         final int columnNameListSize = model.getColumnNameList().size();
-        if (columnNameListSize > 0 && root.getOutput().getColumnCount() != columnNameListSize) {
+        if (columnNameListSize > 0 && planner.getRoot().getOutput().getColumnCount() != columnNameListSize) {
             throw SqlException.$(model.getTableNameExpr().position, "column count mismatch");
-        }
-    }
-
-    /**
-     * Binds the model into {@link #root}, the bound plan the caller optimises.
-     */
-    private void bindQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
-        assert model.getColumns().size() > 0 || model.getNestedModel() == null;
-        matViewBareNoArgCallNames.clear();
-        matViewBareNoArgCallPositions.clear();
-        optimiser.clear();
-        planNodePools.clear();
-        CairoException.rethrowCleanupFailure(clearPlan(null));
-        scopes.clear();
-        clearExpressionStages();
-        binder.clear();
-        final SqlCompilerImpl previous = functionParser.swapCompiler(this);
-        try {
-            root = binder.bind(model, this, executionContext);
-            binder.validateKeys(0);
-            binder.markWildcardReads(root);
-        } catch (SqlException e) {
-            nonDeterministicCalls.rejectCreated(functionResolver, executionContext);
-            throw e;
-        } finally {
-            functionParser.swapCompiler(previous);
         }
     }
 
@@ -3211,17 +3027,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         throw SqlException.cannotModify(position, tableToken);
     }
 
-    private Throwable clearBinding(Throwable failure) {
-        if (binder != null) {
-            try {
-                clearExpressionStages();
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
-            }
-        }
-        return Misc.clearBestEffort(failure, binder);
-    }
-
     // For statements that modify an existing table: an object the principal may not see is not disclosed
     // as a view here, and the statement goes on to fail like it does for a missing table.
     private void checkVisibleViewModification(ExecutionModel executionModel, SqlExecutionContext executionContext) throws SqlException {
@@ -3230,12 +3035,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     private void clearExceptSqlText() {
-        Throwable failure = clearPlan(null);
-        failure = Misc.clearBestEffort(failure, scopes);
-        failure = clearBinding(failure);
-        failure = Misc.clearBestEffort(failure, optimiser);
-        failure = Misc.clearBestEffort(failure, planNodePools);
-        failure = Misc.clearBestEffort(failure, codeGenerator);
+        Throwable failure = Misc.clearBestEffort(null, planner);
         failure = Misc.clearBestEffort(failure, sqlNodePool);
         failure = Misc.clearBestEffort(failure, characterStore);
         failure = Misc.clearBestEffort(failure, queryColumnPool);
@@ -3251,88 +3051,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         failure = Misc.clearBestEffort(failure, compiledQuery);
         failure = Misc.clearBestEffort(failure, temporaries);
         CairoException.rethrowCleanupFailure(failure);
-    }
-
-    private void clearExpressionStages() {
-        try {
-            functionInstantiator.clear();
-        } finally {
-            binder.clearExpressions();
-            expressionRewriter.clear();
-        }
-    }
-
-    /**
-     * Recycles the bound expressions, their preparations and the sub-queries they read while the plan nodes stay: a
-     * standalone expression keeps only the function it instantiated.
-     */
-    private void clearExpressions() {
-        planTables.clear();
-        final Throwable failure = Misc.clearBestEffort(null, preparedFunctions);
-        try {
-            CairoException.rethrowCleanupFailure(failure);
-        } finally {
-            subqueries.clear();
-            clearExpressionStages();
-            planNodePools.clearExpressions();
-        }
-    }
-
-    private Throwable clearPlan(Throwable failure) {
-        root = null;
-        subqueries.clear();
-        compiledSubqueryModels.clear();
-        compiledSubqueries.clear();
-        planTables.clear();
-        failure = Misc.clearBestEffort(failure, preparedFunctions);
-        return Misc.clearBestEffort(failure, functionSources);
-    }
-
-    /**
-     * The type of a stand-alone expression of a statement, whose root binds as the overload it selects, see
-     * {@link #bindStatementExpressionType}.
-     */
-    private Integer boundStatementExpressionType(ExpressionNode expression, RecordMetadata metadata, int preferredType,
-                                                 SqlExecutionContext executionContext) throws SqlException {
-        final BoundExpression bound = binder.bindExpressionClassifyingRoot(expression, expressionScope, executionContext);
-        if (bound instanceof FunctionExpression call && call.isAggregate()) {
-            throw SqlException.$(bound.getPosition(), "aggregate functions are not supported");
-        }
-        return bound.getDataType();
-    }
-
-    /**
-     * Binds a stand-alone expression of a statement over a schema built from {@code metadata} and returns what
-     * {@code step} makes of it. What the binding prepared and the result did not adopt closes before this returns;
-     * a failure also frees the result.
-     */
-    private <T> T bindStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType, StatementExpressionStep<T> step,
-                                          SqlExecutionContext executionContext) throws SqlException {
-        assert root == null;
-        expressionScope.clear();
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            expressionScope.addColumnFrom(metadata, i, i);
-        }
-        T result = null;
-        try {
-            result = step.apply(expression, metadata, preferredType, executionContext);
-            clearExpressions();
-            return result;
-        } catch (Throwable th) {
-            if (result instanceof Closeable closeable) {
-                Misc.free(closeable, th);
-            }
-            final Throwable failure = closePrepared(th);
-            assert failure == th;
-            throw th;
-        } finally {
-            expressionScope.clear();
-        }
-    }
-
-    private Throwable closePrepared(Throwable primary) {
-        planTables.clear();
-        return functionSources.closePrepared(preparedFunctions.closePrepared(primary));
     }
 
     private void compileAlter(SqlExecutionContext executionContext, @Transient CharSequence sqlText) throws SqlException {
@@ -4351,10 +4069,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, createMatViewOp.getTableName());
                 // Armed through generateSelectWithRetries() too: a retry binds the query again, and the calls
                 // recorded have to come from the pass that builds the factory.
-                binder.setBareNoArgCallSink(matViewBareNoArgCallNames, matViewBareNoArgCallPositions);
+                planner.setBareNoArgCallRecording(true);
             } else {
-                binder.setViewDefinitionCompile(true);
-                viewDefinitionDependencies = ((CreateViewOperation) op).getViewDefinition().getDependencies();
+                planner.setViewDefinitionDependencies(((CreateViewOperation) op).getViewDefinition().getDependencies());
             }
             final QueryModel queryModel;
             final boolean cacheable;
@@ -4369,33 +4086,30 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         captureMatViewWildcards(queryModel, createTableOp.getSelectText());
                         executionContext.setMatViewCompile(true);
                         try {
-                            bindQuery(queryModel, executionContext);
+                            planner.bindQuery(queryModel, executionContext);
                         } finally {
                             executionContext.setMatViewCompile(false);
                         }
                         functionResolver.checkDeferred(executionContext);
                     } else {
-                        bindQuery(queryModel, executionContext);
+                        planner.bindQuery(queryModel, executionContext);
                     }
                 } catch (SqlException e) {
                     e.setPosition(e.getPosition() + selectTextPosition);
                     throw e;
                 }
                 if (createMatViewOp != null) {
-                    createMatViewOp.validateAndUpdateMetadataFromPlan(executionContext, root, binder.getOutputColumnPositions(root));
+                    createMatViewOp.validateAndUpdateMetadataFromPlan(executionContext, planner.getRoot(), planner.getOutputColumnPositions());
                 }
                 try {
-                    optimise(executionContext);
-                    if (createMatViewOp == null) {
-                        validateViewColumnNames();
-                    }
+                    planner.optimise(executionContext);
                 } catch (SqlException e) {
                     e.setPosition(e.getPosition() + selectTextPosition);
                     throw e;
                 }
                 if (createMatViewOp == null) {
                     final CreateViewOperation createViewOp = (CreateViewOperation) op;
-                    createViewOp.validateAndUpdateMetadataFromColumns(root.getOutput(), binder.getOutputColumnPositions(root));
+                    createViewOp.validateAndUpdateMetadataFromColumns(planner.getRoot().getOutput(), planner.getOutputColumnPositions());
                     runViewFactoryGenerationBarrier();
                 }
                 // See compileUsingModel(): read before generation, so a throw here cannot orphan the generated
@@ -4406,7 +4120,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Rejecting the query after binding returned leaves the cursor functions it
                 // instantiated for FROM/JOIN table functions unowned: generation, which takes them over,
                 // has not run yet. Freeing after generateSelectWithRetries below would be a double free.
-                freePlanningResources(th);
+                planner.freePlanningResources(th);
                 throw th;
             }
 
@@ -4432,12 +4146,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } finally {
             executionContext.setAllowNonDeterministicFunction(ogAllowNonDeterministic);
             if (createMatViewOp != null) {
-                binder.setBareNoArgCallSink(null, null);
+                planner.setBareNoArgCallRecording(false);
                 executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
                 executionContext.popTimestampRequiredFlag();
             } else {
-                binder.setViewDefinitionCompile(false);
-                viewDefinitionDependencies = null;
+                planner.setViewDefinitionDependencies(null);
             }
         }
     }
@@ -4688,7 +4401,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private void compileExecutionModel0(SqlExecutionContext executionContext, ExecutionModel model) throws SqlException {
         switch (model.getModelType()) {
             case ExecutionModel.QUERY:
-                compileQuery((QueryModel) model, executionContext);
+                planner.compileQuery((QueryModel) model, executionContext);
                 break;
             case ExecutionModel.INSERT: {
                 final InsertModel insertModel = (InsertModel) model;
@@ -4727,7 +4440,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // to this statement.
                     functionResolver.resetCursorFunctionInstantiated();
                 }
-                compileQuery(queryModel.getNestedModel(), executionContext);
+                planner.compileQuery(queryModel.getNestedModel(), executionContext);
                 authorizeUpdate(executionContext);
                 if (tableToken.isWal()) {
                     rejectUpdateOnParquetPartitions(executionContext, tableToken, queryModel.getModelPosition());
@@ -4752,31 +4465,26 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 }
             }
             if (model.getModelType() != ExecutionModel.EXPLAIN) {
-                binder.setViewDefinitionCompile(viewDependencies != null);
-                viewDefinitionDependencies = viewDependencies;
+                // parseViewSql() accepts a query only
+                assert viewDependencies == null || model.getModelType() == ExecutionModel.QUERY;
+                planner.setViewDefinitionDependencies(viewDependencies);
                 try {
                     compileExecutionModel0(executionContext, model);
-                    if (viewDependencies != null) {
-                        // parseViewSql() accepts a query only
-                        assert model.getModelType() == ExecutionModel.QUERY;
-                        validateViewColumnNames();
-                    }
                 } finally {
-                    binder.setViewDefinitionCompile(false);
-                    viewDefinitionDependencies = null;
+                    planner.setViewDefinitionDependencies(null);
                 }
             } else {
                 compileExplainExecutionModel0(executionContext, ((ExplainModel) model).getInnerExecutionModel());
             }
             return model;
         } catch (ExpiryPolicyVersionChangedException e) {
-            freePlanningResources(e);
+            planner.freePlanningResources(e);
             throw e;
         } catch (Throwable e) {
             // Model compilation binds but never generates, so a throw here - the INSERT column
             // count check, UPDATE column validation, an authorization failure - can leave cursor
             // functions the binder instantiated for FROM/JOIN table functions with no owner.
-            freePlanningResources(e);
+            planner.freePlanningResources(e);
             if (generateCompileViewEvents && !executionContext.isValidationOnly()) {
                 enqueueCompileViews(model);
             }
@@ -4791,13 +4499,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         switch (model.getModelType()) {
             case ExecutionModel.CREATE_VIEW:
                 executionContext.getSecurityContext().authorizeViewCreate();
-                compileQuery(model.getQueryModel(), executionContext);
+                planner.compileQuery(model.getQueryModel(), executionContext);
                 return;
             case ExecutionModel.CREATE_TABLE:
                 executionContext.getSecurityContext().authorizeTableCreate();
                 final CreateTableOperationBuilder createTableBuilder = (CreateTableOperationBuilder) model;
                 if (createTableBuilder.getQueryModel() != null) {
-                    compileQuery(createTableBuilder.getQueryModel(), executionContext);
+                    planner.compileQuery(createTableBuilder.getQueryModel(), executionContext);
                 }
                 return;
             case ExecutionModel.CREATE_MAT_VIEW:
@@ -4816,11 +4524,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 executionContext.getSecurityContext().authorizeLiveViewCreate();
                 final CreateLiveViewOperationBuilder createLiveViewBuilder = (CreateLiveViewOperationBuilder) model;
                 if (createLiveViewBuilder.getQueryModel() != null) {
-                    executionContext.setLiveViewCompile(true);
+                    executionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
                     try {
                         compileMaterializedQuery(createLiveViewBuilder.getQueryModel(), createLiveViewBuilder.getViewName(), executionContext);
                     } finally {
-                        executionContext.setLiveViewCompile(false);
+                        executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                     }
                 }
                 return;
@@ -4851,7 +4559,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
         executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, viewName);
         try {
-            compileQuery(queryModel, executionContext);
+            planner.compileQuery(queryModel, executionContext);
         } finally {
             executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
         }
@@ -4978,7 +4686,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         int metadataColumnIndex = metadata.getColumnIndexQuiet(columnNameList.getQuick(i));
                         if (metadataColumnIndex > -1) {
                             final ExpressionNode node = insertModel.getRowTupleValues(tupleIndex).getQuick(i);
-                            final Function function = bindStatementExpression(
+                            final Function function = planner.bindStatementExpression(
                                     node,
                                     EmptyRecordMetadata.INSTANCE,
                                     metadata.getColumnType(metadataColumnIndex),
@@ -5022,7 +4730,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     for (int i = 0; i < columnCount; i++) {
                         final ExpressionNode node = values.getQuick(i);
 
-                        Function function = bindStatementExpression(node, EmptyRecordMetadata.INSTANCE, metadata.getColumnType(i), executionContext);
+                        Function function = planner.bindStatementExpression(node, EmptyRecordMetadata.INSTANCE, metadata.getColumnType(i),
+                                executionContext);
                         insertValidateFunctionAndAddToList(
                                 insertModel,
                                 tupleIndex,
@@ -5217,7 +4926,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     }
 
                     throw SqlException.inconvertibleTypes(
-                            SqlBinder.getOutputColumnPosition(root, i),
+                            SqlBinder.getOutputColumnPosition(planner.getRoot(), i),
                             fromType,
                             cursorMetadata.getColumnName(i),
                             toType,
@@ -5269,16 +4978,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private void compileNoOp(SqlExecutionContext executionContext, @Transient CharSequence sqlText) throws SqlException {
         expectToken(lexer, "argument");
         compiledQuery.ofSet();
-    }
-
-    /**
-     * Binds, optimises and authorizes the query into the statement's plan, which {@link #generatePlan} generates and
-     * which stays readable until the compiler clears it.
-     */
-
-    private void compileQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
-        bindQuery(model, executionContext);
-        optimise(executionContext);
     }
 
     private void compileRefresh(SqlExecutionContext executionContext, @Transient CharSequence sqlText) throws SqlException {
@@ -5761,7 +5460,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
         // lexer would have parsed first token to determine direction of execution flow
         lexer.unparseLast();
-        codeGenerator.clear();
+        planner.clearCodeGenerator();
         long sqlId = -1;
 
         ExecutionModel executionModel = null;
@@ -5912,7 +5611,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 queryRegistry.unregister(sqlId, executionContext);
             }
         } catch (Throwable th) {
-            freePlanningResources(th);
+            planner.freePlanningResources(th);
             // unregister query on error
             queryRegistry.unregister(sqlId, executionContext);
 
@@ -6129,33 +5828,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 engine.getViewStateStore().enqueueCompile(viewDefinition.getViewToken());
             }
         }
-    }
-
-    private boolean enterSubquery(SubqueryPhase phase, int depth, SqlExecutionContext executionContext) {
-        switch (phase) {
-            case BIND -> {
-                scopes.enter(depth);
-                scopes.clearCurrent();
-                return pushSubqueryWindowContext(executionContext);
-            }
-            case OPTIMISE -> {
-                scopes.enter(depth);
-                executionContext.pushTimestampRequiredFlag(false);
-                return false;
-            }
-            case GENERATE -> {
-                executionContext.pushTimestampRequiredFlag(false);
-                final int previousDepth = scopes.enter(depth);
-                try {
-                    return pushSubqueryWindowContext(executionContext);
-                } catch (Throwable th) {
-                    scopes.enter(previousDepth);
-                    executionContext.popTimestampRequiredFlag();
-                    throw th;
-                }
-            }
-        }
-        throw new AssertionError(phase);
     }
 
     private boolean executeCreateLiveView(CreateLiveViewOperation op, SqlExecutionContext executionContext) throws SqlException {
@@ -6419,7 +6091,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         try {
                             lexer.of(createTableOp.getSelectText());
                             clear();
-                            compileInner(executionContext, createTableOp.getSelectText(), false);
+                            planner.setCreateTableSelectCompile(true);
+                            try {
+                                compileInner(executionContext, createTableOp.getSelectText(), false);
+                            } finally {
+                                planner.setCreateTableSelectCompile(false);
+                            }
                             Misc.free(newFactory);
                             newFactory = compiledQuery.getRecordCursorFactory();
                             newCursor = newFactory.getCursor(executionContext);
@@ -6906,24 +6583,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return true;
     }
 
-    private void exitSubquery(SubqueryPhase phase, int depth, SqlExecutionContext executionContext, boolean isWindowContextPushed) {
-        switch (phase) {
-            case BIND -> {
-                scopes.enter(depth);
-                popSubqueryWindowContext(executionContext, isWindowContextPushed);
-            }
-            case OPTIMISE -> {
-                executionContext.popTimestampRequiredFlag();
-                scopes.enter(depth);
-            }
-            case GENERATE -> {
-                popSubqueryWindowContext(executionContext, isWindowContextPushed);
-                scopes.enter(depth);
-                executionContext.popTimestampRequiredFlag();
-            }
-        }
-    }
-
     private int filterApply(
             Function filter,
             int functionPosition,
@@ -6973,31 +6632,28 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return affectedPartitions;
     }
 
-    private void freePlanningResources(Throwable failure) {
-        final Throwable cleanup = closePrepared(failure);
-        assert cleanup == failure;
-    }
-
     private RecordCursorFactory generateExplain(ExplainModel model, SqlExecutionContext executionContext) throws SqlException {
         final ExecutionModel innerModel = model.getInnerExecutionModel();
         if (innerModel.getModelType() == ExecutionModel.UPDATE) {
             QueryModel updateQueryModel = innerModel.getQueryModel();
             final RecordCursorFactory recordCursorFactory = generateUpdateFactory(
-                    updateTarget.getTableToken(),
+                    planner.getUpdateTarget().getTableToken(),
                     updateQueryModel,
                     executionContext
             );
-            return codeGenerator.generateExplain(updateQueryModel, recordCursorFactory, model.getFormat());
+            return planner.generateExplain(updateQueryModel, recordCursorFactory, model.getFormat());
         }
         final QueryModel queryModel = innerModel.getQueryModel();
-        executionContext.setLiveViewCompile(innerModel.getModelType() == ExecutionModel.CREATE_LIVE_VIEW);
+        executionContext.setLiveViewCompileMode(innerModel.getModelType() == ExecutionModel.CREATE_LIVE_VIEW
+                ? LiveViewCompileMode.EXPLAIN
+                : LiveViewCompileMode.NONE);
         final RecordCursorFactory factory;
         try {
             factory = queryModel == null ? null : generateSelectOneShot(queryModel, null, executionContext, false);
         } finally {
-            executionContext.setLiveViewCompile(false);
+            executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
-        return codeGenerator.generateExplain(innerModel, factory, model.getFormat());
+        return planner.generateExplain(innerModel, factory, model.getFormat());
     }
 
     // Master's planner throws TableReferenceOutOfDateException when a table it reads changes while
@@ -7016,30 +6672,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    /**
-     * Generates the plan {@link #compileQuery} prepared; every consumer of a sub-query generates its own copy of it.
-     * Closes every preparation generation did not adopt.
-     */
-    private RecordCursorFactory generatePlan(int selectPosition, SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursorFactory factory;
-        try {
-            planTables.refresh(executionContext);
-            optimiser.planAccessPaths(root, codeGenerator.getGenerationDepth(), executionContext.isTimestampRequired(), executionContext);
-            liveViewPlanShape.reject(root, planTables, selectPosition, executionContext);
-            factory = codeGenerator.generate(root, executionContext);
-        } catch (Throwable th) {
-            final Throwable failure = closePrepared(th);
-            assert failure == th;
-            throw th;
-        }
-        final Throwable cleanup = closePrepared(null);
-        if (cleanup != null) {
-            Misc.free(factory, cleanup);
-            CairoException.rethrowCleanupFailure(cleanup);
-        }
-        return factory;
-    }
-
     private RecordCursorFactory generateUpdateFactory(
             TableToken tableToken,
             @Transient QueryModel updateQueryModel,
@@ -7053,7 +6685,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 throw SqlException.$(updateQueryModel.getModelPosition(), "Unsupported SQL complexity for the UPDATE statement");
             }
 
-            assert root.getOutput().hasColumnTypesOf(updateToDataCursorFactory.getMetadata()) : "generated UPDATE metadata differs from its plan";
+            assert planner.getRoot().getOutput().hasColumnTypesOf(updateToDataCursorFactory.getMetadata())
+                    : "generated UPDATE metadata differs from its plan";
             return updateToDataCursorFactory;
         } catch (Throwable th) {
             updateToDataCursorFactory.close();
@@ -7066,7 +6699,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // StaleViewCheckFactory.verifyViews(), so the statement compiles the SELECT again, the dependencies of the view
     // included. The view statements open no cursor of the plan, whose open would do work in proportion to the data, such
     // as running the sub-query of an IN filter. The compile of the SELECT has checked the principal's reads of what the
-    // plan scans, see optimise(). A source that checks the reader as its cursor opens, such as an
+    // plan scans, see QueryPlanner.optimise(). A source that checks the reader as its cursor opens, such as an
     // admin-only function, checks every reader of the view. The caller closes the factory.
     private RecordCursorFactory generateViewSelect(
             SqlCompiler compiler,
@@ -7163,17 +6796,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         throw exception;
     }
 
-    /**
-     * The function a stand-alone expression of a statement instantiates once its sub-queries optimise, see
-     * {@link #bindStatementExpression(ExpressionNode, RecordMetadata, int, SqlExecutionContext)}.
-     */
-    private Function instantiateStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType,
-                                                    SqlExecutionContext executionContext) throws SqlException {
-        final BoundExpression bound = binder.bindExpression(expression, expressionScope, preferredType, executionContext);
-        optimiseSubqueries(executionContext);
-        return functionInstantiator.instantiate(bound, expressionScope, metadata, executionContext);
-    }
-
     private boolean isAuditedView(TableToken tableToken) {
         if (!tableToken.isView()) {
             return false;
@@ -7184,15 +6806,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private boolean isCompatibleColumnTypeChange(int from, int to) {
         return columnConversionSupport[ColumnType.tagOf(from)][ColumnType.tagOf(to)];
-    }
-
-    /**
-     * Whether a stand-alone expression of a statement binds to a constant NULL, see {@link #isNullStatementExpression}.
-     */
-    private Boolean isNullBoundStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType,
-                                                   SqlExecutionContext executionContext) throws SqlException {
-        return binder.bindExpression(expression, expressionScope, preferredType, executionContext) instanceof ConstantExpression constant
-                && constant.isNull();
     }
 
     private LegacySqlCompiler legacyCompiler() {
@@ -7223,69 +6836,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 }
             }
         }
-    }
-
-    private SqlBinder newBinder(FunctionParser functionParser, BindScopeStack scopes, BoundExpressionRewriter rewriter, FunctionInstantiator instantiator) {
-        return new SqlBinder(configuration, functionParser, this, new ExpiryPolicyParser(parser), scopes, sqlNodePool, characterStore, planNodePools, planTables,
-                preparedFunctions, functionSources, rewriter, instantiator, joinGraphBuilder, updateTarget, emptySchema, traversalAlgo,
-                planReadIds, temporaries);
-    }
-
-    private BoundExpressionRewriter newExpressionRewriter(FunctionParser parser) {
-        return new BoundExpressionRewriter(parser.getFunctionFactoryCache(), planNodePools.columns, planNodePools.constants,
-                planNodePools.functions, planNodePools.outerColumns, planNodePools.parameters, planNodePools.types, temporaries.arguments,
-                temporaries.positions, preparedFunctions, planNodePools.minRetainedExpressions);
-    }
-
-    private FunctionInstantiator newFunctionInstantiator(FunctionParser parser) {
-        return new FunctionInstantiator(this, parser.getFunctionResolver(), preparedFunctions, temporaries.scope,
-                planNodePools.minRetainedExpressions);
-    }
-
-    /**
-     * Optimises and authorizes every sub-query bound so far, in the order their binding finished, then the
-     * statement's bound plan: every query of the statement is authorized before any of its factories is generated.
-     * A statement that records a view or a live view checks, after {@link #authorizeColumnAccess}, which an edition
-     * may override, that the principal may read what each scan of each of its query levels reads, as the open of the
-     * scan's cursor would, and collects the dependencies of a view from the statement's own level, see
-     * {@link ViewDefinitionReads}: these statements open no cursor of their SELECT, whose open does work in
-     * proportion to the data. A sub-query whose rows binding consumes, see {@link #compileSubqueryFactory}, needs no
-     * such check: binding opens its cursor.
-     */
-    private void optimise(SqlExecutionContext executionContext) throws SqlException {
-        optimiseSubqueries(executionContext);
-        root = optimiser.optimise(root, executionContext);
-        authorizeColumnAccess(executionContext, root);
-        if (viewDefinitionDependencies != null) {
-            viewDefinitionReads.authorizeAndCollect(executionContext, root, planTables, binder.getNamedObjects(),
-                    binder.getEveryColumnReadTables(), viewDefinitionDependencies);
-        } else if (executionContext.isLiveViewCreateCompile()) {
-            viewDefinitionReads.authorize(executionContext, root, planTables);
-        }
-        nonDeterministicCalls.reject(root, executionContext);
-    }
-
-    private void optimiseSubqueries(SqlExecutionContext executionContext) throws SqlException {
-        for (int i = 0, n = subqueries.size(); i < n; i++) {
-            final Subquery subquery = subqueries.getQuick(i);
-            optimiseSubquery(subquery, executionContext);
-            if (viewDefinitionDependencies != null || executionContext.isLiveViewCreateCompile()) {
-                viewDefinitionReads.authorize(executionContext, subquery.getRoot(), planTables);
-            }
-        }
-    }
-
-    private void optimiseSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
-        final int depth = scopes.depth();
-        enterSubquery(SubqueryPhase.OPTIMISE, subquery.getDepth(), executionContext);
-        try {
-            subquery.setRoot(optimiser.optimise(subquery.getRoot(), executionContext));
-        } finally {
-            exitSubquery(SubqueryPhase.OPTIMISE, depth, executionContext, false);
-        }
-        assert subquery.getRoot().getOutput().hasColumnTypesOf(subquery.getOutputMetadata().getMetadata())
-                : "optimised sub-query output differs from its bound output";
-        authorizeColumnAccess(executionContext, subquery.getRoot());
     }
 
     private void parseConvertToParquetWithClause(
@@ -8075,7 +7625,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             final CharSequence keys = RowExpiryUtil.keepLatestKeys(predicate);
             final CharSequence selection = isNarrowProjection ? keys : "*";
             sql.putAscii("SELECT ").put(selection).putAscii(" FROM (SELECT ").put(selection).putAscii(" FROM ").put(source).putAscii(" LATEST ON ");
-            RowExpiryUtil.appendQuotedIdentifier(sql, designatedTs);
+            SqlUtil.putQuotedName(sql, designatedTs, 0, designatedTs.length());
             sql.putAscii(" PARTITION BY ").put(keys).putAscii(") LIMIT 0");
         } else {
             sql.putAscii("SELECT ").putAscii(isNarrowProjection ? RowExpiryUtil.KEEP_COLUMN : "*").putAscii(" FROM (SELECT ");
@@ -8218,27 +7768,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
-     * Rejects an output column of the optimised plan of the SELECT of a view statement whose name a view cannot keep,
-     * at the position of the column in the SELECT. CREATE VIEW, ALTER VIEW and the compile that records the definition
-     * again after a row-expiry policy change all run it, so a view keeps the names CREATE TABLE AS SELECT keeps.
-     */
-    private void validateViewColumnNames() throws SqlException {
-        final OutputSchema output = root.getOutput();
-        final IntList positions = binder.getOutputColumnPositions(root);
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            final CharSequence columnName = output.getColumnName(i);
-            if (!TableUtils.isValidColumnName(columnName, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH)) {
-                throw SqlException.position(positions.getQuick(i))
-                        .put("invalid column name [name=")
-                        .put(columnName)
-                        .put(", position=")
-                        .put(i)
-                        .put(']');
-            }
-        }
-    }
-
-    /**
      * Trims surrounding whitespace and one optional layer of double quotes from {@code s[lo, hi)}.
      */
     private static CharSequence unquoteTrim(CharSequence s, int lo, int hi) {
@@ -8256,7 +7785,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
-     * Authorizes the columns one bound, optimised query level reads. The compiler calls it for every level, the
+     * Authorizes the columns one bound, optimised query level reads. The planner calls it for every level, the
      * statement and each of its sub-queries, before generating any factory of that level. The enterprise edition
      * checks each table scan against the caller's permissions; the open-source edition relies on the frame
      * factories' cursor-open checks.
@@ -8444,10 +7973,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * Generates the plan of {@code queryModel}. With a null {@code subquery} that is the statement's plan: the plan of
      * a SELECT, of the SELECT of an INSERT, CREATE TABLE, CREATE VIEW or CREATE MATERIALIZED VIEW, of an EXPLAIN, or
      * of the rows an UPDATE selects. Otherwise it is the plan of {@code subquery}, whose rows binding consumes, such as
-     * a {@code PIVOT ... FOR ... IN (SELECT ...)} sub-query or one in the arguments of a table function, see
-     * {@link #compileSubqueryFactory}. The sub-queries that {@link #generateSubquery} generates for
-     * {@code FunctionInstantiator} and {@code ScanFactoryGenerator} are parts of an enclosing plan and do not pass
-     * through here.
+     * a {@code PIVOT ... FOR ... IN (SELECT ...)} sub-query, see {@link QueryPlanner#compileSubqueryFactory}. The
+     * sub-queries that {@link QueryPlanner#generateSubquery} generates for {@code FunctionInstantiator} and
+     * {@code ScanFactoryGenerator} are parts of an enclosing plan and do not pass through here.
      */
     protected RecordCursorFactory generateSelectOneShot(
             QueryModel queryModel,
@@ -8455,8 +7983,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             SqlExecutionContext executionContext,
             boolean generateProgressLogger
     ) throws SqlException {
-        RecordCursorFactory factory = subquery != null ? generateSubquery(subquery, executionContext)
-                : generatePlan(queryModel.getModelPosition(), executionContext);
+        RecordCursorFactory factory = subquery != null ? planner.generateSubquery(subquery, executionContext)
+                : planner.generatePlan(queryModel.getModelPosition(), executionContext);
         try {
             final ObjList<ViewDefinition> views = queryModel.getReferencedViews();
             if (views.size() > 0) {
@@ -8477,30 +8005,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return functionParser;
     }
 
-    /**
-     * Generates a new, owned factory of an optimised sub-query.
-     */
-    RecordCursorFactory generateSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
-        final int depth = scopes.depth();
-        final boolean isWindowContextPushed = enterSubquery(SubqueryPhase.GENERATE, subquery.getDepth(), executionContext);
-        try {
-            final LogicalPlan plan = subquery.getRoot();
-            final RecordCursorFactory factory = codeGenerator.generate(plan, executionContext);
-            try {
-                assert plan.getOutput().hasColumnTypesOf(factory.getMetadata()) : "generated sub-query metadata differs from its plan";
-                assert executionContext.allowNonDeterministicFunctions() || !factory.usesExternalDataSource()
-                        : "external sub-query passed the binding guard";
-            } catch (Throwable th) {
-                Misc.free(factory, th);
-                throw th;
-            }
-            return factory;
-        } finally {
-            exitSubquery(SubqueryPhase.GENERATE, depth, executionContext, isWindowContextPushed);
-        }
-    }
-
     UpdateOperation generateUpdate(QueryModel updateQueryModel, SqlExecutionContext executionContext) throws SqlException {
+        final UpdateTarget updateTarget = planner.getUpdateTarget();
         final TableToken updateTableToken = updateTarget.getTableToken();
         final QueryModel selectQueryModel = updateQueryModel.getNestedModel();
 
@@ -8598,7 +8104,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
         partitionWhereMetadata.clear();
         partitionWhereMetadata.add(new TableColumnMetadata(tableMetadata.getColumnName(timestampIndex), tableMetadata.getTimestampType(), null));
-        final Function function = bindStatementExpression(expr, partitionWhereMetadata, ColumnType.UNDEFINED, executionContext);
+        final Function function = planner.bindStatementExpression(expr, partitionWhereMetadata, ColumnType.UNDEFINED, executionContext);
         try {
             if (function == null || !ColumnType.isBoolean(function.getType())) {
                 throw SqlException.$(lexer.lastTokenPosition(), "boolean expression expected");
@@ -8680,14 +8186,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         void execute(SqlExecutionContext executionContext, @Transient CharSequence sqlText) throws SqlException;
     }
 
-    /**
-     * What a statement makes of a stand-alone expression it binds, see {@link #bindStatementExpression}.
-     */
-    @FunctionalInterface
-    private interface StatementExpressionStep<T> {
-        T apply(ExpressionNode expression, RecordMetadata metadata, int preferredType, SqlExecutionContext executionContext) throws SqlException;
-    }
-
     public final static class PartitionAction {
         public static final int ATTACH = 2;
         public static final int CONVERT_TO_NATIVE = 5;
@@ -8698,8 +8196,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         public static final int FORCE_REINDEX = 7;
     }
 
-    private enum SubqueryPhase {
-        BIND, OPTIMISE, GENERATE
+    private class Host implements PlannerHost {
+
+        @Override
+        public void authorizeColumnAccess(SqlExecutionContext executionContext, LogicalPlan root) throws SqlException {
+            SqlCompilerImpl.this.authorizeColumnAccess(executionContext, root);
+        }
+
+        @Override
+        public RecordCursorFactory generateSelectOneShot(QueryModel queryModel, Subquery subquery, SqlExecutionContext executionContext)
+                throws SqlException {
+            return SqlCompilerImpl.this.generateSelectOneShot(queryModel, subquery, executionContext, false);
+        }
     }
 
     private static class TimestampValueRecord implements Record {

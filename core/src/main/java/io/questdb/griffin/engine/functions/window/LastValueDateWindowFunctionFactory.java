@@ -58,6 +58,11 @@ public class LastValueDateWindowFunctionFactory extends AbstractWindowFunctionFa
     }
 
     @Override
+    public boolean isFrameEndValue() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

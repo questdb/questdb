@@ -144,6 +144,20 @@ public final class WindowPlan extends UnaryPlan {
         visitor.fact("isSelectOrdered", isSelectOrdered);
     }
 
+    /**
+     * A window result reads its function and the window it evaluates over; an input column passes on.
+     */
+    @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        final int index = functionColumnIds.indexOf(getOutput().getColumnId(outputIndex), 0, functionColumnIds.size());
+        if (index < 0) {
+            visitPassedRead(outputIndex, visitor);
+        } else {
+            visitor.visitExpression(functions.getQuick(index));
+            specs.getQuick(index).visitReads(visitor);
+        }
+    }
+
     @Override
     public void visitReads(PlanExpressionVisitor visitor) {
         PlanReads.functions(functions, visitor);

@@ -302,7 +302,7 @@ public final class LiveViewCheckpointContracts {
         /**
          * Unbounded cumulative aggregate without a fixed reset. An out-of-order
          * row joins the frame of every following row, so there is no finite
-         * influence boundary. {@code LiveViewCheckpointFunctionCompiler.validateCall}
+         * influence boundary. {@code LiveViewWindowRules.validateCall}
          * rejects it at CREATE, naming the aggregate; it applies the same test
          * to every other window function over an unbounded frame start, since
          * the frame - not the function - is what leaves an accumulator's

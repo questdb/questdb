@@ -5800,7 +5800,7 @@ public class CompiledFilterIRSerializer implements Mutable {
 
     private void serializeSymbol(long offset, int position, CharSequence token, @Nullable CharSequence symbol) throws SqlException {
         if (!predicateContext.hasSymbolTable) {
-            throw SqlException.position(position).put("reader or column index is missing for symbol constant: ").put(token);
+            throw SqlException.position(position).put("symbol table is missing for symbol constant: ").put(token);
         }
         final SymbolConstant function = SymbolConstant.fromValue(symbol);
         bindVarFunctions.add(new CompiledFilterSymbolBindVariable(function, predicateContext.symbolColumnIndex));

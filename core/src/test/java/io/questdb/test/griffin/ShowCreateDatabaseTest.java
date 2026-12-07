@@ -29,6 +29,7 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Record;
@@ -45,15 +46,38 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.table.ShowCreateDatabaseRecordCursorFactory;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 public class ShowCreateDatabaseTest extends AbstractCairoTest {
+    // the order of the dump of createMatViewReadingViewThroughJoin() when m_mv is ordered by its base table only
+    private static final String BASE_TABLE_ORDER = """
+            a_base
+            m_mv
+            z_dim
+            z_view
+            """;
+    private static final CountingSqlCompilerFactory COMPILER_FACTORY = new CountingSqlCompilerFactory();
+    // the order of the dump of createMatViewReadingViewThroughJoin() when m_mv is ordered after everything it reads
+    private static final String FULL_DEPENDENCY_ORDER = """
+            a_base
+            z_dim
+            z_view
+            m_mv
+            """;
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        engineFactory = COMPILER_FACTORY.engineFactory();
+        AbstractCairoTest.setUpStatic();
+    }
 
     @Test
     public void testEmptyDatabaseReturnsNoRows() throws Exception {
@@ -243,9 +267,65 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
             execute("drop table z_dim");
             drainWalQueue();
 
-            final String dump = dump("SHOW CREATE DATABASE");
-            Assert.assertTrue(dump, dump.contains("CREATE MATERIALIZED VIEW 'm_mv'"));
-            Assert.assertTrue(dump, dump.contains("CREATE TABLE 'a_base'"));
+            for (String legacyPlannerSwitch : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlannerSwitch);
+                final String dump = dump("SHOW CREATE DATABASE");
+                Assert.assertTrue(dump, dump.contains("CREATE MATERIALIZED VIEW 'm_mv'"));
+                Assert.assertTrue(dump, dump.contains("CREATE TABLE 'a_base'"));
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewDependenciesUnderLegacyPlannerRunNoNewPlanner() throws Exception {
+        assertMemoryLeak(() -> {
+            createMatViewReadingViewThroughJoin();
+            final int newPlannerCompiles = COMPILER_FACTORY.getNewPlannerCompiles();
+            Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpDatabase()));
+            Assert.assertTrue(COMPILER_FACTORY.getNewPlannerCompiles() > newPlannerCompiles);
+
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            final int legacyNewPlannerCompiles = COMPILER_FACTORY.getNewPlannerCompiles();
+            final int legacyCompiles = COMPILER_FACTORY.getLegacyCompiles();
+            Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpDatabase()));
+            Assert.assertEquals(legacyNewPlannerCompiles, COMPILER_FACTORY.getNewPlannerCompiles());
+            // the legacy planner compiles SHOW CREATE DATABASE and the SQL of m_mv
+            Assert.assertEquals(legacyCompiles + 2, COMPILER_FACTORY.getLegacyCompiles());
+        });
+    }
+
+    @Test
+    public void testNewPlannerFailureFailsDumpUnlessCompileError() throws Exception {
+        assertMemoryLeak(() -> {
+            createMatViewReadingViewThroughJoin();
+            final ObjList<Throwable> failures = newPlannerFailures();
+            for (int i = 0, n = failures.size(); i < n; i++) {
+                final Throwable failure = failures.getQuick(i);
+                Throwable thrown = null;
+                try {
+                    dumpWhileNewPlannerFails(failure);
+                } catch (Throwable th) {
+                    thrown = th;
+                }
+                Assert.assertSame(failure, thrown);
+                Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpDatabase()));
+            }
+            Assert.assertEquals(BASE_TABLE_ORDER, objectNames(dumpWhileNewPlannerFails(SqlException.$(0, "compile error"))));
+            Assert.assertEquals(BASE_TABLE_ORDER, objectNames(dumpWhileNewPlannerFails(CairoException.nonCritical().put("compile error"))));
+        });
+    }
+
+    @Test
+    public void testNewPlannerFailureLeavesLegacyPlannerDumpWhole() throws Exception {
+        assertMemoryLeak(() -> {
+            createMatViewReadingViewThroughJoin();
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            final ObjList<Throwable> failures = newPlannerFailures();
+            failures.add(SqlException.$(0, "compile error"));
+            failures.add(CairoException.nonCritical().put("compile error"));
+            for (int i = 0, n = failures.size(); i < n; i++) {
+                Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpWhileNewPlannerFails(failures.getQuick(i))));
+            }
         });
     }
 
@@ -1267,6 +1347,23 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
         }
     }
 
+    // m_mv joins z_view, which reads z_dim, and filters on a sub-query over a table function; z_dim and z_view sort
+    // after m_mv
+    private static void createMatViewReadingViewThroughJoin() throws SqlException {
+        node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+        execute("CREATE TABLE a_base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE z_dim (ts TIMESTAMP, k SYMBOL, label STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE VIEW z_view AS (SELECT k, label FROM z_dim)");
+        execute("""
+                CREATE MATERIALIZED VIEW m_mv WITH BASE a_base AS (
+                    SELECT a_base.ts, z_view.label, max(a_base.v) v
+                    FROM a_base JOIN z_view ON k
+                    WHERE a_base.v < (SELECT max(x) FROM long_sequence(10))
+                    SAMPLE BY 1h
+                ) PARTITION BY DAY""");
+        drainWalAndMatViewQueues();
+    }
+
     private static void createMatViewReadingViewThroughDeepSubQuery() throws SqlException {
         execute("create table t (ts timestamp, s symbol, x long) timestamp(ts) partition by day wal");
         execute("create view z_view as (select ts, s, x from t)");
@@ -1326,12 +1423,55 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
     }
 
     // runs DDL from inside a per-object hook, where checked exceptions cannot propagate
+    // opens SHOW CREATE DATABASE, compiled beforehand, while the entry points of the new planner fail with failure
+    private static ObjList<String> dumpWhileNewPlannerFails(Throwable failure) throws Exception {
+        final ObjList<String> statements = new ObjList<>();
+        try (RecordCursorFactory factory = select("SHOW CREATE DATABASE")) {
+            COMPILER_FACTORY.setNewPlannerFailure(failure);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final Record record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    statements.add(record.getVarcharA(0).toString());
+                }
+            } finally {
+                COMPILER_FACTORY.setNewPlannerFailure(null);
+            }
+        }
+        return statements;
+    }
+
     private static void executeQuietly(String sql) {
         try {
             execute(sql);
         } catch (SqlException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    // the failures of the new planner that are neither a SqlException nor a CairoException a compile error raises: its
+    // defects, the interruptions of the dump and the errors of the JVM
+    private static ObjList<Throwable> newPlannerFailures() {
+        final ObjList<Throwable> failures = new ObjList<>();
+        failures.add(ImplicitCastException.instance().put("implicit cast defect"));
+        failures.add(new IllegalStateException("illegal state defect"));
+        failures.add(new NullPointerException("null pointer defect"));
+        failures.add(new AssertionError("assertion defect"));
+        failures.add(CairoException.queryCancelled());
+        failures.add(CairoException.queryTimedOut());
+        failures.add(new OutOfMemoryError("out of memory failure"));
+        failures.add(new StackOverflowError("stack overflow failure"));
+        return failures;
+    }
+
+    // the name of each object of the dump, one per line, in the order the dump emits them
+    private static String objectNames(ObjList<String> dump) {
+        final StringSink names = new StringSink();
+        for (int i = 0, n = dump.size(); i < n; i++) {
+            final String ddl = dump.getQuick(i);
+            final int lo = ddl.indexOf('\'') + 1;
+            names.put(ddl, lo, ddl.indexOf('\'', lo)).put('\n');
+        }
+        return names.toString();
     }
 
     // drives a dump expected to fail, returning the thrown error (or null) while always closing the factory

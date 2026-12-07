@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.bind;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.plan.logical.JoinDependency;
 import io.questdb.griffin.plan.logical.JoinEquality;
@@ -47,52 +48,50 @@ import io.questdb.std.ObjectPool;
  * inputs into the join's {@link JoinGraph}, merges the equalities that key one input on one column, keys an outer
  * input on the equalities a later INNER input implies for it, and checks that the join semantics admit an order
  * ({@link #prepare()}); the optimiser's join order solver orders the graph. Dependencies and equalities come from the
- * statement's plan-node pools; the source filters and the implied keys are its own until {@link #clear()}, and every
- * other list is a borrowed temporary of one collection.
+ * statement's plan-node pools; the source filters and the implied keys hold until {@link #clear()}, and every other
+ * list holds the state of one collection.
  */
 public final class JoinGraphBuilder implements Mutable {
-    private final ObjList<IntHashSet> children;
+    private final ObjList<IntHashSet> children = new ObjList<>();
     private final ObjectPool<IntHashSet> childrenPool;
     private final IntHashSet constrainedInputs = new IntHashSet();
     private final ObjectPool<JoinDependency> dependencyPool;
     private final ObjectPool<JoinEquality> equalityPool;
     private final ObjList<JoinEquality> impliedKeys = new ObjList<>();
     private final IntList inCounts;
-    private final ObjList<JoinKind> joinTypes;
-    private final IntHashSet markedIndexes;
+    private final ObjList<JoinKind> joinTypes = new ObjList<>();
+    private final IntHashSet markedIndexes = new IntHashSet();
     private final LongList reachableInputs;
-    private final IntSortedList ready;
+    private final IntSortedList ready = new IntSortedList();
     private final IntList semanticEdges;
     private final ObjList<JoinEquality> sourceFilters = new ObjList<>();
-    private final ObjList<JoinDependency> stagedDependencies;
+    private final ObjList<JoinDependency> stagedDependencies = new ObjList<>();
     private ObjList<JoinDependency> dependencies;
     private JoinGraph graph;
     private boolean isCollecting;
     private JoinPlan join;
 
     /**
-     * Borrows {@code markedIndexes} and {@code reachableInputs} as temporaries of one call, and the other lists and the
-     * pool of child sets as temporaries of one collection.
+     * Takes its int and long lists from {@code temporaries}, which trims them between statements.
      */
-    public JoinGraphBuilder(PlanNodePools planNodes, CompilerTemporaries temporaries) {
+    public JoinGraphBuilder(CairoConfiguration configuration, PlanNodePools planNodes, CompilerTemporaries temporaries) {
         this.dependencyPool = planNodes.joinDependencies;
         this.equalityPool = planNodes.joinEqualities;
-        this.markedIndexes = temporaries.ids;
-        this.reachableInputs = temporaries.longs;
-        this.inCounts = temporaries.masterKeys;
-        this.semanticEdges = temporaries.slaveKeys;
-        this.ready = temporaries.readyInputs;
-        this.children = temporaries.joinChildren;
-        this.childrenPool = temporaries.joinChildrenPool;
-        this.joinTypes = temporaries.joinTypes;
-        this.stagedDependencies = temporaries.joinDependencies;
+        this.childrenPool = new ObjectPool<>(IntHashSet::new, 4, PlanNodePools.minRetainedJoinNodes(configuration));
+        this.reachableInputs = temporaries.newLongList();
+        this.inCounts = temporaries.newIntList();
+        this.semanticEdges = temporaries.newIntList();
     }
 
     @Override
     public void clear() {
+        children.clear();
+        childrenPool.clear();
         constrainedInputs.clear();
         impliedKeys.clear();
+        joinTypes.clear();
         sourceFilters.clear();
+        stagedDependencies.clear();
         dependencies = null;
         graph = null;
         isCollecting = false;
@@ -176,10 +175,6 @@ public final class JoinGraphBuilder implements Mutable {
             throw new IllegalStateException("join order has already been selected");
         }
         clear();
-        children.clear();
-        childrenPool.clear();
-        joinTypes.clear();
-        stagedDependencies.clear();
         this.join = join;
         this.graph = graph;
         this.dependencies = graph.getDependencies();

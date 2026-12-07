@@ -5048,6 +5048,65 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHorizonJoinSlaveFilterBesideKeyFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createSlaveKeyFilterTables();
+            final String select = "SELECT m.ts, v FROM m HORIZON JOIN s ON (";
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String keys : new String[]{"m.x = s.a AND m.x = s.b AND ", "m.x = s.a AND m.x = s.l AND "}) {
+                    assertQuery(select + keys + "NULL) LIST (0s) AS h ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-01-01T00:00:02.000000Z\tnull
+                                    2024-01-01T00:00:04.000000Z\tnull
+                                    """);
+                    assertQuery(select + keys + "s.v) LIST (0s) AS h").noLeakCheck()
+                            .fails(select.length() + keys.length(), "expression type mismatch, expected: BOOLEAN, actual: DOUBLE");
+                }
+                assertQuery(select + "m.x = s.a AND NULL) LIST (0s) AS h").noLeakCheck()
+                        .fails(select.length() + "m.x = s.a AND ".length(), "boolean expression expected");
+                assertQuery(select + "m.x = s.a AND s.v) LIST (0s) AS h").noLeakCheck()
+                        .fails(select.length() + "m.x = s.a AND ".length(), "boolean expression expected");
+            }
+        });
+    }
+
+    @Test
+    public void testHorizonJoinSlaveKeyFilterUnderAnyAlias() throws Exception {
+        assertMemoryLeak(() -> {
+            createSlaveKeyFilterTables();
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String alias : new String[]{"s", "\"\"\"c\"\"\"", "\"c\"\"d\"", "\"c.d\"", "\"Select\""}) {
+                    final String join = "SELECT m.ts, v FROM m HORIZON JOIN s " + alias + " ON (m.x = " + alias + ".a AND m.x = " + alias;
+                    assertQuery(join + ".b) LIST (0s) AS h ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-01-01T00:00:02.000000Z\t1.0
+                                    2024-01-01T00:00:04.000000Z\tnull
+                                    """);
+                    assertQuery(join + ".l) LIST (0s) AS h ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-01-01T00:00:02.000000Z\t1.0
+                                    2024-01-01T00:00:04.000000Z\t2.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testHorizonJoinSlaveNoDesignatedTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
@@ -6459,6 +6518,30 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHorizonJoinWithGroupByAfterJoinError() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+
+            final String unsupportedOn = "SELECT t.sym, avg(p.price) " +
+                    "FROM trades AS t " +
+                    "HORIZON JOIN prices AS p ON (t.sym = p.sym AND t.qty > p.price) " +
+                    "RANGE FROM 0s TO 1s STEP 1s AS h " +
+                    "GROUP BY t.qty";
+            assertQuery(unsupportedOn)
+                    .noLeakCheck()
+                    .fails(unsupportedOn.indexOf('>'), "unsupported HORIZON join expression [expr='t.qty > p.price']");
+            assertQuery("SELECT t.sym, h.nope, avg(p.price) " +
+                    "FROM trades AS t " +
+                    "HORIZON JOIN prices AS p ON (t.sym = p.sym) " +
+                    "RANGE FROM 0s TO 1s STEP 1s AS h " +
+                    "GROUP BY t.qty")
+                    .noLeakCheck()
+                    .fails(14, "Invalid column: h.nope");
+        });
+    }
+
+    @Test
     public void testHorizonJoinWithGroupByAggregateExpression() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
@@ -6484,6 +6567,33 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     "GROUP BY t.sym, abs(sum(p.price))")
                     .noLeakCheck()
                     .fails(162, "aggregate functions are not allowed in GROUP BY");
+            assertQuery("SELECT avg(p.price) a, t.sym " +
+                    "FROM trades AS t " +
+                    "HORIZON JOIN prices AS p ON (t.sym = p.sym) " +
+                    "RANGE FROM 0s TO 1s STEP 1s AS h " +
+                    "GROUP BY a, t.sym")
+                    .noLeakCheck()
+                    .fails(132, "aggregate functions are not allowed in GROUP BY");
+        });
+    }
+
+    @Test
+    public void testHorizonJoinWithGroupByAmbiguousColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+
+            final String join = " FROM trades AS t HORIZON JOIN prices AS p ON (t.sym = p.sym) RANGE FROM 0s TO 1s STEP 1s AS h GROUP BY ";
+            final String ambiguousKey = "SELECT t.sym s, avg(p.price)" + join + "sym";
+            assertQuery(ambiguousKey)
+                    .noLeakCheck()
+                    .fails(ambiguousKey.length() - 3, "Ambiguous column [name=sym]");
+            assertQuery("SELECT sym, avg(p.price)" + join + "t.sym")
+                    .noLeakCheck()
+                    .fails(7, "Ambiguous column [name=sym]");
+            assertQuery("SELECT upper(sym) u, avg(p.price)" + join + "upper(t.sym)")
+                    .noLeakCheck()
+                    .fails(13, "Ambiguous column [name=sym]");
         });
     }
 
@@ -6537,7 +6647,23 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     "RANGE FROM 0s TO 1s STEP 1s AS h " +
                     "GROUP BY 1, 3")
                     .noLeakCheck()
-                    .fails(143, "HORIZON JOIN GROUP BY cannot reference aggregate column at position 3");
+                    .fails(143, "aggregate functions are not allowed in GROUP BY");
+        });
+    }
+
+    @Test
+    public void testHorizonJoinWithGroupByKeyAliasShadowingColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+
+            assertQuery("SELECT t.qty sym, t.sym s, avg(p.price) " +
+                    "FROM trades AS t " +
+                    "HORIZON JOIN prices AS p ON (t.sym = p.sym) " +
+                    "RANGE FROM 0s TO 1s STEP 1s AS h " +
+                    "GROUP BY sym")
+                    .noLeakCheck()
+                    .fails(18, "non-aggregate column must be included in HORIZON JOIN GROUP BY clause");
         });
     }
 
@@ -6593,6 +6719,49 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     "GROUP BY h.offset")
                     .noLeakCheck()
                     .fails(141, "HORIZON JOIN GROUP BY column must match a non-aggregate SELECT column");
+        });
+    }
+
+    @Test
+    public void testHorizonJoinWithGroupByPositionOfRepeatedColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO prices VALUES
+                        ('1970-01-01T00:00:00.000000Z', 'AX', 10),
+                        ('1970-01-01T00:00:01.000000Z', 'AX', 20)
+                    """);
+            execute("INSERT INTO trades VALUES ('1970-01-01T00:00:01.000000Z', 'AX', 10)");
+
+            assertQuery("SELECT t.sym, t.sym s, avg(p.price) " +
+                    "FROM trades AS t " +
+                    "HORIZON JOIN prices AS p ON (t.sym = p.sym) " +
+                    "RANGE FROM 0s TO 0s STEP 1s AS h " +
+                    "GROUP BY 1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\ts\tavg
+                            AX\tAX\t20.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testHorizonJoinWithGroupByPositionZero() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty DOUBLE) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+
+            final String query = "SELECT h.offset, t.sym, avg(p.price) " +
+                    "FROM trades AS t " +
+                    "HORIZON JOIN prices AS p ON (t.sym = p.sym) " +
+                    "RANGE FROM 0s TO 1s STEP 1s AS h " +
+                    "GROUP BY 0, t.sym";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .fails(query.indexOf("GROUP BY 0") + "GROUP BY ".length(), "GROUP BY position 0 is not in select list");
         });
     }
 
@@ -11189,6 +11358,13 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:03.500000Z', 'B', 40),
                     ('2024-01-01T00:00:03.800000Z', 'A', 50)
                 """);
+    }
+
+    private void createSlaveKeyFilterTables() throws Exception {
+        execute("CREATE TABLE m (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO m VALUES (1, '2024-01-01T00:00:02Z'), (2, '2024-01-01T00:00:04Z')");
+        execute("CREATE TABLE s (a INT, b INT, l LONG, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO s VALUES (1, 1, 1, 1.0, '2024-01-01T00:00:01Z'), (2, 9, 2, 2.0, '2024-01-01T00:00:03Z')");
     }
 
     // Trades of symbols B and A at distinct timestamps, ti and ci as copies with a symbol index and a covering

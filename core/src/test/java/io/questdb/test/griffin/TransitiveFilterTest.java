@@ -248,15 +248,17 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Join Light
                                       condition: r.k=l.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: lp_trans_r
+                                        Async Filter workers: 1
+                                          filter: k=1
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_trans_l
                                         Hash
                                             Async Filter workers: 1
                                               filter: k=1
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: lp_trans_l
+                                                    Frame forward scan on: lp_trans_r
                             """);
             assertRowsAndPlan(query("l.k=null"), "lid\trid\n4\t14\n",
                     """
@@ -434,6 +436,60 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
                             """);
+        });
+    }
+
+    @Test
+    public void testOuterJoinFactsNeverFilterThePreservedSide() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lp_outer_l(id INT,k INT,s STRING)");
+            execute("CREATE TABLE lp_outer_r(id INT,k INT,s STRING)");
+            execute("INSERT INTO lp_outer_l VALUES (1,1,'a1'),(2,2,'b2'),(4,4,'a4')");
+            execute("INSERT INTO lp_outer_r VALUES (11,1,'a1'),(12,2,'b2'),(15,5,'a5')");
+            final String leftPreserved = "lid\trid\n1\t11\n2\tnull\n4\tnull\n";
+            final String rightPreserved = "lid\trid\nnull\t12\nnull\t15\n1\t11\n";
+            final String bothPreserved = "lid\trid\nnull\t12\nnull\t15\n1\t11\n2\tnull\n4\tnull\n";
+            final String[] onFacts = {
+                    "l.k=r.k AND l.k=1",
+                    "l.k=r.k AND l.k=abs(1)",
+                    "l.k=r.k AND 1=l.k",
+                    "l.k=r.k AND r.k=1",
+                    "l.s=r.s AND l.s~'^a'",
+                    "l.s=r.s AND r.s~'^a'"
+            };
+            for (String on : onFacts) {
+                assertOuterJoinRows("LEFT", on, "", leftPreserved);
+                assertOuterJoinRows("RIGHT", on, "", rightPreserved);
+                assertOuterJoinRows("FULL", on, "", bothPreserved);
+            }
+            final String[][] whereFacts = {
+                    {"l.k=r.k", "l.k=1", "lid\trid\n1\t11\n", "lid\trid\n1\t11\n", "lid\trid\n1\t11\n"},
+                    {"l.k=r.k", "l.k=abs(1)", "lid\trid\n1\t11\n", "lid\trid\n1\t11\n", "lid\trid\n1\t11\n"},
+                    {"l.k=r.k", "l.k=4", "lid\trid\n4\tnull\n", "lid\trid\n", "lid\trid\n4\tnull\n"},
+                    {"l.k=r.k", "r.k=5", "lid\trid\n", "lid\trid\nnull\t15\n", "lid\trid\nnull\t15\n"},
+                    {"l.k=r.k", "l.k=NULL", "lid\trid\n", "lid\trid\nnull\t15\n", "lid\trid\nnull\t15\n"},
+                    {"l.k=r.k", "r.k=NULL", "lid\trid\n4\tnull\n", "lid\trid\n", "lid\trid\n4\tnull\n"},
+                    {"l.s=r.s", "l.s~'^a'", "lid\trid\n1\t11\n4\tnull\n", "lid\trid\n1\t11\n", "lid\trid\n1\t11\n4\tnull\n"},
+                    {"l.s=r.s", "r.s~'^a'", "lid\trid\n1\t11\n", "lid\trid\nnull\t15\n1\t11\n", "lid\trid\nnull\t15\n1\t11\n"}
+            };
+            for (String[] fact : whereFacts) {
+                assertOuterJoinRows("LEFT", fact[0], " WHERE " + fact[1], fact[2]);
+                assertOuterJoinRows("RIGHT", fact[0], " WHERE " + fact[1], fact[3]);
+                assertOuterJoinRows("FULL", fact[0], " WHERE " + fact[1], fact[4]);
+            }
+            // a bind variable holds one value per execution, which may be NULL
+            final String[] kinds = {"LEFT", "RIGHT", "FULL"};
+            final String[] nullBindRows = {"lid\trid\n", "lid\trid\nnull\t15\n", "lid\trid\nnull\t15\n"};
+            final String[] oneBindRows = {"lid\trid\n1\t11\n", "lid\trid\n1\t11\n", "lid\trid\n1\t11\n"};
+            for (int i = 0; i < kinds.length; i++) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                try (RecordCursorFactory factory = select(outerJoinQuery(kinds[i], "l.k=r.k", " WHERE l.k=$1"))) {
+                    Assert.assertEquals(kinds[i], oneBindRows[i], printFactory(factory));
+                    bindVariableService.setInt(0, Numbers.INT_NULL);
+                    Assert.assertEquals(kinds[i], nullBindRows[i], printFactory(factory));
+                }
+            }
         });
     }
 
@@ -889,6 +945,55 @@ public class TransitiveFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPushedFactsFollowTheJoinFactRule() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            execute("CREATE TABLE lp_trans_text_l(id INT,k STRING)");
+            execute("CREATE TABLE lp_trans_text_r(id INT,k STRING)");
+            execute("INSERT INTO lp_trans_text_l VALUES (1,'aa'),(2,'bb'),(3,null)");
+            execute("INSERT INTO lp_trans_text_r VALUES (11,'aa'),(12,'bb'),(13,null)");
+            assertRowsAndPlan("SELECT lid,rid FROM (SELECT l.id lid,r.id rid,l.k lk FROM lp_trans_text_l l "
+                            + "JOIN lp_trans_text_r r ON l.k=r.k) q WHERE lk~'^a' ORDER BY lid,rid", "lid\trid\n1\t11\n",
+                    """
+                            Encode sort
+                              keys: [lid, rid]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: r.k=l.k
+                                        Async Filter workers: 1
+                                          filter: k ~ ^a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_trans_text_l
+                                        Hash
+                                            Async Filter workers: 1
+                                              filter: k ~ ^a
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_trans_text_r
+                            """);
+            assertRowsAndPlan("SELECT lid,rid FROM (SELECT l.id lid,r.id rid,l.k lk FROM lp_trans_l l "
+                            + "JOIN lp_trans_r r ON l.k=r.k) q WHERE lk=NULL ORDER BY lid,rid", "lid\trid\n4\t14\n",
+                    """
+                            Encode sort
+                              keys: [lid, rid]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: r.k=l.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_trans_r
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: k=null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_trans_l
+                            """);
+        });
+    }
+
+    @Test
     public void testOuterFoldedFunctionRetainsKnownExtraDerivedFilter() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -1032,6 +1137,10 @@ public class TransitiveFilterTest extends AbstractCairoTest {
         });
     }
 
+    private void assertOuterJoinRows(String kind, String on, String where, String rows) throws Exception {
+        assertQuery(outerJoinQuery(kind, on, where)).noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(rows);
+    }
+
     private void assertRowsAndPlan(String sql, String rows, String plan) throws Exception {
         assertQuery(sql).noLeakCheck().withPlan(plan).inferRandomAccess().inferTimestamp().sizeMayVary().returns(rows);
     }
@@ -1053,6 +1162,10 @@ public class TransitiveFilterTest extends AbstractCairoTest {
             }
         }
         return count;
+    }
+
+    private static String outerJoinQuery(String kind, String on, String where) {
+        return "SELECT l.id lid,r.id rid FROM lp_outer_l l " + kind + " JOIN lp_outer_r r ON " + on + where + " ORDER BY lid,rid";
     }
 
     private static String query(String condition) {

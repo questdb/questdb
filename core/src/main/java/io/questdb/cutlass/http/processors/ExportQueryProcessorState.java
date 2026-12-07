@@ -41,7 +41,7 @@ import io.questdb.cutlass.parquet.HTTPSerialParquetExporter;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
-import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -105,9 +105,6 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     private int errorPosition;
     private String parquetExportTableName;
     private boolean queryCacheable = false;
-    // The key getSelectCacheKey() built for the lookup, which clearing the state returns the factory to, or null for
-    // the clearing to build it, see setSelectCacheCompiledBy().
-    private CharSequence selectCacheLookupKey;
     private HTTPSerialParquetExporter serialParquetExporter;
 
     public ExportQueryProcessorState(HttpConnectionContext httpConnectionContext, CopyExportContext copyContext) {
@@ -197,9 +194,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
             if (queryCacheable && !isClosing && isOwnerEnded) {
                 try {
                     httpConnectionContext.getSelectCache().put(
-                            selectCacheLookupKey != null
-                                    ? selectCacheLookupKey
-                                    : httpConnectionContext.getSelectCacheKey(selectCacheKey, sqlText, queryVariables.getText()),
+                            httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, sqlText, queryVariables.getText()),
                             recordCursorFactory
                     );
                 } catch (Throwable th) {
@@ -210,7 +205,6 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
             }
         }
         queryCacheable = false;
-        selectCacheLookupKey = null;
         selectCacheKey.clear();
         sqlText.clear();
         queryVariables.clear();
@@ -273,17 +267,24 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     }
 
     /**
-     * Returns the select cache key of the query and its variables for the principal it runs for and the planner the
-     * server names now, and remembers it, so that clearing the state returns a cached factory to the key it came
-     * from. The query, the variables and the key stay intact until then.
+     * Returns the select cache key of the query and its variables for the principal it runs for, which clearing the
+     * state returns a cached factory to, see {@link #ofCompiled(CompiledQuery)}. The query, the variables and the key
+     * stay intact until then.
      */
     public CharSequence getSelectCacheKey(SqlExecutionContext executionContext) {
-        selectCacheLookupKey = httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), sqlText, queryVariables.getText());
-        return selectCacheLookupKey;
+        return httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), sqlText, queryVariables.getText());
     }
 
     public boolean isQueryCacheable() {
         return queryCacheable;
+    }
+
+    /**
+     * Qualifies the select cache key, which clearing the state returns the factory to, by the compiled query, see
+     * {@link SelectCacheKey#ofCompiled(CompiledQuery)}.
+     */
+    public void ofCompiled(CompiledQuery compiledQuery) {
+        selectCacheKey.ofCompiled(compiledQuery);
     }
 
     public void parkSqlExecutionOwner() {
@@ -327,16 +328,6 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
 
     public void setParquetTempTableCreate(CreateTableOperation createOp) {
         this.createParquetOp = createOp;
-    }
-
-    /**
-     * Remembers the planner that compiled the query, whose select cache key clearing the state returns the factory to.
-     */
-    public void setSelectCacheCompiledBy(SqlCompiler compiler) {
-        if (selectCacheKey.setCompiledBy(compiler)) {
-            // the key the lookup built reaches the other planner's plans, clearing builds the compiling planner's
-            selectCacheLookupKey = null;
-        }
     }
 
     @TestOnly

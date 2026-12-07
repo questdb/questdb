@@ -36,6 +36,7 @@ import io.questdb.std.ObjectFactory;
 public final class JoinKey implements Mutable {
     public static final ObjectFactory<JoinKey> FACTORY = JoinKey::new;
     private int lookupKeyIndex = -1;
+    private Mapping mapping = Mapping.VALUE;
     private int masterColumnId = -1;
     private CharSequence masterName;
     private int position = -1;
@@ -58,6 +59,7 @@ public final class JoinKey implements Mutable {
     @Override
     public void clear() {
         lookupKeyIndex = -1;
+        mapping = Mapping.VALUE;
         masterColumnId = slaveColumnId = -1;
         masterName = slaveName = null;
         position = -1;
@@ -72,6 +74,14 @@ public final class JoinKey implements Mutable {
      */
     public int getLookupKeyIndex() {
         return lookupKeyIndex;
+    }
+
+    /**
+     * How the join compares the master column of the key with its slave column, which operator planning records for a
+     * key of a relational, ASOF, LT or SPLICE join step, see {@link Mapping}.
+     */
+    public Mapping getMapping() {
+        return mapping;
     }
 
     public int getMasterColumnId() {
@@ -105,6 +115,10 @@ public final class JoinKey implements Mutable {
         this.lookupKeyIndex = lookupKeyIndex;
     }
 
+    public void setMapping(Mapping mapping) {
+        this.mapping = mapping;
+    }
+
     /**
      * Drops the slave name's qualifier once a filter sharing the key moves into the slave subquery.
      */
@@ -120,6 +134,7 @@ public final class JoinKey implements Mutable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinKey key = keys.getQuick(i);
             visitor.fact("lookupKeyIndex", key.lookupKeyIndex);
+            visitor.fact("mapping", key.mapping);
             visitor.fact("masterName", key.masterName);
             visitor.fact("position", key.position);
             visitor.fact("slaveName", key.slaveName);
@@ -145,11 +160,50 @@ public final class JoinKey implements Mutable {
 
     JoinKey of(int masterColumnId, int slaveColumnId, CharSequence masterName, CharSequence slaveName, int position) {
         this.lookupKeyIndex = -1;
+        this.mapping = Mapping.VALUE;
         this.masterColumnId = masterColumnId;
         this.slaveColumnId = slaveColumnId;
         this.masterName = masterName;
         this.slaveName = slaveName;
         this.position = position;
         return this;
+    }
+
+    /**
+     * How a join compares the master column of a key with its slave column.
+     */
+    public enum Mapping {
+        /**
+         * By value, both columns written in the key type the two column types share.
+         */
+        VALUE,
+        /**
+         * By symbol key: both columns pass on the same SYMBOL column of the same table in a self-join, see
+         * {@link PlanToFactoryRules#isSelfJoin}, whose symbol table they share; never in a full-fat temporal join, which
+         * reads slave key symbols back from its map as text.
+         */
+        SHARED_SYMBOL_TABLE,
+        /**
+         * By the symbol key of the slave column, a SYMBOL with a static symbol table, onto which the join maps the value of
+         * the master SYMBOL column.
+         */
+        SYMBOL_TO_SYMBOL,
+        /**
+         * By the symbol key of the slave column, a SYMBOL with a static symbol table, onto which the join maps the value of
+         * the master STRING column.
+         */
+        STRING_TO_SYMBOL,
+        /**
+         * By the symbol key of the slave column, a SYMBOL with a static symbol table, onto which the join maps the value of
+         * the master VARCHAR column.
+         */
+        VARCHAR_TO_SYMBOL;
+
+        /**
+         * True when the join maps the value of the master column onto the static symbol table of the slave column.
+         */
+        public boolean isSlaveSymbolKey() {
+            return this == SYMBOL_TO_SYMBOL || this == STRING_TO_SYMBOL || this == VARCHAR_TO_SYMBOL;
+        }
     }
 }

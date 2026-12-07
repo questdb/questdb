@@ -140,6 +140,7 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
         // which the binder or the conversion reads by the comparison's rule
         assertMemoryLeak(() -> {
             final FunctionResolver resolver = new FunctionResolver(configuration, engine.getFunctionFactoryCache());
+            final FunctionResolver.Resolution resolution = new FunctionResolver.Resolution();
             final FunctionFactoryDescriptor toStr = overload("to_str", "to_str(Ms)");
             final String[][] texts = {
                     {"2024-01-02T00:00:00.0005Z", "2024-01-02T00:00:00Z"}, {"2024-01-02T10:11:12.123456789Z", "2024-01-02T10:11:12.123Z"},
@@ -147,14 +148,14 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
             };
             for (String[] text : texts) {
                 final ObjList<Function> args = textArguments(text[0]);
-                resolver.coerceArguments(toStr, 0, "to_str", args, positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+                resolver.coerceArguments(resolution, toStr, 0, "to_str", args, positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
                 Assert.assertEquals(text[0], ColumnType.DATE, args.getQuick(0).getType());
                 Assert.assertEquals(text[0], Instant.parse(text[1]).toEpochMilli(), args.getQuick(0).getDate(null));
                 Misc.freeObjList(args);
             }
             for (String text : new String[]{"1704844800000", "2024-01-02 UTC", "2024-W01-2", "abc"}) {
                 try {
-                    resolver.coerceArguments(toStr, 0, "to_str", textArguments(text), positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+                    resolver.coerceArguments(resolution, toStr, 0, "to_str", textArguments(text), positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
                     Assert.fail(text);
                 } catch (SqlException e) {
                     Assert.assertEquals(7, e.getPosition());
@@ -165,10 +166,10 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
             final ObjList<Function> compared = textArguments("1704844800000");
             compared.setQuick(1, compared.getQuick(0));
             compared.setQuick(0, DateConstant.newInstance(0));
-            resolver.coerceArguments(lt, 0, "<", compared, positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+            resolver.coerceArguments(resolution, lt, 0, "<", compared, positions(), FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
             Assert.assertEquals(ColumnType.STRING, compared.getQuick(1).getType());
-            resolver.convertTemporalText(lt, compared, positions());
-            Assert.assertSame(TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.DATE, TemporalReading.CEIL), resolver.getImplicitConversion(1));
+            resolver.convertTemporalText(resolution, lt, compared, positions());
+            Assert.assertSame(TemporalTextFunctionFactory.of(ColumnType.STRING, ColumnType.DATE, TemporalReading.CEIL), resolution.getConversion(1));
             Assert.assertEquals(1_704_844_800_000L, compared.getQuick(1).getDate(null));
             Misc.freeObjList(compared);
         });

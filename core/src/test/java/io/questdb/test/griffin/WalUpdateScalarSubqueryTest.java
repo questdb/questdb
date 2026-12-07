@@ -13,6 +13,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -633,6 +634,58 @@ public class WalUpdateScalarSubqueryTest extends AbstractCairoTest {
                     .fails(0, "UPDATE statements that reference another table are not supported for WAL tables "
                             + "[table=bounds]");
             assertTable(FIVE_ROWS_UNCHANGED);
+        });
+    }
+
+    // A sub-query argument of a table function over the target passes the model walk, and the cursor
+    // rule refuses the statement; over another table the model walk refuses it first. On a non-WAL
+    // table pass_cursor returns the 5 rows of t, then the 3 rows of bounds.
+    @Test
+    public void testUpdateWithSubqueryArgumentOfTableFunctionIsRejectedOnWal() throws Exception {
+        assertMemoryLeak(() -> {
+            createTargetTable(5);
+            createBoundsTable(3);
+            TableFunctionTestUtils.registerPassCursor(engine);
+            try {
+                assertForeignSourceUpdate(
+                        "UPDATE t SET v = 99 WHERE v >= (SELECT count() FROM pass_cursor((SELECT v FROM t)))",
+                        CURSOR_FUNCTION_REJECTED,
+                        UPDATED_FROM_FIVE,
+                        FIVE_ROWS_UNCHANGED
+                );
+                assertCrossTableUpdate(
+                        "UPDATE t SET v = 99 WHERE v >= (SELECT count() FROM pass_cursor((SELECT b FROM bounds)))",
+                        "bounds",
+                        UPDATED_FROM_THREE,
+                        FIVE_ROWS_UNCHANGED
+                );
+            } finally {
+                TableFunctionTestUtils.unregister(engine, "pass_cursor");
+            }
+        });
+    }
+
+    // WAL apply runs what a legacy segment sequenced, which no client compile refused: the sub-query
+    // argument reads the rows the apply job holds, 5 of t and then 3 of bounds.
+    @Test
+    public void testUpdateWithSubqueryArgumentOfTableFunctionAppliesFromLegacySegment() throws Exception {
+        Assume.assumeTrue(walEnabled);
+        assertMemoryLeak(() -> {
+            createTargetTable(5);
+            createBoundsTable(3);
+            TableFunctionTestUtils.registerPassCursor(engine);
+            try {
+                sequenceLegacySegmentUpdate("UPDATE t SET v = 99 WHERE v >= (SELECT count() FROM pass_cursor((SELECT v FROM t)))", "v");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+                assertTable(UPDATED_FROM_FIVE);
+                sequenceLegacySegmentUpdate("UPDATE t SET v = 99 WHERE v >= (SELECT count() FROM pass_cursor((SELECT b FROM bounds)))", "v");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+                assertTable(UPDATED_FROM_THREE);
+            } finally {
+                TableFunctionTestUtils.unregister(engine, "pass_cursor");
+            }
         });
     }
 

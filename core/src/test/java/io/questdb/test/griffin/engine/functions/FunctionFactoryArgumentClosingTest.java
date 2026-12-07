@@ -118,6 +118,10 @@ import java.util.TreeMap;
  * holds, as FunctionParser does. When it returns a function, the test closes that function. Either
  * way, every probe must then be closed exactly once.
  * <p>
+ * Before newInstance(), the test asks {@link FunctionFactory#isConstructionDeferrable} about the
+ * same arguments, as the binder does, and checks that the question leaves args, their positions and
+ * every probe as they were.
+ * <p>
  * Each argument is tried as a column, as a runtime constant such as a bind variable, as a constant
  * with a value, as a NULL constant of its type, and as the NULL literal, which FunctionParser passes
  * to a parameter of any type. A window function is tried with and without ORDER BY and PARTITION BY.
@@ -126,6 +130,7 @@ import java.util.TreeMap;
  * that the rule is checked on it, unless {@link #NEVER_RETURNING_SIGNATURES} names it.
  */
 public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
+    private static final String ALTERED_BY_DEFERRAL_CHECK = "isConstructionDeferrable() closes, replaces or moves an argument";
     private static final String CLOSED_ON_THROW = "closes an argument that it leaves in args, and fails";
     private static final String CLOSED_TWICE = "closes an argument more than once";
     private static final String CLOSE_THROWS = "the returned function throws from close()";
@@ -154,6 +159,8 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     };
     private final IntList argPositions = new IntList();
     private final ObjList<Function> args = new ObjList<>();
+    // the arguments as the test builds them, which isConstructionDeferrable() must leave in args
+    private final ObjList<Function> builtArgs = new ObjList<>();
     private final ArrayColumnTypes partitionByKeyTypes = new ArrayColumnTypes().add(ColumnType.INT);
     private final RecordSink partitionBySink = new RecordSink() {
         @Override
@@ -1138,13 +1145,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     private void checkCombination(FunctionFactory factory, String name, ObjList<ObjList<Variant>> slots, int[] choice) {
         args.clear();
         argPositions.clear();
+        builtArgs.clear();
         probes.clear();
         final StringBuilder call = new StringBuilder(name).append('(');
         for (int s = 0, n = slots.size(); s < n; s++) {
             final Variant variant = slots.getQuick(s).getQuick(choice[s]);
             final Probe probe = new Probe(variant.isConstant, variant.isRuntimeConstant);
             probes.add(probe);
-            args.add(variant.maker.make(probe));
+            final Function arg = variant.maker.make(probe);
+            args.add(arg);
+            builtArgs.add(arg);
             if (s > 0) {
                 call.append(", ");
             }
@@ -1162,6 +1172,18 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
 
         final String factoryName = factoryName(factory);
         try {
+            try {
+                factory.isConstructionDeferrable(0, args, argPositions, engine.getConfiguration());
+            } catch (Throwable ignore) {
+                // the binder reports the error, which newInstance() raises too; what args holds is checked here
+            }
+            final int altered = firstAlteredArgument();
+            if (altered > -1) {
+                addViolation(ALTERED_BY_DEFERRAL_CHECK, factoryName, "argument " + altered, call.toString());
+                Misc.freeObjList(args);
+                return;
+            }
+
             Function function;
             String error = null;
             try {
@@ -1335,6 +1357,21 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             isWindowPartitioned = (context & 2) != 0;
             checkSlots(factory, name, slots);
         }
+    }
+
+    /**
+     * The index of the first argument that isConstructionDeferrable() closed, or took out of its
+     * place in args or argPositions; -1 when it left them all as built.
+     */
+    private int firstAlteredArgument() {
+        final int n = builtArgs.size();
+        for (int i = 0; i < n; i++) {
+            if (i == args.size() || args.getQuick(i) != builtArgs.getQuick(i) || probes.getQuick(i).closeCount > 0
+                    || i == argPositions.size() || argPositions.getQuick(i) != 0) {
+                return i;
+            }
+        }
+        return args.size() > n || argPositions.size() > n ? n : -1;
     }
 
     private static final class Probe {

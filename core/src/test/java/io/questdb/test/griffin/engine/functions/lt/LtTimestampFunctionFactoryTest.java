@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
@@ -239,7 +240,7 @@ public class LtTimestampFunctionFactoryTest extends AbstractFunctionFactoryTest 
             final IntList positions = new IntList();
             positions.add(0);
             positions.add(0);
-            parser.getFunctionResolver().convertTemporalText(descriptor, args, positions);
+            parser.getFunctionResolver().convertTemporalText(new FunctionResolver.Resolution(), descriptor, args, positions);
             try (Function function = parser.getFunctionResolver().createFunction(descriptor, 0, "<", args, positions, sqlExecutionContext)) {
                 function.init(null, sqlExecutionContext);
                 for (int i = 0; i < 1_000; i++) {

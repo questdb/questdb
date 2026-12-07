@@ -46,6 +46,11 @@ public class CountVarcharWindowFunctionFactory extends AbstractWindowFunctionFac
     }
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public boolean isNonNullRowCount() {
         return true;
     }

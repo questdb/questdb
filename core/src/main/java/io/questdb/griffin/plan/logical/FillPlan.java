@@ -37,6 +37,7 @@ public final class FillPlan extends ForwardingPlan {
     private final ObjList<BoundExpression> values = new ObjList<>();
     private Algorithm algorithm;
     private BoundExpression from;
+    private boolean isSortEncoded;
     private BoundExpression offset;
     private char periodUnit;
     private int periodUnitPosition;
@@ -56,6 +57,7 @@ public final class FillPlan extends ForwardingPlan {
         values.clear();
         algorithm = null;
         from = null;
+        isSortEncoded = false;
         offset = null;
         periodUnit = 0;
         periodUnitPosition = 0;
@@ -120,6 +122,15 @@ public final class FillPlan extends ForwardingPlan {
         return sortAlgorithm;
     }
 
+    /**
+     * Whether the sort of a fill that sorts its buckets compares encoded keys, as the configured strategy asks and
+     * operator planning records with the sort; false for a fill of another algorithm.
+     */
+    public boolean isSortEncoded() {
+        checkPhysicalRead("FillPlan.isSortEncoded");
+        return isSortEncoded;
+    }
+
     public IntList getSourceColumnIds() {
         return sourceColumnIds;
     }
@@ -176,8 +187,18 @@ public final class FillPlan extends ForwardingPlan {
      * Records the algorithm and, for a fill that sorts its buckets, the sort, see {@link #getSortAlgorithm}.
      */
     public void setAlgorithm(Algorithm algorithm, SortPlan.Algorithm sortAlgorithm) {
+        setAlgorithm(algorithm, sortAlgorithm, false);
+    }
+
+    /**
+     * Records the algorithm and, for a fill that sorts its buckets, the sort, see {@link #getSortAlgorithm}, and whether
+     * it compares encoded keys, see {@link #isSortEncoded}.
+     */
+    public void setAlgorithm(Algorithm algorithm, SortPlan.Algorithm sortAlgorithm, boolean isSortEncoded) {
+        assert sortAlgorithm != null || !isSortEncoded;
         this.algorithm = algorithm;
         this.sortAlgorithm = sortAlgorithm;
+        this.isSortEncoded = isSortEncoded;
     }
 
     public void setFrom(BoundExpression from) {
@@ -212,10 +233,24 @@ public final class FillPlan extends ForwardingPlan {
         visitor.facts("modes", modes);
         visitor.facts("tokens", tokens);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("isSortEncoded", isSortEncoded);
         visitor.fact("periodUnit", periodUnit);
         visitor.fact("periodUnitPosition", periodUnitPosition);
         visitor.fact("sortAlgorithm", sortAlgorithm);
         visitor.fact("stride", stride);
+    }
+
+    /**
+     * A column the fill fills from the previous value of another column, see {@link FillMode#PREV_COLUMN}, reads that
+     * column too.
+     */
+    @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        super.visitOutputReads(outputIndex, visitor);
+        final int target = targetColumnIds.indexOf(getOutput().getColumnId(outputIndex), 0, targetColumnIds.size());
+        if (target >= 0 && modes.getQuick(target) == FillMode.PREV_COLUMN) {
+            visitor.visitColumnId(sourceColumnIds.getQuick(target), -1);
+        }
     }
 
     @Override

@@ -114,7 +114,6 @@ final class OperatorPlanning implements Mutable {
         }
         return TreeWalk.CONTINUE;
     };
-    private final IntHashSet columnIds;
     private final ColumnReads sourceColumnReads = new ColumnReads();
     private final IntHashSet sourceReadColumnIds = new IntHashSet();
     private final PlanVisitor sourceReads = plan -> {
@@ -127,22 +126,20 @@ final class OperatorPlanning implements Mutable {
     private final OptimiserContext context;
     private final ObjList<JoinInput> generatedInputs = new ObjList<>();
     private final HashJoinAggregationPlanning hashJoinPlanning;
+    private final IntHashSet keyColumnIds = new IntHashSet();
     private final OrderProof proof = new OrderProof();
-    private final IntList readIds;
     private final IntList undecidedInputIndexes = new IntList();
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
-    private final ObjList<JoinInput> undecidedSteps;
+    private final ObjList<JoinInput> undecidedSteps = new ObjList<>();
     private int frameInputLo;
     private boolean isFullFatJoins;
+    // The id of the column columnSource() stopped at, in the plan it returned.
+    private int sourceColumnId;
 
-    OperatorPlanning(CairoConfiguration configuration, OptimiserContext context, PlanNodePools planNodes, IntList readIds,
-                     IntHashSet columnIds, ObjList<JoinInput> undecidedSteps) {
-        this.columnIds = columnIds;
+    OperatorPlanning(CairoConfiguration configuration, OptimiserContext context, PlanNodePools planNodes) {
         this.configuration = configuration;
         this.context = context;
         this.hashJoinPlanning = new HashJoinAggregationPlanning(context, planNodes);
-        this.readIds = readIds;
-        this.undecidedSteps = undecidedSteps;
     }
 
     @Override
@@ -160,9 +157,9 @@ final class OperatorPlanning implements Mutable {
      * What a factory that computes column {@code columnId} of the plan exposes of its symbol table: the one the plan
      * records for it, without an index.
      */
-    private static SymbolKey computedSymbolKey(LogicalPlan plan, int columnId) {
+    private static JoinInput.SymbolKey computedSymbolKey(LogicalPlan plan, int columnId) {
         final OutputSchema output = plan.getOutput();
-        return output.isSymbolTableStatic(output.getColumnIndexById(columnId)) ? SymbolKey.STATIC : SymbolKey.NONE;
+        return output.isSymbolTableStatic(output.getColumnIndexById(columnId)) ? JoinInput.SymbolKey.STATIC : JoinInput.SymbolKey.NONE;
     }
 
     /**
@@ -343,6 +340,17 @@ final class OperatorPlanning implements Mutable {
             case SYMBOL_INDEX -> scan.getIndexRead() == ScanPlan.IndexRead.COVERING && residual != null;
             case SYMBOL_PATTERN -> true;
             case null, default -> false;
+        };
+    }
+
+    /**
+     * True when the factory of the projection selects columns of its input: a selection, or the projection over a
+     * window join.
+     */
+    private static boolean isColumnSelection(ProjectPlan project) {
+        return switch (PlanToFactoryRules.projectionFactory(project)) {
+            case SELECTION, WINDOW_JOIN -> true;
+            default -> false;
         };
     }
 
@@ -585,6 +593,40 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * The plan whose factory reads or computes column {@code columnId} of {@code plan}: down the factories that pass the
+     * column on from their input, filters, sorts, LIMITs, LATEST BYs, single-input joins, selections and the master
+     * columns of window joins, to the scan that reads it from its table or the plan that computes it. Leaves the id of
+     * the column in that plan in {@link #sourceColumnId}.
+     */
+    private LogicalPlan columnSource(LogicalPlan plan, int columnId) {
+        while (true) {
+            switch (plan) {
+                case FilterPlan filter -> plan = filter.getChild();
+                case SortPlan sort -> plan = sort.getChild();
+                case LimitPlan limit -> plan = limit.getChild();
+                case LatestByPlan latest -> plan = latest.getChild();
+                case JoinPlan join when join.getOrderedInputs().size() == 1 ->
+                        plan = join.getOrderedInputs().getQuick(0).getInput();
+                case ProjectPlan project when isColumnSelection(project) -> {
+                    columnId = ((ColumnExpression) project.getExpressions().getQuick(project.getOutput().getColumnIndexById(columnId))).getColumnId();
+                    plan = project.getChild();
+                }
+                case WindowJoinPlan windowJoin -> {
+                    if (windowJoin.getMaster().getOutput().getColumnIndexById(columnId) < 0) {
+                        sourceColumnId = columnId;
+                        return plan;
+                    }
+                    plan = windowJoin.getMaster();
+                }
+                default -> {
+                    sourceColumnId = columnId;
+                    return plan;
+                }
+            }
+        }
+    }
+
+    /**
      * Has the consumer read a copy of the rows of its input {@code index}, see {@link PlanToFactoryRules#accessedInput},
      * where it reads them otherwise than once, see {@link PlanToFactoryRules#inputAccess}, and the input serves that
      * read only by computing its rows again or not at all. It reads them by row id from a copy with row ids, see
@@ -726,6 +768,19 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Whether the sort of the buckets of a fill that sorts them compares encoded keys, as the configured strategy asks,
+     * see {@link CairoConfiguration#getSampleByFillSortStrategy}; the bucket timestamp always encodes.
+     */
+    private boolean isFillSortEncoded() {
+        final int strategy = configuration.getSampleByFillSortStrategy();
+        return switch (strategy) {
+            case SampleBySortStrategy.LIGHT_ENCODED, SampleBySortStrategy.FULL_ENCODED -> true;
+            case SampleBySortStrategy.LIGHT_RECORDCHAIN, SampleBySortStrategy.FULL_RECORDCHAIN -> false;
+            default -> throw new IllegalStateException("unknown sample-by fill sort strategy: " + SampleBySortStrategy.toString(strategy));
+        };
+    }
+
+    /**
      * Whether the fill reads its input in the order the input delivers: ascending by the bucket, see
      * {@link PhysicalProperties#isFillBucketOrdered}. A fill that reads the rows of PREV values again by row id, see
      * {@link PlanToFactoryRules#isPrevRowRead}, needs an input with random access as well, or a copy that gives it, see
@@ -821,6 +876,19 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * True when column {@code masterId} of {@code master} and column {@code slaveId} of {@code slave} pass on the same
+     * column of the same table, see {@link #columnSource}, whose symbol table both factories then read.
+     */
+    private boolean isSameTableColumn(LogicalPlan master, int masterId, LogicalPlan slave, int slaveId) {
+        if (!(columnSource(master, masterId) instanceof ScanPlan masterScan)) {
+            return false;
+        }
+        final int masterIndex = tableColumnIndex(masterScan, sourceColumnId);
+        return columnSource(slave, slaveId) instanceof ScanPlan slaveScan && masterIndex >= 0
+                && masterScan.getTableToken().equals(slaveScan.getTableToken()) && masterIndex == tableColumnIndex(slaveScan, sourceColumnId);
+    }
+
+    /**
      * True when the step {@link PlanToFactoryRules#isSlaveMaterializable may cache its slave rows} and every step of the
      * slave join is {@link LogicalPlans#isStableJoinStep stable}, so every evaluation yields its rows.
      */
@@ -848,18 +916,28 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * The filter the generator applies over the rows the join step joins, see {@link JoinInput#getJoinedRowFilter}.
+     */
+    private BoundExpression joinedRowFilter(JoinInput step) throws SqlException {
+        final BoundExpression onResidual = step.getOnResidual();
+        return PlanToFactoryRules.isOnResidualFiltered(step)
+                ? context.getRewriter().combineConjunction(onResidual, step.getPostJoinFilter(), onResidual.getPosition())
+                : step.getPostJoinFilter();
+    }
+
+    /**
      * The predicate over {@code output}, the output of the master or of the slave, that the columns of the keys it holds
      * all hold the values a NULL record reads for them, one check per column, see {@link JoinInput#getNullKeyCheck} and
      * {@link JoinInput#getSlaveNullKeyCheck}.
      */
     private BoundExpression nullKeyCheck(JoinInput step, OutputSchema output) throws SqlException {
         final ObjList<JoinKey> keys = step.getKeys();
-        columnIds.clear();
+        keyColumnIds.clear();
         BoundExpression nullKeyCheck = null;
         for (int k = 0, n = keys.size(); k < n; k++) {
             final JoinKey key = keys.getQuick(k);
             final int columnId = output.getColumnIndexById(key.getMasterColumnId()) >= 0 ? key.getMasterColumnId() : key.getSlaveColumnId();
-            if (columnIds.add(columnId)) {
+            if (keyColumnIds.add(columnId)) {
                 nullKeyCheck = context.getRewriter().combineConjunction(nullKeyCheck,
                         context.bindNullValueCheck(columnId, output, key.getPosition()), key.getPosition());
             }
@@ -943,7 +1021,7 @@ final class OperatorPlanning implements Mutable {
         }
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
         final boolean isBackward = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING
-                && (algorithm == AggregatePlan.Algorithm.PARALLEL || algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER);
+                && algorithm.isParallel();
         aggregate.setStreaming(keyIndex, isBackward);
         proof.pin();
     }
@@ -956,7 +1034,7 @@ final class OperatorPlanning implements Mutable {
      */
     private int streamKeyIndex(AggregatePlan aggregate, LogicalPlan base, OrderProof proof) throws SqlException {
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
-        final boolean isParallel = algorithm == AggregatePlan.Algorithm.PARALLEL || algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER;
+        final boolean isParallel = algorithm.isParallel();
         if (aggregate.getGroupingExpressions().size() == 0 || aggregate.hasGroupingSets()
                 || aggregate.hasSharedConsumers() || !isParallel && algorithm != AggregatePlan.Algorithm.SERIAL || !isStreamable(aggregate, base)) {
             return -1;
@@ -1027,13 +1105,15 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Decides how the generator builds the aggregate. A GROUP BY whose functions read the designated timestamp of its
-     * base or depend on the order of its rows, see {@link LogicalPlans#hasTimestampAggregate} and
+     * Decides how the generator builds the aggregate: the factory, see {@link AggregatePlan#getFactory}, and, for a GROUP
+     * BY or the aggregate over a horizon join, its algorithm. A GROUP BY whose functions read the designated timestamp
+     * of its base or depend on the order of its rows, see {@link LogicalPlans#hasTimestampAggregate} and
      * {@link LogicalPlans#hasTableOrderAggregate}, pins the steps the direction of the base relies on, and a stream
      * GROUP BY those the order of its key relies on, see {@link OrderProof#pin}; any other GROUP BY reads no order.
      */
     private void planAggregate(AggregatePlan aggregate) throws SqlException {
-        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
+        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.derivedAggregateFactory(aggregate);
+        aggregate.setFactory(factory);
         if (factory == PlanToFactoryRules.AggregateFactory.HORIZON) {
             final HorizonJoinPlan horizon = (HorizonJoinPlan) aggregate.getChild();
             validateHorizonInputs(horizon);
@@ -1144,7 +1224,7 @@ final class OperatorPlanning implements Mutable {
             if (proof.pinIf(isFillInputOrdered(fill, proof))) {
                 fill.setAlgorithm(FillPlan.Algorithm.INPUT_ORDER);
             } else {
-                fill.setAlgorithm(FillPlan.Algorithm.SORTED, fillSortAlgorithm(fill.getChild()));
+                fill.setAlgorithm(FillPlan.Algorithm.SORTED, fillSortAlgorithm(fill.getChild()), isFillSortEncoded());
             }
         }
         copyInput(fill, 0);
@@ -1226,17 +1306,25 @@ final class OperatorPlanning implements Mutable {
             }
             copyStepInputs(join, i);
             // The random access SPLICE needs and the tables the time-frame scan maps symbol keys by include the copies.
+            planKeyMappings(join, i, step);
             switch (step.getJoinType()) {
                 case ASOF, LT -> {
                     step.setKeyCheck(planKeyLookups(step.getKeys(), ordered.getQuick(i - 1).getOutput()));
-                    step.setTimeFrameScan(step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && step.getJoinType() == JoinKind.ASOF
-                            && isKeyedTemporalStep(join, i, step) ? timeFrameScan(join, i, step) : null);
+                    if (step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && step.getJoinType() == JoinKind.ASOF
+                            && isKeyedTemporalStep(join, i, step)) {
+                        final JoinInput.SymbolKey key = singleSymbolKey(step);
+                        step.setTimeFrameScan(timeFrameScan(step.getHints(), key), key);
+                    } else {
+                        step.setTimeFrameScan(null, null);
+                    }
                 }
                 case SPLICE -> validateSplice(join, i, step);
                 default -> {
                 }
             }
+            step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
+            step.setJoinedRowFilter(joinedRowFilter(step));
         }
     }
 
@@ -1260,6 +1348,46 @@ final class OperatorPlanning implements Mutable {
             }
         }
         return keyCheck;
+    }
+
+    /**
+     * Records how the join step at {@code inputIndex} compares each key, see {@link JoinKey#getMapping}: by symbol key
+     * when both columns pass on the same SYMBOL column of a self-join's table, see {@link PlanToFactoryRules#isSelfJoin}
+     * and {@link #isSameTableColumn}, unless the step is a full-fat temporal join, which reads slave key symbols back
+     * from its map as text; by the slave's symbol key when the step maps master values onto the static symbol tables
+     * of its slave, see {@link JoinInput#isSlaveSymbolKeyMapped}, the slave column is a SYMBOL with one, see
+     * {@link #symbolKey}, and the master column a SYMBOL, STRING or VARCHAR; by value otherwise.
+     */
+    private void planKeyMappings(JoinPlan join, int inputIndex, JoinInput step) {
+        final ObjList<JoinKey> keys = step.getKeys();
+        if (keys.size() == 0) {
+            return;
+        }
+        final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
+        final LogicalPlan slave = step.getInput();
+        final OutputSchema slaveOutput = slave.getOutput();
+        final boolean isSymbolTableShareable = PlanToFactoryRules.isSelfJoin(join, inputIndex)
+                && step.getAlgorithm() != JoinInput.Algorithm.FULL_FAT_TEMPORAL;
+        final boolean isSlaveSymbolKeyMapped = step.isSlaveSymbolKeyMapped();
+        for (int k = 0, n = keys.size(); k < n; k++) {
+            final JoinKey key = keys.getQuick(k);
+            final int masterType = master.getColumnType(master.getColumnIndexById(key.getMasterColumnId()));
+            JoinKey.Mapping mapping = JoinKey.Mapping.VALUE;
+            if (slaveOutput.getColumnType(slaveOutput.getColumnIndexById(key.getSlaveColumnId())) == ColumnType.SYMBOL) {
+                if (masterType == ColumnType.SYMBOL && isSymbolTableShareable
+                        && isSameTableColumn(join.getOrderedInputs().getQuick(0).getInput(), key.getMasterColumnId(), slave, key.getSlaveColumnId())) {
+                    mapping = JoinKey.Mapping.SHARED_SYMBOL_TABLE;
+                } else if (isSlaveSymbolKeyMapped && symbolKey(slave, key.getSlaveColumnId()) != JoinInput.SymbolKey.NONE) {
+                    mapping = switch (masterType) {
+                        case ColumnType.SYMBOL -> JoinKey.Mapping.SYMBOL_TO_SYMBOL;
+                        case ColumnType.STRING -> JoinKey.Mapping.STRING_TO_SYMBOL;
+                        case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> JoinKey.Mapping.VARCHAR_TO_SYMBOL;
+                        default -> JoinKey.Mapping.VALUE;
+                    };
+                }
+            }
+            key.setMapping(mapping);
+        }
     }
 
     /**
@@ -1335,6 +1463,7 @@ final class OperatorPlanning implements Mutable {
             return;
         }
         final SortPlan sort = (SortPlan) LogicalPlans.skipProjects(limited);
+        sort.setEncoded(isEncodedSort(sort));
         final LogicalPlan input = sort.getChild();
         final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
         final OrderProof proof = this.proof.open();
@@ -1352,7 +1481,7 @@ final class OperatorPlanning implements Mutable {
         // a LIMIT from a row to n rows before the last needs the size of the sorted rows
         if (lo instanceof ConstantExpression loConstant && hi instanceof ConstantExpression hiConstant
                 && LogicalPlans.limitValue(loConstant) >= 0 && LogicalPlans.limitValue(hiConstant) < 0
-                || !isRandomAccess && !isEncodedSort(sort)) {
+                || !isRandomAccess && !sort.isEncoded()) {
             proof.drop();
             limit.setApplication(LimitPlan.Application.OPERATOR);
             sort.setAlgorithm(sortAlgorithm(input));
@@ -1470,6 +1599,7 @@ final class OperatorPlanning implements Mutable {
         final SortPlan.Algorithm deliveredAlgorithm = deliveredSortAlgorithm(sort, isTimestampRequired, proof);
         proof.pinIf(deliveredAlgorithm != null);
         sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(sort.getChild()));
+        sort.setEncoded(isEncodedSort(sort));
         copyInput(sort, 0);
     }
 
@@ -1514,8 +1644,10 @@ final class OperatorPlanning implements Mutable {
      * Decides which windows read their order from the input and the window factory: a window whose order the input
      * delivers by the order advice of its scans, see {@link PhysicalProperties#isOrderAdviceDelivered}, or by its
      * designated timestamp, see {@link PhysicalProperties#isTimestampKeyOrdered}, as a window that orders by a single
-     * key or reads its input in order does, pins the steps that order relies on, see {@link OrderProof#pin}. The light
-     * cached window reads its input by row id, from a copy where one gives it random access, see {@link #copyInput}.
+     * key or reads its input in order does, pins the steps that order relies on, see {@link OrderProof#pin}. A cached
+     * window sorts the rows of each window it orders itself by encoded keys where they encode, see
+     * {@link WindowSpec#isEncoded}. The light cached window reads its input by row id, from a copy where one gives it
+     * random access, see {@link #copyInput}.
      */
     private void planWindow(WindowPlan window) throws SqlException {
         final LogicalPlan input = window.getChild();
@@ -1534,7 +1666,13 @@ final class OperatorPlanning implements Mutable {
             PhysicalProperties.isOrderAdviceDelivered(input, proof);
         }
         proof.pin();
-        window.setAlgorithm(windowAlgorithm(window));
+        final WindowPlan.Algorithm algorithm = windowAlgorithm(window);
+        window.setAlgorithm(algorithm);
+        for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
+            final WindowSpec spec = window.getSpecs().getQuick(i);
+            spec.setEncoded(algorithm != WindowPlan.Algorithm.STREAMING && configuration.isSqlOrderBySortEnabled()
+                    && spec.getOrderByColumnIds().size() > 0 && !spec.isOrderDelivered() && isEncodedKey(spec, input.getOutput()));
+        }
         copyInput(window, 0);
     }
 
@@ -1558,6 +1696,7 @@ final class OperatorPlanning implements Mutable {
             final WindowJoinStep step = windowJoin.getSteps().getQuick(i);
             validateTimeSeriesOrders(master, step.getSlave(), step.getPosition());
             validateTimestampAggregates(step.getAggregates(), step.getScope(), masterTimestampIndex, false);
+            planWindowJoinSymbolKey(windowJoin, step);
             if (step.getNullExtension() != WindowJoinStep.NullExtension.NONE) {
                 continue;
             }
@@ -1577,6 +1716,25 @@ final class OperatorPlanning implements Mutable {
             step.setAlgorithm(!isParallel ? WindowJoinStep.Algorithm.SERIAL
                     : isFilterStolen ? WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER : WindowJoinStep.Algorithm.PARALLEL);
         }
+    }
+
+    /**
+     * Records the symbol key of the window join step, see {@link WindowJoinStep#getMasterSymbolKeyColumnId}, the first
+     * conjunct of its filter that equates a master SYMBOL column with a slave one, see {@link #windowJoinSymbolEquality},
+     * when its window bounds are constant, and the filter it evaluates besides, see
+     * {@link WindowJoinStep#getResidualFilter}.
+     */
+    private void planWindowJoinSymbolKey(WindowJoinPlan windowJoin, WindowJoinStep step) throws SqlException {
+        final BoundExpression filter = step.getFilter();
+        final FunctionExpression equality = filter != null && !step.isDynamic() ? windowJoinSymbolEquality(windowJoin, step, filter) : null;
+        if (equality == null) {
+            step.setSymbolKey(-1, -1, filter);
+            return;
+        }
+        final int leftId = ((ColumnExpression) equality.argumentAt(0)).getColumnId();
+        final int rightId = ((ColumnExpression) equality.argumentAt(1)).getColumnId();
+        final boolean isLeftMaster = step.getScope().getColumnIndexById(leftId) < step.getScope().getColumnIndexById(rightId);
+        step.setSymbolKey(isLeftMaster ? leftId : rightId, isLeftMaster ? rightId : leftId, context.getRewriter().removeConjunct(filter, equality));
     }
 
     /**
@@ -1617,30 +1775,12 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * The slave column of the single symbol key of the ASOF join step at {@code inputIndex}, see {@link #symbolKey},
-     * when the generator maps the master's key onto the slave's symbol table: the master column is a SYMBOL, STRING or
-     * VARCHAR, but not the SYMBOL column at the slave column's position in a self-join, see
-     * {@link PlanToFactoryRules#isSelfJoin}, which already reads the slave's symbol table. {@link SymbolKey#NONE}
-     * otherwise.
+     * The slave column of the single symbol key of the ASOF join step, see {@link #symbolKey}: the one key the join
+     * looks up, when the generator maps the master's value onto the slave's symbol table, see
+     * {@link #isSymbolKeyMapped}. {@link JoinInput.SymbolKey#NONE} otherwise.
      */
-    private SymbolKey singleSymbolKey(JoinPlan join, int inputIndex, JoinInput step) {
-        if (JoinKey.lookupKeyCount(step.getKeys()) != 1) {
-            return SymbolKey.NONE;
-        }
-        final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
-        final OutputSchema slave = step.getInput().getOutput();
-        final int slaveId = step.getKeys().getQuick(0).getSlaveColumnId();
-        final int masterIndex = master.getColumnIndexById(step.getKeys().getQuick(0).getMasterColumnId());
-        final int slaveIndex = slave.getColumnIndexById(slaveId);
-        if (slave.getColumnType(slaveIndex) != ColumnType.SYMBOL) {
-            return SymbolKey.NONE;
-        }
-        return switch (master.getColumnType(masterIndex)) {
-            case ColumnType.SYMBOL -> masterIndex == slaveIndex && PlanToFactoryRules.isSelfJoin(join, inputIndex)
-                    ? SymbolKey.NONE : symbolKey(step.getInput(), slaveId);
-            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE -> symbolKey(step.getInput(), slaveId);
-            default -> SymbolKey.NONE;
-        };
+    private JoinInput.SymbolKey singleSymbolKey(JoinInput step) {
+        return isSymbolKeyMapped(step) ? symbolKey(step.getInput(), step.getKeys().getQuick(0).getSlaveColumnId()) : JoinInput.SymbolKey.NONE;
     }
 
     /**
@@ -1654,48 +1794,27 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * What the factory of the time-frame slave exposes of the symbol table and the index of its SYMBOL column
-     * {@code columnId}: those of the table column of the scan the factories under it pass the column on from, through
-     * filters, selections, sorts, LIMITs, single-input joins and the master columns of window joins; a column a factory
-     * computes has the symbol table the plan records for it and no index.
+     * What the factory of a plan exposes of the symbol table and the index of its SYMBOL column {@code columnId}: those
+     * of the table column of the scan the factories under it pass the column on from, see {@link #columnSource}; a
+     * column a factory computes has the symbol table the plan records for it and no index.
      */
-    private SymbolKey symbolKey(LogicalPlan plan, int columnId) {
-        while (true) {
-            switch (plan) {
-                case ScanPlan scan -> {
-                    final TableAccessInfo table = context.getTableAccessInfo(scan);
-                    final OutputSchema output = scan.getOutput();
-                    final int columnIndex = table.getColumnIndex(output.getColumnName(output.getColumnIndexById(columnId)));
-                    return !table.isSymbolTableStatic(columnIndex) ? SymbolKey.NONE
-                            : table.isIndexed(columnIndex) ? SymbolKey.INDEXED_STATIC : SymbolKey.STATIC;
-                }
-                case FilterPlan filter -> plan = filter.getChild();
-                case SortPlan sort -> plan = sort.getChild();
-                case LimitPlan limit -> plan = limit.getChild();
-                case JoinPlan join when join.getOrderedInputs().size() == 1 ->
-                        plan = join.getOrderedInputs().getQuick(0).getInput();
-                case ProjectPlan project -> {
-                    switch (PlanToFactoryRules.projectionFactory(project)) {
-                        case SELECTION, WINDOW_JOIN -> {
-                            columnId = ((ColumnExpression) project.getExpressions().getQuick(project.getOutput().getColumnIndexById(columnId))).getColumnId();
-                            plan = project.getChild();
-                        }
-                        default -> {
-                            return computedSymbolKey(project, columnId);
-                        }
-                    }
-                }
-                case WindowJoinPlan windowJoin -> {
-                    if (windowJoin.getMaster().getOutput().getColumnIndexById(columnId) < 0) {
-                        return computedSymbolKey(windowJoin, columnId);
-                    }
-                    plan = windowJoin.getMaster();
-                }
-                default -> {
-                    return computedSymbolKey(plan, columnId);
-                }
-            }
+    private JoinInput.SymbolKey symbolKey(LogicalPlan plan, int columnId) {
+        final LogicalPlan source = columnSource(plan, columnId);
+        if (source instanceof ScanPlan scan) {
+            final TableAccessInfo table = context.getTableAccessInfo(scan);
+            final int columnIndex = tableColumnIndex(scan, sourceColumnId);
+            return !table.isSymbolTableStatic(columnIndex) ? JoinInput.SymbolKey.NONE
+                    : table.isIndexed(columnIndex) ? JoinInput.SymbolKey.INDEXED_STATIC : JoinInput.SymbolKey.STATIC;
         }
+        return computedSymbolKey(source, sourceColumnId);
+    }
+
+    /**
+     * The index of column {@code columnId} of the scan among the columns of the table it reads, -1 for none.
+     */
+    private int tableColumnIndex(ScanPlan scan, int columnId) {
+        final OutputSchema output = scan.getOutput();
+        return context.getTableAccessInfo(scan).getColumnIndex(output.getColumnName(output.getColumnIndexById(columnId)));
     }
 
     /**
@@ -1740,31 +1859,6 @@ final class OperatorPlanning implements Mutable {
             return JoinInput.Algorithm.TEMPORAL;
         }
         return isKnownYes(PhysicalProperties.supportsTimeFrameCursor(slave)) ? JoinInput.Algorithm.TEMPORAL_TIME_FRAME : JoinInput.Algorithm.TEMPORAL;
-    }
-
-    /**
-     * How the keyed ASOF join step at {@code inputIndex}, which navigates the time frames of its slave, finds the slave
-     * row of each master row: the dense scan the {@code asof_dense} hint asks for, of the single symbol key when the
-     * step joins on one, see {@link #singleSymbolKey}; over a single symbol key, the index scan the {@code asof_index}
-     * hint asks for when the slave's key column has an index, else the memoized scan the {@code asof_memoized} hints
-     * ask for; the fast scan otherwise.
-     */
-    private JoinInput.TimeFrameScan timeFrameScan(JoinPlan join, int inputIndex, JoinInput step) {
-        final int hints = step.getHints();
-        final SymbolKey key = singleSymbolKey(join, inputIndex, step);
-        if ((hints & JoinInput.HINT_ASOF_DENSE) != 0) {
-            return key == SymbolKey.NONE ? JoinInput.TimeFrameScan.DENSE : JoinInput.TimeFrameScan.DENSE_SINGLE_SYMBOL;
-        }
-        if (key == SymbolKey.NONE) {
-            return JoinInput.TimeFrameScan.FAST;
-        }
-        if ((hints & JoinInput.HINT_ASOF_INDEX) != 0 && key == SymbolKey.INDEXED_STATIC) {
-            return JoinInput.TimeFrameScan.INDEXED;
-        }
-        if ((hints & JoinInput.HINT_ASOF_MEMOIZED_DRIVEBY) != 0) {
-            return JoinInput.TimeFrameScan.MEMOIZED_DRIVEBY;
-        }
-        return (hints & JoinInput.HINT_ASOF_MEMOIZED) != 0 ? JoinInput.TimeFrameScan.MEMOIZED : JoinInput.TimeFrameScan.FAST;
     }
 
     private int timestampIndex(LogicalPlan plan) {
@@ -1900,6 +1994,39 @@ final class OperatorPlanning implements Mutable {
             }
         }
         return WindowPlan.Algorithm.STREAMING;
+    }
+
+    /**
+     * The first conjunct of {@code predicate}, the filter of the window join step, left to right, that equates two
+     * SYMBOL columns with static symbol tables, one of the master, before the step's slave in its scope, and one of the
+     * slave; null when none does. A column of the master of the window join and a slave column have the symbol table
+     * of their source, see {@link #symbolKey}, and an aggregate of an earlier step the one its scope records.
+     */
+    private FunctionExpression windowJoinSymbolEquality(WindowJoinPlan windowJoin, WindowJoinStep step, BoundExpression predicate) {
+        if (!(predicate instanceof FunctionExpression call)) {
+            return null;
+        }
+        if (call.isAnd() && call.getArgumentCount() == 2) {
+            final FunctionExpression left = windowJoinSymbolEquality(windowJoin, step, call.argumentAt(0));
+            return left != null ? left : windowJoinSymbolEquality(windowJoin, step, call.argumentAt(1));
+        }
+        if (!call.isEquality() || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)) {
+            return null;
+        }
+        final OutputSchema scope = step.getScope();
+        final int splitIndex = scope.getColumnCount() - step.getSlave().getOutput().getColumnCount();
+        final int leftIndex = scope.getColumnIndexById(left.getColumnId());
+        final int rightIndex = scope.getColumnIndexById(right.getColumnId());
+        if (leftIndex < 0 || rightIndex < 0 || (leftIndex < splitIndex) == (rightIndex < splitIndex)
+                || scope.getColumnType(leftIndex) != ColumnType.SYMBOL || scope.getColumnType(rightIndex) != ColumnType.SYMBOL) {
+            return null;
+        }
+        final int masterId = leftIndex < splitIndex ? left.getColumnId() : right.getColumnId();
+        final int slaveId = leftIndex < splitIndex ? right.getColumnId() : left.getColumnId();
+        final LogicalPlan master = windowJoin.getMaster();
+        final boolean isMasterStatic = master.getOutput().getColumnIndexById(masterId) >= 0
+                ? symbolKey(master, masterId) != JoinInput.SymbolKey.NONE : scope.isSymbolTableStatic(Math.min(leftIndex, rightIndex));
+        return isMasterStatic && symbolKey(step.getSlave(), slaveId) != JoinInput.SymbolKey.NONE ? call : null;
     }
 
     /**
@@ -2134,6 +2261,14 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Whether the generator maps the master's value of the single key the ASOF join step looks up onto the symbol table
+     * of the slave, as {@link JoinKey.Mapping#isSlaveSymbolKey} records it for the step's key.
+     */
+    static boolean isSymbolKeyMapped(JoinInput step) {
+        return JoinKey.lookupKeyCount(step.getKeys()) == 1 && step.getKeys().getQuick(0).getMapping().isSlaveSymbolKey();
+    }
+
+    /**
      * True when a LIMIT of {@code lo} and {@code hi} is a count a top-K keeps: a constant
      * {@code 0 < lo <= Integer.MAX_VALUE} without a hi.
      */
@@ -2218,6 +2353,29 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * How a keyed ASOF join step with the {@code hints}, which navigates the time frames of its slave, finds the slave
+     * row of each master row, given what the slave exposes of its single symbol key, see {@link #singleSymbolKey}: the
+     * dense scan the {@code asof_dense} hint asks for, of the single symbol key when the step joins on one; over a
+     * single symbol key, the index scan the {@code asof_index} hint asks for when the slave's key column has an index,
+     * else the memoized scan the {@code asof_memoized} hints ask for; the fast scan otherwise.
+     */
+    static JoinInput.TimeFrameScan timeFrameScan(int hints, JoinInput.SymbolKey key) {
+        if ((hints & JoinInput.HINT_ASOF_DENSE) != 0) {
+            return key == JoinInput.SymbolKey.NONE ? JoinInput.TimeFrameScan.DENSE : JoinInput.TimeFrameScan.DENSE_SINGLE_SYMBOL;
+        }
+        if (key == JoinInput.SymbolKey.NONE) {
+            return JoinInput.TimeFrameScan.FAST;
+        }
+        if ((hints & JoinInput.HINT_ASOF_INDEX) != 0 && key == JoinInput.SymbolKey.INDEXED_STATIC) {
+            return JoinInput.TimeFrameScan.INDEXED;
+        }
+        if ((hints & JoinInput.HINT_ASOF_MEMOIZED_DRIVEBY) != 0) {
+            return JoinInput.TimeFrameScan.MEMOIZED_DRIVEBY;
+        }
+        return (hints & JoinInput.HINT_ASOF_MEMOIZED) != 0 ? JoinInput.TimeFrameScan.MEMOIZED : JoinInput.TimeFrameScan.FAST;
+    }
+
+    /**
      * Records that the generator has built the factory of the join input once access path planning planned the input,
      * which a source read the generator builds later in the same frame may then share, see {@link #planSourceRead}.
      */
@@ -2250,11 +2408,13 @@ final class OperatorPlanning implements Mutable {
     /**
      * Records the shape of the read's source, judged by the columns the read reads, see
      * {@link SourceReadPlan#getShape()}, and counts the read on the aggregate it will read through a shared cursor, see
-     * {@link #sourceReadTarget}.
+     * {@link #sourceReadTarget}. It judges the shape again rather than reading the judgement of source read inlining,
+     * since the passes after inlining change the source: column pruning has left only read columns in the source's
+     * output, so a copy of its rows must hold them all, where inlining judged a copy by the columns the query reads.
      */
     private void countSourceRead(SourceReadPlan read) {
         sourceColumnReads.ofSourceRead(read, sourceReadColumnIds);
-        read.setShape(PlanToFactoryRules.sourceReadShape(read.getTarget(), context.getExecutionContext().isParallelGroupByEnabled(),
+        read.setShape(PlanToFactoryRules.sourceReadShape(read.getTarget(), context.isParallelGroupByEnabled(),
                 sourceReadColumnIds, null));
         final AggregatePlan target = sourceReadTarget(read);
         if (target != null) {
@@ -2392,11 +2552,4 @@ final class OperatorPlanning implements Mutable {
         FRAME_REDUCER, HASH_JOIN_INPUT, TEMPORAL_JOIN, TOP_K, WINDOW_JOIN
     }
 
-    /**
-     * What the factory of an ASOF join's slave exposes of the symbol table of its key column: none the generator maps
-     * master symbol keys onto, a static symbol table, or a static symbol table and an index.
-     */
-    private enum SymbolKey {
-        NONE, STATIC, INDEXED_STATIC
-    }
 }

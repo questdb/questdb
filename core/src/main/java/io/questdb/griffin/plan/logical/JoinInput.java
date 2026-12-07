@@ -34,9 +34,10 @@ import java.util.Objects;
 
 /**
  * One source occurrence and its matching conditions in a join block. Operator planning records the step's physical
- * facts: the facts it records with the algorithm, the key check, the NULL key check and match and the time-frame scan,
- * and the filter algorithm, may be read once it decided the algorithm, see {@link #getAlgorithm}, and the input the
- * step hashes once it settled it, see {@link #isAlgorithmDecided}; under {@link io.questdb.ParanoiaState#PLAN_PARANOIA_MODE} an earlier read fails.
+ * facts: the facts it records with the algorithm, the key check, the NULL key check and match, the match filter and
+ * the time-frame scan, and the filter algorithm, may be read once it decided the algorithm, see {@link #getAlgorithm},
+ * and the input the step hashes once it settled it, see {@link #isAlgorithmDecided}; under
+ * {@link io.questdb.ParanoiaState#PLAN_PARANOIA_MODE} an earlier read fails.
  */
 public final class JoinInput implements PlanFactSource {
     public static final ObjectFactory<JoinInput> FACTORY = JoinInput::new;
@@ -60,17 +61,20 @@ public final class JoinInput implements PlanFactSource {
     private LogicalPlan input;
     private boolean isDependent;
     private boolean isSubquery;
+    private BoundExpression joinedRowFilter;
     private JoinKind joinType;
     private BoundExpression keyCheck;
     private BoundExpression keyFilter;
     private int markoutSequenceColumnId = -1;
     private int markoutTimestampColumnId = -1;
+    private BoundExpression matchFilter;
     private JoinNullExtension nullExtension = JoinNullExtension.BY_KEYS;
     private BoundExpression nullKeyCheck;
     private BoundExpression onResidual;
     private int position = -1;
     private BoundExpression postJoinFilter;
     private BoundExpression slaveNullKeyCheck;
+    private SymbolKey timeFrameKey;
     private TimeFrameScan timeFrameScan;
     private long toleranceInterval = Numbers.LONG_NULL;
     private UnnestSpec unnest;
@@ -106,17 +110,20 @@ public final class JoinInput implements PlanFactSource {
         input = null;
         isDependent = false;
         isSubquery = false;
+        joinedRowFilter = null;
         keyCheck = null;
         keyFilter = null;
         joinType = null;
         markoutSequenceColumnId = -1;
         markoutTimestampColumnId = -1;
+        matchFilter = null;
         nullExtension = JoinNullExtension.BY_KEYS;
         nullKeyCheck = null;
         onResidual = null;
         position = -1;
         postJoinFilter = null;
         slaveNullKeyCheck = null;
+        timeFrameKey = null;
         timeFrameScan = null;
         toleranceInterval = Numbers.LONG_NULL;
         unnest = null;
@@ -159,9 +166,8 @@ public final class JoinInput implements PlanFactSource {
 
     /**
      * How the generator applies the filter over the rows the step joins, which operator planning records: the post-join
-     * filter, the ON residual of a step that filters the rows it joins with it, see
-     * {@link PlanToFactoryRules#isOnResidualFiltered}, or the conjunction of both, which it never folds. Null for a step
-     * with neither.
+     * filter, the ON residual of a step that filters the rows it joins with it rather than match rows by it, see
+     * {@link #getMatchFilter}, or the conjunction of both, which it never folds. Null for a step with neither.
      */
     public FilterPlan.Algorithm getFilterAlgorithm() {
         PlanFacts.checkDecided(algorithm != null, "JoinInput.filterAlgorithm");
@@ -178,6 +184,17 @@ public final class JoinInput implements PlanFactSource {
 
     public JoinKind getJoinType() {
         return joinType;
+    }
+
+    /**
+     * The filter the generator applies over the rows the step joins, as {@link #getFilterAlgorithm} says, which
+     * operator planning records: the conjunction of the ON residual of a step that filters the rows it joins with it
+     * rather than match rows by it, see {@link #getMatchFilter}, and the post-join filter, either of them alone, or null
+     * for a step with neither.
+     */
+    public BoundExpression getJoinedRowFilter() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.joinedRowFilter");
+        return joinedRowFilter;
     }
 
     /**
@@ -211,6 +228,17 @@ public final class JoinInput implements PlanFactSource {
 
     public int getMarkoutTimestampColumnId() {
         return markoutTimestampColumnId;
+    }
+
+    /**
+     * The filter the step applies while it matches rows, which operator planning records, see
+     * {@link PlanToFactoryRules#isOnResidualFiltered}: the ON residual of a step that NULL-extends an input, which pairs
+     * two rows only when they pass it, and NULL-extends a preserved row that passes it with no row. Null for any other
+     * step, whose ON residual, if any, filters the rows it joins instead, see {@link #getJoinedRowFilter}.
+     */
+    public BoundExpression getMatchFilter() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.matchFilter");
+        return matchFilter;
     }
 
     /**
@@ -259,6 +287,16 @@ public final class JoinInput implements PlanFactSource {
 
     public OutputSchema getSourceOutput() {
         return unnest == null ? input.getOutput() : unnest.getOutput();
+    }
+
+    /**
+     * What the factory of the slave of a keyed ASOF join that navigates the time frames of its slave exposes of the
+     * symbol table and the index of the step's single symbol key, which operator planning chooses the
+     * {@link #getTimeFrameScan time-frame scan} by and records with it; null for any other step.
+     */
+    public SymbolKey getTimeFrameKey() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.timeFrameKey");
+        return timeFrameKey;
     }
 
     /**
@@ -361,6 +399,15 @@ public final class JoinInput implements PlanFactSource {
         return joinType == JoinKind.INNER && buildSide != null && buildSide != BuildSide.FIXED_MASTER;
     }
 
+    /**
+     * True when the step may map the value of the master column of a key onto the static symbol table of its slave
+     * column, see {@link JoinKey.Mapping#isSlaveSymbolKey}: an ASOF join that scans its slave and reads it back by row
+     * id, or that navigates the time frames of its slave.
+     */
+    public boolean isSlaveSymbolKeyMapped() {
+        return joinType == JoinKind.ASOF && (algorithm == Algorithm.TEMPORAL || algorithm == Algorithm.TEMPORAL_TIME_FRAME);
+    }
+
     public boolean isSubquery() {
         return isSubquery;
     }
@@ -442,6 +489,10 @@ public final class JoinInput implements PlanFactSource {
         this.joinType = Objects.requireNonNull(joinType);
     }
 
+    public void setJoinedRowFilter(BoundExpression joinedRowFilter) {
+        this.joinedRowFilter = joinedRowFilter;
+    }
+
     public void setKeyCheck(BoundExpression keyCheck) {
         this.keyCheck = keyCheck;
     }
@@ -453,6 +504,10 @@ public final class JoinInput implements PlanFactSource {
     public void setMarkout(int timestampColumnId, int sequenceColumnId) {
         markoutTimestampColumnId = timestampColumnId;
         markoutSequenceColumnId = sequenceColumnId;
+    }
+
+    public void setMatchFilter(BoundExpression matchFilter) {
+        this.matchFilter = matchFilter;
     }
 
     public void setNullExtension(JoinNullExtension nullExtension) {
@@ -479,8 +534,14 @@ public final class JoinInput implements PlanFactSource {
         this.isSubquery = isSubquery;
     }
 
-    public void setTimeFrameScan(TimeFrameScan timeFrameScan) {
+    /**
+     * Records the time-frame scan of the step and the symbol key operator planning chose it by, see
+     * {@link #getTimeFrameKey()}; both null for a step that reads no time frames by key.
+     */
+    public void setTimeFrameScan(TimeFrameScan timeFrameScan, SymbolKey timeFrameKey) {
+        assert (timeFrameScan == null) == (timeFrameKey == null);
         this.timeFrameScan = timeFrameScan;
+        this.timeFrameKey = timeFrameKey;
     }
 
     public void setToleranceInterval(long toleranceInterval) {
@@ -502,6 +563,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("joinType", joinType);
         visitor.fact("nullExtension", nullExtension);
         visitor.fact("position", position);
+        visitor.fact("timeFrameKey", timeFrameKey);
         visitor.fact("timeFrameScan", timeFrameScan);
         visitor.fact("toleranceInterval", toleranceInterval);
         visitor.fact("unnest", unnest != null);
@@ -518,8 +580,10 @@ public final class JoinInput implements PlanFactSource {
         if (JoinKey.visitReads(keys, visitor)) {
             rebuildKeyPairCounts();
         }
+        joinedRowFilter = PlanReads.expression(joinedRowFilter, visitor);
         keyCheck = PlanReads.expression(keyCheck, visitor);
         keyFilter = PlanReads.expression(keyFilter, visitor);
+        matchFilter = PlanReads.expression(matchFilter, visitor);
         nullKeyCheck = PlanReads.expression(nullKeyCheck, visitor);
         onResidual = PlanReads.expression(onResidual, visitor);
         postJoinFilter = PlanReads.expression(postJoinFilter, visitor);
@@ -582,6 +646,26 @@ public final class JoinInput implements PlanFactSource {
          * Expands each master row by the UNNEST expressions.
          */
         UNNEST
+    }
+
+    /**
+     * What the factory of an ASOF join's slave exposes of the symbol table of the step's single key column, see
+     * {@link #getTimeFrameKey()}.
+     */
+    public enum SymbolKey {
+        /**
+         * No symbol table the generator maps the master's keys onto: the step has more than one key, the slave column
+         * is not a static SYMBOL, the master column is of another type, or a self-join reads the same column.
+         */
+        NONE,
+        /**
+         * A static symbol table without an index.
+         */
+        STATIC,
+        /**
+         * A static symbol table and an index.
+         */
+        INDEXED_STATIC
     }
 
     /**

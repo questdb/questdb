@@ -94,6 +94,11 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
     }
 
     @Override
+    public boolean isPrefixCount() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

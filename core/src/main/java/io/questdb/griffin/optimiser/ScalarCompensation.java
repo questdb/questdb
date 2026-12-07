@@ -53,7 +53,6 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
-import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -196,7 +195,7 @@ final class ScalarCompensation implements Mutable {
      * comparison applies the complementary comparison.
      */
     private static ComparisonOperator countOperator(FunctionExpression call, FunctionExpression comparison) {
-        final ComparisonOperator operator = ComparisonOperator.of(comparison.getName());
+        final ComparisonOperator operator = comparison.getComparisonOperator();
         return operator == null || call == comparison ? operator : operator.complement();
     }
 
@@ -241,7 +240,7 @@ final class ScalarCompensation implements Mutable {
 
     /**
      * Whether the expression reads NULL over no rows whenever the aggregates it reads do: it reads only aggregates
-     * that read NULL over no rows, through null-propagating arithmetic.
+     * that read NULL over no rows, through NULL-propagating calls.
      */
     private static boolean isNullOnEmpty(BoundExpression expression, AggregatePlan aggregate) {
         return !readsAggregateOf(expression, aggregate, EmptyGroupValue.ZERO) && !readsAggregateOf(expression, aggregate, EmptyGroupValue.TRUE)
@@ -332,7 +331,7 @@ final class ScalarCompensation implements Mutable {
      * The value a column of the projection over a keyless aggregate takes over no rows, over {@code input}: each
      * aggregate reads its value over no rows, see {@link #restoredValue}, and the columns
      * {@link DecorrelationContext#substitution} holds read their substitutes. Null when the column reads only aggregates
-     * that read NULL over no rows, through null-propagating arithmetic: the LEFT join's NULL is then the value.
+     * that read NULL over no rows, through NULL-propagating calls: the LEFT join's NULL is then the value.
      */
     private BoundExpression emptyValue(ProjectPlan project, int index, OutputSchema input) throws SqlException {
         final BoundExpression expression = project.getExpressions().getQuick(index);
@@ -643,16 +642,24 @@ final class ScalarCompensation implements Mutable {
         return true;
     }
 
+    /**
+     * Whether the expression is NULL whenever a column it reads is: a column, or a call whose factory declares that it
+     * returns NULL when an argument is NULL, see {@link FunctionExpression#isNullPropagating()}, over such expressions
+     * only.
+     */
     static boolean isNullPropagating(BoundExpression expression) {
         if (expression instanceof ColumnExpression || expression instanceof OuterColumnExpression) {
             return true;
         }
-        if (!(expression instanceof FunctionExpression call) || call.getArgumentCount() != 2) {
+        if (!(expression instanceof FunctionExpression call) || call.getArgumentCount() == 0 || !call.isNullPropagating()) {
             return false;
         }
-        final String name = call.getName();
-        return (Chars.equals(name, '+') || Chars.equals(name, '-') || Chars.equals(name, '*') || Chars.equals(name, '/'))
-                && isNullPropagating(call.argumentAt(0)) && isNullPropagating(call.argumentAt(1));
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            if (!isNullPropagating(call.argumentAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -1172,7 +1179,7 @@ final class ScalarCompensation implements Mutable {
 
     /**
      * The scalar projection a body wraps, when the LEFT join's NULL is the value of every column of the body
-     * over no rows but the bare counts: the body projects null-propagating arithmetic over the scalar's
+     * over no rows but the bare counts: the body projects NULL-propagating calls over the scalar's
      * aggregates and reads its counts only bare, through column projections and a WHERE that keeps every count.
      */
     ProjectPlan wrappedScalar(LogicalPlan body) {

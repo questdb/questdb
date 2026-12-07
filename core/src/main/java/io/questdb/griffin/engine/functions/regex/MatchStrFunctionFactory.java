@@ -46,6 +46,11 @@ import java.util.regex.Matcher;
 
 public class MatchStrFunctionFactory implements FunctionFactory {
     @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.REGEX;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

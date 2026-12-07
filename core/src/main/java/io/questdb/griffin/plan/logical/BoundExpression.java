@@ -138,7 +138,7 @@ public abstract sealed class BoundExpression implements Mutable
      * false when the visitor stops the walk.
      */
     public final boolean walk(ExpressionVisitor visitor) {
-        final int action = visitor.visit(this);
+        final TreeWalk action = visitor.visit(this);
         if (action == TreeWalk.STOP) {
             return false;
         }

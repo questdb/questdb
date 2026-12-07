@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
@@ -46,6 +47,7 @@ import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -56,6 +58,38 @@ public class SqlTopKGenerationOwnershipTest extends AbstractCairoTest {
             for (int stage = 0; stage < 4; stage++) {
                 assertConstructorFailure(stage, false);
             }
+        });
+    }
+
+    @Test
+    public void testCompileFailureReleasesStolenFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tk (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tk VALUES
+                        (5, '2024-01-01'),
+                        (1, '2024-01-02'),
+                        (3, '2024-01-03'),
+                        (4, '2024-01-04'),
+                        (2, '2024-01-05')
+                    """);
+            final String sql = "SELECT v FROM tk WHERE v > 1 ORDER BY v DESC LIMIT 2";
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                    TestUtils.assertFactoryInTree(factory, AsyncTopKRecordCursorFactory.class);
+                }
+                fixture.assertCompileOomSweep(compiler, sqlExecutionContext, sql);
+            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async JIT Top K", "filter: 1<v")
+                    .returns("""
+                            v
+                            5
+                            4
+                            """);
         });
     }
 

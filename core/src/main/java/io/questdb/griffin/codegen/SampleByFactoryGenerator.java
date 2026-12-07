@@ -31,11 +31,9 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.IndexType;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
-import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
@@ -47,7 +45,6 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
@@ -63,7 +60,6 @@ import io.questdb.griffin.engine.groupby.SampleByInterpolateRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByUtcBoundFunction;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
-import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -75,7 +71,6 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.SampleByPlan;
-import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -179,8 +174,7 @@ final class SampleByFactoryGenerator {
      */
     private RecordCursorFactory generateFillFactory(
             GenerationFrame frame,
-            FillPlan.Algorithm algorithm,
-            SortPlan.Algorithm sortAlgorithm,
+            FillPlan fill,
             RecordCursorFactory groupByFactory,
             int timestampIndex,
             int timestampType,
@@ -200,6 +194,7 @@ final class SampleByFactoryGenerator {
     ) throws SqlException {
         boolean isTransferred = false;
         try {
+            final FillPlan.Algorithm algorithm = fill.getAlgorithm();
             if (algorithm == null) {
                 throw new IllegalStateException("fill algorithm is not planned");
             }
@@ -240,7 +235,7 @@ final class SampleByFactoryGenerator {
             // - fixedPrevTypeTags[i] = source type tag (SYMBOL kept as SYMBOL so
             //                          the cursor resolves via getSymbolTable)
             // - prevValueSlot[outputCol] = slot index, or -1 if ineligible
-            // - needsPrevPositioning = some FILL_PREV col still needs prevRecord
+            // - isPrevRecordRequired = some FILL_PREV col still needs prevRecord
             //                          positioned via recordAt (variable-width
             //                          or multi-slot wide types).
             final IntList fixedPrevSrcCols = new IntList();
@@ -249,7 +244,7 @@ final class SampleByFactoryGenerator {
             for (int col = 0; col < columnCount; col++) {
                 prevValueSlot.add(-1);
             }
-            boolean needsPrevPositioning = false;
+            boolean isPrevRecordRequired = false;
             // Cached fixed-size PREV slots live in the keysMap value section for
             // keyed queries and in a single SimpleMapValue for non-keyed queries
             // (allocated by the cursor when keysMap is null). The slot layout is
@@ -270,7 +265,7 @@ final class SampleByFactoryGenerator {
                 // Multi-slot wide types and variable-width fall back to recordAt; a
                 // SAMPLE BY source serves every PREV value from its own rows.
                 if (isSampleBySource || !SampleByFillRecordCursorFactory.isPrevSlotEligible(srcTag)) {
-                    needsPrevPositioning = true;
+                    isPrevRecordRequired = true;
                     continue;
                 }
                 // Deduplicate slots per source col.
@@ -335,31 +330,20 @@ final class SampleByFactoryGenerator {
 
             // The fill cursor requires input sorted by timestamp, and a hash group-by
             // factory emits buckets in hash order, so sort here, by row id or by copies
-            // of the rows as the plan records. The key encoding comes from
-            // cairo.sql.sampleby.fill.sort.strategy; startup validation makes the switch
-            // exhaustive.
+            // of the rows, by encoded keys or not, as the plan records.
             if (algorithm == FillPlan.Algorithm.SORTED) {
                 final RecordMetadata sortMetadata = groupByFactory.getMetadata();
                 final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
                 listColumnFilterA.clear();
                 listColumnFilterA.add(timestampIndex + 1); // positive = ascending
-                final int sortStrategy = configuration.getSampleByFillSortStrategy();
-                final boolean isEncoded = switch (sortStrategy) {
-                    case SampleBySortStrategy.LIGHT_ENCODED, SampleBySortStrategy.FULL_ENCODED -> true;
-                    case SampleBySortStrategy.LIGHT_RECORDCHAIN, SampleBySortStrategy.FULL_RECORDCHAIN -> false;
-                    default -> throw new IllegalStateException("unknown sample-by fill sort strategy: "
-                            + SampleBySortStrategy.toString(sortStrategy));
-                };
-                final boolean isMaterialized = sortAlgorithm == SortPlan.Algorithm.MATERIALIZED;
-                assert isMaterialized || sortAlgorithm == SortPlan.Algorithm.LIGHT : "fill sort is not planned";
-                assert !isEncoded || SortKeyEncoder.isSupported(sortMetadata, listColumnFilterA);
                 final RecordCursorFactory base = groupByFactory;
                 groupByFactory = null;
-                groupByFactory = sortGenerator.generateSort(sortMetadata, base, listColumnFilterA, null, -1, false, isEncoded, isMaterialized, configuration.getSqlSortValueMaxBytes());
+                groupByFactory = sortGenerator.generateSort(sortMetadata, base, listColumnFilterA, fill.getSortAlgorithm(), fill.isSortEncoded(),
+                        configuration.getSqlSortValueMaxBytes());
             }
 
             // A keyed fill copies the rows of an input without random access as it finds its keys.
-            if (ParanoiaState.PLAN_PARANOIA_MODE && needsPrevPositioning && !isSampleBySource && keyColIndices.size() == 0
+            if (ParanoiaState.PLAN_PARANOIA_MODE && isPrevRecordRequired && !isSampleBySource && keyColIndices.size() == 0
                     && !groupByFactory.recordCursorSupportsRandomAccess()) {
                 throw new AssertionError("fill re-reads rows of a base without random access");
             }
@@ -400,7 +384,7 @@ final class SampleByFactoryGenerator {
                     fixedPrevSrcCols,
                     fixedPrevTypeTags,
                     prevValueSlot,
-                    needsPrevPositioning,
+                    isPrevRecordRequired,
                     isSampleBySource
             );
         } catch (Throwable th) {
@@ -729,7 +713,7 @@ final class SampleByFactoryGenerator {
                 }
             }
             isTransferred = true;
-            return generateFillFactory(frame, plan.getAlgorithm(), plan.getSortAlgorithm(), groupByFactory, timestampIndex, timestampType, plan.getStride(), plan.getPeriodUnit(), sampler,
+            return generateFillFactory(frame, plan, groupByFactory, timestampIndex, timestampType, plan.getStride(), plan.getPeriodUnit(), sampler,
                     modes, constants, values, from, to, plan.getToPosition(), offset, plan.getOffsetPosition(),
                     timezone, plan.getTimezonePosition());
         } catch (Throwable th) {
@@ -763,7 +747,7 @@ final class SampleByFactoryGenerator {
                 frame.popPreparedFilter(th);
                 throw th;
             }
-            frame.popPreparedFilter();
+            frame.popPreparedFilter(null);
             return factory;
         }
         final RecordCursorFactory base = codeGenerator.generate(frame, PlanToFactoryRules.sampleByBase(sample), executionContext);
@@ -865,8 +849,7 @@ final class SampleByFactoryGenerator {
                 final FunctionExpression call = calls.getQuick(i);
                 final Function function = aggregates.getQuick(i);
                 groupByFunctionPositions.add(call.getPosition());
-                metadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(keys.size() + i)), function.getType(),
-                        IndexType.NONE, 0, function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic(), function.getMetadata()));
+                metadata.add(TableColumnMetadata.ofFunction(Chars.toString(output.getColumnName(keys.size() + i)), function));
                 if (isFirstLast) {
                     final ColumnExpression column = (ColumnExpression) call.argumentAt(0);
                     firstLastIndexes.add(input.getColumnIndexById(column.getColumnId()));

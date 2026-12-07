@@ -56,7 +56,6 @@ import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastSymbolToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastTimestampToTimestampFunctionFactory;
@@ -76,7 +75,6 @@ import io.questdb.griffin.engine.join.AsOfJoinNoKeyFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
-import io.questdb.griffin.engine.join.ChainedSymbolShortCircuit;
 import io.questdb.griffin.engine.join.CrossJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.FilteredAsOfJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.FilteredAsOfJoinNoKeyFastRecordCursorFactory;
@@ -96,17 +94,13 @@ import io.questdb.griffin.engine.join.MarkoutHorizonRecordCursorFactory;
 import io.questdb.griffin.engine.join.NestedLoopFullJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NestedLoopLeftJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NestedLoopRightJoinRecordCursorFactory;
-import io.questdb.griffin.engine.join.NoopSymbolShortCircuit;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.join.OuterCrossJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.SpliceJoinLightRecordCursorFactory;
-import io.questdb.griffin.engine.join.StringToSymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.SymbolShortCircuit;
-import io.questdb.griffin.engine.join.SymbolToSymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.join.UnnestSource;
-import io.questdb.griffin.engine.join.VarcharToSymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.WindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.WindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
@@ -117,7 +111,6 @@ import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.engine.window.WindowKeyExpressionIdentity;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -144,8 +137,6 @@ import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.Arrays;
-
 import static io.questdb.cairo.ColumnType.*;
 
 final class JoinFactoryGenerator {
@@ -157,7 +148,6 @@ final class JoinFactoryGenerator {
     private final StringSink conditionSink;
     private final CairoConfiguration configuration;
     private final EntityColumnFilter entityColumnFilter;
-    private final BoundExpressionRewriter expressionRewriter;
     private final FilterFactoryGenerator filterGenerator;
     private final FunctionInstantiator functionInstantiator;
     private final IntHashSet intHashSet;
@@ -170,7 +160,6 @@ final class JoinFactoryGenerator {
             SqlCodeGenerator codeGenerator,
             FilterFactoryGenerator filterGenerator,
             FunctionInstantiator functionInstantiator,
-            BoundExpressionRewriter expressionRewriter,
             BytecodeAssembler asm,
             EntityColumnFilter entityColumnFilter,
             PageFrameReduceTaskFactory reduceTaskFactory,
@@ -182,7 +171,6 @@ final class JoinFactoryGenerator {
         this.codeGenerator = codeGenerator;
         this.filterGenerator = filterGenerator;
         this.functionInstantiator = functionInstantiator;
-        this.expressionRewriter = expressionRewriter;
         this.asm = asm;
         this.entityColumnFilter = entityColumnFilter;
         this.reduceTaskFactory = reduceTaskFactory;
@@ -244,12 +232,6 @@ final class JoinFactoryGenerator {
         return master.getTableToken() != null && master.getTableToken().equals(slave.getTableToken());
     }
 
-    private static boolean isSingleSymbolJoin(SymbolShortCircuit symbolShortCircuit, ListColumnFilter joinColumns) {
-        return joinColumns.getColumnCount() == 1 &&
-                symbolShortCircuit != NoopSymbolShortCircuit.INSTANCE &&
-                !(symbolShortCircuit instanceof ChainedSymbolShortCircuit);
-    }
-
     private static boolean isWindowJoinSlaveOnly(BoundExpression expression, OutputSchema scope, int splitIndex) {
         if (expression instanceof ColumnExpression column) {
             return scope.getColumnIndexById(column.getColumnId()) >= splitIndex;
@@ -262,6 +244,39 @@ final class JoinFactoryGenerator {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether the window join step records the symbol key its factories allow, master column {@code masterIndex} and
+     * slave column {@code slaveIndex}, -1 for none: the first conjunct of its filter, when its window bounds are
+     * constant, that equates a master SYMBOL column with a slave one, both with static symbol tables in the join
+     * metadata, whose master columns precede {@code splitIndex}.
+     */
+    private static boolean isWindowJoinSymbolKey(WindowJoinStep step, OutputSchema scope, RecordMetadata joinMetadata, int splitIndex,
+                                                 int masterIndex, int slaveIndex) {
+        final FunctionExpression equality = step.getFilter() != null && !step.isDynamic()
+                ? findWindowJoinSymbolEquality(step.getFilter(), scope, joinMetadata, splitIndex) : null;
+        if (equality == null) {
+            return masterIndex == -1;
+        }
+        final int left = scope.getColumnIndexById(((ColumnExpression) equality.argumentAt(0)).getColumnId());
+        final int right = scope.getColumnIndexById(((ColumnExpression) equality.argumentAt(1)).getColumnId());
+        return masterIndex == Math.min(left, right) && slaveIndex == Math.max(left, right) - splitIndex;
+    }
+
+    /**
+     * Lays out the resolved keys of the join step over the factories, see {@link #resolveKeys}, and checks under
+     * {@link ParanoiaState#PLAN_PARANOIA_MODE} that the mapping recorded for each key agrees with them, see
+     * {@link JoinKeyLayout#areMappingsOf}: only a self-join, {@code isSelfJoin}, other than a full-fat temporal join,
+     * which reads slave key symbols back from its map as text, shares symbol tables.
+     */
+    private static void layOutKeys(JoinKeyLayout joinKeys, JoinInput step, boolean isSelfJoin, RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
+        joinKeys.of(masterMetadata, slaveMetadata);
+        final boolean isSymbolTableShareable = isSelfJoin && step.getAlgorithm() != JoinInput.Algorithm.FULL_FAT_TEMPORAL;
+        if (ParanoiaState.PLAN_PARANOIA_MODE
+                && !joinKeys.areMappingsOf(masterMetadata, slaveMetadata, isSymbolTableShareable, step.isSlaveSymbolKeyMapped())) {
+            throw new AssertionError("recorded join key mappings differ from the factories");
+        }
     }
 
     /**
@@ -284,17 +299,6 @@ final class JoinFactoryGenerator {
         }
         outerMetadata.setTimestampIndex(PlanToFactoryRules.windowJoinProjectionTimestampIndex(projection, output, innerMetadata.getTimestampIndex()));
         return isIdentity ? null : columnIndex;
-    }
-
-    /**
-     * The mapping of the single symbol key the recorded time-frame scan of an ASOF join reads, which the short circuit
-     * of the join keys holds.
-     */
-    private static SymbolJoinKeyMapping singleSymbolMapping(SymbolShortCircuit symbolShortCircuit, ListColumnFilter joinColumns) {
-        if (!isSingleSymbolJoin(symbolShortCircuit, joinColumns)) {
-            throw new IllegalStateException("recorded ASOF time-frame scan reads a single symbol key the join keys do not map");
-        }
-        return (SymbolJoinKeyMapping) symbolShortCircuit;
     }
 
     /**
@@ -325,8 +329,7 @@ final class JoinFactoryGenerator {
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             final int index = output.getColumnIndexById(aggregateColumnIds.getQuick(i));
             final GroupByFunction function = groupByFunctions.getQuick(i);
-            innerMetadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(index)), function.getType(), IndexType.NONE, 0,
-                    function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic(), function.getMetadata()));
+            innerMetadata.add(TableColumnMetadata.ofFunction(Chars.toString(output.getColumnName(index)), function));
         }
         innerMetadata.setTimestampIndex(masterMetadata.getTimestampIndex());
         return innerMetadata;
@@ -515,70 +518,6 @@ final class JoinFactoryGenerator {
         );
     }
 
-    @SuppressWarnings("resource")
-    private @NotNull SymbolShortCircuit createSymbolShortCircuit(
-            GenerationFrame frame,
-            RecordMetadata masterMetadata,
-            RecordMetadata slaveMetadata,
-            boolean isSelfJoin
-    ) {
-        final ListColumnFilter listColumnFilterA = frame.joinKeys.slaveColumns;
-        final ListColumnFilter listColumnFilterB = frame.joinKeys.masterColumns;
-        SymbolShortCircuit symbolShortCircuit = NoopSymbolShortCircuit.INSTANCE;
-        assert listColumnFilterA.getColumnCount() == listColumnFilterB.getColumnCount();
-        SymbolJoinKeyMapping[] mappings = null;
-        for (int i = 0, n = listColumnFilterA.getColumnCount(); i < n; i++) {
-            int masterIndex = listColumnFilterB.getColumnIndexFactored(i);
-            int slaveIndex = listColumnFilterA.getColumnIndexFactored(i);
-            if (slaveMetadata.getColumnType(slaveIndex) == ColumnType.SYMBOL && slaveMetadata.isSymbolTableStatic(slaveIndex)) {
-                int masterColType = masterMetadata.getColumnType(masterIndex);
-                SymbolJoinKeyMapping newMapping;
-                switch (masterColType) {
-                    case SYMBOL -> {
-                        if (isSelfJoin && masterIndex == slaveIndex) {
-                            // self join on the same column -> there is no point in attempting short-circuiting
-                            // NOTE: This check is naive, it can generate false positives
-                            //       For example 'select t1.s, t2.s2 from t as t1 asof join t as t2 on t1.s = t2.s2'
-                            //       This is deemed as a self-join (which it is), and due to the way columns are projected
-                            //       it will take this branch (even when it fact it's comparing different columns)
-                            //       and won't create a short circuit. This is OK from correctness perspective,
-                            //       but it is a missed opportunity for performance optimization. Doing a perfect check
-                            //       would require a more complex logic, which is not worth it for now
-                            continue;
-                        }
-                        newMapping = new SymbolToSymbolJoinKeyMapping(configuration, masterIndex, slaveIndex);
-                    }
-                    case VARCHAR, VARCHAR_SLICE ->
-                            newMapping = new VarcharToSymbolJoinKeyMapping(masterIndex, slaveIndex);
-                    case STRING -> newMapping = new StringToSymbolJoinKeyMapping(masterIndex, slaveIndex);
-                    default -> {
-                        // unsupported type for short circuit
-                        continue;
-                    }
-                }
-                if (symbolShortCircuit == NoopSymbolShortCircuit.INSTANCE) {
-                    // ok, a single symbol short circuit
-                    symbolShortCircuit = newMapping;
-                } else if (mappings == null) {
-                    // 2 symbol mappings, we need to chain them
-                    mappings = new SymbolJoinKeyMapping[2];
-                    mappings[0] = (SymbolJoinKeyMapping) symbolShortCircuit;
-                    mappings[1] = newMapping;
-                    symbolShortCircuit = new ChainedSymbolShortCircuit(mappings);
-                } else {
-                    // ok, this is pretty uncommon - a join key with more than 2 symbol short circuits
-                    // this allocates arrays, but it should be very rare
-                    int size = mappings.length;
-                    SymbolJoinKeyMapping[] newMappings = Arrays.copyOf(mappings, size + 1);
-                    newMappings[size] = newMapping;
-                    symbolShortCircuit = new ChainedSymbolShortCircuit(newMappings);
-                    mappings = newMappings;
-                }
-            }
-        }
-        return symbolShortCircuit;
-    }
-
     private boolean isWindowJoinVectorized(WindowJoinPlan plan, int stepIndex, ObjList<GroupByFunction> groupByFunctions, int splitIndex) {
         final WindowJoinStep step = plan.getSteps().getQuick(stepIndex);
         final ObjList<FunctionExpression> aggregates = step.getAggregates();
@@ -723,11 +662,10 @@ final class JoinFactoryGenerator {
 
     /**
      * Resolves the column indexes of the keys the join looks up into the layout's master and slave indexes, see
-     * {@link JoinKey#getLookupKeyIndex}.
+     * {@link JoinKey#getLookupKeyIndex}, and their mappings, see {@link JoinKey#getMapping}.
      */
     static void resolveKeys(OutputSchema masterOutput, OutputSchema slaveOutput, ObjList<JoinKey> keys, JoinKeyLayout layout) {
-        layout.masterIndexes.clear();
-        layout.slaveIndexes.clear();
+        layout.clearKeys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinKey key = keys.getQuick(i);
             final int masterIndex = masterOutput.getColumnIndexById(key.getMasterColumnId());
@@ -738,6 +676,7 @@ final class JoinFactoryGenerator {
             if (key.getLookupKeyIndex() == -1) {
                 layout.masterIndexes.add(masterIndex);
                 layout.slaveIndexes.add(slaveIndex);
+                layout.mappings.add(key.getMapping());
             }
         }
     }
@@ -1071,8 +1010,6 @@ final class JoinFactoryGenerator {
         Function joinFilter = null;
         Function nullKeyCheck = null;
         Function slaveNullKeyCheck = null;
-        Function residualFilter = null;
-        BoundExpression postJoinFilter = step.getPostJoinFilter();
         final RecordCursorFactory joined;
         boolean isTransferred = false;
         try {
@@ -1092,19 +1029,8 @@ final class JoinFactoryGenerator {
             final boolean isMarkout = step.getAlgorithm() == JoinInput.Algorithm.MARKOUT;
             metadata = createJoinMetadata(masterAlias, masterMetadata, step.getBindingAlias(),
                     slaveMetadata, isMarkout || !PlanToFactoryRules.isMasterTimestampKept(join, position) ? -1 : masterMetadata.getTimestampIndex());
-            final BoundExpression onResidual = step.getOnResidual();
-            if (onResidual != null) {
-                final Function onFilter = functionInstantiator.instantiate(onResidual, step.getOutput(), metadata, executionContext);
-                if (!PlanToFactoryRules.isOnResidualFiltered(step)) {
-                    // Outer residual ON is owned by the join and must run before unmatched rows are NULL-extended.
-                    joinFilter = onFilter;
-                } else if (postJoinFilter == null) {
-                    residualFilter = onFilter;
-                } else {
-                    // INNER residual ON gates matched pairs, together with the post-join filter.
-                    onFilter.close();
-                    postJoinFilter = expressionRewriter.combineConjunction(onResidual, postJoinFilter, onResidual.getPosition());
-                }
+            if (step.getMatchFilter() != null) {
+                joinFilter = functionInstantiator.instantiate(step.getMatchFilter(), step.getOutput(), metadata, executionContext);
             }
             if (isMarkout) {
                 isTransferred = true;
@@ -1116,7 +1042,7 @@ final class JoinFactoryGenerator {
             } else {
                 final JoinKeyLayout joinKeys = frame.joinKeys;
                 resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), joinKeys);
-                joinKeys.of(masterMetadata, slaveMetadata, joinKeys.masterIndexes, joinKeys.slaveIndexes, isSelfJoin);
+                layOutKeys(joinKeys, step, isSelfJoin, masterMetadata, slaveMetadata);
                 if (step.getNullKeyCheck() != null) {
                     nullKeyCheck = functionInstantiator.instantiate(step.getNullKeyCheck(), masterOutput, masterMetadata, executionContext);
                 }
@@ -1137,7 +1063,6 @@ final class JoinFactoryGenerator {
                 joined = createHashJoin(frame, metadata, master, slave, step, joinFilter, nullKeyCheck, slaveNullKeyCheck, condition);
             }
         } catch (Throwable th) {
-            Misc.free(residualFilter, th);
             if (!isTransferred) {
                 Misc.free(joinFilter, th);
                 Misc.free(nullKeyCheck, th);
@@ -1148,10 +1073,8 @@ final class JoinFactoryGenerator {
             }
             throw th;
         }
-        if (residualFilter != null) {
-            return filterGenerator.generatePostJoin(frame, step, step.getOnResidual(), joined, residualFilter, placementLo, executionContext);
-        }
-        return postJoinFilter == null ? joined : filterGenerator.generatePostJoin(frame, step, postJoinFilter, joined, placementLo, executionContext);
+        final BoundExpression filter = step.getJoinedRowFilter();
+        return filter == null ? joined : filterGenerator.generatePostJoin(frame, step, filter, joined, placementLo, executionContext);
     }
 
     RecordCursorFactory generateJoin(GenerationFrame frame, JoinPlan join, SqlExecutionContext executionContext) throws SqlException {
@@ -1173,8 +1096,8 @@ final class JoinFactoryGenerator {
             if (step.getJoinType() == JoinKind.UNNEST) {
                 master = generateUnnest(step.getUnnest(), masterOutput, master,
                         masterAlias, step.getBindingAlias(), executionContext);
-                if (step.getPostJoinFilter() != null) {
-                    master = filterGenerator.generatePostJoin(frame, step, step.getPostJoinFilter(), master, placementLo, executionContext);
+                if (step.getJoinedRowFilter() != null) {
+                    master = filterGenerator.generatePostJoin(frame, step, step.getJoinedRowFilter(), master, placementLo, executionContext);
                 }
                 masterOutput = step.getOutput();
                 masterAlias = null;
@@ -1227,14 +1150,14 @@ final class JoinFactoryGenerator {
 
     /**
      * Builds the ASOF join by the recorded algorithm and, for a keyed join that navigates the time frames of its slave,
-     * the recorded time-frame scan. Prepared keys must be installed before entry. Consumes both factories and the key
-     * check, including failure.
+     * the recorded time-frame scan, mapping master key values onto the static symbol tables of the slave as the keys
+     * record, see {@link JoinKey#getMapping}. Prepared keys must be installed before entry. Consumes both factories and
+     * the key check, including failure.
      */
     RecordCursorFactory generateJoinAsof(
             GenerationFrame frame,
             JoinInput.Algorithm algorithm,
             @Nullable JoinInput.TimeFrameScan timeFrameScan,
-            boolean isSelfJoin,
             RecordCursorFactory master,
             RecordMetadata masterMetadata,
             CharSequence masterAlias,
@@ -1248,7 +1171,6 @@ final class JoinFactoryGenerator {
             @Nullable Function keyCheck
     ) {
         final JoinKeyLayout joinKeys = frame.joinKeys;
-        final ListColumnFilter listColumnFilterA = joinKeys.slaveColumns;
         JoinRecordMetadata joinMetadata = null;
         boolean isTransferred = false;
         try {
@@ -1271,8 +1193,7 @@ final class JoinFactoryGenerator {
 
             joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveAlias, slaveMetadata);
             if (hasJoinKeys(frame)) {
-                SymbolShortCircuit symbolShortCircuit = createSymbolShortCircuit(frame, masterMetadata, slaveMetadata, isSelfJoin);
-                int joinColumnSplit = masterMetadata.getColumnCount();
+                final int joinColumnSplit = masterMetadata.getColumnCount();
                 if (stolenFilter != null) {
                     joinKeys.prepareSinks(configuration, asm, masterMetadata, slaveMetadata);
                     final Record slaveNull = NullRecordFactory.getInstance(slaveMetadata);
@@ -1298,15 +1219,14 @@ final class JoinFactoryGenerator {
                     );
                 }
                 if (algorithm == JoinInput.Algorithm.TEMPORAL_TIME_FRAME) {
-                    final int slaveSymbolColumnIndex = listColumnFilterA.getColumnIndexFactored(0);
-                    if (ParanoiaState.PLAN_PARANOIA_MODE && (timeFrameScan == JoinInput.TimeFrameScan.DENSE
-                            && isSingleSymbolJoin(symbolShortCircuit, listColumnFilterA)
+                    final int slaveSymbolColumnIndex = joinKeys.slaveColumns.getColumnIndexFactored(0);
+                    if (ParanoiaState.PLAN_PARANOIA_MODE && (timeFrameScan == JoinInput.TimeFrameScan.DENSE && joinKeys.isSingleSymbolKey()
                             || timeFrameScan == JoinInput.TimeFrameScan.INDEXED && !slaveMetadata.isColumnIndexed(slaveSymbolColumnIndex))) {
                         throw new AssertionError("recorded ASOF time-frame scan differs from the join keys");
                     }
                     switch (timeFrameScan) {
                         case DENSE_SINGLE_SYMBOL -> {
-                            final SymbolJoinKeyMapping symbolJoinKeyMapping = singleSymbolMapping(symbolShortCircuit, listColumnFilterA);
+                            final SymbolJoinKeyMapping symbolJoinKeyMapping = joinKeys.singleSymbolKeyMapping(configuration);
                             isTransferred = true;
                             return new AsOfJoinDenseSingleSymbolRecordCursorFactory(
                                     configuration,
@@ -1341,7 +1261,7 @@ final class JoinFactoryGenerator {
                             );
                         }
                         case INDEXED -> {
-                            final SymbolJoinKeyMapping symbolJoinKeyMapping = singleSymbolMapping(symbolShortCircuit, listColumnFilterA);
+                            final SymbolJoinKeyMapping symbolJoinKeyMapping = joinKeys.singleSymbolKeyMapping(configuration);
                             isTransferred = true;
                             return new AsOfJoinIndexedRecordCursorFactory(
                                     configuration,
@@ -1357,7 +1277,7 @@ final class JoinFactoryGenerator {
                             );
                         }
                         case MEMOIZED, MEMOIZED_DRIVEBY -> {
-                            final SymbolJoinKeyMapping symbolJoinKeyMapping = singleSymbolMapping(symbolShortCircuit, listColumnFilterA);
+                            final SymbolJoinKeyMapping symbolJoinKeyMapping = joinKeys.singleSymbolKeyMapping(configuration);
                             isTransferred = true;
                             return new AsOfJoinMemoizedRecordCursorFactory(
                                     configuration,
@@ -1377,85 +1297,19 @@ final class JoinFactoryGenerator {
                         }
                         case null -> throw new IllegalStateException("ASOF time-frame scan is not planned");
                     }
-                    if (isSingleSymbolJoin(symbolShortCircuit, listColumnFilterA)) {
-                        final SymbolJoinKeyMapping symbolJoinKeyMapping = (SymbolJoinKeyMapping) symbolShortCircuit;
-                        // The Fast scan compares symbol keys instead of symbols as strings, mapping each master
-                        // symbol key to the slave's.
-                        joinKeys.prepareSymbolMappingSinks(configuration, asm, slaveMetadata, symbolJoinKeyMapping);
-                        isTransferred = true;
-                        return new AsOfJoinFastRecordCursorFactory(
-                                configuration,
-                                joinMetadata,
-                                master,
-                                joinKeys.masterSink,
-                                slave,
-                                joinKeys.slaveSink,
-                                joinColumnSplit,
-                                symbolShortCircuit,
-                                condition,
-                                toleranceInterval,
-                                null,
-                                null,
-                                keyCheck
-                        );
-                    } else {
-                        joinKeys.prepareSinks(configuration, asm, masterMetadata, slaveMetadata);
-                        isTransferred = true;
-                        return new AsOfJoinFastRecordCursorFactory(
-                                configuration,
-                                joinMetadata,
-                                master,
-                                joinKeys.masterSink,
-                                slave,
-                                joinKeys.slaveSink,
-                                joinColumnSplit,
-                                joinKeys.masterSymbolKeys != null ? NoopSymbolShortCircuit.INSTANCE : symbolShortCircuit,
-                                condition,
-                                toleranceInterval,
-                                joinKeys.masterSymbolKeys,
-                                joinKeys.slaveSymbolKeys,
-                                keyCheck
-                        );
-                    }
-                }
-
-                // fallback for keyed join when no optimizations are applicable, or when asof_linear hint is used:
-                if (isSingleSymbolJoin(symbolShortCircuit, listColumnFilterA)) {
-                    // We're falling back to the default Light scan. We can still optimize one thing:
-                    // join key equality check. Instead of comparing symbols as strings, compare symbol keys.
-                    // For that to work, we need code that maps master symbol key to slave symbol key.
-                    final SymbolJoinKeyMapping joinKeyMapping = (SymbolJoinKeyMapping) symbolShortCircuit;
-                    joinKeys.prepareSymbolMappingSinks(configuration, asm, slaveMetadata, joinKeyMapping);
+                    // A single mapped key compares the slave's symbol keys, mapped from the master's values, instead
+                    // of symbols as strings.
+                    final SymbolShortCircuit symbolShortCircuit = joinKeys.prepareKeySinks(configuration, asm, masterMetadata, slaveMetadata);
                     isTransferred = true;
-                    return new AsOfJoinLightRecordCursorFactory(
+                    return new AsOfJoinFastRecordCursorFactory(
                             configuration,
                             joinMetadata,
                             master,
-                            slave,
-                            joinKeys.keyTypes,
                             joinKeys.masterSink,
-                            joinKeys.slaveSink,
-                            joinKeyMapping,
-                            joinColumnSplit,
-                            condition,
-                            toleranceInterval,
-                            null,
-                            null,
-                            keyCheck
-                    );
-                } else {
-                    joinKeys.prepareSinks(configuration, asm, masterMetadata, slaveMetadata);
-                    isTransferred = true;
-                    return new AsOfJoinLightRecordCursorFactory(
-                            configuration,
-                            joinMetadata,
-                            master,
                             slave,
-                            joinKeys.keyTypes,
-                            joinKeys.masterSink,
                             joinKeys.slaveSink,
-                            null,
                             joinColumnSplit,
+                            symbolShortCircuit,
                             condition,
                             toleranceInterval,
                             joinKeys.masterSymbolKeys,
@@ -1463,6 +1317,27 @@ final class JoinFactoryGenerator {
                             keyCheck
                     );
                 }
+
+                // fallback for keyed join when no optimizations are applicable, or when asof_linear hint is used: a
+                // single mapped key still compares symbol keys instead of symbols as strings
+                joinKeys.prepareKeySinks(configuration, asm, masterMetadata, slaveMetadata);
+                isTransferred = true;
+                return new AsOfJoinLightRecordCursorFactory(
+                        configuration,
+                        joinMetadata,
+                        master,
+                        slave,
+                        joinKeys.keyTypes,
+                        joinKeys.masterSink,
+                        joinKeys.slaveSink,
+                        joinKeys.symbolKeyMapping,
+                        joinColumnSplit,
+                        condition,
+                        toleranceInterval,
+                        joinKeys.masterSymbolKeys,
+                        joinKeys.slaveSymbolKeys,
+                        keyCheck
+                );
             }
 
             // reaching this point means the join is non-keyed
@@ -1682,14 +1557,14 @@ final class JoinFactoryGenerator {
             assert isSelfJoin == isSelfJoin(master, slave) : "self-join differs from the factories";
             final JoinKeyLayout joinKeys = frame.joinKeys;
             resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), joinKeys);
-            joinKeys.of(masterMetadata, slaveMetadata, joinKeys.masterIndexes, joinKeys.slaveIndexes, isSelfJoin);
+            layOutKeys(joinKeys, step, isSelfJoin, masterMetadata, slaveMetadata);
             // Unlike ASOF/LT, designated-timestamp equality remains an actual SPLICE key.
             final Plannable condition = joinKeys.masterIndexes.size() == 0 ? null : createCondition(step);
             isTransferred = true;
             final RecordCursorFactory joined = generateJoinSplice(frame, master, masterMetadata, masterAlias, slave, slaveMetadata,
                     step.getBindingAlias(), condition);
-            return step.getPostJoinFilter() == null ? joined
-                    : filterGenerator.generatePostJoin(frame, step, step.getPostJoinFilter(), joined, placementLo, executionContext);
+            return step.getJoinedRowFilter() == null ? joined
+                    : filterGenerator.generatePostJoin(frame, step, step.getJoinedRowFilter(), joined, placementLo, executionContext);
         } catch (Throwable th) {
             if (!isTransferred) {
                 Misc.free(master, th);
@@ -1746,7 +1621,7 @@ final class JoinFactoryGenerator {
             frame.popPreparedFilter(th);
             throw th;
         }
-        frame.popPreparedFilter();
+        frame.popPreparedFilter(null);
         return factory;
     }
 
@@ -1777,8 +1652,7 @@ final class JoinFactoryGenerator {
                 throw new IllegalStateException("unsupported logical temporal join type");
             }
             final RecordMetadata masterMetadata = master.getMetadata();
-            final IntList masterKeyIndexes = frame.joinKeys.masterIndexes;
-            final IntList slaveKeyIndexes = frame.joinKeys.slaveIndexes;
+            final JoinKeyLayout joinKeys = frame.joinKeys;
             assert masterMetadata.getTimestampIndex() >= 0 && slaveMetadata.getTimestampIndex() >= 0;
             if (step.getOnResidual() != null) {
                 throw new IllegalStateException("temporal join has an ON residual");
@@ -1787,12 +1661,11 @@ final class JoinFactoryGenerator {
             final boolean isKeyed = PlanToFactoryRules.isKeyedTemporalJoin(step, masterOutput, masterMetadata.getTimestampIndex(),
                     slaveMetadata.getTimestampIndex());
             if (isKeyed) {
-                resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), frame.joinKeys);
+                resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), joinKeys);
             } else {
-                masterKeyIndexes.clear();
-                slaveKeyIndexes.clear();
+                joinKeys.clearKeys();
             }
-            frame.joinKeys.of(masterMetadata, slaveMetadata, masterKeyIndexes, slaveKeyIndexes, isSelfJoin);
+            layOutKeys(joinKeys, step, isSelfJoin, masterMetadata, slaveMetadata);
             final long toleranceInterval = step.getToleranceInterval();
             final JoinInput.Algorithm algorithm = step.getAlgorithm();
             final Plannable condition = createCondition(step);
@@ -1801,15 +1674,15 @@ final class JoinFactoryGenerator {
             }
             isTransferred = true;
             final RecordCursorFactory joined = joinType == JoinKind.ASOF
-                    ? generateJoinAsof(frame, algorithm, step.getTimeFrameScan(), isSelfJoin, master, masterMetadata, masterAlias,
+                    ? generateJoinAsof(frame, algorithm, step.getTimeFrameScan(), master, masterMetadata, masterAlias,
                     slave, slaveMetadata, slaveCrossIndex, stolenFilter, step.getBindingAlias(), condition, toleranceInterval, keyCheck)
                     : generateJoinLt(frame, algorithm, master, masterMetadata, masterAlias, slave, slaveMetadata,
                     step.getBindingAlias(), condition, toleranceInterval, keyCheck);
             final RecordCursorFactory restored = algorithm != JoinInput.Algorithm.FULL_FAT_TEMPORAL ? joined
                     : restoreTemporalOutput(joined, masterMetadata.getColumnCount(), step.getInput().getOutput(), slaveMetadata.getTimestampIndex(),
-                    slaveKeyIndexes, step.getOutput());
-            return step.getPostJoinFilter() == null ? restored
-                    : filterGenerator.generatePostJoin(frame, step, step.getPostJoinFilter(), restored, placementLo, executionContext);
+                    joinKeys.slaveIndexes, step.getOutput());
+            return step.getJoinedRowFilter() == null ? restored
+                    : filterGenerator.generatePostJoin(frame, step, step.getJoinedRowFilter(), restored, placementLo, executionContext);
         } catch (Throwable th) {
             if (!isTransferred) {
                 Misc.free(keyCheck, th);
@@ -1958,10 +1831,14 @@ final class JoinFactoryGenerator {
                         i == 0 ? prepared : null, executionContext);
             }
         } catch (Throwable th) {
-            frame.popPreparedFilter(prepared, th);
+            if (isFilterStolen) {
+                frame.popPreparedFilter(th);
+            }
             throw th;
         }
-        frame.popPreparedFilter(prepared);
+        if (isFilterStolen) {
+            frame.popPreparedFilter(null);
+        }
         return windowJoin.isEmpty() ? frame.emptied(placementLo, frame.placementMark(), master) : master;
     }
 
@@ -2027,19 +1904,16 @@ final class JoinFactoryGenerator {
                 columnIndex = projectWindowJoinOutput(projection, plan.getOutput(), innerMetadata, outerMetadata);
             }
 
-            BoundExpression filter = step.getFilter();
-            int leftSymbolIndex = -1;
-            int rightSymbolIndex = -1;
-            if (filter != null && !isDynamicWindow) {
-                final FunctionExpression equality = findWindowJoinSymbolEquality(filter, scope, joinMetadata, splitIndex);
-                if (equality != null) {
-                    final int left = scope.getColumnIndexById(((ColumnExpression) equality.argumentAt(0)).getColumnId());
-                    final int right = scope.getColumnIndexById(((ColumnExpression) equality.argumentAt(1)).getColumnId());
-                    leftSymbolIndex = Math.min(left, right);
-                    rightSymbolIndex = Math.max(left, right) - splitIndex;
-                    filter = expressionRewriter.removeConjunct(filter, equality);
-                }
+            int masterSymbolIndex = -1;
+            int slaveSymbolIndex = -1;
+            if (step.getMasterSymbolKeyColumnId() != -1) {
+                masterSymbolIndex = scope.getColumnIndexById(step.getMasterSymbolKeyColumnId());
+                slaveSymbolIndex = scope.getColumnIndexById(step.getSlaveSymbolKeyColumnId()) - splitIndex;
             }
+            if (ParanoiaState.PLAN_PARANOIA_MODE && !isWindowJoinSymbolKey(step, scope, joinMetadata, splitIndex, masterSymbolIndex, slaveSymbolIndex)) {
+                throw new AssertionError("window join step symbol key differs from its factories");
+            }
+            BoundExpression filter = step.getResidualFilter();
             if (filter != null) {
                 joinFilter = functionInstantiator.instantiate(filter, scope, joinMetadata, executionContext);
                 if (joinFilter.isConstant()) {
@@ -2100,7 +1974,7 @@ final class JoinFactoryGenerator {
                             : functionInstantiator.instantiateWorkers(filter, scope, joinMetadata, joinFilter, workerCount, executionContext);
                     workerGroupByFunctions = functionInstantiator.instantiateWorkerAggregates(
                             aggregates, scope, joinMetadata, groupByFunctions, workerCount, executionContext);
-                    if (leftSymbolIndex == -1) {
+                    if (masterSymbolIndex == -1) {
                         workerLoFuncs = windowLoFunc == null ? null : functionInstantiator.instantiateWorkers(step.getLoExpression(), step.getMasterScope(),
                                 master.getMetadata(), windowLoFunc, workerCount, executionContext);
                         workerHiFuncs = windowHiFunc == null ? null : functionInstantiator.instantiateWorkers(step.getHiExpression(), step.getMasterScope(),
@@ -2109,11 +1983,11 @@ final class JoinFactoryGenerator {
                 }
                 final AsyncFilterResources masterFilterResources = stolenFilter != null ? stolenFilter.adopt() : new AsyncFilterResources();
                 isTransferred = true;
-                result = leftSymbolIndex != -1
+                result = masterSymbolIndex != -1
                         ? new AsyncWindowJoinFastRecordCursorFactory(
                         executionContext.getCairoEngine(), configuration, asm, executionContext.getMessageBus(),
                         joinMetadata, outerMetadata, columnIndex, master, slave, joinFilter, workerJoinFilters,
-                        step.isIncludePrevailing(), leftSymbolIndex, rightSymbolIndex, lo, hi, valueTypes,
+                        step.isIncludePrevailing(), masterSymbolIndex, slaveSymbolIndex, lo, hi, valueTypes,
                         groupByFunctions, workerGroupByFunctions, masterFilterResources, argumentColumnIndex,
                         reduceTaskFactory, workerCount
                 )
@@ -2130,9 +2004,9 @@ final class JoinFactoryGenerator {
             }
             assert slave.supportsTimeFrameCursor() : "serial window join slave serves no time frames";
             isTransferred = true;
-            result = leftSymbolIndex != -1
+            result = masterSymbolIndex != -1
                     ? new WindowJoinFastRecordCursorFactory(asm, configuration, outerMetadata, joinMetadata, master, slave,
-                    columnIndex, step.isIncludePrevailing(), lo, hi, groupByFunctions, valueTypes, rightSymbolIndex, leftSymbolIndex,
+                    columnIndex, step.isIncludePrevailing(), lo, hi, groupByFunctions, valueTypes, slaveSymbolIndex, masterSymbolIndex,
                     joinFilter, argumentColumnIndex)
                     : new WindowJoinRecordCursorFactory(asm, configuration, outerMetadata, joinMetadata, master, slave,
                     step.isIncludePrevailing(), columnIndex, lo, hi, windowLoFunc, windowHiFunc, step.getLoSign(), step.getHiSign(),

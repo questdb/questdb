@@ -27,7 +27,6 @@ package io.questdb.griffin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
-import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.CharSequenceHashSet;
@@ -48,7 +47,10 @@ public class FunctionFactoryCache {
     private final ObjObjHashMap<Class<? extends FunctionFactory>, FunctionFactoryDescriptor> castOverloads = new ObjObjHashMap<>();
     private final LowerCaseCharSequenceHashSet cursorFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = new LowerCaseCharSequenceObjHashMap<>();
+    private final LowerCaseCharSequenceHashSet frameEndValueFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet groupByFunctionNames = new LowerCaseCharSequenceHashSet();
+    private final LowerCaseCharSequenceHashSet lookingAheadFunctionNames = new LowerCaseCharSequenceHashSet();
+    private final LowerCaseCharSequenceHashSet prefixCountFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet runtimeConstantFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet tableNameFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet windowFunctionNames = new LowerCaseCharSequenceHashSet();
@@ -125,6 +127,7 @@ public class FunctionFactoryCache {
                 }
             }
         }
+        addWindowTraits();
         final ObjList<FunctionFactoryDescriptor> casts = factories.get("cast");
         for (int i = 0, n = casts == null ? 0 : casts.size(); i < n; i++) {
             final FunctionFactoryDescriptor cast = casts.getQuick(i);
@@ -156,8 +159,32 @@ public class FunctionFactoryCache {
         return name != null && cursorFunctionNames.contains(name);
     }
 
+    /**
+     * Returns true if the window functions of the name take the value of their argument at the last row of their
+     * frame, see {@link FunctionFactory#isFrameEndValue()}: every overload of the name declares it.
+     */
+    public boolean isFrameEndValue(CharSequence name) {
+        return name != null && frameEndValueFunctionNames.contains(name);
+    }
+
     public boolean isGroupBy(CharSequence name) {
         return name != null && groupByFunctionNames.contains(name);
+    }
+
+    /**
+     * Returns true if the window functions of the name may read rows after the current row, see
+     * {@link FunctionFactory#isLookingAhead()}: an overload of the name declares it.
+     */
+    public boolean isLookingAhead(CharSequence name) {
+        return name != null && lookingAheadFunctionNames.contains(name);
+    }
+
+    /**
+     * Returns true if the window functions of the name may count the rows of their partition up to the current row,
+     * see {@link FunctionFactory#isPrefixCount()}: an overload of the name declares it.
+     */
+    public boolean isPrefixCount(CharSequence name) {
+        return name != null && prefixCountFunctionNames.contains(name);
     }
 
     /**
@@ -179,22 +206,6 @@ public class FunctionFactoryCache {
      */
     public boolean isTableNameFunction(CharSequence name) {
         return name != null && tableNameFunctionNames.contains(name);
-    }
-
-    public boolean isValidNoArgFunction(ExpressionNode node) {
-        final ObjList<FunctionFactoryDescriptor> overload = getOverloadList(node.token);
-        if (overload == null) {
-            return false;
-        }
-
-        for (int i = 0, n = overload.size(); i < n; i++) {
-            FunctionFactoryDescriptor ffd = overload.getQuick(i);
-            if (ffd.getSigArgCount() == 0) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     public boolean isWindow(CharSequence name) {
@@ -220,6 +231,33 @@ public class FunctionFactoryCache {
             list.putAt(index, name, overload);
         }
         overload.add(descriptor);
+    }
+
+    /**
+     * Records the names whose window functions the binder reads a trait of by name: a name takes the frame-end value,
+     * which admits frames a live view otherwise rejects, only where every overload of the name declares it, and looks
+     * ahead or counts the rows up to the current row, which reject them, where any overload does.
+     */
+    private void addWindowTraits() {
+        final ObjList<CharSequence> names = factories.keys();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            final CharSequence name = names.getQuick(i);
+            final ObjList<FunctionFactoryDescriptor> overloads = factories.get(name);
+            boolean isEveryFrameEndValue = true;
+            for (int j = 0, m = overloads.size(); j < m; j++) {
+                final FunctionFactory factory = overloads.getQuick(j).getFactory();
+                isEveryFrameEndValue &= factory.isFrameEndValue();
+                if (factory.isLookingAhead()) {
+                    lookingAheadFunctionNames.add(name);
+                }
+                if (factory.isPrefixCount()) {
+                    prefixCountFunctionNames.add(name);
+                }
+            }
+            if (isEveryFrameEndValue) {
+                frameEndValueFunctionNames.add(name);
+            }
+        }
     }
 
     private FunctionFactory createNegatingFactory(String name, FunctionFactory factory) throws SqlException {

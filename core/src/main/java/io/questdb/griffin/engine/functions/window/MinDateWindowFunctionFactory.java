@@ -50,6 +50,11 @@ public class MinDateWindowFunctionFactory extends AbstractWindowFunctionFactory 
     }
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

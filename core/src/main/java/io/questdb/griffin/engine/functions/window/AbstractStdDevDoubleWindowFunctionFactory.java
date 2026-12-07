@@ -111,6 +111,11 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
     protected abstract String name();
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

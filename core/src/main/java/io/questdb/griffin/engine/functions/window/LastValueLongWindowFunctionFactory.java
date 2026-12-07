@@ -94,6 +94,11 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
         return SIGNATURE;
     }
 
+    @Override
+    public boolean isFrameEndValue() {
+        return true;
+    }
+
     /**
      * Create a window-function instance for LAST_VALUE(L) based on the current window context.
      *

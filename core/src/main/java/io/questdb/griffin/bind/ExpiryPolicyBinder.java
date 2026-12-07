@@ -32,12 +32,12 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.ExpiryPolicyParser;
 import io.questdb.griffin.ExpiryValidationResult;
-import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlParserCallback;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.StatementExpressionBinder;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.ExpressionNode;
@@ -57,6 +57,8 @@ import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.function.Predicate;
+
 import static io.questdb.std.GenericLexer.unquote;
 
 /**
@@ -65,7 +67,7 @@ import static io.questdb.std.GenericLexer.unquote;
  * the policy text once and binds that parse in each shape the policy takes:
  * <ul>
  *     <li>the bare predicate, whose root binds as the overload it selects, which gives the type and rejects an
- *     aggregate root, see {@link SqlCompilerImpl#bindStatementExpressionType};</li>
+ *     aggregate root, see {@link StatementExpressionBinder#bindStatementExpressionType};</li>
  *     <li>the operand of a bare {@code <column> = <constant>} and the threshold of an ordering comparison of the
  *     designated timestamp, each on its own, when the predicate has that shape;</li>
  *     <li>at DDL only, the keep-filter every read of the view binds, through the read path itself, see
@@ -80,18 +82,31 @@ import static io.questdb.std.GenericLexer.unquote;
  * every clock read, date variable, bind variable, sub-query, column and function the text names. Each rule below says
  * what else a bound tree would lose.
  * <p>
- * The binder is created once with the compiler's binder and holds only references and temporaries. The parsed
+ * The binder is created once with the planner's binder and holds only references and temporaries. The parsed
  * predicate lives in the compiler's node pool until the compiler clears, so {@link #bindKeepFilter} binds the parse
  * of the {@link #validate} before it.
  */
 public final class ExpiryPolicyBinder implements Mutable {
+    // A bind variable ($1 / :name): a stored predicate has no statement to supply bind values, so one would fail on
+    // every read.
+    private static final Predicate<ExpressionNode> IS_BIND_VARIABLE = node -> node.type == ExpressionNode.BIND_VARIABLE;
+    // A clock function. A bound tree drops one that a fold removes (`false AND ts > now()`), and the classification
+    // reports every clock the text reads.
+    private static final Predicate<ExpressionNode> IS_CLOCK = node -> node.type == ExpressionNode.FUNCTION
+            && SqlKeywords.isClockFunctionKeyword(node.token);
+    // A string constant that holds a date variable. The function that evaluates such a string reads the clock in
+    // init() but reports neither isNonDeterministic() nor isRuntimeConstant(), so only the AST shows the clock read.
+    private static final Predicate<ExpressionNode> IS_DATE_VARIABLE = node -> node.type == ExpressionNode.CONSTANT
+            && DateExpressionEvaluator.hasDateVariable(node.token);
+    // A column or a bind variable: a sub-tree that holds one has no single value independent of the row.
+    private static final Predicate<ExpressionNode> IS_ROW_VALUE = node -> node.type == ExpressionNode.LITERAL
+            || node.type == ExpressionNode.BIND_VARIABLE;
     // Operators and functions whose result depends only on their arguments. A row-expiry predicate built
     // only from these, the table's columns and constants gives each row the same result in every
     // execution and every session, so the cleanup job may reclaim under it. Any other operator or
     // function leaves the policy FILTER_ONLY: that costs disk, while the read filter keeps results correct.
     private static final LowerCaseCharSequenceHashSet ROW_ONLY_FUNCTIONS = new LowerCaseCharSequenceHashSet();
     private final SqlBinder binder;
-    private final SqlCompilerImpl compiler;
     private final BindContext ctx;
     // The message of a failure that an invalid-policy error carries: SqlException reuses a thread-local instance, so
     // the message is copied out before the error that wraps it is created.
@@ -100,15 +115,22 @@ public final class ExpiryPolicyBinder implements Mutable {
     private final OutputSchema keepFilterInput = new OutputSchema();
     private final ExpiryPolicyParser policyParser;
     private final ExpiryReadBinder readBinder;
+    private final StatementExpressionBinder statementExpressionBinder;
     // The predicate the last validation parsed, which the keep-filter DDL binds next negates.
     private ExpressionNode predicate;
 
-    ExpiryPolicyBinder(BindContext ctx, SqlBinder binder, ExpiryReadBinder readBinder, ExpiryPolicyParser policyParser, SqlCompilerImpl compiler) {
+    ExpiryPolicyBinder(
+            BindContext ctx,
+            SqlBinder binder,
+            ExpiryReadBinder readBinder,
+            ExpiryPolicyParser policyParser,
+            StatementExpressionBinder statementExpressionBinder
+    ) {
         this.ctx = ctx;
         this.binder = binder;
         this.readBinder = readBinder;
         this.policyParser = policyParser;
-        this.compiler = compiler;
+        this.statementExpressionBinder = statementExpressionBinder;
     }
 
     // Lets a test put a hook function of its own into a predicate that has to reclaim.
@@ -146,11 +168,7 @@ public final class ExpiryPolicyBinder implements Mutable {
         assert predicate != null;
         try {
             binder.setParserCallback(parserCallback);
-            final int timestampIndex = viewMetadata.getTimestampIndex();
-            for (int i = 0, n = viewMetadata.getColumnCount(); i < n; i++) {
-                binder.bindTableColumn(keepFilterInput, viewMetadata.getColumnName(i), viewMetadata.getColumnType(i),
-                        viewMetadata.isSymbolTableStatic(i), i == timestampIndex);
-            }
+            binder.bindTableColumns(keepFilterInput, viewMetadata);
             readBinder.bindKeepFilter(predicate, keepFilterInput, viewName, executionContext);
         } catch (SqlException | CairoException | ImplicitCastException e) {
             throw invalidPredicate(position, e);
@@ -205,39 +223,17 @@ public final class ExpiryPolicyBinder implements Mutable {
         if (!ColumnType.isTimestamp(tsType)) {
             return Numbers.LONG_NULL;
         }
-        final ExpressionNode node = policyParser.parseExpression(predicate, parserCallback);
-        if (node == null || node.type != ExpressionNode.OPERATION || node.paramCount != 2
-                || node.lhs == null || node.rhs == null) {
-            return Numbers.LONG_NULL;
-        }
-        // Accept both the canonical "<ts> < T | <ts> <= T" (timestamp on the left) and the equivalent
-        // symmetric "T > <ts> | T >= <ts>" (timestamp on the right). Both mean "expire everything below
-        // T"; the threshold node is the side that is NOT the timestamp column. A "T < <ts>" / "<ts> > T"
-        // ("expire recent, keep old") shape is deliberately NOT accepted here: its DROP direction is the
-        // opposite of the partition-bounds fast path.
-        // Resolve the operand by column index (unquote, strip qualifier, case-insensitive), the same way
-        // the monotonicity classifier does in timestampThresholdNode. A case- or quote-mismatched
-        // spelling of the timestamp column must take the same bounds fast path; otherwise the classifier
-        // proves the policy monotonic while this method returns LONG_NULL, and the cleanup job falls to
-        // the survivor scan with the SKIP generation cache on.
-        final boolean tsOnLeft = node.lhs.type == ExpressionNode.LITERAL
-                && resolveColumnIndex(metadata, node.lhs.token) == tsIndex;
-        final boolean tsOnRight = node.rhs.type == ExpressionNode.LITERAL
-                && resolveColumnIndex(metadata, node.rhs.token) == tsIndex;
-        final ExpressionNode thresholdNode;
-        if (tsOnLeft && (Chars.equals(node.token, "<") || Chars.equals(node.token, "<="))) {
-            thresholdNode = node.rhs;
-        } else if (tsOnRight && (Chars.equals(node.token, ">") || Chars.equals(node.token, ">="))) {
-            thresholdNode = node.lhs;
-        } else {
-            return Numbers.LONG_NULL;
-        }
-        if (referencesColumn(thresholdNode)) {
+        // The threshold is that of the expire-old direction the monotonicity classifier proves, under the same
+        // resolution of the timestamp's spelling: the cleanup job takes the bounds fast path for every policy the
+        // classifier proves monotonic, rather than fall to the survivor scan with the SKIP generation cache on.
+        final ExpressionNode thresholdNode = thresholdNode(policyParser.parseExpression(predicate, parserCallback), metadata,
+                timestampColumn, true);
+        if (thresholdNode == null) {
             return Numbers.LONG_NULL;
         }
         Function f = null;
         try {
-            f = compiler.bindStatementExpression(thresholdNode, metadata, ColumnType.UNDEFINED, executionContext);
+            f = statementExpressionBinder.bindStatementExpression(thresholdNode, metadata, ColumnType.UNDEFINED, executionContext);
             if (f == null || !ColumnType.isTimestamp(f.getType()) || !(f.isConstant() || f.isRuntimeConstant())) {
                 return Numbers.LONG_NULL;
             }
@@ -279,7 +275,7 @@ public final class ExpiryPolicyBinder implements Mutable {
         final int predicateType;
         try {
             node = policyParser.parsePredicate(predicate, parserCallback);
-            predicateType = compiler.bindStatementExpressionType(node, metadata, executionContext);
+            predicateType = statementExpressionBinder.bindStatementExpressionType(node, metadata, executionContext);
         } catch (SqlException | CairoException | ImplicitCastException e) {
             // ImplicitCastException extends RuntimeException, not CairoException. A constant the bind
             // folds - `i = 'abc'` against an INT column - raises one here, and it has to read as an
@@ -292,7 +288,7 @@ public final class ExpiryPolicyBinder implements Mutable {
         // A stored predicate has no statement to supply bind values, so `v > $1` would fail on
         // every read with "undefined bind variable"; reject it at definition time instead. A bound tree cannot
         // answer this: `false AND v = $1` folds to the constant false and drops the bind variable.
-        if (hasBindVariable(node)) {
+        if (hasNode(node, IS_BIND_VARIABLE)) {
             throw SqlException.$(position, "invalid EXPIRE ROWS predicate: bind variables are not supported");
         }
         // The columns come from the text, in the order its nodes list them, and not from the bound tree: a fold drops
@@ -303,7 +299,7 @@ public final class ExpiryPolicyBinder implements Mutable {
         // A date variable in a string constant (`ts IN '$now - 1h..$now'`) reads the clock too. The
         // function that evaluates such a string reads it in init() but reports neither
         // isNonDeterministic() nor isRuntimeConstant(), so only the AST shows the clock read.
-        final boolean hasClock = hasClock(node) || hasDateVariable(node);
+        final boolean hasClock = hasNode(node, IS_CLOCK) || hasNode(node, IS_DATE_VARIABLE);
         // The predicate counts as depending only on the row (isDeterministic) only when its AST proves
         // that every node gives each row the same value in every execution and session. The cleanup job
         // evaluates the predicate once per sweep under the root context, so a clock read, a session
@@ -317,18 +313,16 @@ public final class ExpiryPolicyBinder implements Mutable {
         // change between evaluations, so a row expired now can un-expire later - physical cleanup
         // under such a predicate could delete rows the read filter must show again. The expression
         // parse above already rejects subqueries ("query is not allowed here": the policy parses with
-        // no query model), so none can be stored via DDL. The QUERY-node check is a second layer of
-        // protection: if a subquery ever does reach classification, the predicate is classified
-        // non-monotonic and the cleanup job skips physical deletion for it.
-        final boolean isDeterministic = !hasClock
-                && !hasQuery(node)
-                && isRowOnlyExpression(node, metadata);
+        // no query model), so none can be stored via DDL. isRowOnlyExpression() refuses a QUERY node as a
+        // second layer of protection: if a subquery ever does reach classification, the predicate is
+        // classified non-monotonic and the cleanup job skips physical deletion for it.
+        final boolean isDeterministic = !hasClock && isRowOnlyExpression(node, metadata);
         final int timestampIndex = metadata.getTimestampIndex();
         final CharSequence timestampColumn = timestampIndex >= 0 ? metadata.getColumnName(timestampIndex) : null;
         // The proof reads the threshold's literals from the text: binding folds `now() - 1_000_000 * 2` into
         // `now() - 2000000` and canonicalizes comparisons, so a proof over the bound tree would accept shapes this one
         // leaves unproven.
-        final ExpressionNode thresholdNode = timestampThresholdNode(node, metadata, timestampColumn);
+        final ExpressionNode thresholdNode = thresholdNode(node, metadata, timestampColumn, true);
         final boolean isMonotonic = isDeterministic
                 || isProvenAdvancingClockExpression(thresholdNode);
         final ExpiryValidationResult result =
@@ -412,81 +406,16 @@ public final class ExpiryPolicyBinder implements Mutable {
         };
     }
 
-    // True if the sub-tree contains a bind variable ($1 / :name). A stored predicate has no statement
-    // to supply bind values, so one would fail on every read.
-    private static boolean hasBindVariable(ExpressionNode node) {
+    // True if the sub-tree holds a node that matches, the root included.
+    private static boolean hasNode(ExpressionNode node, Predicate<ExpressionNode> isMatch) {
         if (node == null) {
             return false;
         }
-        if (node.type == ExpressionNode.BIND_VARIABLE) {
-            return true;
-        }
-        if (hasBindVariable(node.lhs) || hasBindVariable(node.rhs)) {
+        if (isMatch.test(node) || hasNode(node.lhs, isMatch) || hasNode(node.rhs, isMatch)) {
             return true;
         }
         for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasBindVariable(node.args.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // True if the sub-tree names a clock function. A bound tree drops one that a fold removes
-    // (`false AND ts > now()`), and the classification reports every clock the text reads.
-    private static boolean hasClock(ExpressionNode node) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isClockFunctionKeyword(node.token)) {
-            return true;
-        }
-        if (hasClock(node.lhs) || hasClock(node.rhs)) {
-            return true;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasClock(node.args.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // True if a string constant in the sub-tree contains a date variable. The function that
-    // evaluates such a string reads the clock in init() but reports neither isNonDeterministic()
-    // nor isRuntimeConstant(), so only the AST shows the clock read.
-    private static boolean hasDateVariable(ExpressionNode node) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.CONSTANT && DateExpressionEvaluator.hasDateVariable(node.token)) {
-            return true;
-        }
-        if (hasDateVariable(node.lhs) || hasDateVariable(node.rhs)) {
-            return true;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasDateVariable(node.args.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // True if the sub-tree contains a subquery (QUERY node). A subquery's result depends on another
-    // table's current contents, so a predicate containing one is not stable across evaluations.
-    private static boolean hasQuery(ExpressionNode node) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.QUERY) {
-            return true;
-        }
-        if (hasQuery(node.lhs) || hasQuery(node.rhs)) {
-            return true;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasQuery(node.args.getQuick(i))) {
+            if (hasNode(node.args.getQuick(i), isMatch)) {
                 return true;
             }
         }
@@ -617,42 +546,6 @@ public final class ExpiryPolicyBinder implements Mutable {
         return isRowOnlyExpression(args.getQuick(argCount - 1), metadata);
     }
 
-    /**
-     * The threshold operand of a designated-timestamp ordering comparison, in either direction and with the
-     * timestamp on either side, or null when the predicate is not that shape or the other operand references
-     * a column.
-     * <p>
-     * {@link #timestampThresholdNode} recognises only the expire-old direction, because that is the one
-     * whose threshold drives the partition-bounds fast path. A NULL check has to span all four ordering
-     * operators with the timestamp on either side: a NULL threshold makes the comparison false for every row
-     * whichever way it points, and the negation of the keep-filter then turns into a predicate that hides every
-     * row.
-     */
-    private static ExpressionNode orderingThresholdNode(
-            ExpressionNode node,
-            RecordMetadata metadata,
-            CharSequence timestampColumn
-    ) {
-        if (node == null || timestampColumn == null || node.type != ExpressionNode.OPERATION || node.paramCount != 2
-                || node.lhs == null || node.rhs == null) {
-            return null;
-        }
-        if (!Chars.equals(node.token, "<") && !Chars.equals(node.token, "<=")
-                && !Chars.equals(node.token, ">") && !Chars.equals(node.token, ">=")) {
-            return null;
-        }
-        final int timestampIndex = metadata.getColumnIndexQuiet(timestampColumn);
-        if (node.lhs.type == ExpressionNode.LITERAL
-                && resolveColumnIndex(metadata, node.lhs.token) == timestampIndex) {
-            return referencesColumn(node.rhs) ? null : node.rhs;
-        }
-        if (node.rhs.type == ExpressionNode.LITERAL
-                && resolveColumnIndex(metadata, node.rhs.token) == timestampIndex) {
-            return referencesColumn(node.lhs) ? null : node.lhs;
-        }
-        return null;
-    }
-
     // Long value of a constant expression node: a plain CONSTANT (with an optional L suffix) or a
     // unary-minus over one. Throws NumericException for any other shape.
     private static long parseConstantLong(ExpressionNode node) throws NumericException {
@@ -675,26 +568,6 @@ public final class ExpiryPolicyBinder implements Mutable {
         throw NumericException.INSTANCE;
     }
 
-    // True if the sub-tree references any column (LITERAL) or bind variable, i.e. it cannot be evaluated to
-    // a single constant threshold independent of the row.
-    private static boolean referencesColumn(ExpressionNode node) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.LITERAL || node.type == ExpressionNode.BIND_VARIABLE) {
-            return true;
-        }
-        if (referencesColumn(node.lhs) || referencesColumn(node.rhs)) {
-            return true;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (referencesColumn(node.args.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // Resolves a predicate LITERAL token to a column index in metadata. Handles a plain (possibly quoted)
     // column name AND a table/alias-qualified reference such as t.v or "t"."v": EXPIRE predicates are
     // single-table, so a qualifier is the table name — the column is the segment after the last unquoted
@@ -712,27 +585,44 @@ public final class ExpiryPolicyBinder implements Mutable {
         return -1;
     }
 
-    private static ExpressionNode timestampThresholdNode(
+    /**
+     * The threshold operand of an ordering comparison of the designated timestamp, with the timestamp on either side
+     * in any spelling {@link #resolveColumnIndex} resolves, or null when the predicate is not that shape or the other
+     * operand references a column.
+     * <p>
+     * With {@code isExpireOldOnly}, only the expire-old direction, {@code <ts> < T}, {@code <ts> <= T},
+     * {@code T > <ts>} or {@code T >= <ts>}, whose threshold drives the partition-bounds fast path and the
+     * monotonicity proof; the expire-recent direction drops in the opposite direction. Without it, all four
+     * ordering operators: a NULL threshold makes the comparison false for every row whichever way it points, and
+     * the negation of the keep-filter then turns into a predicate that hides every row.
+     */
+    private static ExpressionNode thresholdNode(
             ExpressionNode node,
             RecordMetadata metadata,
-            CharSequence timestampColumn
+            CharSequence timestampColumn,
+            boolean isExpireOldOnly
     ) {
         if (node == null || timestampColumn == null || node.type != ExpressionNode.OPERATION || node.paramCount != 2
                 || node.lhs == null || node.rhs == null) {
             return null;
         }
+        final boolean isLess = Chars.equals(node.token, "<") || Chars.equals(node.token, "<=");
+        final boolean isGreater = Chars.equals(node.token, ">") || Chars.equals(node.token, ">=");
+        if (!isLess && !isGreater) {
+            return null;
+        }
         final int timestampIndex = metadata.getColumnIndexQuiet(timestampColumn);
-        final boolean isTimestampOnLeft = node.lhs.type == ExpressionNode.LITERAL
-                && resolveColumnIndex(metadata, node.lhs.token) == timestampIndex;
-        final boolean isTimestampOnRight = node.rhs.type == ExpressionNode.LITERAL
-                && resolveColumnIndex(metadata, node.rhs.token) == timestampIndex;
-        if (isTimestampOnLeft && (Chars.equals(node.token, "<") || Chars.equals(node.token, "<="))) {
-            return referencesColumn(node.rhs) ? null : node.rhs;
+        final ExpressionNode threshold;
+        if ((isLess || !isExpireOldOnly) && node.lhs.type == ExpressionNode.LITERAL
+                && resolveColumnIndex(metadata, node.lhs.token) == timestampIndex) {
+            threshold = node.rhs;
+        } else if ((isGreater || !isExpireOldOnly) && node.rhs.type == ExpressionNode.LITERAL
+                && resolveColumnIndex(metadata, node.rhs.token) == timestampIndex) {
+            threshold = node.lhs;
+        } else {
+            return null;
         }
-        if (isTimestampOnRight && (Chars.equals(node.token, ">") || Chars.equals(node.token, ">="))) {
-            return referencesColumn(node.lhs) ? null : node.lhs;
-        }
-        return null;
+        return hasNode(threshold, IS_ROW_VALUE) ? null : threshold;
     }
 
     // Converts an expiry threshold from the unit of the expression that produced it into the unit of the
@@ -786,7 +676,7 @@ public final class ExpiryPolicyBinder implements Mutable {
     ) throws SqlException {
         Function f = null;
         try {
-            f = compiler.bindStatementExpression(policyParser.parseKeepCase(predicate, parserCallback), metadata, ColumnType.UNDEFINED, executionContext);
+            f = statementExpressionBinder.bindStatementExpression(policyParser.parseKeepCase(predicate, parserCallback), metadata, ColumnType.UNDEFINED, executionContext);
             f = Misc.free(f);
             // A bare <column> = <constant> has to compare values of one kind. A number compared with a text column
             // reads each value as a number, and every value that spells no number as NULL. Text
@@ -797,10 +687,10 @@ public final class ExpiryPolicyBinder implements Mutable {
                     && (node.lhs.type == ExpressionNode.CONSTANT || node.rhs.type == ExpressionNode.CONSTANT)) {
                 final ExpressionNode column = node.lhs.type == ExpressionNode.LITERAL ? node.lhs : node.rhs;
                 final ExpressionNode constant = node.lhs.type == ExpressionNode.CONSTANT ? node.lhs : node.rhs;
-                final int columnIndex = metadata.getColumnIndexQuiet(GenericLexer.unquote(column.token));
+                final int columnIndex = resolveColumnIndex(metadata, column.token);
                 if (columnIndex > -1) {
                     final int columnType = metadata.getColumnType(columnIndex);
-                    f = compiler.bindStatementExpression(constant, metadata, ColumnType.UNDEFINED, executionContext);
+                    f = statementExpressionBinder.bindStatementExpression(constant, metadata, ColumnType.UNDEFINED, executionContext);
                     final int constantType = f.getType();
                     f = Misc.free(f);
                     final boolean isTextConstant = ColumnType.isStringyType(constantType) || ColumnType.isSymbol(constantType) || constantType == ColumnType.CHAR;
@@ -835,7 +725,7 @@ public final class ExpiryPolicyBinder implements Mutable {
      * sentinel, {@code ts < 4611686018427387904 * 2}. Such a policy expires nothing, which is always a
      * mistake, and it is one the author cannot see: the source text reads as an ordinary timestamp.
      * <p>
-     * The threshold comes from {@link #orderingThresholdNode}, which spans all four ordering
+     * The threshold comes from {@link #thresholdNode}, which spans all four ordering
      * operators with the timestamp on either side. A check that saw only {@code ts < T} would leave
      * {@code ts > T} storing a NULL threshold that reads as an empty view while every row stays on disk.
      * <p>
@@ -862,13 +752,13 @@ public final class ExpiryPolicyBinder implements Mutable {
             int position,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final ExpressionNode thresholdNode = orderingThresholdNode(node, metadata, timestampColumn);
+        final ExpressionNode thresholdNode = thresholdNode(node, metadata, timestampColumn, false);
         if (thresholdNode == null) {
             return;
         }
         final boolean isNullThreshold;
         try {
-            isNullThreshold = compiler.isNullStatementExpression(thresholdNode, metadata, executionContext);
+            isNullThreshold = statementExpressionBinder.isNullStatementExpression(thresholdNode, metadata, executionContext);
         } catch (SqlException | CairoException | ImplicitCastException e) {
             // The whole-predicate bind already reported anything that matters; a failure here only
             // means the threshold could not be evaluated, which is not itself a reason to reject.

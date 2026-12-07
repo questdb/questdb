@@ -46,6 +46,11 @@ import java.util.regex.PatternSyntaxException;
 
 public class NotMatchStrFunctionFactory implements FunctionFactory {
     @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.NOT_REGEX;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

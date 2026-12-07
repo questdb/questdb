@@ -2531,6 +2531,16 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck(noIndexDynamic, noIndexDynamic.indexOf("!~"), dynamicError);
             assertExceptionNoLeakCheck(noPatternIndexDynamic, noPatternIndexDynamic.indexOf("!~"), dynamicError);
 
+            final String invalidError = "Dangling meta character '*'";
+            final String indexedInvalid = "SELECT * FROM ti WHERE sym !~ '*A'";
+            final String unindexedInvalid = "SELECT * FROM tu WHERE sym !~ '*A'";
+            final String noPatternIndexInvalid = "SELECT /*+ no_symbol_pattern_index(ti) */ * FROM ti WHERE sym !~ '*A'";
+            final String negatedInvalid = "SELECT * FROM ti WHERE NOT (sym ~ '*A')";
+            assertExceptionNoLeakCheck(indexedInvalid, indexedInvalid.indexOf("'*A'") + 1, invalidError);
+            assertExceptionNoLeakCheck(unindexedInvalid, unindexedInvalid.indexOf("'*A'") + 1, invalidError);
+            assertExceptionNoLeakCheck(noPatternIndexInvalid, noPatternIndexInvalid.indexOf("'*A'") + 1, invalidError);
+            assertExceptionNoLeakCheck(negatedInvalid, negatedInvalid.indexOf("'*A'") + 1, invalidError);
+
             final String constantExpected = "sym\tv\nBB\t2\n\t3\n";
             assertQuery("SELECT sym, v FROM ti WHERE sym !~ '^A' ORDER BY v")
                     .noLeakCheck()

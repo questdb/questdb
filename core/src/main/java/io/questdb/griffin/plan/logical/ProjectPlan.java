@@ -153,6 +153,11 @@ public final class ProjectPlan extends UnaryPlan {
     }
 
     @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        visitor.visitExpression(expressions.getQuick(outputIndex));
+    }
+
+    @Override
     public void visitReads(PlanExpressionVisitor visitor) {
         PlanReads.expressions(expressions, visitor);
     }

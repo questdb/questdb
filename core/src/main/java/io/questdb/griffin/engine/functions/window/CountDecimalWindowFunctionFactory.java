@@ -57,6 +57,11 @@ public class CountDecimalWindowFunctionFactory extends AbstractWindowFunctionFac
     }
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public boolean isNonNullRowCount() {
         return true;
     }

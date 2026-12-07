@@ -54,6 +54,11 @@ import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionF
 public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFactory {
 
     @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.LIKE;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }

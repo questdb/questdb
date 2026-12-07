@@ -29,15 +29,19 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.sql.TableAccessInfo;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.IntervalAnalysis;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -143,17 +147,83 @@ final class AccessPathPlanning {
     }
 
     /**
+     * Adds to {@code counts}, by key, the values of each key the residual admits, as the conjuncts that compare a key
+     * to constant or bind variable values list them, and returns false when a disjunction or a test of a key against
+     * another value or by exclusion may admit any value of a key.
+     */
+    private static boolean countKeyValues(BoundExpression expression, IntList keyIds, IntList counts) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return true;
+        }
+        if (call.isAnd()) {
+            return countKeyValues(call.argumentAt(0), keyIds, counts) && countKeyValues(call.argumentAt(1), keyIds, counts);
+        }
+        if (call.isOr()) {
+            return false;
+        }
+        if (call.isEquality()) {
+            for (int i = 0; i < 2; i++) {
+                final int key = keyPosition(call.argumentAt(i), keyIds);
+                if (key >= 0) {
+                    final BoundExpression value = call.argumentAt(1 - i);
+                    if (!(value instanceof ConstantExpression) && !(value instanceof BindVariableExpression)) {
+                        return false;
+                    }
+                    counts.increment(key, 1);
+                }
+            }
+            return true;
+        }
+        if (call.isMembershipTest()) {
+            final int key = keyPosition(call.argumentAt(0), keyIds);
+            if (key >= 0) {
+                for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+                    if (call.argumentAt(i) instanceof CursorExpression) {
+                        return false;
+                    }
+                }
+                counts.increment(key, call.getArgumentCount() - 1);
+            }
+            return true;
+        }
+        if (call.getComparisonOperator() == ComparisonOperator.NOT_EQUAL) {
+            return keyPosition(call.argumentAt(0), keyIds) < 0 && keyPosition(call.argumentAt(1), keyIds) < 0;
+        }
+        if (call.isNot()) {
+            return call.argumentAt(0) instanceof FunctionExpression negated && negated.isMembershipTest()
+                    && keyPosition(negated.argumentAt(0), keyIds) < 0;
+        }
+        return true;
+    }
+
+    private static int keyPosition(BoundExpression expression, IntList keyIds) {
+        return expression instanceof ColumnExpression column && column.isDirectReference()
+                ? keyIds.indexOf(column.getColumnId(), 0, keyIds.size()) : -1;
+    }
+
+    /**
+     * Records on the scan how many values of each LATEST BY key the residual admits, see
+     * {@link ScanPlan#getLatestKeyValueCounts}: those the conjuncts over the key list, and {@link Integer#MAX_VALUE}
+     * for a key no conjunct bounds or for every key when one conjunct may admit any value.
+     */
+    private static void recordKeyValueCounts(ScanPlan scan, BoundExpression residual, IntList keyIds) {
+        final IntList counts = scan.getLatestKeyValueCounts();
+        counts.setAll(keyIds.size(), 0);
+        if (!countKeyValues(residual, keyIds, counts)) {
+            counts.setAll(keyIds.size(), Integer.MAX_VALUE);
+        }
+        for (int i = 0, n = counts.size(); i < n; i++) {
+            if (counts.getQuick(i) == 0) {
+                counts.setQuick(i, Integer.MAX_VALUE);
+            }
+        }
+    }
+
+    /**
      * The row count a filter over the scan may stop after, when the consumer's LIMIT is a plain count.
      */
     private static BoundExpression limitCount(ScanPlan scan) {
         return scan.getLimitHi() == null ? scan.getLimitLo() : null;
-    }
-
-    /**
-     * The pattern a negated pattern conjunct negates, or the conjunct itself.
-     */
-    private static FunctionExpression positivePattern(FunctionExpression pattern) {
-        return pattern.getArgumentCount() == 1 ? (FunctionExpression) pattern.argumentAt(0) : pattern;
     }
 
     /**
@@ -192,14 +262,14 @@ final class AccessPathPlanning {
             final FunctionExpression left = collectWithin(call.argumentAt(0), output);
             return left != null ? left : collectWithin(call.argumentAt(1), output);
         }
-        if (!"within".equals(call.getName()) || !(call.argumentAt(0) instanceof ColumnExpression column)
+        if (call.getPatternMatch() != FunctionFactory.PatternMatch.GEOHASH_PREFIX || !(call.argumentAt(0) instanceof ColumnExpression column)
                 || output.getColumnIndexById(column.getColumnId()) < 0) {
             return null;
         }
         return PlanToFactoryRules.hasConstantWithinPrefixes(call) ? call : null;
     }
 
-    private int findCursor(BoundExpression expression) {
+    private TreeWalk findCursor(BoundExpression expression) {
         if (expression instanceof CursorExpression cursor) {
             cursors.add(cursor);
             return TreeWalk.SKIP_CHILDREN;
@@ -224,8 +294,9 @@ final class AccessPathPlanning {
 
     private boolean isIndexedSymbolPattern(BoundExpression expression, OutputSchema output) {
         if (expression instanceof FunctionExpression call && call.getArgumentCount() == 2) {
-            final String name = call.getName();
-            return ("like".equals(name) || "ilike".equals(name) || "~".equals(name)) && isIndexedSymbolColumn(call.argumentAt(0), output);
+            final FunctionFactory.PatternMatch match = call.getPatternMatch();
+            return (match == FunctionFactory.PatternMatch.LIKE || match == FunctionFactory.PatternMatch.REGEX)
+                    && isIndexedSymbolColumn(call.argumentAt(0), output);
         }
         return false;
     }
@@ -234,13 +305,12 @@ final class AccessPathPlanning {
         if (!(expression instanceof FunctionExpression call)) {
             return false;
         }
-        final String name = call.getName();
         return call.isNot() && isIndexedSymbolPattern(call.argumentAt(0), output)
-                || call.getArgumentCount() == 2 && "!~".equals(name) && isIndexedSymbolColumn(call.argumentAt(0), output);
+                || MatchSymbolFunctionFactory.isNotMatch(call) && isIndexedSymbolColumn(call.argumentAt(0), output);
     }
 
     private boolean isSymbolKeySetProviderDeclared(FunctionExpression pattern, OutputSchema output) {
-        final FunctionExpression positive = positivePattern(pattern);
+        final FunctionExpression positive = MatchSymbolFunctionFactory.positivePattern(pattern);
         final boolean isSymbolTableStatic = table.isSymbolTableStatic(tableColumnIndex(output, ((ColumnExpression) positive.argumentAt(0)).getColumnId()));
         return MatchSymbolFunctionFactory.positivePatternFactory(pattern).isSymbolKeySetProvider(positive.getArguments(), isSymbolTableStatic);
     }
@@ -382,6 +452,9 @@ final class AccessPathPlanning {
             hasOnlySymbolKeys &= ColumnType.isSymbol(table.getColumnType(tableColumnIndex(output, keyIds.getQuick(i))));
         }
         scan.setAccessPath(hasOnlySymbolKeys ? ScanPlan.AccessPath.LATEST_BY_SYMBOLS : ScanPlan.AccessPath.LATEST_BY_ALL, residual);
+        if (hasOnlySymbolKeys && residual != null) {
+            recordKeyValueCounts(scan, residual, keyIds);
+        }
     }
 
     /**
@@ -389,7 +462,7 @@ final class AccessPathPlanning {
      * pattern conjunct can drive the scan, or when a backward scan serves a descending timestamp order: the order has
      * no LIMIT, or a parallel top-K would implement its LIMIT over every page frame of the table.
      */
-    private boolean planPattern(ScanPlan scan, BoundExpression residual) {
+    private boolean planPattern(ScanPlan scan, BoundExpression residual) throws SqlException {
         if (scan.isNativeTimestampOrderRequested() && scan.getRequestedOrder().getDirections().getQuick(0) == SortDirection.DESCENDING
                 && (scan.getLimitLo() == null || context.getExecutionContext().isParallelTopKEnabled()
                 && OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi()))) {
@@ -416,7 +489,7 @@ final class AccessPathPlanning {
         if (!isSymbolKeySetProviderDeclared(pattern, output)) {
             return false;
         }
-        final int keyId = ((ColumnExpression) positivePattern(pattern).argumentAt(0)).getColumnId();
+        final int keyId = ((ColumnExpression) MatchSymbolFunctionFactory.positivePattern(pattern).argumentAt(0)).getColumnId();
         final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
                 && !isNegated && table.isCovering(tableColumnIndex(output, keyId), tableColumnIndexes);
         scan.setKeyPattern(pattern);

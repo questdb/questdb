@@ -508,7 +508,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 } finally {
                     sqlExecutionContext.setQueryVariables(null, null);
                 }
-                state.setSelectCacheCompiledBy(compiler);
+                state.ofCompiled(cc);
                 state.setQueryType(cc.getType());
                 if (!state.isSqlExecutionOwnerStarted()) {
                     try {

@@ -43,6 +43,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -274,6 +275,56 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
                                     2\t50
                                     """);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testTableFunctionArgumentSubqueryGeneratesOncePerRead() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            TableFunctionTestUtils.registerPassCursor(engine);
+            try {
+                final String subquery = "SELECT x, test_close_counter('g') c FROM long_sequence(2)";
+                TestCloseCounterFunctionFactory.reset();
+                final int subqueryCreated;
+                try (RecordCursorFactory ignore = engine.select(subquery, sqlExecutionContext)) {
+                    subqueryCreated = TestCloseCounterFunctionFactory.created("g");
+                }
+                Assert.assertTrue(subqueryCreated > 0);
+                // Binding generates the sub-query to describe the source, and code generation adopts that factory.
+                final String query = "SELECT x FROM pass_cursor((" + subquery + "))";
+                TestCloseCounterFunctionFactory.reset();
+                try (RecordCursorFactory ignore = engine.select(query, sqlExecutionContext)) {
+                    Assert.assertEquals(subqueryCreated, TestCloseCounterFunctionFactory.created("g"));
+                }
+                assertQuery(query)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                x
+                                1
+                                2
+                                """);
+                // each read of the CTE takes a factory of its own
+                final String twiceRead = "WITH s AS (" + query + ") SELECT s1.x a, s2.x b FROM s s1 CROSS JOIN s s2";
+                TestCloseCounterFunctionFactory.reset();
+                try (RecordCursorFactory ignore = engine.select(twiceRead, sqlExecutionContext)) {
+                    Assert.assertEquals(2 * subqueryCreated, TestCloseCounterFunctionFactory.created("g"));
+                }
+                assertQuery(twiceRead)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                a\tb
+                                1\t1
+                                1\t2
+                                2\t1
+                                2\t2
+                                """);
+            } finally {
+                TableFunctionTestUtils.unregister(engine, "pass_cursor");
             }
         });
     }

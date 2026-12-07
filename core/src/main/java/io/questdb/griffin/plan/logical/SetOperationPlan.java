@@ -245,4 +245,14 @@ public final class SetOperationPlan extends LogicalPlan {
         visitor.fact("rightPosition", rightPosition);
     }
 
+    /**
+     * An output column reads the column at its index in each input.
+     */
+    @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        for (int i = 0, n = inputCount(); i < n; i++) {
+            visitor.visitColumnId(inputAt(i).getOutput().getColumnId(outputIndex), -1);
+        }
+    }
+
 }

@@ -25,8 +25,8 @@
 package io.questdb.griffin.plan.logical;
 
 /**
- * Visits the nodes of a plan tree that {@link LogicalPlan#walkTopDown} or {@link LogicalPlan#walkBottomUp} reaches: a
- * node's inputs, never the plans of the sub-query cursors its expressions hold, which belong to other query levels.
+ * Visits the nodes of a plan tree that {@link LogicalPlan#walkTopDown} reaches, each before its inputs: a node's
+ * inputs, never the plans of the sub-query cursors its expressions hold, which belong to other query levels.
  */
 @FunctionalInterface
 public interface PlanVisitor {
@@ -34,5 +34,5 @@ public interface PlanVisitor {
     /**
      * Visits a node and returns a {@link TreeWalk} action.
      */
-    int visit(LogicalPlan plan);
+    TreeWalk visit(LogicalPlan plan);
 }

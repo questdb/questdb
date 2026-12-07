@@ -36,22 +36,35 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FillMode;
+import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationKind;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.UnnestSpec;
+import io.questdb.griffin.plan.logical.WindowJoinPlan;
+import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -146,7 +159,11 @@ public class LogicalPlanTest {
         Assert.assertSame(replacement, second.getChild());
         Assert.assertEquals(1, source.getOutput().getColumnCount());
         Assert.assertThrows(IndexOutOfBoundsException.class, () -> second.replaceInput(1, source));
-        Assert.assertThrows(IndexOutOfBoundsException.class, () -> source.inputAt(0));
+        Assert.assertEquals("leaf has no input: 0",
+                Assert.assertThrows(IndexOutOfBoundsException.class, () -> source.inputAt(0)).getMessage());
+        Assert.assertEquals("leaf has no input: 0",
+                Assert.assertThrows(IndexOutOfBoundsException.class, () -> source.replaceInput(0, replacement)).getMessage());
+        Assert.assertEquals(0, source.inputCount());
     }
 
     @Test
@@ -207,6 +224,29 @@ public class LogicalPlanTest {
     }
 
     @Test
+    public void testInputReplacementByIdentity() throws Exception {
+        final ScanPlan left = scan();
+        final ScanPlan right = scan();
+        final ScanPlan replacement = scan();
+        final SetOperationPlan union = new SetOperationPlan().of(left, right, SetOperationKind.UNION_ALL, 0, 0, false);
+        union.replaceInput(right, replacement);
+        Assert.assertSame(left, union.inputAt(0));
+        Assert.assertSame(replacement, union.inputAt(1));
+        union.replaceInput(left, left);
+        Assert.assertSame(left, union.inputAt(0));
+        Assert.assertThrows(AssertionError.class, () -> union.replaceInput(right, left));
+
+        final IntList rewritten = new IntList();
+        union.rewriteInputs(input -> {
+            rewritten.add(input == left ? 0 : 1);
+            return input == left ? right : input;
+        });
+        TestUtils.assertEquals("[0,1]", rewritten.toString());
+        Assert.assertSame(right, union.inputAt(0));
+        Assert.assertSame(replacement, union.inputAt(1));
+    }
+
+    @Test
     public void testOuterColumnExpressionKeepsIdentityUntilReset() {
         final ObjectPool<OuterColumnExpression> references = new ObjectPool<>(OuterColumnExpression.FACTORY, 1);
         final OuterColumnExpression reference = references.next().of(12, ColumnType.SYMBOL, 9);
@@ -218,6 +258,101 @@ public class LogicalPlanTest {
         Assert.assertSame(reference, references.next());
         Assert.assertEquals(-1, reference.getColumnId());
         Assert.assertEquals(ColumnType.UNDEFINED, reference.getDataType());
+    }
+
+    @Test
+    public void testOutputReadsNameWhatComputesEachColumn() throws Exception {
+        final ScanPlan master = scan();
+        master.getOutput().add(1, "k", ColumnType.INT, true);
+        master.getOutput().add(2, "ts", ColumnType.TIMESTAMP, true);
+        master.getOutput().setTimestampIndex(1);
+        assertOutputReads(master, 0, "");
+
+        final ProjectPlan project = new ProjectPlan().of(master, 0);
+        project.getExpressions().add(new ColumnExpression().of(1, ColumnType.INT, 10));
+        project.getExpressions().add(new ConstantExpression().ofBoolean(true, 11));
+        project.getOutput().add(3, "k", ColumnType.INT, true);
+        project.getOutput().add(4, "b", ColumnType.BOOLEAN, true);
+        assertOutputReads(project, 0, "e10");
+        assertOutputReads(project, 1, "e11");
+
+        final AggregatePlan aggregate = new AggregatePlan().of(master, 0);
+        aggregate.getGroupingExpressions().add(new ColumnExpression().of(1, ColumnType.INT, 12));
+        aggregate.getAggregates().add(count(13));
+        aggregate.getOutput().add(5, "k", ColumnType.INT, true);
+        aggregate.getOutput().add(6, "count", ColumnType.LONG, true);
+        assertOutputReads(aggregate, 0, "e12");
+        assertOutputReads(aggregate, 1, "e13");
+
+        final WindowPlan window = new WindowPlan().of(master, 0);
+        window.getOutput().copyFrom(master.getOutput());
+        window.getOutput().add(7, "rn", ColumnType.LONG, true);
+        window.getFunctionColumnIds().add(7);
+        window.getFunctions().add(count(14));
+        final WindowSpec spec = new WindowSpec();
+        spec.getPartitionBy().add(new ColumnExpression().of(1, ColumnType.INT, 15));
+        spec.addOrderBy(2, SortDirection.ASCENDING, "ts", 16);
+        window.getSpecs().add(spec);
+        assertOutputReads(window, 0, "#1");
+        assertOutputReads(window, 2, "e14 e15 #2");
+
+        final ScanPlan filled = scan();
+        filled.getOutput().add(1, "k", ColumnType.INT, true);
+        filled.getOutput().add(8, "a", ColumnType.INT, true);
+        filled.getOutput().add(9, "b", ColumnType.INT, true);
+        final FillPlan fill = new FillPlan().of(filled, 0);
+        fill.getOutput().copyFrom(filled.getOutput());
+        fill.getTargetColumnIds().add(8);
+        fill.getSourceColumnIds().add(9);
+        fill.getModes().add(FillMode.PREV_COLUMN);
+        fill.getTargetColumnIds().add(9);
+        fill.getSourceColumnIds().add(-1);
+        fill.getModes().add(FillMode.PREV);
+        assertOutputReads(fill, 0, "#1");
+        assertOutputReads(fill, 1, "#8 #9");
+        assertOutputReads(fill, 2, "#9");
+
+        final ScanPlan right = scan();
+        right.getOutput().add(21, "k", ColumnType.INT, true);
+        right.getOutput().add(22, "ts", ColumnType.TIMESTAMP, true);
+        final SetOperationPlan union = new SetOperationPlan().of(master, right, SetOperationKind.UNION_ALL, 0, 0, false);
+        union.getOutput().copyFrom(master.getOutput());
+        assertOutputReads(union, 1, "#2 #22");
+
+        final JoinPlan join = new JoinPlan().of(0);
+        join.getInputs().add(new JoinInput().of(master, JoinKind.CROSS, "m", 0));
+        final UnnestSpec unnest = new UnnestSpec().of(false, false);
+        unnest.getExpressions().add(new ColumnExpression().of(1, ColumnType.INT, 17));
+        unnest.getOutput().add(23, "u", ColumnType.INT, true);
+        join.getInputs().add(new JoinInput().ofUnnest(unnest, "u", 0));
+        join.getOutput().add(1, "k", ColumnType.INT, null, true, "m");
+        join.getOutput().add(23, "u", ColumnType.INT, null, true, "u");
+        assertOutputReads(join, 0, "#1");
+        assertOutputReads(join, 1, "e17");
+
+        final WindowJoinPlan windowJoin = new WindowJoinPlan().of(master, 0);
+        final WindowJoinStep step = new WindowJoinStep().of(right, "m", "s", false, 0);
+        step.getAggregates().add(count(18));
+        step.getAggregateColumnIds().add(24);
+        windowJoin.getSteps().add(step);
+        windowJoin.getOutput().copyFrom(master.getOutput());
+        windowJoin.getOutput().add(24, "count", ColumnType.LONG, true);
+        assertOutputReads(windowJoin, 0, "#1");
+        assertOutputReads(windowJoin, 2, "e18");
+
+        final HorizonJoinPlan horizon = new HorizonJoinPlan().of(master, "m", "h", 0);
+        horizon.getOutput().copyFrom(master.getOutput());
+        horizon.getOutput().add(25, "offset", ColumnType.LONG, true);
+        horizon.getOutput().add(26, "timestamp", ColumnType.TIMESTAMP, true);
+        assertOutputReads(horizon, 0, "#1");
+        assertOutputReads(horizon, 2, "");
+        assertOutputReads(horizon, 3, "#2");
+
+        final SortPlan unordered = new SortPlan().of(master, 0);
+        unordered.getOutput().copyFrom(master.getOutput());
+        unordered.getOutput().setTimestampIndex(-1);
+        horizon.replaceInput(0, unordered);
+        assertOutputReads(horizon, 3, "#2");
     }
 
     @Test
@@ -423,6 +558,29 @@ public class LogicalPlanTest {
         }
         return scan.getOutput().getColumnIndexById(((ColumnExpression) project.getExpressions().getQuick(0)).getColumnId())
                 + scan.getOutput().getColumnIndexById(((ColumnExpression) project.getExpressions().getQuick(1)).getColumnId());
+    }
+
+    private static void assertOutputReads(LogicalPlan plan, int outputIndex, String expected) {
+        final StringSink sink = new StringSink();
+        plan.visitOutputReads(outputIndex, new PlanExpressionVisitor() {
+            @Override
+            public int visitColumnId(int columnId, int position) {
+                sink.put(sink.length() == 0 ? "#" : " #").put(columnId);
+                return columnId;
+            }
+
+            @Override
+            public BoundExpression visitExpression(BoundExpression expression) {
+                sink.put(sink.length() == 0 ? "e" : " e").put(expression.getPosition());
+                return expression;
+            }
+        });
+        TestUtils.assertEquals(expected, sink);
+    }
+
+    private static FunctionExpression count(int position) throws Exception {
+        return new FunctionExpression().of(new FunctionFactoryDescriptor(new CountGroupByFunctionFactory()), new ObjList<>(), new IntList(),
+                ColumnType.LONG, 0, position);
     }
 
     private static ScanPlan scan() {

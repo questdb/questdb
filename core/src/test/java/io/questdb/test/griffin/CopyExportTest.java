@@ -1992,6 +1992,11 @@ public class CopyExportTest extends AbstractCairoTest {
             // the master columns of WINDOW JOIN and the keys of HORIZON JOIN
             assertCursorExportEncodesKeys("SELECT t.ts, t.v, first(p.w) fw FROM kt t WINDOW JOIN kt p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", "window_join", 1);
             assertCursorExportEncodesKeys("SELECT h.offset, t.v, count() c FROM kt t HORIZON JOIN kt p LIST (0s, 1s) AS h", "horizon_join", 1);
+            // the streaming and the cached window pass their input columns through, under any name
+            assertCursorExportEncodesKeys("SELECT v, w, row_number() OVER () rn FROM kt", "window_streaming", 0);
+            assertCursorExportEncodesKeys("SELECT v AS vk, w, row_number() OVER () rn FROM kt", "window_streaming_alias", 0);
+            assertCursorExportEncodesKeys("SELECT v AS vk, w, row_number() OVER (ORDER BY w DESC) rn FROM kt", "window_cached_alias", 0);
+            ParquetTestUtils.assertColumnsDoNotUseDictionaryEncoding(parquetPath("window_cached_alias"), ff, 1, 2);
         });
     }
 

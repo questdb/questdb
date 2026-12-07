@@ -95,6 +95,11 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
         return SIGNATURE;
     }
 
+    @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
     /**
      * Create a window-function instance that computes the maximum long value for the current window
      * specification held in the provided SqlExecutionContext.

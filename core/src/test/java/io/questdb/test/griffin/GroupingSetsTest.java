@@ -897,7 +897,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
     public void testStarProjectionWithoutEmptySetKeepsGroupByError() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (a INT, v INT)");
-            assertException("SELECT * FROM t GROUP BY GROUPING SETS ((a), (a))", 0, "not enough columns in group by");
+            assertException("SELECT * FROM t GROUP BY GROUPING SETS ((a), (a))", 7, "not enough columns in group by");
         });
     }
 
@@ -5437,6 +5437,98 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     groupingSetsQuery.indexOf("now()"),
                     "non-literal FROM bounds are not supported with SAMPLE BY grouping sets"
             );
+        });
+    }
+
+    @Test
+    public void testSampleByRollupWithRuntimeTimeZoneSubDayFromNotSupported() throws Exception {
+        // The bucket floors from a constant origin, which FROM read in a time zone only execution knows is not.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "Asia/Kolkata");
+            final String zone = " ALIGN TO CALENDAR TIME ZONE ";
+            for (String query : new String[]{
+                    "SELECT ts, k, count() FROM t SAMPLE BY 1h ROLLUP(k) FROM '2024-01-01'" + zone + "$1",
+                    "SELECT ts, k, count() FROM t SAMPLE BY 1h ROLLUP(k) FROM '2024-01-01' FILL(NULL)" + zone + "$1",
+                    "SELECT ts, k, count() FROM t SAMPLE BY 15m CUBE(k) FROM '2024-01-01' TO '2024-01-02'" + zone
+                            + "CASE WHEN now() > '1971-01-01' THEN 'Asia/Kolkata' ELSE 'UTC' END"
+            }) {
+                assertException(query, query.indexOf(zone) + zone.length(),
+                        "non-constant TIME ZONE with a sub-day FROM is not supported with SAMPLE BY grouping sets");
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByRollupWithTimeZone() throws Exception {
+        // Asia/Kolkata is 5:30 ahead of UTC, so its hours start at half past the UTC hour. FROM, midnight there, is
+        // 2023-12-31T18:30Z, which drops the first row, and TO, 04:00 there, is 2023-12-31T22:30Z.
+        assertMemoryLeak(() -> {
+            for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("CREATE TABLE t (k SYMBOL, v INT, ts " + timestampType + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('a', 1, '2023-12-31T18:00:00.000000Z'),
+                            ('a', 2, '2023-12-31T18:40:00.000000Z'),
+                            ('b', 3, '2023-12-31T19:10:00.000000Z'),
+                            ('a', 4, '2023-12-31T19:35:00.000000Z'),
+                            ('b', 5, '2023-12-31T21:00:00.000000Z')
+                        """);
+                final String fraction = "TIMESTAMP".equals(timestampType) ? ".000000Z" : ".000000000Z";
+                final String query = "SELECT ts, k, count() c, sum(v) s FROM t SAMPLE BY 1h ROLLUP(k) ";
+                assertGroupingSetsQuery(
+                        """
+                                ts\tk\tc\ts
+                                2023-12-31T18:30:00.000000Z\t\t2\t5
+                                2023-12-31T18:30:00.000000Z\ta\t1\t2
+                                2023-12-31T18:30:00.000000Z\tb\t1\t3
+                                2023-12-31T19:30:00.000000Z\t\t1\t4
+                                2023-12-31T19:30:00.000000Z\ta\t1\t4
+                                2023-12-31T20:30:00.000000Z\t\t1\t5
+                                2023-12-31T20:30:00.000000Z\tb\t1\t5
+                                """.replace(".000000Z", fraction),
+                        query + "FROM '2024-01-01' ALIGN TO CALENDAR TIME ZONE 'Asia/Kolkata' ORDER BY ts, k"
+                );
+                assertGroupingSetsQuery(
+                        """
+                                ts\tk\tc\ts
+                                2023-12-31T18:30:00.000000Z\t\t2\t5
+                                2023-12-31T18:30:00.000000Z\ta\t1\t2
+                                2023-12-31T18:30:00.000000Z\tb\t1\t3
+                                2023-12-31T19:30:00.000000Z\t\t1\t4
+                                2023-12-31T19:30:00.000000Z\ta\t1\t4
+                                2023-12-31T19:30:00.000000Z\tb\tnull\tnull
+                                2023-12-31T20:30:00.000000Z\t\t1\t5
+                                2023-12-31T20:30:00.000000Z\ta\tnull\tnull
+                                2023-12-31T20:30:00.000000Z\tb\t1\t5
+                                2023-12-31T21:30:00.000000Z\t\tnull\tnull
+                                2023-12-31T21:30:00.000000Z\ta\tnull\tnull
+                                2023-12-31T21:30:00.000000Z\tb\tnull\tnull
+                                """.replace(".000000Z", fraction),
+                        query + "FROM '2024-01-01' TO '2024-01-01T04:00' FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Asia/Kolkata' ORDER BY ts, k"
+                );
+                // without FROM, a time zone only execution knows floors each row in that zone
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "Asia/Kolkata");
+                assertGroupingSetsQuery(
+                        """
+                                ts\tk\tc\ts
+                                2023-12-31T17:30:00.000000Z\t\t1\t1
+                                2023-12-31T17:30:00.000000Z\ta\t1\t1
+                                2023-12-31T18:30:00.000000Z\t\t2\t5
+                                2023-12-31T18:30:00.000000Z\ta\t1\t2
+                                2023-12-31T18:30:00.000000Z\tb\t1\t3
+                                2023-12-31T19:30:00.000000Z\t\t1\t4
+                                2023-12-31T19:30:00.000000Z\ta\t1\t4
+                                2023-12-31T20:30:00.000000Z\t\t1\t5
+                                2023-12-31T20:30:00.000000Z\tb\t1\t5
+                                """.replace(".000000Z", fraction),
+                        query + "ALIGN TO CALENDAR TIME ZONE $1 ORDER BY ts, k"
+                );
+                bindVariableService.clear();
+                execute("DROP TABLE t");
+            }
         });
     }
 

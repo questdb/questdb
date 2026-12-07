@@ -37,21 +37,25 @@ import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The query level the optimiser rewrites: the expression services of the binder that produced the plan and
- * the allocator of the column ids that rewrites define. {@link SqlOptimiser} resets it per query and its
- * passes read it.
+ * The query level the optimiser rewrites: the expression services of the binder that produced the plan, the
+ * allocator of the column ids that rewrites define, and the settings of the execution that the logical passes
+ * depend on, which {@link SqlOptimiser} passes in once per query level, see {@link #of}. It also holds the facts of
+ * the whole statement, see {@link #hasSharedSources()}, which {@link #clear()} forgets when the statement starts.
  */
 final class OptimiserContext implements Mutable {
     private final CallBinder callBinder;
@@ -61,6 +65,9 @@ final class OptimiserContext implements Mutable {
     private final PlanNodePools planNodes;
     private final PlanTables planTables;
     private SqlExecutionContext executionContext;
+    private boolean hasSharedSources;
+    private boolean isParallelGroupByEnabled;
+    private boolean isTimestampRequired;
 
     OptimiserContext(
             BoundExpressionRewriter rewriter,
@@ -78,9 +85,15 @@ final class OptimiserContext implements Mutable {
         this.functionSources = functionSources;
     }
 
+    /**
+     * Starts a statement: forgets the query level and the facts of the previous statement.
+     */
     @Override
     public void clear() {
         executionContext = null;
+        hasSharedSources = false;
+        isParallelGroupByEnabled = false;
+        isTimestampRequired = false;
     }
 
     /**
@@ -180,10 +193,27 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
-     * Whether a decorrelation domain of the statement re-reads a join input it shares with its master.
+     * Whether the statement reads the rows of a node from another place in its plan, at any query level the optimiser
+     * rewrote since the statement started, see {@link #recordSharedSource()}.
      */
     boolean hasSharedSources() {
-        return planNodes.hasSharedSources();
+        return hasSharedSources;
+    }
+
+    /**
+     * Whether the generator may run a keyed GROUP BY of the query level in parallel, which emits its groups in no fixed
+     * order: the stability policy every pass that judges whether a plan yields the same rows on each evaluation
+     * applies, see {@link LogicalPlans#isResultStable}.
+     */
+    boolean isParallelGroupByEnabled() {
+        return isParallelGroupByEnabled;
+    }
+
+    /**
+     * Whether the statement that consumes the query level requires its designated timestamp.
+     */
+    boolean isTimestampRequired() {
+        return isTimestampRequired;
     }
 
     /**
@@ -193,8 +223,32 @@ final class OptimiserContext implements Mutable {
         return planNodes.nextColumnId();
     }
 
-    void of(SqlExecutionContext executionContext) {
+    /**
+     * A read of the rows of the join input, see {@link SourceReadPlan}, which the caller gives its columns, see
+     * {@link SourceReadPlan#addColumn}; records that the statement reads a shared source, see
+     * {@link #recordSharedSource()}.
+     */
+    SourceReadPlan nextSourceRead(JoinInput source, int position) {
+        recordSharedSource();
+        return planNodes.sourceReads.next().of(source, position);
+    }
+
+    /**
+     * Starts a query level that runs under {@code executionContext}, whose consumer requires its designated timestamp
+     * when {@code isTimestampRequired}.
+     */
+    void of(SqlExecutionContext executionContext, boolean isTimestampRequired) {
         this.executionContext = executionContext;
+        this.isParallelGroupByEnabled = executionContext.isParallelGroupByEnabled();
+        this.isTimestampRequired = isTimestampRequired;
+    }
+
+    /**
+     * Records that the statement reads the rows of a node from another place in its plan: a decorrelation domain reads
+     * its master input, see {@link SourceReadPlan}, or another consumer reads a domain, see {@link DomainReadPlan}.
+     */
+    void recordSharedSource() {
+        hasSharedSources = true;
     }
 
     /**

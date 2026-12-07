@@ -31,6 +31,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.RecordValueSinkFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.engine.functions.date.HourOfDayFunctionFactory;
 import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
@@ -67,9 +68,20 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The factory the generator builds for the aggregate.
+     * The factory the generator builds for the aggregate: the one operator planning records, see
+     * {@link AggregatePlan#getFactory}, and before it does, the one the plan derives, see
+     * {@link #derivedAggregateFactory}.
      */
     public static AggregateFactory aggregateFactory(AggregatePlan aggregate) {
+        final AggregateFactory factory = aggregate.getFactory();
+        return factory != null ? factory : derivedAggregateFactory(aggregate);
+    }
+
+    /**
+     * The factory the shape of the aggregate, the access path of the scan under it and the fusion of the GROUP BY into
+     * the hash join under it decide, which operator planning records, see {@link AggregatePlan#getFactory}.
+     */
+    public static AggregateFactory derivedAggregateFactory(AggregatePlan aggregate) {
         if (aggregate.getAlgorithm() == AggregatePlan.Algorithm.HASH_JOIN) {
             return AggregateFactory.GROUP_BY;
         }
@@ -478,37 +490,6 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * True when the projection selects every column of {@code layout}, or of the input's output schema when null, in
-     * order and under its name and type, designating the timestamp at {@code inputTimestampIndex}. A SELECT list over
-     * GROUP BY keeps the key spelling when it only changes the name case.
-     */
-    private static boolean isColumnPassThrough(ProjectPlan project, @Nullable RecordMetadata layout, int timestampIndex, int inputTimestampIndex) {
-        if (projectionFactory(project) != ProjectionFactory.SELECTION) {
-            return false;
-        }
-        final LogicalPlan input = project.getChild();
-        final OutputSchema output = project.getOutput();
-        final OutputSchema inputOutput = input.getOutput();
-        if (output.getColumnCount() != (layout == null ? inputOutput.getColumnCount() : layout.getColumnCount())
-                || timestampIndex != inputTimestampIndex) {
-            return false;
-        }
-        final boolean isKeySpellingKept = LogicalPlans.skipFilters(input) instanceof AggregatePlan aggregate
-                && aggregate.hasKeySpellingKept() && !(aggregate.getChild() instanceof HorizonJoinPlan);
-        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            final ColumnExpression column = (ColumnExpression) project.getExpressions().getQuick(i);
-            final CharSequence name = output.getColumnName(i);
-            final CharSequence inputName = layout == null ? factoryColumnName(input, i) : layout.getColumnName(i);
-            if (inputOutput.getColumnIndexById(column.getColumnId()) != i
-                    || output.getColumnType(i) != (layout == null ? inputOutput.getColumnType(i) : layout.getColumnType(i))
-                    || !(isKeySpellingKept ? Chars.equalsIgnoreCase(name, inputName) : Chars.equals(name, inputName))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
      * True when the SAMPLE BY groups by a key besides its bucket.
      */
     public static boolean isKeyedSampleBy(SampleByPlan sample) {
@@ -638,7 +619,7 @@ public final class PlanToFactoryRules {
 
     /**
      * Whether the join step filters the rows it joins with its ON residual, as an INNER or CROSS step does; a step that
-     * NULL-extends an input applies it while it joins.
+     * NULL-extends an input applies it while it matches rows, see {@link JoinInput#getMatchFilter}.
      */
     public static boolean isOnResidualFiltered(JoinInput step) {
         return step.getOnResidual() != null && !step.getJoinType().isNulling();
@@ -798,20 +779,21 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * How the factory of the join step finds the rows that pass its ON residual with a row whose keys are all NULL, see
-     * {@link NullKeyMatch}: per slave row when the ON residual reads only the slave input, per master row when it
-     * reads only the master input, either only when it takes the same value for a row on every evaluation, see
-     * {@link LogicalPlans#isOrderIndependent}, and per pair of rows otherwise; null for a step its keys NULL-extend.
+     * How the factory of the join step finds the rows that pass its match filter, see {@link JoinInput#getMatchFilter},
+     * the ON residual that NULL-extends the step, with a row whose keys are all NULL, see {@link NullKeyMatch}: per
+     * slave row when the filter reads only the slave input, per master row when it reads only the master input, either
+     * only when it takes the same value for a row on every evaluation, see {@link LogicalPlans#isOrderIndependent}, and
+     * per pair of rows otherwise; null for a step its keys NULL-extend.
      */
     public static NullKeyMatch nullKeyMatch(JoinInput step) {
         if (step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL) {
             return null;
         }
-        final BoundExpression onResidual = step.getOnResidual();
-        if (!LogicalPlans.isOrderIndependent(onResidual)) {
+        final BoundExpression matchFilter = step.getMatchFilter();
+        if (!LogicalPlans.isOrderIndependent(matchFilter)) {
             return NullKeyMatch.PER_PAIR;
         }
-        final int reads = LogicalPlans.columnReads(onResidual, step.getSourceOutput());
+        final int reads = LogicalPlans.columnReads(matchFilter, step.getSourceOutput());
         if ((reads & ~LogicalPlans.READS_OUTPUT_COLUMN) == 0) {
             return NullKeyMatch.PER_SLAVE_ROW;
         }
@@ -929,16 +911,6 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * True when the aggregate computes its one row once and emits it again on a rewind, reading its input no more: a
-     * count, and a GROUP BY without keys or grouping sets, of every algorithm but the GROUP BY fused into a hash join.
-     */
-    private static boolean isRowComputedOnce(AggregatePlan aggregate) {
-        final AggregateFactory factory = aggregateFactory(aggregate);
-        return (factory == AggregateFactory.COUNT || factory == AggregateFactory.GROUP_BY && aggregate.getGroupingExpressions().size() == 0
-                && !aggregate.hasGroupingSets()) && aggregate.getAlgorithm() != AggregatePlan.Algorithm.HASH_JOIN;
-    }
-
-    /**
      * The input the generator builds a SAMPLE BY over: its input, without a projection that only declares the
      * designated timestamp unless the SAMPLE BY reads the timestamp that projection declares.
      */
@@ -991,14 +963,15 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The column a vector GROUP BY keys on: an INT or SYMBOL column, or the timestamp under {@code hour()}; null when
-     * the key has no vector form.
+     * The column a vector GROUP BY keys on: an INT or SYMBOL column, or the timestamp under {@code hour()}, whose hour of
+     * day the vector key computes itself, as the function {@link HourOfDayFunctionFactory} builds does; null when the
+     * key has no vector form.
      */
     public static ColumnExpression vectorKey(BoundExpression key) {
         if (key instanceof ColumnExpression column) {
             return column.getDataType() == ColumnType.INT || column.getDataType() == ColumnType.SYMBOL ? column : null;
         }
-        if (key instanceof FunctionExpression call && SqlKeywords.isHourKeyword(call.getName())
+        if (key instanceof FunctionExpression call && call.getOverload().getFactory() instanceof HourOfDayFunctionFactory
                 && call.getArgumentCount() == 1 && call.argumentAt(0) instanceof ColumnExpression column
                 && ColumnType.isTimestamp(column.getDataType())) {
             return column;
@@ -1073,6 +1046,37 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * True when the projection selects every column of {@code layout}, or of the input's output schema when null, in
+     * order and under its name and type, designating the timestamp at {@code inputTimestampIndex}. A SELECT list over
+     * GROUP BY keeps the key spelling when it only changes the name case.
+     */
+    private static boolean isColumnPassThrough(ProjectPlan project, @Nullable RecordMetadata layout, int timestampIndex, int inputTimestampIndex) {
+        if (projectionFactory(project) != ProjectionFactory.SELECTION) {
+            return false;
+        }
+        final LogicalPlan input = project.getChild();
+        final OutputSchema output = project.getOutput();
+        final OutputSchema inputOutput = input.getOutput();
+        if (output.getColumnCount() != (layout == null ? inputOutput.getColumnCount() : layout.getColumnCount())
+                || timestampIndex != inputTimestampIndex) {
+            return false;
+        }
+        final boolean isKeySpellingKept = LogicalPlans.skipFilters(input) instanceof AggregatePlan aggregate
+                && aggregate.hasKeySpellingKept() && !(aggregate.getChild() instanceof HorizonJoinPlan);
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            final ColumnExpression column = (ColumnExpression) project.getExpressions().getQuick(i);
+            final CharSequence name = output.getColumnName(i);
+            final CharSequence inputName = layout == null ? factoryColumnName(input, i) : layout.getColumnName(i);
+            if (inputOutput.getColumnIndexById(column.getColumnId()) != i
+                    || output.getColumnType(i) != (layout == null ? inputOutput.getColumnType(i) : layout.getColumnType(i))
+                    || !(isKeySpellingKept ? Chars.equalsIgnoreCase(name, inputName) : Chars.equals(name, inputName))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Whether a copy of the rows of a plan carries a column of the type: it holds its values, see
      * {@link RecordSinkFactory#isSupportedColumnType}, or, when the plan returns no rows, see
      * {@link PhysicalProperties#isKnownEmpty}, its sink can be built over the column, see
@@ -1092,6 +1096,16 @@ public final class PlanToFactoryRules {
 
     private static boolean isInputReadByRowId(@Nullable SortPlan.Algorithm algorithm) {
         return algorithm != null && algorithm.isInputReadByRowId();
+    }
+
+    /**
+     * True when the aggregate computes its one row once and emits it again on a rewind, reading its input no more: a
+     * count, and a GROUP BY without keys or grouping sets, of every algorithm but the GROUP BY fused into a hash join.
+     */
+    private static boolean isRowComputedOnce(AggregatePlan aggregate) {
+        final AggregateFactory factory = aggregateFactory(aggregate);
+        return (factory == AggregateFactory.COUNT || factory == AggregateFactory.GROUP_BY && aggregate.getGroupingExpressions().size() == 0
+                && !aggregate.hasGroupingSets()) && aggregate.getAlgorithm() != AggregatePlan.Algorithm.HASH_JOIN;
     }
 
     private static boolean isRowCopied(@Nullable SortPlan.Algorithm algorithm) {

@@ -9283,6 +9283,85 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testUnstableFilterStaysOverKeyedFillWindowAndFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE uf (s SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO uf VALUES
+                        ('a', 1, '2024-01-01'),
+                        ('b', 20, '2024-01-01T01'),
+                        ('a', 11, '2024-01-02'),
+                        ('c', 5, '2024-01-01T02'),
+                        ('b', 2, '2024-01-03')
+                    """);
+            // An unstable conjunct keeps the filter over the keyed fill, which fills every bucket of the rows it reads,
+            // the last one included, which only b reaches; rnd_int(0, 1, 0) never exceeds 1.
+            assertQuery("SELECT * FROM (SELECT ts, s, sum(v) sv FROM uf SAMPLE BY 1d FILL(NULL)) WHERE s = 'a' OR rnd_int(0, 1, 0) > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: (s='a' or 1<rnd_int(0,1,0))", "Sample By Fill")
+                    .returns("""
+                            ts\ts\tsv
+                            2024-01-01T00:00:00.000000Z\ta\t1.0
+                            2024-01-02T00:00:00.000000Z\ta\t11.0
+                            2024-01-03T00:00:00.000000Z\ta\tnull
+                            """);
+            // The window partitions by s, but the unstable conjunct keeps the whole filter over it.
+            final String window = "SELECT * FROM (SELECT s, v, row_number() OVER (PARTITION BY s ORDER BY ts) rn FROM uf) WHERE s = 'a'";
+            assertQuery(window + " AND rnd_int(1, 2, 0) > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Filter filter: (s='a' and 0<rnd_int(1,2,0))", "Window")
+                    .returns("""
+                            s\tv\trn
+                            a\t1.0\t1
+                            a\t11.0\t2
+                            """);
+            assertSqlCursors(window, window + " AND rnd_int(1, 2, 0) > 0");
+            // The inner filter does not merge into an unstable outer one, which runs over its rows.
+            final String filtered = "SELECT * FROM (SELECT s, v, ts FROM uf WHERE v > 1) WHERE rnd_int(1, 2, 0) > 0";
+            assertQuery(filtered)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: 0<rnd_int(1,2,0)", "filter: 1<v")
+                    .returns("""
+                            s\tv\tts
+                            b\t20.0\t2024-01-01T01:00:00.000000Z
+                            c\t5.0\t2024-01-01T02:00:00.000000Z
+                            a\t11.0\t2024-01-02T00:00:00.000000Z
+                            b\t2.0\t2024-01-03T00:00:00.000000Z
+                            """);
+            assertSqlCursors("SELECT s, v, ts FROM uf WHERE v > 1", filtered);
+            final String overUnstable = "SELECT * FROM (SELECT s, v, ts FROM uf WHERE rnd_int(1, 2, 0) > 0) WHERE v > 1";
+            assertQuery(overUnstable)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: 1<v", "0<rnd_int(1,2,0)")
+                    .returns("""
+                            s\tv\tts
+                            b\t20.0\t2024-01-01T01:00:00.000000Z
+                            c\t5.0\t2024-01-01T02:00:00.000000Z
+                            a\t11.0\t2024-01-02T00:00:00.000000Z
+                            b\t2.0\t2024-01-03T00:00:00.000000Z
+                            """);
+            assertSqlCursors("SELECT s, v, ts FROM uf WHERE v > 1", overUnstable);
+            // A filter on a filled value stays over the keyed fill, which computes the values it reads.
+            assertQuery("SELECT * FROM (SELECT ts, s, sum(v) sv FROM uf SAMPLE BY 1d FILL(NULL)) WHERE sv IS NULL ORDER BY ts, s")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter: sv is null", "Sample By Fill")
+                    .returns("""
+                            ts\ts\tsv
+                            2024-01-02T00:00:00.000000Z\tb\tnull
+                            2024-01-02T00:00:00.000000Z\tc\tnull
+                            2024-01-03T00:00:00.000000Z\ta\tnull
+                            2024-01-03T00:00:00.000000Z\tc\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testWhereClauseOnNestedModelWithFirstAggregateFunctionOnParentModel() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");

@@ -923,11 +923,11 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .supportsRandomAccess(parallel)
                     .expectSize()
-                    .returns("zx\tk\na\t1\nb\t2\n");
+                    .returns("col.zx\tk\na\t1\nb\t2\n");
             assertQuery("SELECT * FROM (SELECT \"col.zx\" FROM read_parquet('x.parquet') WHERE \"col.zx\" = 'b')")
                     .noLeakCheck()
                     .supportsRandomAccess(parallel)
-                    .returns("zx\nb\n");
+                    .returns("col.zx\nb\n");
             assertQuery("SELECT t.\"col.zx\" FROM read_parquet('x.parquet') t ORDER BY \"col.zx\" DESC")
                     .noLeakCheck()
                     .expectSize()

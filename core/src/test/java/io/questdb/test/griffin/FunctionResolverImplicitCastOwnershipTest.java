@@ -386,7 +386,7 @@ public class FunctionResolverImplicitCastOwnershipTest extends AbstractCairoTest
                 throw new UnsupportedOperationException();
             }
         });
-        resolver.coerceArguments(descriptor, 0, "p", args, positions, FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
+        resolver.coerceArguments(new FunctionResolver.Resolution(), descriptor, 0, "p", args, positions, FunctionResolver.TimestampTextError.INVALID_DATE, sqlExecutionContext);
         final Function converted = args.getQuick(0);
         Assert.assertNotSame(input, converted);
         Assert.assertTrue(converted instanceof ConstantFunction);

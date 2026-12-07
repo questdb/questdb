@@ -742,7 +742,7 @@ public class SqlBinderTest extends AbstractCairoTest {
     @Test
     public void testModelDepthLimitsCteChain() throws Exception {
         assertMemoryLeak(() -> {
-            assertQuery(cteChain(63)).noLeakCheck().fails(0, "SQL model is too complex to evaluate");
+            assertQuery(cteChain(63)).noLeakCheck().fails(cteChain(63).indexOf("SELECT x"), "SQL model is too complex to evaluate");
             assertQuery(cteChain(62)).noLeakCheck().expectSize().returns("x\n1\n");
         });
     }
@@ -750,7 +750,7 @@ public class SqlBinderTest extends AbstractCairoTest {
     @Test
     public void testModelDepthLimitsNestedSubqueries() throws Exception {
         assertMemoryLeak(() -> {
-            assertQuery(nestedQuery(64)).noLeakCheck().fails(0, "SQL model is too complex to evaluate");
+            assertQuery(nestedQuery(64)).noLeakCheck().fails(nestedQuery(64).indexOf("SELECT x"), "SQL model is too complex to evaluate");
             assertQuery(nestedQuery(63)).noLeakCheck().expectSize().returns("x\n1\n");
         });
     }
@@ -758,7 +758,7 @@ public class SqlBinderTest extends AbstractCairoTest {
     @Test
     public void testModelDepthLimitsSetOperationChain() throws Exception {
         assertMemoryLeak(() -> {
-            assertQuery(unionAllChain(129)).noLeakCheck().fails(0, "SQL model is too complex to evaluate");
+            assertQuery(unionAllChain(129)).noLeakCheck().fails(unionAllChain(129).indexOf("SELECT 128 x"), "SQL model is too complex to evaluate");
             final StringBuilder expected = new StringBuilder("x\n");
             for (int i = 0; i < 128; i++) {
                 expected.append(i).append('\n');
@@ -784,6 +784,29 @@ public class SqlBinderTest extends AbstractCairoTest {
             assertRowsOnly("SELECT cast(4294967297 AS int) AS wrapped FROM lp_casts WHERE id=1", "wrapped\n1\n");
             assertRowsOnly("SELECT id FROM lp_casts WHERE cast(2147483648.0 AS int) = null ORDER BY id", "id\n1\n2\n3\n");
             assertRowsOnly("SELECT id FROM lp_casts WHERE cast(i+2147483647 AS long) < 0 ORDER BY id", "id\n1\n");
+        });
+    }
+
+    @Test
+    public void testPrunedColumnCloseFailureFailsTheStatement() throws Exception {
+        // the outer SELECT reads no y, so the plan never adopts owned_long(), and the close of what binding prepared
+        // fails the statement instead of passing its factory on
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final RuntimeException cleanup = new RuntimeException("owned_long close");
+                fixture.failLongClose(cleanup);
+                final RuntimeException actual = Assert.assertThrows(RuntimeException.class, () -> compiler.compile(
+                        "SELECT x FROM (SELECT x, owned_long(1) y FROM long_sequence(1))",
+                        sqlExecutionContext
+                ));
+                Assert.assertSame(cleanup, actual);
+                Assert.assertEquals(1, fixture.longCount());
+                fixture.assertAllClosedOnce();
+                try (RecordCursorFactory factory = compiler.compile("SELECT x FROM long_sequence(2)", sqlExecutionContext).getRecordCursorFactory()) {
+                    assertRowsOnly(factory, "x\n1\n2\n");
+                }
+            }
         });
     }
 
@@ -833,6 +856,29 @@ public class SqlBinderTest extends AbstractCairoTest {
             createRows();
             assertRowsOnly("SELECT a.id FROM lp_rows a SPLICE JOIN lp_rows b ON a.id=b.id "
                     + "JOIN lp_rows c ON a.id=c.id ORDER BY a.id", "id\n1\n2\n3\n4\n");
+        });
+    }
+
+    @Test
+    public void testStatementExpressionCloseFailureFreesTheResult() throws Exception {
+        // the CASE folds to its THEN branch, so the value of the INSERT never adopts owned_long(), and the close of what
+        // binding prepared fails the statement after the value is built, which the failure frees
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v LONG)");
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final RuntimeException cleanup = new RuntimeException("owned_long close");
+                fixture.failLongClose(cleanup);
+                final RuntimeException actual = Assert.assertThrows(RuntimeException.class, () -> compiler.compile(
+                        "INSERT INTO t VALUES (CASE WHEN true THEN 7 ELSE owned_long(1) END)",
+                        sqlExecutionContext
+                ));
+                Assert.assertSame(cleanup, actual);
+                Assert.assertEquals(1, fixture.longCount());
+                fixture.assertAllClosedOnce();
+                execute(compiler, "INSERT INTO t VALUES (8)", sqlExecutionContext);
+            }
+            assertRowsOnly("SELECT v FROM t", "v\n8\n");
         });
     }
 

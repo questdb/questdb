@@ -27,13 +27,14 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.griffin.SqlException;
 
 /**
- * Rewrites the nodes of a plan tree that {@link LogicalPlan#rewriteBottomUp} reaches: a node's inputs, never the plans
- * of the sub-query cursors its expressions hold.
+ * Rewrites the nodes of a plan tree that {@link LogicalPlan#rewriteBottomUp} or {@link LogicalPlan#rewriteInputs}
+ * reaches: a node's inputs, never the plans of the sub-query cursors its expressions hold.
  */
 @FunctionalInterface
 public interface PlanRewriter {
     /**
-     * Rewrites a node whose inputs the walk has rewritten and returns the node that replaces it, or the node itself.
+     * Rewrites a node and returns the node that replaces it, or the node itself; {@link LogicalPlan#rewriteBottomUp}
+     * hands it a node whose inputs it has rewritten.
      */
     LogicalPlan rewrite(LogicalPlan plan) throws SqlException;
 }

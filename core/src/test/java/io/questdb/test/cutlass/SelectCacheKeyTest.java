@@ -25,11 +25,36 @@
 package io.questdb.test.cutlass;
 
 import io.questdb.cutlass.SelectCacheKey;
+import io.questdb.griffin.CompiledQueryImpl;
+import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
-public class SelectCacheKeyTest {
+public class SelectCacheKeyTest extends AbstractCairoTest {
     private static final String SQL = "SELECT * FROM t";
+
+    @Test
+    public void testBuiltKeyIsTheLastKeyBuilt() {
+        final SelectCacheKey key = new SelectCacheKey().of("alice", false);
+        Assert.assertNull(key.builtKey());
+        final CharSequence selectKey = key.key(SQL);
+        Assert.assertSame(selectKey, key.builtKey());
+        Assert.assertEquals("\u00005:alice" + SQL, key.builtKey().toString());
+        Assert.assertSame(SQL, key.insertKey(SQL));
+        Assert.assertSame(SQL, key.builtKey());
+        final CharSequence keyWithVariables = key.key(SQL, "@a := 1");
+        Assert.assertSame(keyWithVariables, key.builtKey());
+        Assert.assertEquals("\u0000V7:@a := 15:alice" + SQL, key.builtKey().toString());
+        // a key that takes a scope and a planner, those of another key, or none, holds no key built before
+        key.of("alice", false);
+        Assert.assertNull(key.builtKey());
+        key.key(SQL);
+        key.copyOf(new SelectCacheKey().of("alice", false));
+        Assert.assertNull(key.builtKey());
+        key.key(SQL);
+        key.clear();
+        Assert.assertNull(key.builtKey());
+    }
 
     @Test
     public void testClearKeysTheSharedScopeOfTheNewPlanner() {
@@ -37,6 +62,42 @@ public class SelectCacheKeyTest {
         key.clear();
         Assert.assertSame(SQL, key.key(SQL));
         Assert.assertSame(SQL, key.insertKey(SQL));
+    }
+
+    @Test
+    public void testCompileByTheLookupPlannerKeepsTheBuiltKey() throws Exception {
+        assertMemoryLeak(() -> {
+            final SelectCacheKey key = new SelectCacheKey().of("alice", false);
+            final CharSequence lookupKey = key.key(SQL);
+            key.ofCompiled(new CompiledQueryImpl(engine, true));
+            Assert.assertSame(lookupKey, key.builtKey());
+            Assert.assertEquals("\u00005:alice" + SQL, key.key(SQL).toString());
+
+            final CharSequence legacyLookupKey = key.of("alice", true).key(SQL);
+            key.ofCompiled(new CompiledQueryImpl(engine, false));
+            Assert.assertSame(legacyLookupKey, key.builtKey());
+            Assert.assertEquals("\u00015:alice" + SQL, key.key(SQL).toString());
+        });
+    }
+
+    @Test
+    public void testCompileByTheOtherPlannerMovesTheKey() throws Exception {
+        // a reload flips the planner between the lookup and the compile, and the statement returns to the key of the
+        // planner that compiled it, which the key the lookup built does not reach
+        assertMemoryLeak(() -> {
+            final SelectCacheKey key = new SelectCacheKey().of(null, false);
+            Assert.assertSame(SQL, key.key(SQL));
+            key.ofCompiled(new CompiledQueryImpl(engine, false));
+            Assert.assertNull(key.builtKey());
+            Assert.assertEquals("\u0001-" + SQL, key.key(SQL).toString());
+            Assert.assertEquals("\u0001-" + SQL, key.insertKey(SQL).toString());
+
+            key.of("alice", true).key(SQL, "@a := 1");
+            key.ofCompiled(new CompiledQueryImpl(engine, true));
+            Assert.assertNull(key.builtKey());
+            Assert.assertEquals("\u0000V7:@a := 15:alice" + SQL, key.key(SQL, "@a := 1").toString());
+            Assert.assertSame(SQL, key.insertKey(SQL));
+        });
     }
 
     @Test

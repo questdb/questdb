@@ -69,7 +69,7 @@ public class TableWriterAsyncCmdTest extends AbstractCairoTest {
             OperationFuture fut = null;
             try {
                 try (TableWriter writer = getWriter("product")) {
-                    CompiledQueryImpl cc = new CompiledQueryImpl(engine).withContext(sqlExecutionContext);
+                    CompiledQueryImpl cc = new CompiledQueryImpl(engine, false).withContext(sqlExecutionContext);
                     AlterOperation creepyAlterOp = new AlterOperation();
                     creepyAlterOp.of(CMD_ALTER_TABLE, (short) 1000, writer.getTableToken(), writer.getMetadata().getTableId(), 1000);
                     cc.ofAlter(creepyAlterOp);
@@ -294,7 +294,7 @@ public class TableWriterAsyncCmdTest extends AbstractCairoTest {
                     }
                 };
                 creepyAlterOp.of(CMD_ALTER_TABLE, command, writer.getTableToken(), tableId, 100);
-                CompiledQueryImpl cc = new CompiledQueryImpl(engine).withContext(sqlExecutionContext);
+                CompiledQueryImpl cc = new CompiledQueryImpl(engine, false).withContext(sqlExecutionContext);
                 cc.ofAlter(creepyAlterOp);
                 fut = cc.execute(commandReplySequence);
             } // Unblock table
@@ -352,7 +352,7 @@ public class TableWriterAsyncCmdTest extends AbstractCairoTest {
                     AlterOperationBuilder creepyAlter = new AlterOperationBuilder();
                     creepyAlter.ofDropColumn(1, writer.getTableToken(), writer.getMetadata().getTableId());
                     creepyAlter.ofDropColumn("timestamp");
-                    CompiledQueryImpl cc = new CompiledQueryImpl(engine).withContext(sqlExecutionContext);
+                    CompiledQueryImpl cc = new CompiledQueryImpl(engine, false).withContext(sqlExecutionContext);
                     cc.ofAlter(creepyAlter.build());
                     fut = cc.execute(commandReplySequence);
                 }
@@ -474,7 +474,7 @@ public class TableWriterAsyncCmdTest extends AbstractCairoTest {
             try (TableWriter writer = getWriter("product")) {
                 AlterOperationBuilder creepyAlter = new AlterOperationBuilder();
                 creepyAlter.ofDropPartition(0, writer.getTableToken(), writer.getMetadata().getTableId()).addPartitionToList(0, 10);
-                CompiledQueryImpl cc = new CompiledQueryImpl(engine).withContext(sqlExecutionContext);
+                CompiledQueryImpl cc = new CompiledQueryImpl(engine, false).withContext(sqlExecutionContext);
                 cc.ofAlter(creepyAlter.build());
                 try (OperationFuture fut = cc.execute(commandReplySequence)) {
                     writer.tick();
@@ -500,7 +500,7 @@ public class TableWriterAsyncCmdTest extends AbstractCairoTest {
                 AlterOperationBuilder creepyAlter = new AlterOperationBuilder();
                 creepyAlter.ofDropColumn(1, writer.getTableToken(), writer.getMetadata().getTableId());
                 creepyAlter.ofDropColumn("timestamp").ofDropColumn("timestamp");
-                CompiledQueryImpl cc = new CompiledQueryImpl(engine).withContext(sqlExecutionContext);
+                CompiledQueryImpl cc = new CompiledQueryImpl(engine, false).withContext(sqlExecutionContext);
                 cc.ofAlter(creepyAlter.build());
 
                 try (OperationFuture fut = cc.execute(commandReplySequence)) {

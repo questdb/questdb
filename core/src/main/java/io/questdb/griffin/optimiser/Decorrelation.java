@@ -93,8 +93,8 @@ import static io.questdb.griffin.optimiser.ScalarCompensation.*;
  * block source whose master and slaves are blocks of their own: each slave joins the master on the columns that
  * satisfy the outer columns it reads, through a window join step filter or a horizon join key.
  * <p>
- * A keyless aggregate yields one row even over no rows. For the body itself, or a body that wraps it in
- * null-propagating arithmetic, the step becomes a LEFT join and a projection over the join restores the
+ * A keyless aggregate yields one row even over no rows. For the body itself, or a body that wraps it in calls
+ * that propagate NULL, the step becomes a LEFT join and a projection over the join restores the
  * empty-input values (zero for counts). A LEFT LATERAL applies the body's LIMIT and its ON condition over the
  * restored values; any other LATERAL filters the joined rows on them, or keeps its join when its ON or WHERE
  * drops the empty row. Either evaluates the LIMIT per outer row, which the body then does not rank. When a later
@@ -694,7 +694,7 @@ final class Decorrelation implements OptimiserPass {
         }
     }
 
-    private int findBodyOuterColumn(LogicalPlan plan) {
+    private TreeWalk findBodyOuterColumn(LogicalPlan plan) {
         final int base = tmpColumnIds.size();
         planReadIds.collectOuterIds(plan, tmpColumnIds);
         boolean isFound = false;
@@ -705,7 +705,7 @@ final class Decorrelation implements OptimiserPass {
         return isFound ? TreeWalk.STOP : TreeWalk.CONTINUE;
     }
 
-    private int findMasterOuterColumn(LogicalPlan plan) {
+    private TreeWalk findMasterOuterColumn(LogicalPlan plan) {
         final int base = tmpColumnIds.size();
         planReadIds.collectOuterIds(plan, tmpColumnIds);
         boolean isFound = false;
@@ -803,7 +803,7 @@ final class Decorrelation implements OptimiserPass {
 
     /**
      * True when the step's rows can be null-extended and the expression need not be NULL over a null-extended
-     * row: it is not null-propagating arithmetic over a column of the projection's input.
+     * row: it does not propagate NULL from a column of the projection's input.
      */
     private boolean isNonNullOverExtendedRow(ProjectPlan project, BoundExpression expression) {
         return (ctx.master().getInputs().getQuick(ctx.stepIndex()).getJoinType() == JoinKind.LEFT_OUTER || ctx.isStepNullExtendedLater())

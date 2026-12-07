@@ -37,11 +37,11 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.PreparedFunctions;
-import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.SubqueryCompiler;
 import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
@@ -73,9 +73,10 @@ import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 
 /**
- * The binding context the compiler's binder services share: the statement's pools and preparations, the expression
+ * The binding context the planner's binder services share: the statement's pools and preparations, the expression
  * stage, the temporaries whose every use is a leaf step and the {@link BindScope} of the query binding now.
  */
 final class BindContext implements Mutable {
@@ -141,12 +142,12 @@ final class BindContext implements Mutable {
     boolean isSetOperationBranch;
 
     /**
-     * The context of the compiler's binder; the statement's preparations, the expression rewriter and the function
-     * instantiator are the compiler's, and the rewriter and instantiator share the argument, position and scope
+     * The context of the planner's binder; the statement's preparations, the expression rewriter and the function
+     * instantiator are the planner's, and the rewriter and instantiator share the argument, position and scope
      * temporaries with this context.
      */
     BindContext(
-            SqlCompilerImpl compiler,
+            SubqueryCompiler subqueryCompiler,
             FunctionParser functionParser,
             BindScopeStack scopes,
             ObjectPool<ExpressionNode> bindingExpressions,
@@ -177,10 +178,10 @@ final class BindContext implements Mutable {
         this.tmpArguments = temporaries.arguments;
         this.tmpPositions = temporaries.positions;
         this.tmpScope = temporaries.scope;
-        this.tmpOuterColumns = temporaries.indexes;
+        this.tmpOuterColumns = temporaries.newIntList();
         this.planReadIds = planReadIds;
         this.functionFactoryCache = functionParser.getFunctionFactoryCache();
-        this.functionBinder = new FunctionBinder(this, functionParser.getFunctionResolver(), compiler, traverseAlgo, temporaries);
+        this.functionBinder = new FunctionBinder(this, functionParser.getFunctionResolver(), subqueryCompiler, traverseAlgo, temporaries);
     }
 
     @Override
@@ -308,7 +309,7 @@ final class BindContext implements Mutable {
     /**
      * The name SqlParser gives a select column without an alias, which the names of the columns the binder adds for
      * an expression follow: the expression's token after its last unquoted dot. The token of a quoted literal holds no
-     * quotes, so the literal {@code "a.b"} names its column {@code b}, while it spells the column {@code a.b}, see
+     * quotes, so the literal {@code "a.b"} names its column {@code b}, while it may spell the column {@code a.b}, see
      * {@link #unqualified}.
      */
     static CharSequence parsedColumnName(CharSequence token) {
@@ -322,10 +323,13 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * The name of the column a literal spells, without its table qualifier, see {@link FunctionBinder#qualifierEnd}.
+     * The name of the column a literal spells, without its table qualifier, see {@link FunctionBinder#qualifierEnd}: a
+     * quoted name with dots that names a column of {@code columns} in full keeps the whole name, as
+     * {@link SqlBinder#nameWholeQuotedColumns} names its select column, where SqlParser names it after its last dot.
+     * The columns the binder adds for a literal take this name.
      */
-    static CharSequence unqualified(ExpressionNode literal) {
-        final int dot = FunctionBinder.qualifierEnd(literal, null);
+    static CharSequence unqualified(ExpressionNode literal, @Nullable OutputSchema columns) {
+        final int dot = FunctionBinder.qualifierEnd(literal, columns);
         return dot < 0 ? literal.token : literal.token.subSequence(dot + 1, literal.token.length());
     }
 
@@ -683,8 +687,7 @@ final class BindContext implements Mutable {
             final ExpressionNode expression = model.getColumns().getQuick(i).getAst();
             if (expression.type == ExpressionNode.LITERAL && !expression.isWildcard()
                     && FunctionBinder.findColumn(expression, scope, alias) == -1
-                    && functionFactoryCache.isValidNoArgFunction(expression)
-                    && !functionBinder.isOuterScopeColumn(expression)) {
+                    && functionBinder.isNoArgCall(expression)) {
                 expression.type = ExpressionNode.FUNCTION;
                 if (isOwnText && bareNoArgCallPositions != null) {
                     bareNoArgCallNames.add(Chars.toString(expression.token));
@@ -694,6 +697,10 @@ final class BindContext implements Mutable {
         }
     }
 
+    /**
+     * The name a join key shows for its column in a plan, {@code alias.name}, or {@code name} without an alias. Keys
+     * hold column ids; nothing resolves this name again.
+     */
     CharSequence qualifiedJoinName(CharSequence alias, CharSequence name) {
         if (alias == null) {
             return name;

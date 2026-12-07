@@ -607,7 +607,8 @@ final class SetOperationFactoryGenerator {
     }
 
     /**
-     * Sorts a later UNION ALL branch into the requested timestamp order of the merge.
+     * Sorts a later UNION ALL branch into the requested timestamp order of the merge, by encoded keys when sorting by
+     * them is enabled: the branch sorts by its designated timestamp alone, which always encodes.
      */
     private RecordCursorFactory sortUnionBranch(GenerationFrame frame, RecordCursorFactory branch, SortPlan.Algorithm algorithm, int orderIndex,
                                                 SortDirection direction) throws SqlException {
@@ -621,8 +622,8 @@ final class SetOperationFactoryGenerator {
             Misc.free(branch, th);
             throw th;
         }
-        return sortGenerator.generateSort(metadata, branch, branchSortKeys, null, -1, false, configuration.isSqlOrderBySortEnabled(),
-                algorithm == SortPlan.Algorithm.MATERIALIZED, configuration.getSqlSortValueMaxBytes());
+        return sortGenerator.generateSort(metadata, branch, branchSortKeys, algorithm, configuration.isSqlOrderBySortEnabled(),
+                configuration.getSqlSortValueMaxBytes());
     }
 
     // Casts back to SYMBOL every union result column that was SYMBOL on all branches (tracked in

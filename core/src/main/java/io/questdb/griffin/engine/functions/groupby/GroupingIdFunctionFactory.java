@@ -50,6 +50,11 @@ public class GroupingIdFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isGroupingSetIndicator() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

@@ -1186,25 +1186,23 @@ public class CreateMatViewTest extends AbstractCairoTest {
     @Test
     public void testCreateMatViewNoDesignatedTimestamp() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table stocks_d1_ohlcv (" +
-                    "ts timestamp, ticker symbol, close double" +
-                    ") timestamp(ts) partition by day WAL");
-
-            final String query =
-                    """
-                              WITH t1 AS (
-                                SELECT ts, ticker, greatest(close, close + 1) as close
-                                FROM stocks_d1_ohlcv
-                              )
-                              SELECT ts, ticker, avg(close)
-                              FROM t1
-                              SAMPLE BY 1d
-                              ORDER BY ticker, ts
-                            """;
-            assertQuery("create materialized view test_view as (" + query + ") partition by month")
+            execute("CREATE TABLE stocks_d1_ohlcv (ts TIMESTAMP, ticker SYMBOL, close DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String create = """
+                    CREATE MATERIALIZED VIEW test_view AS (
+                        WITH t1 AS (
+                            SELECT ts, ticker, greatest(close, close + 1) AS close
+                            FROM stocks_d1_ohlcv
+                        )
+                        SELECT ticker, avg(close)
+                        FROM t1
+                        SAMPLE BY 1d
+                        ORDER BY ticker
+                    ) PARTITION BY MONTH
+                    """;
+            assertQuery(create)
                     .noLeakCheck()
-                    .fails(39, "materialized view query is required to have designated timestamp");
-            assertNull(getMatViewDefinition("testView"));
+                    .fails(create.indexOf('(') + 1, "materialized view query is required to have designated timestamp");
+            assertNull(getMatViewDefinition("test_view"));
         });
     }
 
@@ -1613,6 +1611,63 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewSampleByCteOrderedByKey() throws Exception {
+        // The view takes its timestamp from the SAMPLE BY bucket it selects, over a CTE as over the table, in any
+        // output order.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE stocks_d1_ohlcv (ts TIMESTAMP, ticker SYMBOL, close DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO stocks_d1_ohlcv VALUES
+                        ('2024-01-01T10:00:00.000000Z', 'A', 1.0),
+                        ('2024-01-01T11:00:00.000000Z', 'B', 5.0),
+                        ('2024-01-01T12:00:00.000000Z', 'A', 3.0),
+                        ('2024-01-02T09:00:00.000000Z', 'A', 7.0)
+                    """);
+            execute("""
+                    CREATE MATERIALIZED VIEW test_view AS (
+                        WITH t1 AS (
+                            SELECT ts, ticker, greatest(close, close + 1) AS close
+                            FROM stocks_d1_ohlcv
+                        )
+                        SELECT ts, ticker, avg(close)
+                        FROM t1
+                        SAMPLE BY 1d
+                        ORDER BY ticker, ts
+                    ) PARTITION BY MONTH
+                    """);
+            drainQueues();
+            assertQuery("SELECT * FROM test_view ORDER BY ts, ticker")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tticker\tavg
+                            2024-01-01T00:00:00.000000Z\tA\t3.0
+                            2024-01-01T00:00:00.000000Z\tB\t6.0
+                            2024-01-02T00:00:00.000000Z\tA\t8.0
+                            """);
+            // B's close of 9.0 reads 10.0, which moves its 2024-01-01 average to 8.0, and C opens 2024-01-03
+            execute("""
+                    INSERT INTO stocks_d1_ohlcv VALUES
+                        ('2024-01-01T13:00:00.000000Z', 'B', 9.0),
+                        ('2024-01-03T08:00:00.000000Z', 'C', 2.0)
+                    """);
+            drainQueues();
+            assertQuery("SELECT * FROM test_view ORDER BY ts, ticker")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tticker\tavg
+                            2024-01-01T00:00:00.000000Z\tA\t3.0
+                            2024-01-01T00:00:00.000000Z\tB\t8.0
+                            2024-01-02T00:00:00.000000Z\tA\t8.0
+                            2024-01-03T00:00:00.000000Z\tC\t3.0
+                            """);
+        });
+    }
+
+    @Test
     public void testCreateMatViewSampleByFill() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
@@ -1807,15 +1862,58 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewSampleBySubQueryOrderByTimestampDesc() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
+            // The view takes its timestamp from the SAMPLE BY bucket it selects, over a sub-query as over the table.
             final String query = "SELECT ts, k, avg(v) avg_v FROM (SELECT * FROM " + TABLE1 + " WHERE v > 0) SAMPLE BY 30s ORDER BY ts DESC";
-            assertQuery("CREATE MATERIALIZED VIEW test AS (" + query + ") PARTITION BY DAY")
-                    .noLeakCheck()
-                    .fails(34, "materialized view query is required to have designated timestamp");
-            assertNull(getMatViewDefinition("test"));
-            assertQuery("CREATE MATERIALIZED VIEW test AS (" + query + ")")
-                    .noLeakCheck()
-                    .fails(34, "materialized view query is required to have designated timestamp");
-            assertNull(getMatViewDefinition("test"));
+            execute("CREATE MATERIALIZED VIEW test AS (" + query + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW test_default AS (" + query + ")");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test_default", query, TABLE1, 30, 's', null, null);
+            drainQueues();
+            final String expected = """
+                    ts\tk\tavg_v
+                    1970-01-01T00:00:00.000000Z\tk1\t1.0
+                    1970-01-01T00:00:00.000000Z\tk2\t2.0
+                    1970-01-01T00:00:30.000000Z\tk3\t3.0
+                    1970-01-01T00:00:30.000000Z\tk4\t4.0
+                    1970-01-01T00:00:30.000000Z\tk5\t5.0
+                    1970-01-01T00:01:00.000000Z\tk6\t6.0
+                    1970-01-01T00:01:00.000000Z\tk7\t7.0
+                    1970-01-01T00:01:00.000000Z\tk8\t8.0
+                    """;
+            for (String view : new String[]{"test", "test_default"}) {
+                assertQuery("SELECT * FROM " + view + " ORDER BY ts, k")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(expected);
+            }
+            // k1's 10 moves its first bucket's average to 5.5, k3's 0 fails the filter, and k9 opens the 90s bucket
+            execute("""
+                    INSERT INTO %s VALUES
+                        ('1970-01-01T00:00:20.000000Z', 'k1', 'k2_1', 10),
+                        ('1970-01-01T00:00:40.000000Z', 'k3', 'k2_3', 0),
+                        ('1970-01-01T00:01:30.000000Z', 'k9', 'k2_9', 9)
+                    """.formatted(TABLE1));
+            drainQueues();
+            final String refreshed = """
+                    ts\tk\tavg_v
+                    1970-01-01T00:00:00.000000Z\tk1\t5.5
+                    1970-01-01T00:00:00.000000Z\tk2\t2.0
+                    1970-01-01T00:00:30.000000Z\tk3\t3.0
+                    1970-01-01T00:00:30.000000Z\tk4\t4.0
+                    1970-01-01T00:00:30.000000Z\tk5\t5.0
+                    1970-01-01T00:01:00.000000Z\tk6\t6.0
+                    1970-01-01T00:01:00.000000Z\tk7\t7.0
+                    1970-01-01T00:01:00.000000Z\tk8\t8.0
+                    1970-01-01T00:01:30.000000Z\tk9\t9.0
+                    """;
+            for (String view : new String[]{"test", "test_default"}) {
+                assertQuery("SELECT * FROM " + view + " ORDER BY ts, k")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(refreshed);
+            }
         });
     }
 

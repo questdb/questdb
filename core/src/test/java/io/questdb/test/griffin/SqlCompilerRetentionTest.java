@@ -158,7 +158,7 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             }
             final RuntimeException failure = new IllegalStateException("generation failure");
             try (
-                    RetentionCompiler compiler = new RetentionCompiler();
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
                         @Override
                         public boolean isParquetRowGroupPruningEnabled() {
@@ -852,15 +852,5 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         final StringSink sql = new StringSink();
         sql.put("SELECT ").repeat("sum(x) OVER (), ", windowCount - 1).put("sum(x) OVER () FROM long_sequence(1)");
         return sql;
-    }
-
-    private static final class RetentionCompiler extends SqlCompilerImpl {
-        private RetentionCompiler() {
-            super(SqlCompilerRetentionTest.engine);
-        }
-
-        private int getGenerationDepth() {
-            return codeGenerator.getGenerationDepth();
-        }
     }
 }

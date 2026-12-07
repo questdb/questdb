@@ -2804,6 +2804,41 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonLiteralStrideOrCastTimestampNoPushdown() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                        (100, '2022-01-01T00:00:00.000000Z'),
+                        (150, '2022-01-01T03:00:00.000000Z'),
+                        (200, '2022-01-01T06:00:00.000000Z')
+                    """);
+            final String reference = "SELECT dateadd('h', 2, timestamp) ts, price FROM trades WHERE timestamp > '2022-01-01T02:00:00.000000Z'";
+            final String expected = """
+                    ts\tprice
+                    2022-01-01T05:00:00.000000Z\t150.0
+                    2022-01-01T08:00:00.000000Z\t200.0
+                    """;
+            final String filter = " ts, price FROM trades) WHERE ts > '2022-01-01T04:00:00.000000Z'";
+            final String computedStride = "SELECT * FROM (SELECT dateadd('h', 1 + 1, timestamp)" + filter;
+            assertQuery(computedStride)
+                    .noLeakCheck()
+                    .withPlanContaining("filter: 2022-01-01T04:00:00.000000Z<", "Frame forward scan on: trades")
+                    .withPlanNotContaining("Interval forward scan")
+                    .returns(expected);
+            assertSqlCursors(reference, computedStride);
+            final String castTimestamp = "SELECT * FROM (SELECT dateadd('h', 2, timestamp::TIMESTAMP)" + filter;
+            assertQuery(castTimestamp)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter: 2022-01-01T04:00:00.000000Z<", "Frame forward scan on: trades")
+                    .withPlanNotContaining("Interval forward scan")
+                    .returns(expected);
+            assertSqlCursors(reference, castTimestamp);
+        });
+    }
+
+    @Test
     public void testNotInNullOffsetPushdownCompiles() throws Exception {
         // ts NOT IN NULL inverts to [Long.MIN_VALUE + 1, Long.MAX_VALUE] - a real lower bound one tick
         // above the NULL sentinel. Shifting it by the inverse offset underflows, which used to throw

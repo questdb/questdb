@@ -78,7 +78,6 @@ public final class SqlOptimiser implements Mutable {
     private static final String ACCESS_PATH_PLANNING = "access path planning";
     private static final String BINDING = "SqlBinder.bind";
     private final AccessPathPlanning accessPathPlanning;
-    private final AggregateInputOrder aggregateInputOrder;
     private final OptimiserContext context;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(12);
@@ -136,12 +135,13 @@ public final class SqlOptimiser implements Mutable {
         final ObjectPool<ProjectPlan> projects = planNodes.projects;
         final ObjectPool<SortPlan> sorts = planNodes.sorts;
         final ColumnReads columnReads = new ColumnReads();
+        passes.add(new SampleByLowering(planNodes, characterStore, takenNames));
         passes.add(new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
                 temporaries.joinDependencies, temporaries.longs), tmpConjuncts));
         passes.add(new Decorrelation(context, planNodes, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
                 tmpKeys, tmpSlaveKeys, tmpOrder, tmpPending, tmpPairs, tmpPlans, tmpSchema, tmpSteps, substitution, tmpColumnMap, takenNames, planReadIds));
-        aggregateInputOrder = new AggregateInputOrder(functionFactoryCache);
+        final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, columnIds);
         passes.add(new SumNormalisation(context, characterStore, columns, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
@@ -162,27 +162,20 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new TimestampEndpointLimit(constants, limits, sorts));
         passes.add(new NegativeLimitReversal(constants, sorts, tmpIndexes, tmpPlans));
         passes.add(new OrderPlanning(configuration, functionFactoryCache, columnIds));
-        operatorPlanning = new OperatorPlanning(configuration, context, planNodes, tmpValues, columnIds, tmpSteps);
+        operatorPlanning = new OperatorPlanning(configuration, context, planNodes);
         accessPathPlanning = new AccessPathPlanning(configuration, context, operatorPlanning, tmpConjuncts, tmpExpressions, tmpKeys, tmpValues);
         verifier = ParanoiaState.PLAN_PARANOIA_MODE
                 ? new PlanVerifier(tmpPlans, tmpSchema, columnIds, tmpSteps, tmpExpressions, tmpPairs) : null;
     }
 
+    /**
+     * Starts a statement: forgets the facts of the previous one, see {@link OptimiserContext#clear()}, along with the
+     * state of the passes. The compiler calls it before it binds the statement, when it empties the plan-node pools.
+     */
     @Override
     public void clear() {
-        tmpColumn.clear();
-        tmpColumnMap.clear();
-        tmpConjuncts.clear();
+        clearPasses();
         context.clear();
-        tmpOrder.clear();
-        tmpPairs.clear();
-        tmpPending.clear();
-        tmpPlanPath.clear();
-        tmpPlans.clear();
-        tmpProjection.clear();
-        tmpSteps.clear();
-        aggregateInputOrder.clear();
-        Misc.clearObjList(passes);
     }
 
     @TestOnly
@@ -194,11 +187,12 @@ public final class SqlOptimiser implements Mutable {
      * Rewrites a bound plan. Plan nodes the optimiser allocates stay valid until the pool owner empties
      * them, so one instance serves a statement and all of its nested sub-query plans. New columns take ids
      * from the statement's sequence, which no column of any level uses. The passes read the execution context
-     * through the {@link OptimiserContext} this method resets.
+     * through the {@link OptimiserContext} this method starts the query level of. {@code isTimestampRequired}: the
+     * statement consuming the plan requires its designated timestamp.
      */
-    public LogicalPlan optimise(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
-        clear();
-        context.of(executionContext);
+    public LogicalPlan optimise(LogicalPlan root, boolean isTimestampRequired, SqlExecutionContext executionContext) throws SqlException {
+        clearPasses();
+        context.of(executionContext, isTimestampRequired);
         if (verifier != null) {
             reachStage(root, PlanStage.BOUND, BINDING);
         }
@@ -219,7 +213,7 @@ public final class SqlOptimiser implements Mutable {
      * scan's access path, and rejects a plan the generator cannot build.
      */
     public void planAccessPaths(LogicalPlan root, int depth, boolean isTimestampRequired, SqlExecutionContext executionContext) throws SqlException {
-        context.of(executionContext);
+        context.of(executionContext, isTimestampRequired);
         if (verifier != null) {
             verifier.requireStage(root, PlanStage.REWRITTEN, ACCESS_PATH_PLANNING);
         }
@@ -259,6 +253,20 @@ public final class SqlOptimiser implements Mutable {
         pass.verify(rewritten, verifier);
         reachStage(rewritten, pass.getProducedStage(), pass.getName());
         return rewritten;
+    }
+
+    private void clearPasses() {
+        tmpColumn.clear();
+        tmpColumnMap.clear();
+        tmpConjuncts.clear();
+        tmpOrder.clear();
+        tmpPairs.clear();
+        tmpPending.clear();
+        tmpPlanPath.clear();
+        tmpPlans.clear();
+        tmpProjection.clear();
+        tmpSteps.clear();
+        Misc.clearObjList(passes);
     }
 
     /**

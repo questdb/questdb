@@ -174,8 +174,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     tmpSink, tmpIndexes, tmpValues, tmpLongs);
             this.aggregateGenerator = new AggregateFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,
                     entityColumnFilter, tmpIndexes, tmpValues, tmpMasterKeys, reduceTaskFactory);
-            this.joinGenerator = new JoinFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, expressionRewriter,
-                    asm, entityColumnFilter, reduceTaskFactory, tmpSink, temporaries.ids, tmpIndexes);
+            this.joinGenerator = new JoinFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,
+                    entityColumnFilter, reduceTaskFactory, tmpSink, temporaries.ids, tmpIndexes);
             this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, asm, tmpLongs);
             this.projectionGenerator = new ProjectionFactoryGenerator(functionInstantiator, characterStore);
             this.scanGenerator = new ScanFactoryGenerator(configuration, filterGenerator, latestByGenerator, functionInstantiator,
@@ -534,24 +534,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             case FilterPlan filter when residual != null && PlanToFactoryRules.fusedScan(filter) instanceof ScanPlan scan -> {
                 return scanGenerator.generateFiltered(frame, scan, residual, null, executionContext);
             }
+            case FilterPlan filter when filter.getAlgorithm() == FilterPlan.Algorithm.WINDOW_KEEP_FLAG -> {
+                final WindowPlan window = PlanToFactoryRules.generatedWindow(input);
+                return copyRows(input, verifiedOperator(input, windowGenerator.generateWindow(frame, window,
+                        input instanceof ProjectPlan project ? project : null, true, executionContext)));
+            }
             case LimitPlan limit when limit.getApplication() == LimitPlan.Application.MASTER_SUFFIX -> {
                 return generateMasterSuffixLimit(frame, limit, executionContext);
             }
             case LimitPlan limit when input instanceof DistinctPlan distinct ->
                     base = copyRows(distinct, verifiedOperator(distinct, aggregateGenerator.generateDistinct(frame, distinct, limit, executionContext)));
             default -> base = generate(frame, input, executionContext);
-        }
-        if (plan instanceof FilterPlan filter) {
-            final boolean isFused;
-            try {
-                isFused = WindowFactoryGenerator.fuseKeepFlagFilter(filter, base);
-            } catch (Throwable th) {
-                Misc.free(base, th);
-                throw th;
-            }
-            if (isFused) {
-                return base;
-            }
         }
         switch (plan) {
             case FilterPlan filter -> {
@@ -572,7 +565,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                 }
                 return filterGenerator.generate(frame, residual, input.getOutput(), base, predicate, placementLo,
-                        executionContext, LogicalPlans.hasUpdateScan(filter.getChild()), filter.getAlgorithm(), null, false);
+                        executionContext, LogicalPlans.hasUpdateScan(filter.getChild()), filter.getAlgorithm());
             }
             case ProjectPlan project -> {
                 return projectionGenerator.generateProjection(frame, project, base, executionContext);
@@ -635,9 +628,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      */
     RecordCursorFactory generateOperator(GenerationFrame frame, LogicalPlan plan, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory factory = switch (plan) {
-            case WindowPlan window -> windowGenerator.generateWindow(frame, window, null, executionContext);
+            case WindowPlan window -> windowGenerator.generateWindow(frame, window, null, false, executionContext);
             case ProjectPlan project when PlanToFactoryRules.generatedWindow(project) instanceof WindowPlan window ->
-                    windowGenerator.generateWindow(frame, window, project, executionContext);
+                    windowGenerator.generateWindow(frame, window, project, false, executionContext);
             case ProjectPlan project when PlanToFactoryRules.generatedWindowJoin(project) instanceof WindowJoinPlan windowJoin ->
                     joinGenerator.generateWindowJoin(frame, windowJoin, project, executionContext);
             case LatestByPlan latest when PlanToFactoryRules.latestByScan(latest) instanceof ScanPlan scan ->
@@ -653,8 +646,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             case DistinctPlan distinct -> aggregateGenerator.generateDistinct(frame, distinct, null, executionContext);
             case LimitPlan limit when LogicalPlans.hasSortUnderStableProjects(limit.getChild()) ->
                     sortGenerator.generateSortedLimit(frame, limit.getChild(), limit, executionContext);
-            case AggregatePlan aggregate when PlanToFactoryRules.postingDistinctScan(aggregate) instanceof ScanPlan scan ->
-                    scanGenerator.generatePostingDistinct(frame, aggregate, scan, executionContext);
             case AggregatePlan aggregate -> aggregateGenerator.generateAggregate(frame, aggregate, executionContext);
             case DomainReadPlan read -> generateDomainRead(frame, read, executionContext);
             case SourceReadPlan read -> generateSourceRead(frame, read, executionContext);
@@ -666,6 +657,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             default -> generateUnary(frame, plan, executionContext);
         };
         return verifiedOperator(plan, factory);
+    }
+
+    /**
+     * Builds the DISTINCT of the single SYMBOL key of the aggregate from the posting index its scan reads, see
+     * {@link PlanToFactoryRules.AggregateFactory#POSTING_DISTINCT}.
+     */
+    RecordCursorFactory generatePostingDistinct(GenerationFrame frame, AggregatePlan aggregate, SqlExecutionContext executionContext)
+            throws SqlException {
+        return scanGenerator.generatePostingDistinct(frame, aggregate, PlanToFactoryRules.postingDistinctScan(aggregate), executionContext);
     }
 
     /**

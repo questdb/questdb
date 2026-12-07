@@ -142,6 +142,41 @@ public class MixedJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTemporalJoinShorthandUnderAnyNames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tj_t (ts TIMESTAMP, x INT, k LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tj_t VALUES ('2024-01-01T00:00:00Z', 1, 5), ('2024-01-01T00:00:01Z', 2, 6)");
+            execute("CREATE TABLE tj_v (ts TIMESTAMP, k LONG, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tj_v VALUES ('2023-12-31T00:00:00Z', 5, 10), ('2023-12-31T00:00:01Z', 6, 20)");
+            final String[][] joins = {
+                    {"tj_t \"\"\"a\"\"\"", "tj_v \"\"\"b\"\"\"", "k"},
+                    {"tj_t \"a\"\"b\"", "tj_v \"c\"\"d\"", "k"},
+                    {"tj_t \"a.b\"", "tj_v \"c.d\"", "k"},
+                    {"tj_t \"Select\"", "tj_v \"From\"", "\"K\""},
+                    {"(SELECT ts, x, k \"k.k\" FROM tj_t) a", "(SELECT ts, y, k \"k.k\" FROM tj_v) b", "\"k.k\""},
+                    {"(SELECT ts, x, k \"k\"\"k\" FROM tj_t) \"a.b\"", "(SELECT ts, y, k \"k\"\"k\" FROM tj_v) \"\"\"b\"\"\"", "\"k\"\"k\""},
+            };
+            for (String kind : new String[]{"ASOF", "LT", "SPLICE"}) {
+                final String reference = "SELECT x, y FROM tj_t a " + kind + " JOIN tj_v b ON (k)";
+                if (!"SPLICE".equals(kind)) {
+                    assertQuery(reference)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    x\ty
+                                    1\t10
+                                    2\t20
+                                    """);
+                }
+                for (String[] join : joins) {
+                    assertSqlCursors(reference, "SELECT x, y FROM " + join[0] + " " + kind + " JOIN " + join[1] + " ON (" + join[2] + ")");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testTemporalJoinsConsumeIntermediateTimestampAndHiddenColumns() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

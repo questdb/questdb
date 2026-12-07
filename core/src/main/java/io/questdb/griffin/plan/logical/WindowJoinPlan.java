@@ -130,6 +130,23 @@ public final class WindowJoinPlan extends LogicalPlan {
         visitor.fact("isEmpty", isEmpty);
     }
 
+    /**
+     * An aggregate column of a step reads its aggregate; a master column passes on.
+     */
+    @Override
+    public void visitOutputReads(int outputIndex, PlanExpressionVisitor visitor) {
+        final int columnId = getOutput().getColumnId(outputIndex);
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            final WindowJoinStep step = steps.getQuick(i);
+            final int index = step.getAggregateColumnIds().indexOf(columnId, 0, step.getAggregateColumnIds().size());
+            if (index >= 0) {
+                visitor.visitExpression(step.getAggregates().getQuick(index));
+                return;
+            }
+        }
+        visitPassedRead(outputIndex, visitor);
+    }
+
     @Override
     public void visitReads(PlanExpressionVisitor visitor) {
         for (int i = 0, n = steps.size(); i < n; i++) {

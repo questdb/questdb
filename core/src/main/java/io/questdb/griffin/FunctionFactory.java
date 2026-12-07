@@ -241,10 +241,15 @@ public interface FunctionFactory {
      * that does not stand in for one of its arguments. Only the values of constant arguments may be read; the others
      * can be placeholders. The default answers true only when no argument is a constant value, so a call with
      * constant arguments is constructed while binding.
+     * <p>
+     * The method leaves {@code args} and {@code argPositions} as it found them: it closes, replaces and moves none of
+     * the arguments, unlike {@link #newInstance}, which may. The binder then constructs the call over the same
+     * arguments when the answer is false, and closes them when the method raises an error. A fold that the method
+     * shares with {@link #newInstance} therefore frees the arguments in {@link #newInstance} only.
      *
      * @param position      the position of the call in the SQL statement
-     * @param args          the arguments {@link #newInstance} would receive, never modified
-     * @param argPositions  the positions of the arguments in the SQL statement
+     * @param args          the arguments {@link #newInstance} would receive, left as they are
+     * @param argPositions  the positions of the arguments in the SQL statement, left as they are
      * @param configuration the configuration {@link #newInstance} would receive
      * @return true when the call can be constructed later with the same outcome
      * @throws SqlException the error {@link #newInstance} raises for these arguments
@@ -384,6 +389,111 @@ public interface FunctionFactory {
     }
 
     /**
+     * The match a call of the function tests between its first argument and its second, see {@link PatternMatch}.
+     * The planner reads it from a bound call:
+     * <ul>
+     *     <li>an index on a SYMBOL column answers a LIKE, a regular expression and its negation;</li>
+     *     <li>the prefixes of a GeoHash column answer within();</li>
+     *     <li>a regular expression on a join key holds for the key it equals.</li>
+     * </ul>
+     *
+     * @return the match the function tests, or {@link PatternMatch#NONE}
+     */
+    default PatternMatch getPatternMatch() {
+        return PatternMatch.NONE;
+    }
+
+    /**
+     * Whether the function {@link #newInstance} builds for a call over an array column depends on how the input lays
+     * the column out, beyond the column's type: such a function, built while binding, cannot serve the final input of
+     * the query, so the instantiator builds the call again under that input. Array access, slicing and dim_length()
+     * declare it.
+     *
+     * @return true when the built function depends on the layout of an array column
+     */
+    default boolean isArrayColumnLayoutSensitive() {
+        return false;
+    }
+
+    /**
+     * Whether the scalar function the factory builds aggregates, element by element, the arrays its variadic
+     * arguments pass, as array_elem_sum(arr1, arr2) does. Its signature declares no array type for those arguments,
+     * and a GROUP BY expression may call it where the aggregate of the same name would aggregate rows.
+     *
+     * @return true when the function aggregates its array arguments element by element
+     */
+    default boolean isArrayElementWiseScalar() {
+        return false;
+    }
+
+    /**
+     * Whether the window function the factory builds aggregates the rows of its frame as the group by function of the
+     * same name aggregates the rows of a group, so its value over a frame does not depend on the order of the frame's
+     * rows, as sum() and count() over a window do. A window function that reads rows by their position, as
+     * row_number(), lag() and first_value() do, or that requires its window to order the rows, declares false.
+     *
+     * @return true when the window function aggregates its frame regardless of the order of its rows
+     */
+    default boolean isFrameAggregate() {
+        return false;
+    }
+
+    /**
+     * Whether the group by function the factory builds is a {@link io.questdb.griffin.engine.functions.groupby.GroupingFunction},
+     * whose value the grouping set of the row decides rather than the rows of the group, as GROUPING() and
+     * GROUPING_ID() are.
+     *
+     * @return true when the function reports which of its arguments the grouping set of the row rolls up
+     */
+    default boolean isGroupingSetIndicator() {
+        return false;
+    }
+
+    /**
+     * Whether every function the factory builds returns NULL when any of its arguments is NULL, as arithmetic over
+     * numbers does. Decorrelation reads it: such a call over the NULL a LEFT join produces where it finds no row is
+     * NULL itself, so the join's NULL stands for its value.
+     *
+     * @return true when the function returns NULL whenever an argument is NULL
+     */
+    default boolean isNullPropagating() {
+        return false;
+    }
+
+    /**
+     * Whether the window function takes the value of its argument at the last row of its frame and accumulates
+     * nothing, as last_value() does. Respecting nulls, it reads the row its frame ends at, so over a frame that ends
+     * at the current row its value is the argument of the row it is handed, whatever row the frame starts at; ignoring
+     * nulls, it scans back from that row. {@link FunctionFactoryCache#isFrameEndValue} reads it by name.
+     *
+     * @return true when the window function's value is its argument at the last row of its frame
+     */
+    default boolean isFrameEndValue() {
+        return false;
+    }
+
+    /**
+     * Whether the window function reads rows after the current row whatever its frame, as lead() does, so its value
+     * for a row waits on the rows that follow it. {@link FunctionFactoryCache#isLookingAhead} reads it by name.
+     *
+     * @return true when the window function reads rows after the current row
+     */
+    default boolean isLookingAhead() {
+        return false;
+    }
+
+    /**
+     * Whether the window function counts the rows, or the groups of peer rows, of its partition up to the current row
+     * whatever its frame, as row_number(), rank() and dense_rank() do, so its value for a row depends on every row
+     * before it in the partition. {@link FunctionFactoryCache#isPrefixCount} reads it by name.
+     *
+     * @return true when the window function's value is a count over the rows of its partition up to the current row
+     */
+    default boolean isPrefixCount() {
+        return false;
+    }
+
+    /**
      * Creates a new instance of the function. In the process of doing so, it must
      * carefully manage the lifecycle of the functions supplied in the {@code args}
      * list. These are the rules:
@@ -448,6 +558,19 @@ public interface FunctionFactory {
 
     default boolean supportImplicitCastCharToStr() {
         return true;
+    }
+
+    /**
+     * Checks the type of the first column of the sub-query that a call takes as its argument {@code argIndex}, the
+     * column a function reads the sub-query's values from. The binder calls it for each sub-query argument as it binds
+     * the call, so that the error points at that column.
+     *
+     * @param argIndex   the index of the sub-query among the arguments of the call
+     * @param columnType the type of the first column of the sub-query
+     * @param position   the position of that column in the SQL text
+     * @throws SqlException when the function cannot read values of the type
+     */
+    default void validateCursorColumn(int argIndex, int columnType, int position) throws SqlException {
     }
 
     default boolean variadicTypeSupportUndefinedBindVariables(int argCount) {
@@ -594,6 +717,32 @@ public interface FunctionFactory {
          * symbol key does.
          */
         LAST
+    }
+
+    /**
+     * The match a call tests between its first argument and its second, see {@link #getPatternMatch}.
+     */
+    enum PatternMatch {
+        /**
+         * The call tests no such match.
+         */
+        NONE,
+        /**
+         * The text matches a LIKE pattern, as LIKE and ILIKE test.
+         */
+        LIKE,
+        /**
+         * The text matches a regular expression, as {@code ~} tests.
+         */
+        REGEX,
+        /**
+         * The text does not match a regular expression, as {@code !~} tests: the negation of {@link #REGEX}.
+         */
+        NOT_REGEX,
+        /**
+         * The GeoHash lies within one of the prefixes the other arguments spell, as within() tests.
+         */
+        GEOHASH_PREFIX
     }
 
     /**

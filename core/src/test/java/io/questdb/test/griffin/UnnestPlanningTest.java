@@ -393,6 +393,9 @@ public class UnnestPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM lp_unnest t,UNNEST(other.a) u,lp_unnest other").noLeakCheck().fails(33, "Invalid column: other.a");
             assertQuery("SELECT * FROM lp_unnest t,UNNEST(unknown.a) u").noLeakCheck().fails(33, "Invalid column: unknown.a");
             assertQuery("SELECT * FROM lp_unnest t,UNNEST(unknown.\"a.b\") u").noLeakCheck().fails(33, "Invalid column: unknown.\"a.b\"");
+            assertQuery("SELECT * FROM lp_unnest t,UNNEST(ARRAY[t.j, t.a]) u").noLeakCheck().fails(44, "mixed array and non-array elements");
+            final String outerElement = "SELECT * FROM lp_unnest o, LATERAL (SELECT max(value) FROM UNNEST(ARRAY[o.j, o.a]))";
+            assertQuery(outerElement).noLeakCheck().fails(outerElement.indexOf("o.a"), "mixed array and non-array elements");
             assertQuery("SELECT * FROM UNNEST(1) u").noLeakCheck().fails(21, "array type expected in UNNEST, got INT");
             assertQuery("SELECT missing FROM lp_unnest t,UNNEST(t.a) u").noLeakCheck().fails(7, "Invalid column: missing");
             assertQuery("SELECT value FROM lp_unnest t,UNNEST(t.a) u,UNNEST(t.b) v").noLeakCheck().fails(7, "Ambiguous column [name=value]");

@@ -10676,6 +10676,23 @@ public class WindowFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedWindowCallsWithoutOverFail() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertQuery("SELECT sum(row_number() + 1) OVER (ORDER BY ts) FROM t")
+                    .noLeakCheck()
+                    .fails(11, "window function called in non-window context, make sure to add OVER clause");
+            // of two such calls, the error names the one the binder meets first, the right operand
+            assertQuery("SELECT sum(row_number() + row_number()) OVER (ORDER BY ts) FROM t")
+                    .noLeakCheck()
+                    .fails(26, "window function called in non-window context, make sure to add OVER clause");
+            assertQuery("SELECT sum(row_number() + rank()) OVER (ORDER BY ts) FROM t")
+                    .noLeakCheck()
+                    .fails(26, "window function called in non-window context, make sure to add OVER clause");
+        });
+    }
+
+    @Test
     public void testNestedWindowFunctionArithmeticWithColumnAndAlias() throws Exception {
         // Test arithmetic of two nested window functions where one uses column and other uses alias.
         // SELECT x as a, sum(sum(x) OVER ()) OVER () + sum(sum(a) OVER ()) OVER () FROM x

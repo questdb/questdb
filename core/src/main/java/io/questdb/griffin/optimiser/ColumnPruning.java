@@ -351,11 +351,8 @@ final class ColumnPruning implements OptimiserPass {
                 return;
             }
             case SampleByPlan sample -> {
-                // FILL values follow the aggregates by position.
-                if (sample.getFillModes().size() == 0) {
-                    columnReads.retainOutputs(sample);
-                    pruneOutput(sample);
-                }
+                columnReads.retainOutputs(sample);
+                pruneOutput(sample);
                 columnReads.collectInputReads(sample);
                 pruneColumns(sample.getChild());
                 return;
@@ -590,9 +587,13 @@ final class ColumnPruning implements OptimiserPass {
         final ObjList<BoundExpression> keys = grouping == null ? null : grouping.getGroupingExpressions();
         final int keyCount = keys == null ? 0 : keys.size();
         int keptKeyCount = 0;
+        int bucketKeyIndex = -1;
         final ObjList<FunctionExpression> aggregates = grouping == null ? null : grouping.getAggregates();
         for (int index = 0, n = retainedColumnIndexes.size(); index < n; index++) {
             final int i = retainedColumnIndexes.getQuick(index);
+            if (grouping != null && i == grouping.getBucketKeyIndex()) {
+                bucketKeyIndex = keptKeyCount;
+            }
             if (indexes != null) {
                 indexes.setQuick(index, indexes.getQuick(i));
             }
@@ -624,6 +625,7 @@ final class ColumnPruning implements OptimiserPass {
         }
         if (keys != null) {
             keys.setPos(keptKeyCount);
+            grouping.setBucketKeyIndex(bucketKeyIndex);
         }
         if (aggregates != null) {
             while (aggregates.size() > output.getColumnCount() - keptKeyCount) {
@@ -814,12 +816,7 @@ final class ColumnPruning implements OptimiserPass {
     private void removeWindow(WindowPlan window) throws SqlException {
         final LogicalPlan input = window.getChild();
         final int depth = pruneAncestors.size();
-        final LogicalPlan parent = pruneAncestors.getQuick(depth - 2);
-        for (int i = 0, n = parent.inputCount(); i < n; i++) {
-            if (parent.inputAt(i) == window) {
-                parent.replaceInput(i, input);
-            }
-        }
+        pruneAncestors.getQuick(depth - 2).replaceInput(window, input);
         pruneAncestors.setQuick(depth - 1, input);
         pruneColumns0(input);
     }

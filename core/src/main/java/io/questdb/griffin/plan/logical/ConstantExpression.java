@@ -518,8 +518,9 @@ public final class ConstantExpression extends BoundExpression {
         return this;
     }
 
-    public void withTimestampText(CharSequence text) {
+    public ConstantExpression withTimestampText(CharSequence text) {
         assert ColumnType.isTimestamp(getDataType());
         value = text;
+        return this;
     }
 }

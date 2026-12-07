@@ -27,10 +27,12 @@ package io.questdb.griffin;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -96,6 +98,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LongObjHashMap;
@@ -104,6 +107,8 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Turns bound expressions into executable functions for the generator: adopts each prepared root once, rebuilds
@@ -128,7 +133,6 @@ public final class FunctionInstantiator implements Mutable {
             return EmptySymbolMapReader.INSTANCE;
         }
     };
-    private final SqlCompilerImpl compiler;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final ObjectPool<InstantiationArguments> instantiations;
     private final LongObjHashMap<TableColumnMetadata> nullProbeColumnMetadata = new LongObjHashMap<>();
@@ -144,23 +148,49 @@ public final class FunctionInstantiator implements Mutable {
     private final FunctionResolver resolver;
     private final ObjList<CursorExpression> sharedBoundCursors = new ObjList<>();
     private final ObjList<ScalarTimestampBoundHolder> sharedBoundHolders = new ObjList<>();
+    private final SubqueryCompiler subqueryCompiler;
     private int bindingDepth;
     private final ExpressionVisitor sharedBoundCursorReads = expression -> expression instanceof CursorExpression cursor
             && sharedBoundCursors.indexOf(cursor) >= 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private int workerCloneDepth;
 
     /**
-     * Instantiates for the compiler's binder, adopting from the statement's preparations; a query generates at the
+     * Instantiates for the planner's binder, adopting from the statement's preparations; a query generates at the
      * nesting depth the scope stack enters. The NULL probe schema is borrowed for single predicates only.
      */
-    public FunctionInstantiator(SqlCompilerImpl compiler, FunctionResolver resolver, PreparedFunctions prepared, OutputSchema nullProbeSchema,
+    public FunctionInstantiator(SubqueryCompiler subqueryCompiler, FunctionResolver resolver, PreparedFunctions prepared, OutputSchema nullProbeSchema,
                                 int minRetainedInstantiations) {
-        this.compiler = compiler;
+        this.subqueryCompiler = subqueryCompiler;
         this.instantiations = new ObjectPool<>(InstantiationArguments::new, 8, minRetainedInstantiations);
         this.resolver = resolver;
         this.prepared = prepared;
         this.nullProbeSchema = nullProbeSchema;
         this.nullProbeRecord = new VirtualRecord(nullProbeConstants);
+    }
+
+    /**
+     * Configures the window context of {@code executionContext} for a function of the window {@code spec}, whose rows
+     * arrive in {@code scanDirection}: the partition keys of {@code keyTypes}, which {@code partitionRecord} computes
+     * and {@code partitionSink} copies, null without keys, then the order and frame of the window, over an input whose
+     * designated timestamp is column {@code timestampIndex} of {@code timestampType}.
+     */
+    public static void configureWindowContext(
+            SqlExecutionContext executionContext,
+            WindowSpec spec,
+            @Nullable VirtualRecord partitionRecord,
+            @Nullable RecordSink partitionSink,
+            @Transient ColumnTypes keyTypes,
+            int scanDirection,
+            int timestampIndex,
+            int timestampType
+    ) throws SqlException {
+        final boolean isOrdered = spec.getOrderByColumnIds().size() > 0;
+        executionContext.configureWindowContext(partitionRecord, partitionSink, keyTypes, isOrdered, scanDirection,
+                isOrdered ? spec.getOrderByPositions().getQuick(0) : -1, spec.getFramingMode(),
+                spec.getRowsLo(), spec.getRowsLoExprTimeUnit(), spec.getRowsLoExprPos(), spec.getRowsLoKindPos(),
+                spec.getRowsHi(), spec.getRowsHiExprTimeUnit(), spec.getRowsHiExprPos(), spec.getRowsHiKindPos(),
+                spec.getExclusionKind(), spec.getExclusionKindPos(), timestampIndex, timestampType, spec.isIgnoreNulls(),
+                spec.getNullsDescPos());
     }
 
     /**
@@ -262,7 +292,7 @@ public final class FunctionInstantiator implements Mutable {
         final int cloneDepth = workerCloneDepth;
         workerCloneDepth = 0;
         try {
-            return compiler.generateSubquery(cursor.getSubquery(), executionContext);
+            return subqueryCompiler.generateSubquery(cursor.getSubquery(), executionContext);
         } finally {
             workerCloneDepth = cloneDepth;
         }
@@ -543,7 +573,7 @@ public final class FunctionInstantiator implements Mutable {
      * Gives each column the predicate reads its own NULL probe column, and stops at a part that may take another value
      * in another execution, see {@link #isNullRejecting}.
      */
-    private int addNullProbeColumn(BoundExpression expression) {
+    private TreeWalk addNullProbeColumn(BoundExpression expression) {
         switch (expression) {
             case ColumnExpression column -> {
                 if (nullProbeSchema.getColumnIndexById(column.getColumnId()) < 0) {

@@ -34,5 +34,5 @@ public interface ExpressionVisitor {
     /**
      * Visits a node before its arguments and returns a {@link TreeWalk} action.
      */
-    int visit(BoundExpression expression);
+    TreeWalk visit(BoundExpression expression);
 }
