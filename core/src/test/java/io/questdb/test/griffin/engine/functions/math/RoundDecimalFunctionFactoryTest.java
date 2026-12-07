@@ -26,8 +26,6 @@ package io.questdb.test.griffin.engine.functions.math;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.engine.functions.constants.Decimal128Constant;
 import io.questdb.griffin.engine.functions.constants.Decimal16Constant;
@@ -43,6 +41,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -110,60 +109,19 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testRoundBindVariableScale() throws Exception {
+        // one factory reads the bound scale on every execution
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (d DECIMAL(10,3))");
             execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
-            bindVariableService.setInt(0, 1);
             assertQuery("SELECT round(d, $1) r FROM t")
                     .noLeakCheck()
                     .expectSize()
-                    .returns("""
-                            r
-                            123.500
-                            -123.500
-                            
-                            """);
-            try (RecordCursorFactory factory = select("SELECT round(d, $1) r FROM t")) {
-                assertRows(
-                        factory,
-                        """
-                                r
-                                123.500
-                                -123.500
-                                
-                                """
-                );
-                bindVariableService.setInt(0, -1);
-                assertRows(
-                        factory,
-                        """
-                                r
-                                120.000
-                                -120.000
-                                
-                                """
-                );
-                bindVariableService.setInt(0, 5);
-                assertRows(
-                        factory,
-                        """
-                                r
-                                123.456
-                                -123.456
-                                
-                                """
-                );
-                bindVariableService.setInt(0, Numbers.INT_NULL);
-                assertRows(
-                        factory,
-                        """
-                                r
-                                
-                                
-                                
-                                """
-                );
-            }
+                    .assertBinds(new ObjList<>(
+                            scaleCase(1, "r\n123.500\n-123.500\n\n"),
+                            scaleCase(-1, "r\n120.000\n-120.000\n\n"),
+                            scaleCase(5, "r\n123.456\n-123.456\n\n"),
+                            scaleCase(Numbers.INT_NULL, "r\n\n\n\n")
+                    ));
         });
     }
 
@@ -224,16 +182,15 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testRoundConstantValueBindVariableScale() throws Exception {
-        assertMemoryLeak(() -> {
-            bindVariableService.setInt(0, 2);
-            try (RecordCursorFactory factory = select("SELECT round(123.456m, $1) r")) {
-                assertRows(factory, "r\n123.460\n");
-                bindVariableService.setInt(0, -2);
-                assertRows(factory, "r\n100.000\n");
-                bindVariableService.setInt(0, Numbers.INT_NULL);
-                assertRows(factory, "r\n\n");
-            }
-        });
+        // a constant value with a bind-variable scale is not a constant, so each execution rounds
+        // with the scale bound at that time
+        assertQuery("SELECT round(123.456m, $1) r")
+                .expectSize()
+                .assertBinds(new ObjList<>(
+                        scaleCase(2, "r\n123.460\n"),
+                        scaleCase(-2, "r\n100.000\n"),
+                        scaleCase(Numbers.INT_NULL, "r\n\n")
+                ));
     }
 
     @Test
@@ -956,28 +913,13 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (d DECIMAL(10,3))");
             execute("INSERT INTO t VALUES (123.456m), (-123.456m), (NULL)");
-            bindVariableService.setStr(0, "{\"s\":2}");
-            try (RecordCursorFactory factory = select("SELECT round(d, json_extract($1, '$.s')::int) r FROM t")) {
-                assertRows(
-                        factory,
-                        """
-                                r
-                                123.460
-                                -123.460
-                                
-                                """
-                );
-                bindVariableService.setStr(0, "{\"s\":0}");
-                assertRows(
-                        factory,
-                        """
-                                r
-                                123.000
-                                -123.000
-                                
-                                """
-                );
-            }
+            assertQuery("SELECT round(d, json_extract($1, '$.s')::int) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(new ObjList<>(
+                            BindVarTuple.ok("scale 2", "r\n123.460\n-123.460\n\n", binds -> binds.setStr(0, "{\"s\":2}")),
+                            BindVarTuple.ok("scale 0", "r\n123.000\n-123.000\n\n", binds -> binds.setStr(0, "{\"s\":0}"))
+                    ));
         });
     }
 
@@ -1232,11 +1174,9 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
         );
     }
 
-    private static void assertRows(RecordCursorFactory factory, String expected) throws Exception {
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            println(factory, cursor);
-        }
-        Assert.assertEquals(expected, sink.toString());
+    // binds the rounding scale to $1
+    private static BindVarTuple scaleCase(int scale, String expected) {
+        return BindVarTuple.ok("scale " + scale, expected, binds -> binds.setInt(0, scale));
     }
 
     private void createDynamicFunctionAndAssert(Function arg, int scale, long expectedValue, int expectedType) {

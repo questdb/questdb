@@ -30,9 +30,10 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.engine.orderby.LimitedSizeSortedLightRecordCursorFactory;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -55,7 +56,10 @@ import java.util.function.UnaryOperator;
 @RunWith(Parameterized.class)
 public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     private static final String JSON_ABC = "{\"p\":\"abc\"}";
-    private static final String JSON_LIMITS = "{\"n\":2,\"lo\":1,\"hi\":3}";
+    // The LIMIT tests take each limit as the length of one of these strings. length() reads the
+    // VARCHAR json_extract(), whose buffers the memory check sees; json_extract(...)::int becomes
+    // the INT extractor, which allocates no buffer.
+    private static final String JSON_LIMITS = "{\"n\":\"ab\",\"lo\":\"a\",\"hi\":\"abc\"}";
     private static final String JSON_XYZ = "{\"p\":\"xyz\"}";
     private final boolean isParallel;
 
@@ -136,8 +140,9 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     @Test
     public void testFilterInitFailsAfterExtractInitialized() throws Exception {
         // Rebinding $2 as INT makes init() of the IN list fail after json_extract() allocated its
-        // buffers. The next cursor of the same factory runs with a valid value and closes with
-        // nothing kept, and the factory frees everything when it closes.
+        // buffers. The factory may keep those buffers until it runs again or closes, but a repeated
+        // failure reuses them instead of allocating more, the next successful cursor closes with
+        // nothing kept, and a factory that closes right after a failure frees everything.
         final String query = "SELECT s FROM t WHERE v ~ json_extract($1, '$.p') AND s IN ($2, 'none')";
         assertMemoryLeak(() -> {
             createTable();
@@ -147,23 +152,28 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 assertFactoryRows(factory, "s\nzabcz\n");
                 final long memoryBeforeFailure = QueryAssertion.getMemUsedByFactories();
 
-                bindVariableService.clear();
-                bindVariableService.setStr(0, JSON_ABC);
-                bindVariableService.setInt(1, 30);
-                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("the IN list must reject an INT value");
-                } catch (SqlException e) {
-                    Assert.assertEquals(query.indexOf("$2"), e.getPosition());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible types: INT -> SYMBOL");
-                }
+                assertInitFails(factory, query);
+                final long keptByFirstFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                assertInitFails(factory, query);
+                final long keptBySecondFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                Assert.assertTrue(
+                        "the second failure grows the kept memory from " + keptByFirstFailure + " to " + keptBySecondFailure + " bytes",
+                        keptBySecondFailure - keptByFirstFailure <= 64 * 1024
+                );
 
                 bindVariableService.clear();
                 bindVariableService.setStr(0, JSON_ABC);
                 bindVariableService.setStr(1, "abc");
                 assertFactoryRows(factory, "s\nabc\n");
-                // the buffers the failed init() allocated are gone too
                 final long kept = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
-                Assert.assertTrue("the factory keeps " + kept + " bytes", kept <= 64 * 1024);
+                Assert.assertTrue("the factory keeps " + kept + " bytes after the next execution", kept <= 64 * 1024);
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, JSON_ABC);
+            bindVariableService.setStr(1, "zabcz");
+            try (RecordCursorFactory factory = select(query)) {
+                assertInitFails(factory, query);
             }
         });
     }
@@ -286,19 +296,14 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     @Test
     public void testFilterReusedWithChangedBindVariable() throws Exception {
         // the second cursor of the same factory must re-create the buffers the first one released
-        assertMemoryLeak(() -> {
-            createTable();
-            bindVariableService.setStr(0, JSON_ABC);
-            try (RecordCursorFactory factory = select("SELECT s FROM t WHERE v ~ json_extract($1, '$.p')")) {
-                assertFactoryRows(factory, "s\nabc\nzabcz\n");
-                bindVariableService.setStr(0, JSON_XYZ);
-                assertFactoryRows(factory, "s\nxyz\n");
-                bindVariableService.setStr(0, "{\"q\":1}");
-                assertFactoryRows(factory, "s\n");
-                bindVariableService.setStr(0, JSON_ABC);
-                assertFactoryRows(factory, "s\nabc\nzabcz\n");
-            }
-        });
+        assertBindsWithTable(
+                "SELECT s FROM t WHERE v ~ json_extract($1, '$.p')",
+                UnaryOperator.identity(),
+                jsonCase(JSON_ABC, "s\nabc\nzabcz\n"),
+                jsonCase(JSON_XYZ, "s\nxyz\n"),
+                jsonCase("{\"q\":1}", "s\n"),
+                jsonCase(JSON_ABC, "s\nabc\nzabcz\n")
+        );
     }
 
     @Test
@@ -383,13 +388,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
 
     @Test
     public void testGroupByNotKeyedWithFilter() throws Exception {
+        // count(v) keeps the filter inside the GROUP BY; count() would plan a Count over a filter
         assertWithTable(
-                "SELECT count() c FROM t WHERE json_extract(v, '$.p') = 'abc'",
+                "SELECT count(v) c FROM t WHERE json_extract(v, '$.p') = 'abc'",
                 """
                         c
                         1
                         """,
-                a -> a.noRandomAccess().expectSize()
+                a -> a.noRandomAccess().expectSize().withPlanContaining(
+                        isParallel ? "Async Group By" : "GroupBy",
+                        isParallel ? "filter: json_extract()='abc'" : "Filter filter: json_extract()='abc'"
+                )
         );
     }
 
@@ -616,15 +625,13 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                     Assert.assertTrue("the executed insert keeps " + kept + " bytes", kept <= 64 * 1024);
                 }
             }
-            printSql("SELECT s, v FROM t WHERE ts = '2024-01-03T00:00:00.000000Z'");
-            TestUtils.assertEquals(
-                    """
+            assertQuery("SELECT s, v FROM t WHERE ts = '2024-01-03T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .returns("""
                             s\tv
                             abc\tabc
                             xyz\txyz
-                            """,
-                    sink
-            );
+                            """);
         });
     }
 
@@ -651,7 +658,9 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         abc
                         xyz
                         """,
-                q -> q.withPlanContaining(isParallel ? "limit: 3" : "Limit value: length(json_extract())[3]")
+                q -> isParallel
+                        ? q.withPlanContaining("Async JIT Filter", "limit: 3")
+                        : q.withPlanContaining("Limit value: length(json_extract())[3]")
         );
     }
 
@@ -676,8 +685,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     @Test
     public void testLimitExtract() throws Exception {
         assertLimit(
-                "SELECT s FROM t LIMIT json_extract($1, '$.n')::int",
-                "Limit value: json_extract()[2]",
+                "SELECT s FROM t LIMIT length(json_extract($1, '$.n'))",
+                "Limit value: length(json_extract())[2]",
                 """
                         s
                         abc
@@ -688,26 +697,29 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
 
     @Test
     public void testLimitNullExtract() throws Exception {
-        // a NULL limit returns every row
+        // a NULL limit returns every row; json_extract() returns NULL for the missing $.n,
+        // length() of NULL is -1, and nullif() turns that into a NULL limit
         assertWithJson(
-                "{\"n\":null}",
-                "SELECT s FROM t LIMIT json_extract($1, '$.n')::int",
+                "{}",
+                "SELECT s FROM t LIMIT nullif(length(json_extract($1, '$.n')), -1)",
                 """
                         s
                         abc
                         xyz
                         zabcz
-                        
+
                         """,
-                q -> q.expectSize().withPlanContaining("Limit value: json_extract()[null]").withPlanNotContaining("skip-rows")
+                q -> q.expectSize()
+                        .withPlanContaining("Limit value: nullif(length(json_extract()),-1)[null]")
+                        .withPlanNotContaining("skip-rows")
         );
     }
 
     @Test
     public void testLimitRangeExtract() throws Exception {
         assertLimit(
-                "SELECT s FROM t LIMIT json_extract($1, '$.lo')::int, json_extract($1, '$.hi')::int",
-                "Limit left: json_extract()[1] right: json_extract()[3]",
+                "SELECT s FROM t LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))",
+                "Limit left: length(json_extract())[1] right: length(json_extract())[3]",
                 """
                         s
                         xyz
@@ -723,30 +735,22 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable();
             final String[] queries = {
-                    "SELECT s FROM t LIMIT json_extract($1, '$.n')::int",
-                    "SELECT s FROM t ORDER BY s DESC LIMIT json_extract($1, '$.n')::int",
-                    "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT json_extract($1, '$.n')::int"
+                    "SELECT s FROM t LIMIT length(json_extract($1, '$.n'))",
+                    "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
+                    "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))"
+            };
+            final String[] plans = {
+                    "Limit value: length(json_extract())",
+                    "Encode sort light lo: length(json_extract())",
+                    "Encode sort lo: length(json_extract())"
             };
             final String[] expectedTwo = {"s\nabc\nxyz\n", "s\nzabcz\nxyz\n", "s\nzabcz\nzabcz\n"};
             final String[] expectedThree = {"s\nabc\nxyz\nzabcz\n", "s\nzabcz\nxyz\nabc\n", "s\nzabcz\nzabcz\nxyz\n"};
             for (int i = 0; i < queries.length; i++) {
-                bindVariableService.setStr(0, "{\"n\":2}");
-                try (RecordCursorFactory factory = select(queries[i])) {
-                    assertFactoryRows(factory, expectedTwo[i]);
-                    bindVariableService.setStr(0, "{\"n\":3}");
-                    assertFactoryRows(factory, expectedThree[i]);
-                    bindVariableService.setStr(0, "{\"n\":2}");
-                    assertFactoryRows(factory, expectedTwo[i]);
-                }
+                assertLimitBinds(queries[i], plans[i], expectedTwo[i], expectedThree[i]);
             }
             node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
-            bindVariableService.setStr(0, "{\"n\":2}");
-            try (RecordCursorFactory factory = select(queries[1])) {
-                Assert.assertEquals(LimitedSizeSortedLightRecordCursorFactory.class, factory.getBaseFactory().getClass());
-                assertFactoryRows(factory, expectedTwo[1]);
-                bindVariableService.setStr(0, "{\"n\":3}");
-                assertFactoryRows(factory, expectedThree[1]);
-            }
+            assertLimitBinds(queries[1], "Sort light lo: length(json_extract())", expectedTwo[1], expectedThree[1]);
         });
     }
 
@@ -845,8 +849,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     @Test
     public void testOrderByLimitExtract() throws Exception {
         assertLimit(
-                "SELECT s FROM t ORDER BY s DESC LIMIT json_extract($1, '$.n')::int",
-                "Encode sort light lo: json_extract()",
+                "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
+                "Encode sort light lo: length(json_extract())",
                 """
                         s
                         zabcz
@@ -858,8 +862,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     @Test
     public void testOrderByLimitExtractOverUnion() throws Exception {
         assertLimit(
-                "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT json_extract($1, '$.n')::int",
-                "Encode sort lo: json_extract()",
+                "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
+                "Encode sort lo: length(json_extract())",
                 """
                         s
                         zabcz
@@ -874,8 +878,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         // evaluates its own copy of the LIMIT expression
         node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
         assertLimit(
-                "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT json_extract($1, '$.n')::int",
-                "Limit value: json_extract()",
+                "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
+                "Limit value: length(json_extract())",
                 """
                         s
                         zabcz
@@ -888,8 +892,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     public void testOrderByLimitExtractWithoutEncodedSort() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
         assertLimit(
-                "SELECT s FROM t ORDER BY s DESC LIMIT json_extract($1, '$.n')::int",
-                "Sort light lo: json_extract()",
+                "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
+                "Sort light lo: length(json_extract())",
                 """
                         s
                         zabcz
@@ -901,8 +905,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     @Test
     public void testOrderByLimitRangeExtract() throws Exception {
         assertLimit(
-                "SELECT s FROM t ORDER BY s DESC LIMIT json_extract($1, '$.lo')::int, json_extract($1, '$.hi')::int",
-                "Encode sort light lo: json_extract() hi: json_extract()",
+                "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))",
+                "Encode sort light lo: length(json_extract()) hi: length(json_extract())",
                 """
                         s
                         xyz
@@ -915,8 +919,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     public void testOrderByLimitRangeExtractWithoutEncodedSort() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
         assertLimit(
-                "SELECT s FROM t ORDER BY s DESC LIMIT json_extract($1, '$.lo')::int, json_extract($1, '$.hi')::int",
-                "Sort light lo: json_extract() hi: json_extract()",
+                "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))",
+                "Sort light lo: length(json_extract()) hi: length(json_extract())",
                 """
                         s
                         xyz
@@ -941,17 +945,13 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     public void testRuntimeConstantFilterReused() throws Exception {
         // the whole filter is a runtime constant, so each execution evaluates it once and passes
         // all rows or none
-        assertMemoryLeak(() -> {
-            createTable();
-            bindVariableService.setStr(0, JSON_ABC);
-            try (RecordCursorFactory factory = select("SELECT s FROM t WHERE json_extract($1, '$.p') = 'abc'")) {
-                assertFactoryRows(factory, "s\nabc\nxyz\nzabcz\n\n");
-                bindVariableService.setStr(0, JSON_XYZ);
-                assertFactoryRows(factory, "s\n");
-                bindVariableService.setStr(0, JSON_ABC);
-                assertFactoryRows(factory, "s\nabc\nxyz\nzabcz\n\n");
-            }
-        });
+        assertBindsWithTable(
+                "SELECT s FROM t WHERE json_extract($1, '$.p') = 'abc'",
+                QueryAssertion::expectSize,
+                jsonCase(JSON_ABC, "s\nabc\nxyz\nzabcz\n\n"),
+                jsonCase(JSON_XYZ, "s\n"),
+                jsonCase(JSON_ABC, "s\nabc\nxyz\nzabcz\n\n")
+        );
     }
 
     @Test
@@ -983,17 +983,13 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     public void testRuntimeConstantFilterUnderTopKReused() throws Exception {
         // the parallel top K reads the page frames of the runtime-constant gate, which opens or
         // closes again on every execution
-        assertMemoryLeak(() -> {
-            createTable();
-            bindVariableService.setStr(0, JSON_ABC);
-            try (RecordCursorFactory factory = select("SELECT s FROM t WHERE json_extract($1, '$.p') = 'abc' ORDER BY s LIMIT 2")) {
-                assertFactoryRows(factory, "s\n\nabc\n");
-                bindVariableService.setStr(0, JSON_XYZ);
-                assertFactoryRows(factory, "s\n");
-                bindVariableService.setStr(0, JSON_ABC);
-                assertFactoryRows(factory, "s\n\nabc\n");
-            }
-        });
+        assertBindsWithTable(
+                "SELECT s FROM t WHERE json_extract($1, '$.p') = 'abc' ORDER BY s LIMIT 2",
+                QueryAssertion::expectSize,
+                jsonCase(JSON_ABC, "s\n\nabc\n"),
+                jsonCase(JSON_XYZ, "s\n"),
+                jsonCase(JSON_ABC, "s\n\nabc\n")
+        );
     }
 
     @Test
@@ -1214,6 +1210,18 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         Assert.assertTrue("the closed cursor keeps " + kept + " bytes", kept <= 64 * 1024);
     }
 
+    private static void assertInitFails(RecordCursorFactory factory, String query) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setStr(0, JSON_ABC);
+        bindVariableService.setInt(1, 30);
+        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+            Assert.fail("the IN list must reject an INT value");
+        } catch (SqlException e) {
+            Assert.assertEquals(query.indexOf("$2"), e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible types: INT -> SYMBOL");
+        }
+    }
+
     private static void createIndexedTable() throws Exception {
         execute("CREATE TABLE ti (si SYMBOL INDEX, sc SYMBOL INDEX TYPE POSTING INCLUDE (v), v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("""
@@ -1236,9 +1244,23 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 """);
     }
 
+    // binds the JSON document to $1
+    private static BindVarTuple jsonCase(String json, String expected) {
+        return BindVarTuple.ok(json, expected, binds -> binds.setStr(0, json));
+    }
+
     // only the async filter hands its filter to the join; the join reads the serial filter's cursor
     private String asOfJoinPlan() {
         return isParallel ? "Filtered AsOf Join Fast" : "Filter filter: ";
+    }
+
+    // runs every case through one factory, so each execution reads $1 again after the previous
+    // one released the functions' buffers
+    private void assertBindsWithTable(String query, UnaryOperator<QueryAssertion> properties, BindVarTuple... cases) throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            properties.apply(assertQuery(query).noLeakCheck()).assertBinds(new ObjList<>(cases));
+        });
     }
 
     private void assertLimit(String query, String planFragment, String expected) throws Exception {
@@ -1251,6 +1273,18 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                     .withPlanContaining(planFragment)
                     .returns(expected);
         });
+    }
+
+    // runs the query through one factory with a limit of two, three and two again; the caller
+    // creates the table
+    private void assertLimitBinds(String query, String planFragment, String expectedTwo, String expectedThree) throws Exception {
+        bindVariableService.setStr(0, "{\"n\":\"ab\"}");
+        assertQuery(query).noLeakCheck().assertsPlanContaining(planFragment);
+        assertQuery(query).noLeakCheck().expectSize().assertBinds(new ObjList<>(
+                jsonCase("{\"n\":\"ab\"}", expectedTwo),
+                jsonCase("{\"n\":\"abc\"}", expectedThree),
+                jsonCase("{\"n\":\"ab\"}", expectedTwo)
+        ));
     }
 
     private void assertWithIndexedTable(String query, String expected, UnaryOperator<QueryAssertion> properties) throws Exception {
