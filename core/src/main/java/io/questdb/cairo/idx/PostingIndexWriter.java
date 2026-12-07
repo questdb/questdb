@@ -87,6 +87,9 @@ public class PostingIndexWriter implements IndexWriter {
     // grows with the IDs the batch uses, not with its highest ID. The direct range of such a batch
     // grows to DIRECT_KEY_FLOOR slots, 17 MiB, at most.
     public static final int DIRECT_KEY_FLOOR = 1 << 18;
+    // In coveredColReadSizes and coveredAuxReadSizes, next to an address of 0: the file did not exist or was empty
+    // when the covered columns were mapped.
+    private static final long COVERED_FILE_MISSING = -1;
     // Safety ceiling for the batch output buffer when fsst_compress reports
     // produced=0 (a single value didn't fit, grow and retry). 64 MiB is
     // ~four orders of magnitude over the typical batch peak.
@@ -268,7 +271,7 @@ public class PostingIndexWriter implements IndexWriter {
     private long[] coveredAuxReadAddrs;
     private long[] coveredAuxReadSizes;
     // RO mmaps owned by the writer (opened from coveredColumnNames + partitionPath).
-    // size > 0 means writer-owned; size == 0 means addr-based (O3, not owned).
+    // size > 0 means writer-owned; size == 0 means addr-based (O3, not owned); see COVERED_FILE_MISSING.
     private long[] coveredColReadAddrs;
     private long[] coveredColReadSizes;
     // Last-committed table _txn, supplied by TableWriter via
@@ -3303,10 +3306,10 @@ public class PostingIndexWriter implements IndexWriter {
                     continue;
                 }
                 mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                        coveredColReadAddrs, coveredColReadSizes, c, false);
+                        coveredColReadAddrs, coveredColReadSizes, c, false, false);
                 if (ColumnType.isVarSize(coveredColumnTypes.getQuick(c))) {
                     mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                            coveredAuxReadAddrs, coveredAuxReadSizes, c, true);
+                            coveredAuxReadAddrs, coveredAuxReadSizes, c, true, false);
                 }
             }
         } else if (coveredColumnAddrs.size() > 0) {
@@ -4152,6 +4155,14 @@ public class PostingIndexWriter implements IndexWriter {
         ensureCoveredColumnReadMaps();
         long addr = coveredAuxReadAddrs[covIdx];
         long size = coveredAuxReadSizes[covIdx];
+        if (addr == 0 && size == COVERED_FILE_MISSING) {
+            // see getCoveredDataReadAddr
+            mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
+                    coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
+                    coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true, true);
+            addr = coveredAuxReadAddrs[covIdx];
+            size = coveredAuxReadSizes[covIdx];
+        }
         if (addr == 0) {
             return 0;
         }
@@ -4171,7 +4182,7 @@ public class PostingIndexWriter implements IndexWriter {
             if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
                 mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
                         coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
-                        coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true);
+                        coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true, true);
             }
             addr = coveredAuxReadAddrs[covIdx];
             size = coveredAuxReadSizes[covIdx];
@@ -4192,6 +4203,16 @@ public class PostingIndexWriter implements IndexWriter {
         ensureCoveredColumnReadMaps();
         long addr = coveredColReadAddrs[covIdx];
         long size = coveredColReadSizes[covIdx];
+        if (addr == 0 && size == COVERED_FILE_MISSING) {
+            // Only rows at or above the column top are read, and the partition has to have the file of a column
+            // it holds rows of. The file was missing or empty when the columns were mapped, so map it now: a file
+            // still missing throws rather than publish NULL for a value the column holds.
+            mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
+                    coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
+                    coveredColReadAddrs, coveredColReadSizes, covIdx, false, true);
+            addr = coveredColReadAddrs[covIdx];
+            size = coveredColReadSizes[covIdx];
+        }
         if (addr == 0) {
             return 0;
         }
@@ -4216,7 +4237,7 @@ public class PostingIndexWriter implements IndexWriter {
             if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
                 mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
                         coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
-                        coveredColReadAddrs, coveredColReadSizes, covIdx, false);
+                        coveredColReadAddrs, coveredColReadSizes, covIdx, false, true);
             }
             addr = coveredColReadAddrs[covIdx];
             size = coveredColReadSizes[covIdx];
@@ -4384,8 +4405,13 @@ public class PostingIndexWriter implements IndexWriter {
         return prev <= bufSize - siSize;
     }
 
+    /**
+     * @param isRequired false when no row of the column is known to be read yet: a column without rows in the
+     *                   partition may have no file there, so a missing file is recorded for the first read to
+     *                   come back for it
+     */
     private void mapColumnFile(Path p, CharSequence colName, long colNameTxn,
-                               long[] addrs, long[] sizes, int idx, boolean isAux) {
+                               long[] addrs, long[] sizes, int idx, boolean isAux, boolean isRequired) {
         p.of(coveredPartitionPath);
         LPSZ fileName = isAux
                 ? TableUtils.iFile(p, colName, colNameTxn)
@@ -4396,7 +4422,8 @@ public class PostingIndexWriter implements IndexWriter {
             // A covered column whose top spans the whole partition has no file here, and every row reads
             // as NULL from the top. Any other open failure must fail the write: leaving the mapping at 0
             // would publish NULL covered values for rows the column holds.
-            if (!ff.exists(fileName)) {
+            if (!isRequired && !ff.exists(fileName)) {
+                sizes[idx] = COVERED_FILE_MISSING;
                 return;
             }
             // Reset the lazy read maps, or ensureCoveredColumnReadMaps() would early-return on arrays
@@ -4415,6 +4442,10 @@ public class PostingIndexWriter implements IndexWriter {
                 }
                 addrs[idx] = mapped;
                 sizes[idx] = fileSize;
+            } else {
+                // VARCHAR and arrays write no data bytes for short or NULL values, so an empty file can still grow:
+                // the first read that needs its bytes maps it again
+                sizes[idx] = COVERED_FILE_MISSING;
             }
         } catch (Throwable th) {
             // same reset as for the failed open above
@@ -4433,10 +4464,10 @@ public class PostingIndexWriter implements IndexWriter {
             coveredAuxReadSizes = new long[coverCount];
         }
         mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                coveredColReadAddrs, coveredColReadSizes, c, false);
+                coveredColReadAddrs, coveredColReadSizes, c, false, false);
         if (ColumnType.isVarSize(coveredColumnTypes.getQuick(c))) {
             mapColumnFile(p, coveredColumnNames.getQuick(c), coveredColumnNameTxns.getQuick(c),
-                    coveredAuxReadAddrs, coveredAuxReadSizes, c, true);
+                    coveredAuxReadAddrs, coveredAuxReadSizes, c, true, false);
         }
     }
 

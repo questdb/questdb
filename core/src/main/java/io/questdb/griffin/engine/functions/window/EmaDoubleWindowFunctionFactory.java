@@ -48,6 +48,7 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -91,6 +92,20 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
     @Override
     public Function newInstance(
+            int position,
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final Function result = newEmaFunction(position, args, argPositions, configuration, sqlExecutionContext);
+        // the returned function keeps the values of the kind and the parameter, not their arguments
+        Misc.free(args.getQuick(1));
+        Misc.free(args.getQuick(2));
+        return result;
+    }
+
+    private Function newEmaFunction(
             int position,
             ObjList<Function> args,
             IntList argPositions,
