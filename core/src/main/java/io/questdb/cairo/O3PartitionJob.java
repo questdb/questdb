@@ -241,6 +241,12 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 );
             }
 
+            // A replace-range commit drops the rows of its range, and the cut at the range's low edge below spares
+            // the rows under it.
+            if (!tableWriter.isCommitReplaceMode()) {
+                spareColumnTops(boundsOut, partitionTimestamp, sortedTimestampsAddr, srcOooLo, srcOooHi, tsAddr, e, tableWriter);
+            }
+
             // A replace-range commit needs every piece fully inside or fully outside its declared range,
             // which two cuts at the range's edges guarantee. Each finds its piece fresh, since the
             // batch-edge cuts just shifted every index above the lowest one they touched.
@@ -7473,6 +7479,55 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         if (!ff.rmdir(path)) {
             // This is not critical, the read error will be transient
             LOG.error().$("could not remove phantom partition dir, it may cause transient missing file read errors [errno=").$(ff.errno()).$(", path=").$(path).I$();
+        }
+    }
+
+    // A MERGE writes its piece again at the tail of the files, where the rows of a column top it copies become stored
+    // values: 0/false for a type without NULL, see isNoSentinelType(), whose top reads NULL once the column changes to
+    // a type with NULL. The plain O3 merge copies no row below the first incoming one, and keeps a top that ends there,
+    // below a stored row. So does merge-append: the piece holding the end of such a top is cut at the first incoming
+    // row it merges, and the MERGE leaves the rows below that row where they are.
+    private static void spareColumnTops(
+            LongList bounds,
+            long partitionTimestamp,
+            long sortedTimestampsAddr,
+            long srcOooLo,
+            long srcOooHi,
+            long tsAddr,
+            long e,
+            TableWriter tableWriter
+    ) {
+        final TableRecordMetadata metadata = tableWriter.getMetadata();
+        final ColumnVersionReader columnVersionReader = tableWriter.columnVersionReader();
+        // as in the plain O3 merge, a dedup commit merges the stored rows at its first timestamp
+        final long cutTsOffset = tableWriter.isCommitDedupMode() ? 0 : 1;
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (!isNoSentinelType(metadata.getColumnType(i))) {
+                continue;
+            }
+            final long columnTop = columnVersionReader.getColumnTop(partitionTimestamp, i);
+            if (columnTop < 1 || columnTop >= e) {
+                continue;
+            }
+            for (int p = 0, pieceCount = bounds.size() / O3CompositeMergeStrategy.LONGS_PER_BOUND; p < pieceCount; p++) {
+                final long rowOffset = O3CompositeMergeStrategy.getRowOffset(bounds, p);
+                if (rowOffset < columnTop && columnTop < rowOffset + O3CompositeMergeStrategy.getRowCount(bounds, p)) {
+                    final long firstMerged = O3CompositeMergeStrategy.firstAtOrAbove(
+                            sortedTimestampsAddr,
+                            srcOooLo,
+                            srcOooHi,
+                            O3CompositeMergeStrategy.getTsLo(bounds, p)
+                    );
+                    if (firstMerged <= srcOooHi) {
+                        final long firstMergedTs = getTimestampIndexValue(sortedTimestampsAddr, firstMerged);
+                        if (firstMergedTs <= O3CompositeMergeStrategy.getTsHi(bounds, p)
+                                && Unsafe.getLong(tsAddr + columnTop * Long.BYTES) < firstMergedTs + cutTsOffset) {
+                            applyCutResolved(bounds, p, firstMergedTs + cutTsOffset, tsAddr, e, 0, 0, true);
+                        }
+                    }
+                    break;
+                }
+            }
         }
     }
 
