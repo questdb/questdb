@@ -25418,6 +25418,530 @@ public class TickExprTest {
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
+    @Test
+    public void testEnclosingTimezoneAndDstCacheAcrossExpansionSites() throws Exception {
+        final TimestampDriver driver = timestampType.getDriver();
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long[] matchZoneCount = new long[1];
+        final long[] getZoneRulesCount = new long[1];
+        final long[] transFreeCount = new long[1];
+        final Map<TimeZoneRules, TimeZoneRules> ruleProxies = new HashMap<>();
+        final DateLocale countingLocale = new DateLocale(
+                "en",
+                new DateFormatSymbols(Locale.forLanguageTag("en")),
+                TimeZoneRuleFactory.INSTANCE
+        ) {
+            @Override
+            public TimeZoneRules getZoneRules(int index, int resolution) {
+                getZoneRulesCount[0]++;
+                final TimeZoneRules real = super.getZoneRules(index, resolution);
+                return ruleProxies.computeIfAbsent(real, r -> (TimeZoneRules) Proxy.newProxyInstance(
+                        TimeZoneRules.class.getClassLoader(),
+                        new Class<?>[]{TimeZoneRules.class},
+                        (proxy, method, args) -> {
+                            if ("getLocalTransitionFreeRange".equals(method.getName())) {
+                                transFreeCount[0]++;
+                            }
+                            return method.invoke(r, args);
+                        }
+                ));
+            }
+
+            @Override
+            public long matchZone(CharSequence content, int lo, int hi) throws NumericException {
+                matchZoneCount[0]++;
+                return super.matchZone(content, lo, hi);
+            }
+        };
+        final FactoryProvider calFactoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        final CairoConfiguration countingCfg = new DefaultCairoConfiguration(configuration.getDbRoot()) {
+            @Override
+            public DateLocale getDefaultDateLocale() {
+                return countingLocale;
+            }
+
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFactoryProvider;
+            }
+        };
+        final CairoConfiguration calCfg = new DefaultCairoConfiguration(configuration.getDbRoot()) {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFactoryProvider;
+            }
+        };
+        final Runnable resetCounts = () -> {
+            matchZoneCount[0] = 0L;
+            getZoneRulesCount[0] = 0L;
+            transFreeCount[0] = 0L;
+        };
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        final long sep2025 = driver.parseFloorLiteral("2025-09-26T12:00:00.000000Z");
+        final long jan2025 = driver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final long sat2025 = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final long londonFallBack = driver.parseFloorLiteral("2024-10-27T00:30:00.000000Z");
+        final long londonSpring = driver.parseFloorLiteral("2024-03-31T00:30:00.000000Z");
+
+        // 1. 1,000-date list with enclosing @Europe/London resolves TZ once and reuses DST cache
+        // (11 transition-free lookups across 2023-01-01..2025-09-26, matching compiled IR).
+        final StringBuilder dateListSb = new StringBuilder("[");
+        LocalDate d = LocalDate.of(2023, 1, 1);
+        for (int i = 0; i < 1_000; i++) {
+            if (i > 0) {
+                dateListSb.append(',');
+            }
+            dateListSb.append(d);
+            d = d.plusDays(1);
+        }
+        final String dates1000London = dateListSb.append("]@Europe/London").toString();
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, dates1000London, 0, dates1000London.length(), 0, out, sink, sep2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, getZoneRulesCount[0]);
+        Assert.assertEquals(11L, transFreeCount[0]);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(zonedToTicks(driver, 2023, 1, 1, 0, 0, "Europe/London"), out.getQuick(0));
+        Assert.assertEquals(zonedToTicks(driver, 2025, 9, 27, 0, 0, "Europe/London") - 1L, out.getQuick(1));
+
+        // 2. Date-variable range (global TZ and per-element TZ) resolves TZ once and reuses DST cache.
+        final String range1000London = "$today-1000d..$today@Europe/London";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, range1000London, 0, range1000London.length(), 0, out, sink, sep2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, getZoneRulesCount[0]);
+        Assert.assertEquals(11L, transFreeCount[0]);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(zonedToTicks(driver, 2022, 12, 31, 0, 0, "Europe/London"), out.getQuick(0));
+        Assert.assertEquals(zonedToTicks(driver, 2025, 9, 27, 0, 0, "Europe/London") - 1L, out.getQuick(1));
+
+        // Parity with compiled IR on the same 1,001-day range.
+        final LongList irOut = new LongList();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, range1000London, 0, range1000London.length(), 0)) {
+            compiled.evaluate(irOut, sep2025);
+        }
+        Assert.assertEquals(intervalToString(driver, irOut).toString(), intervalToString(driver, out).toString());
+
+        final String range1000PerElem = "[$today-1000d..$today@Europe/London]";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, range1000PerElem, 0, range1000PerElem.length(), 0, out, sink, sep2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(11L, transFreeCount[0]);
+        Assert.assertEquals(intervalToString(driver, irOut).toString(), intervalToString(driver, out).toString());
+
+        // Per-element TZ on one range stays isolated from enclosing global TZ shared by static dates and sibling range.
+        final String siblingRanges = "[2024-06-01,$today-2d..$today@America/New_York,$today-1d..$today,2024-06-05]@Europe/London";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, siblingRanges, 0, siblingRanges.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(2L, matchZoneCount[0]);
+        Assert.assertEquals(2L, getZoneRulesCount[0]);
+        Assert.assertEquals(6, out.size());
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 1, 0, 0, "Europe/London"), out.getQuick(0));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 2, 0, 0, "Europe/London") - 1L, out.getQuick(1));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 5, 0, 0, "Europe/London"), out.getQuick(2));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 6, 0, 0, "Europe/London") - 1L, out.getQuick(3));
+        Assert.assertEquals(zonedToTicks(driver, 2025, 1, 25, 0, 0, "America/New_York"), out.getQuick(4));
+        Assert.assertEquals(zonedToTicks(driver, 2025, 1, 28, 0, 0, "America/New_York") - 1L, out.getQuick(5));
+
+        // 3. Date-variable range + time list shares enclosing TZ and DST cache across all days and slots.
+        final String rangeTimeList = "[$today-60d..$today]T[09:00,09:30,10:00,14:00]@Europe/London;1m";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, rangeTimeList, 0, rangeTimeList.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, transFreeCount[0]);
+        Assert.assertEquals(61 * 4 * 2, out.size());
+
+        // 4. Standalone time list and multi-batch numeric bracket (parseTickExpr expressionSteps).
+        final StringBuilder timeListSb = new StringBuilder("2025-01-27T[");
+        for (int m = 0; m < 1_000; m++) {
+            if (m > 0) {
+                timeListSb.append(',');
+            }
+            if (m / 60 < 10) {
+                timeListSb.append('0');
+            }
+            timeListSb.append(m / 60).append(':');
+            if (m % 60 < 10) {
+                timeListSb.append('0');
+            }
+            timeListSb.append(m % 60);
+        }
+        final String timeList1000Ny = timeListSb.append("]@America/New_York;1m").toString();
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, timeList1000Ny, 0, timeList1000Ny.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, transFreeCount[0]);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(zonedToTicks(driver, 2025, 1, 27, 0, 0, "America/New_York"), out.getQuick(0));
+        Assert.assertEquals(zonedToTicks(driver, 2025, 1, 27, 16, 40, "America/New_York") - 1L, out.getQuick(1));
+
+        final String numericMultiBatch = "2025-01-[01..20]T[00..23]:00@America/New_York";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, numericMultiBatch, 0, numericMultiBatch.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, transFreeCount[0]);
+        Assert.assertEquals(20 * 24 * 2, out.size());
+
+        // 5. Point-in-time ranges share global TZ cache across siblings and static dates, without
+        // aliasing per-element timezones (named and numeric).
+        final String pitSharedLondon = "[$now-6h..$now-5h,$now-4h..$now-3h,$now-2h..$now-1h]@Europe/London";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, pitSharedLondon, 0, pitSharedLondon.length(), 0, out, sink, sep2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, transFreeCount[0]);
+        Assert.assertEquals(6, out.size());
+        Assert.assertEquals(zonedToTicks(driver, 2025, 9, 26, 6, 0, "Europe/London"), out.getQuick(0));
+        Assert.assertEquals(zonedToTicks(driver, 2025, 9, 26, 7, 0, "Europe/London"), out.getQuick(1));
+
+        final String pitNumeric = "[$now-6h..$now-5h,$now-2h..$now-1h]@+02:00";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, pitNumeric, 0, pitNumeric.length(), 0, out, sink, sep2025);
+        Assert.assertEquals(0L, matchZoneCount[0]);
+        Assert.assertEquals(4, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2025-09-26T04:00:00.000000Z"), out.getQuick(0));
+
+        final String pitUtc = "[$now-6h..$now-5h,$now-2h..$now-1h]@UTC";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, pitUtc, 0, pitUtc.length(), 0, out, sink, sep2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(0L, transFreeCount[0]);
+        Assert.assertEquals(4, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2025-09-26T06:00:00.000000Z"), out.getQuick(0));
+
+        final String pitMixed = "[$now-6h..$now-5h,$now-6h..$now-5h@Asia/Tokyo,$now-6h..$now-5h@+03:00,$now-2h..$now-1h]@Europe/London";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, pitMixed, 0, pitMixed.length(), 0, out, sink, sep2025);
+        Assert.assertEquals(2L, matchZoneCount[0]);
+        Assert.assertEquals(8, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2025-09-25T21:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2025-09-26T03:00:00.000000Z"), out.getQuick(2));
+        Assert.assertEquals(driver.parseFloorLiteral("2025-09-26T05:00:00.000000Z"), out.getQuick(4));
+        Assert.assertEquals(driver.parseFloorLiteral("2025-09-26T09:00:00.000000Z"), out.getQuick(6));
+
+        // 6. Chained time-list suffix: inner slot resolves shared tzCacheOwner before outer slot's
+        // applyLocalSteps runs, exercising the already-cached owner branch in resolvePendingTimezone().
+        // Uses a winter GMT date because chained time-list brackets currently apply the outer TZ twice.
+        final String nestedTimeList = "2024-01-15T[09:00,10:00]:00[+01:00,+02:00]@Europe/London";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, nestedTimeList, 0, nestedTimeList.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, transFreeCount[0]);
+        Assert.assertEquals(6, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-15T07:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-15T07:00:00.000000Z"), out.getQuick(1));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-15T08:00:00.000000Z"), out.getQuick(2));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-15T08:00:00.000000Z"), out.getQuick(3));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-15T09:00:00.000000Z"), out.getQuick(4));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-01-15T09:00:00.000000Z"), out.getQuick(5));
+
+        // 7. Per-element TZ mixed with global TZ (both plain elements and time lists using ownDstCache),
+        // plus fixed-offset and numeric per-element overrides.
+        final String mixedElemTz = "[2024-06-01,2024-06-02@Asia/Tokyo,2024-06-03,2024-06-04@America/New_York,2024-06-05@UTC,2024-06-06@+03:30,2024-06-07]@Europe/London";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, mixedElemTz, 0, mixedElemTz.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(4L, matchZoneCount[0]);
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 1, 0, 0, "Europe/London"), out.getQuick(0));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 8, 0, 0, "Europe/London") - 1L, out.getQuick(out.size() - 1));
+
+        final String mixedElemTimeList = "[2024-06-01@America/New_York,2024-06-02@UTC,2024-06-03@+02:00,2024-06-04]T[09:00,09:30,10:00,14:00,15:00]@Europe/London;15m";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, mixedElemTimeList, 0, mixedElemTimeList.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(3L, matchZoneCount[0]);
+        Assert.assertEquals(3L, transFreeCount[0]);
+        Assert.assertEquals(4 * 5 * 2, out.size());
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 1, 9, 0, "America/New_York"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-06-02T09:00:00.000000Z"), out.getQuick(10));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-06-03T07:00:00.000000Z"), out.getQuick(20));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 4, 9, 0, "Europe/London"), out.getQuick(30));
+
+        // 8. Mixed point-in-time range clipped in UTC across London fall-back DST with per-slot + inherited TZ.
+        final String clippedDst = "[$now..$today+3d]T[01:30@UTC,01:30,12:00@Asia/Tokyo,12:00]@Europe/London;30m";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, clippedDst, 0, clippedDst.length(), 0, out, sink, londonFallBack);
+        Assert.assertEquals(3L, matchZoneCount[0]);
+        Assert.assertEquals(driver.parseFloorLiteral("2024-10-27T00:30:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-10-27T01:00:00.000000Z") - 1L, out.getQuick(1));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-10-27T01:30:00.000000Z"), out.getQuick(2));
+
+        // Spring-forward gap day drops 01:30@Europe/London while adjacent days convert accurately.
+        final String springList = "[2024-03-30,2024-03-31,2024-04-01]T01:30@Europe/London;30m";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, springList, 0, springList.length(), 0, out, sink, londonSpring);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(4, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2024-03-30T01:30:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2024-04-01T00:30:00.000000Z"), out.getQuick(2));
+
+        // 9. Deferred expanding day filter (applyDeferredSteps passes mergeRange = null).
+        final String deferredMonths = "[2024-03,2024-04,2024-10,2024-11]@Europe/London#Sun";
+        resetCounts.run();
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, deferredMonths, 0, deferredMonths.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertTrue("expected few DST range lookups, got " + transFreeCount[0], transFreeCount[0] <= 6L);
+        Assert.assertEquals(17 * 2, out.size());
+        Assert.assertEquals(zonedToTicks(driver, 2024, 3, 3, 0, 0, "Europe/London"), out.getQuick(0));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 3, 31, 0, 0, "Europe/London"), out.getQuick(8));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 4, 1, 0, 0, "Europe/London") - 1L, out.getQuick(9));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 10, 27, 0, 0, "Europe/London"), out.getQuick(24));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 10, 28, 0, 0, "Europe/London") - 1L, out.getQuick(25));
+        Assert.assertEquals(zonedToTicks(driver, 2024, 11, 25, 0, 0, "Europe/London") - 1L, out.getQuick(33));
+
+        // 10. Pre-1970, far-future (L2 cache), numeric offset, @UTC, single-date, and zoneless reuse
+        // after @Europe/London confirm MergeRange.clear() resets prior tzDstCache cleanly.
+        for (String[] reuse : new String[][]{
+                {"2024-06-01@Europe/London", "2024-05-31T23:00:00.000000Z", "2024-06-01T23:00:00.000000Z"},
+                {"[2024-06-01,2024-06-02]", "2024-06-01T00:00:00.000000Z", "2024-06-03T00:00:00.000000Z"},
+                {"$today-2d..$today", "2025-01-25T00:00:00.000000Z", "2025-01-28T00:00:00.000000Z"},
+                {"[2024-06-01,2024-06-02]@UTC", "2024-06-01T00:00:00.000000Z", "2024-06-03T00:00:00.000000Z"},
+                {"[2024-06-01,2024-06-02]@+02:00", "2024-05-31T22:00:00.000000Z", "2024-06-02T22:00:00.000000Z"},
+                {"[2024-06-01,2024-06-02]@America/New_York", "2024-06-01T04:00:00.000000Z", "2024-06-03T04:00:00.000000Z"},
+                {"[1968-01-01,1968-01-02]@America/New_York", "1968-01-01T05:00:00.000000Z", "1968-01-03T05:00:00.000000Z"},
+                {"[2060-07-01,2060-07-02]@Europe/London", "2060-06-30T23:00:00.000000Z", "2060-07-02T23:00:00.000000Z"}
+        }) {
+            out.clear();
+            IntervalUtils.parseTickExpr(driver, countingCfg, reuse[0], 0, reuse[0].length(), 0, out, sink, jan2025);
+            Assert.assertEquals(reuse[0], 2, out.size());
+            Assert.assertEquals(reuse[0], driver.parseFloorLiteral(reuse[1]), out.getQuick(0));
+            Assert.assertEquals(reuse[0], driver.parseFloorLiteral(reuse[2]) - 1L, out.getQuick(1));
+        }
+
+        // 11. Compiled static elements reuse DST cache: regular list, @UTC, @+02:00, chunked repeat,
+        // and overflowing 1,440-element explicit @America/New_York#XNYS;1m calendar list.
+        final StringBuilder static30 = new StringBuilder("[$today");
+        for (int day = 1; day <= 30; day++) {
+            static30.append(",2025-01-");
+            if (day < 10) {
+                static30.append('0');
+            }
+            static30.append(day);
+        }
+        final String static30Base = static30.append(']').toString();
+        final String static30Ny = static30Base + "@America/New_York";
+        resetCounts.run();
+        try (CompiledTickExpression c = IntervalUtils.compileTickExpr(driver, countingCfg, static30Ny, 0, static30Ny.length(), 0)) {
+            Assert.assertEquals(1L, matchZoneCount[0]);
+            Assert.assertEquals(1L, transFreeCount[0]);
+            out.clear();
+            c.evaluate(out, jan2025);
+            Assert.assertEquals(2, out.size());
+        }
+        final String static30Utc = static30Base + "@UTC";
+        resetCounts.run();
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, countingCfg, static30Utc, 0, static30Utc.length(), 0)) {
+            Assert.assertEquals(1L, matchZoneCount[0]);
+            Assert.assertEquals(0L, transFreeCount[0]);
+        }
+        final String static30Off = static30Base + "@+02:00";
+        resetCounts.run();
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, countingCfg, static30Off, 0, static30Off.length(), 0)) {
+            Assert.assertEquals(0L, matchZoneCount[0]);
+            Assert.assertEquals(0L, transFreeCount[0]);
+        }
+        final String chunkedRepeat = "[$today,2025-01-01T00:00;1m;1m;400]@America/New_York";
+        resetCounts.run();
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, countingCfg, chunkedRepeat, 0, chunkedRepeat.length(), 0)) {
+            Assert.assertEquals(1L, matchZoneCount[0]);
+            Assert.assertEquals(1L, transFreeCount[0]);
+        }
+        final StringBuilder overflow1440Sb = new StringBuilder("[$today");
+        for (int m = 0; m < 1_440; m++) {
+            overflow1440Sb.append(",2025-01-27T");
+            if (m / 60 < 10) {
+                overflow1440Sb.append('0');
+            }
+            overflow1440Sb.append(m / 60).append(':');
+            if (m % 60 < 10) {
+                overflow1440Sb.append('0');
+            }
+            overflow1440Sb.append(m % 60).append(":00");
+        }
+        final String overflow1440 = overflow1440Sb.append("]@America/New_York#XNYS;1m").toString();
+        resetCounts.run();
+        try (CompiledTickExpression c = IntervalUtils.compileTickExpr(driver, countingCfg, overflow1440, 0, overflow1440.length(), 0)) {
+            Assert.assertEquals(1L, matchZoneCount[0]);
+            Assert.assertEquals(2L, transFreeCount[0]);
+            resetCounts.run();
+            c.validate(jan2025);
+            Assert.assertEquals(1L, matchZoneCount[0]);
+            Assert.assertEquals(1L, transFreeCount[0]);
+            resetCounts.run();
+            out.clear();
+            c.evaluate(out, jan2025);
+            Assert.assertEquals(1L, matchZoneCount[0]);
+            Assert.assertEquals(1L, transFreeCount[0]);
+        }
+        final LongList bindOut = new LongList();
+        resetCounts.run();
+        IntervalUtils.parseTickExpr(driver, countingCfg, overflow1440, 0, overflow1440.length(), 0, bindOut, sink, jan2025);
+        Assert.assertEquals(1L, matchZoneCount[0]);
+        Assert.assertEquals(1L, transFreeCount[0]);
+        Assert.assertEquals(intervalToString(driver, bindOut).toString(), intervalToString(driver, out).toString());
+
+        // 12. Error precedence and shadowed invalid timezone checks (lazy resolution preserves error order).
+        final String[][] errCases = {
+                {"[2025-99-99]@Bad/Zone", "Invalid date: 2025-99-99", "0"},
+                {"[2025-01-01@UTC,2025-99-99]@Bad/Zone", "Invalid date: 2025-99-99", "1"},
+                {"[2025-01-01@UTC,2025-01-02@Asia/Tokyo]@Bad/Zone", "invalid timezone: Bad/Zone", "3"},
+                {"[2025-01-01,2025-01-02]T[09:00@UTC,10:00@UTC]@Bad/Zone", "invalid timezone: Bad/Zone", "3"},
+                {"[$today..$today+2d]T[09:00@UTC,10:00@UTC]@Bad/Zone", "invalid timezone: Bad/Zone", "3"},
+                {"[$now..$today+2d]T[09:00@UTC,10:00@UTC]@Bad/Zone", "invalid timezone: Bad/Zone", "1"},
+                {"[2025-01-01@Bad/Zone]T[09:00@UTC,10:00@UTC]@Europe/London", "invalid timezone: Bad/Zone", "3"},
+                {"[$today..$today+0bd]@Bad/Zone", "invalid timezone: Bad/Zone", "1"},
+                {"[$today..$today+0d#Mon]@Bad/Zone", "invalid timezone: Bad/Zone", "1"},
+                {"[$now-2h..$now-1h@UTC,$now..$now+1h]@Bad/Zone", "invalid timezone: Bad/Zone", "2"}
+        };
+        for (String[] ec : errCases) {
+            resetCounts.run();
+            out.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, countingCfg, ec[0], 0, ec[0].length(), 13, out, sink, sat2025);
+                Assert.fail("Expected SqlException for: " + ec[0]);
+            } catch (SqlException e) {
+                Assert.assertEquals(ec[0], 13, e.getPosition());
+                Assert.assertEquals(ec[0], ec[1], e.getFlyweightMessage().toString());
+            }
+            Assert.assertEquals(ec[0] + " matchZone", Long.parseLong(ec[2]), matchZoneCount[0]);
+            Assert.assertEquals(0, out.size());
+        }
+        final String afterErr = "[2024-06-01,2024-06-02]@Europe/London";
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, afterErr, 0, afterErr.length(), 0, out, sink, jan2025);
+        Assert.assertEquals(zonedToTicks(driver, 2024, 6, 1, 0, 0, "Europe/London"), out.getQuick(0));
+
+        // 13. Zero steady-state heap allocation on repeated parseTickExpr() calls.
+        // Uses 32 slots for the standalone time list to stay within MAX_RETAINED_TIME_LIST_SLOTS.
+        final StringBuilder timeList32Sb = new StringBuilder("2025-01-27T[");
+        for (int m = 0; m < 32; m++) {
+            if (m > 0) {
+                timeList32Sb.append(',');
+            }
+            timeList32Sb.append(m < 10 ? "00:0" : "00:").append(m);
+        }
+        final String timeList32Ny = timeList32Sb.append("]@America/New_York;1m").toString();
+        final String[] zeroAllocExprs = {
+                dates1000London,
+                range1000London,
+                range1000PerElem,
+                rangeTimeList,
+                timeList32Ny,
+                pitSharedLondon,
+                mixedElemTimeList
+        };
+        try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+            final ThreadMXBean bean = scope.getBean();
+            final long tid = Thread.currentThread().threadId();
+            for (String expr : zeroAllocExprs) {
+                for (int i = 0; i < 40; i++) {
+                    out.clear();
+                    IntervalUtils.parseTickExpr(driver, calCfg, expr, 0, expr.length(), 0, out, sink, sep2025);
+                }
+                long leastAlloc = Long.MAX_VALUE;
+                for (int round = 0; round < 5; round++) {
+                    final long before = bean.getThreadAllocatedBytes(tid);
+                    for (int i = 0; i < 20; i++) {
+                        out.clear();
+                        IntervalUtils.parseTickExpr(driver, calCfg, expr, 0, expr.length(), 0, out, sink, sep2025);
+                    }
+                    leastAlloc = Math.min(leastAlloc, bean.getThreadAllocatedBytes(tid) - before);
+                    if (leastAlloc == 0L) {
+                        break;
+                    }
+                }
+                Assert.assertEquals("20 parseTickExpr calls allocated bytes for " + expr, 0L, leastAlloc);
+            }
+        }
+
+        // 14. Multi-threaded FiberLocal isolation across distinct timezones and error paths.
+        final String[] threadExprs = {
+                dates1000London,
+                range1000London,
+                mixedElemTimeList,
+                siblingRanges
+        };
+        final String[] expectedByIdx = new String[threadExprs.length];
+        for (int i = 0; i < threadExprs.length; i++) {
+            out.clear();
+            IntervalUtils.parseTickExpr(driver, calCfg, threadExprs[i], 0, threadExprs[i].length(), 0, out, sink, jan2025);
+            expectedByIdx[i] = intervalToString(driver, out).toString();
+        }
+        final CyclicBarrier barrier = new CyclicBarrier(threadExprs.length);
+        final AtomicReference<Throwable> workerError = new AtomicReference<>();
+        final Thread[] workers = new Thread[threadExprs.length];
+        for (int t = 0; t < threadExprs.length; t++) {
+            final int id = t;
+            workers[t] = new Thread(() -> {
+                try {
+                    final int localPooled = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                    final LongList localOut = new LongList();
+                    final StringSink localSink = new StringSink();
+                    if (id == 0) {
+                        // Exercise MergeRange.clear() when hasCachedTz is true and tzDstCache is still null.
+                        final String fixedUtc = "[2024-06-01,2024-06-02]@UTC";
+                        IntervalUtils.parseTickExpr(driver, calCfg, fixedUtc, 0, fixedUtc.length(), 0, localOut, localSink, jan2025);
+                        Assert.assertEquals(2, localOut.size());
+                        Assert.assertEquals(driver.parseFloorLiteral("2024-06-01T00:00:00.000000Z"), localOut.getQuick(0));
+                        Assert.assertEquals(driver.parseFloorLiteral("2024-06-03T00:00:00.000000Z") - 1L, localOut.getQuick(1));
+                        localOut.clear();
+                        final String numericOff = "[2024-06-01,2024-06-02]@+02:00";
+                        IntervalUtils.parseTickExpr(driver, calCfg, numericOff, 0, numericOff.length(), 0, localOut, localSink, jan2025);
+                        Assert.assertEquals(2, localOut.size());
+                        Assert.assertEquals(driver.parseFloorLiteral("2024-05-31T22:00:00.000000Z"), localOut.getQuick(0));
+                        Assert.assertEquals(driver.parseFloorLiteral("2024-06-02T22:00:00.000000Z") - 1L, localOut.getQuick(1));
+                    }
+                    barrier.await();
+                    for (int iter = 0; iter < 30; iter++) {
+                        final int idx = (id + iter) % threadExprs.length;
+                        localOut.clear();
+                        IntervalUtils.parseTickExpr(driver, calCfg, threadExprs[idx], 0, threadExprs[idx].length(), 0, localOut, localSink, jan2025);
+                        Assert.assertEquals(expectedByIdx[idx], intervalToString(driver, localOut).toString());
+                        try {
+                            localOut.clear();
+                            IntervalUtils.parseTickExpr(driver, calCfg, "[2025-01-01]@Bad/Zone", 0, "[2025-01-01]@Bad/Zone".length(), 5, localOut, localSink, jan2025);
+                            Assert.fail("Expected invalid timezone");
+                        } catch (SqlException e) {
+                            Assert.assertEquals(5, e.getPosition());
+                        }
+                    }
+                    Assert.assertEquals(localPooled, IntervalUtils.getPooledObjectsInUseCountForTesting());
+                } catch (Throwable th) {
+                    workerError.compareAndSet(null, th);
+                }
+            }, "tick-tz-cache-" + id);
+            workers[t].start();
+        }
+        for (Thread worker : workers) {
+            worker.join();
+        }
+        if (workerError.get() != null) {
+            throw new AssertionError("Concurrent TZ cache test failed", workerError.get());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
     // Appends the date variable in a random spelling, which the IR encodes as the variable: the name
     // in a random case, spaces around the operator and before the unit, a leading zero, an
     // underscore in an offset of 10 or more, bd in any case, and - for an offset of 0 half the time
@@ -25912,6 +26436,11 @@ public class TickExprTest {
             }
         }
         return union;
+    }
+
+    private static long zonedToTicks(TimestampDriver driver, int year, int month, int day, int hour, int minute, String zone) {
+        final long epochSec = ZonedDateTime.of(year, month, day, hour, minute, 0, 0, ZoneId.of(zone)).toEpochSecond();
+        return driver.fromSeconds(epochSec);
     }
 
     // Adds one whole-day interval at the offset for each run of consecutive days from first to last

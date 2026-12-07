@@ -9872,6 +9872,143 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testBindAndColumnNamedTzTickCachingSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final long nowMicros = MicrosFormatUtils.parseTimestamp("2025-09-26T12:00:00.000000Z");
+            setCurrentMicros(nowMicros);
+            try {
+                final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                execute("CREATE TABLE t_tz (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("""
+                        INSERT INTO t_tz VALUES
+                        ('2022-12-31T23:59:59.999999Z', '2022-12-31T23:59:59.999999Z'),
+                        ('2023-01-01T00:00:00.000000Z', '2023-01-01T00:00:00.000000Z'),
+                        ('2024-03-31T01:30:00.000000Z', '2024-03-31T01:30:00.000000Z'),
+                        ('2024-10-27T00:30:00.000000Z', '2024-10-27T00:30:00.000000Z'),
+                        ('2024-10-27T01:30:00.000000Z', '2024-10-27T01:30:00.000000Z'),
+                        ('2025-09-26T22:59:59.999999Z', '2025-09-26T22:59:59.999999Z'),
+                        ('2025-09-26T23:00:00.000000Z', '2025-09-26T23:00:00.000000Z')
+                        """);
+                execute("CREATE TABLE t_tz_ns (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("""
+                        INSERT INTO t_tz_ns VALUES
+                        ('2023-01-01T00:00:00.000000000Z'),
+                        ('2025-09-26T22:59:59.999999999Z'),
+                        ('2025-09-26T23:00:00.000000000Z')
+                        """);
+
+                final StringBuilder datesSb = new StringBuilder("[");
+                LocalDate d = LocalDate.of(2023, 1, 1);
+                for (int i = 0; i < 1_000; i++) {
+                    if (i > 0) {
+                        datesSb.append(',');
+                    }
+                    datesSb.append(d);
+                    d = d.plusDays(1);
+                }
+                final String dates1000London = datesSb.append("]@Europe/London").toString();
+                final String range1000London = "$today-1000d..$today@Europe/London";
+                final String springTz = "[2024-03-30,2024-03-31,2024-04-01]T01:30@Europe/London;30m";
+                final String fallBackTz = "[2024-10-26,2024-10-27,2024-10-28]T01:30@Europe/London;30m";
+
+                // 1. Bind variable queries across STRING/VARCHAR, designated/non-designated columns,
+                // reusing one compiled query across different zones and after an invalid-zone error.
+                for (boolean jit : new boolean[]{true, false}) {
+                    sqlExecutionContext.setJitMode(jit ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            final String bindSql = "SELECT count() FROM t_tz WHERE " + col + " IN $1";
+                            setTickExprBindVariable(dates1000London, isVarchar);
+                            assertQuery(bindSql)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("count\n5\n");
+
+                            setTickExprBindVariable(range1000London, isVarchar);
+                            assertQuery(bindSql)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("count\n6\n");
+
+                            setTickExprBindVariable(fallBackTz, isVarchar);
+                            assertQuery(bindSql)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("count\n2\n");
+
+                            setTickExprBindVariable(springTz, isVarchar);
+                            assertQuery(bindSql)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("count\n0\n");
+
+                            setTickExprBindVariable("[2023-01-01,2025-09-26]@+02:00", isVarchar);
+                            assertQuery(bindSql)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("count\n2\n");
+
+                            setTickExprBindVariable("[2023-01-01,2025-09-26]@UTC", isVarchar);
+                            assertQuery(bindSql)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("count\n3\n");
+
+                            // Error recovery: bad TZ followed by valid TZ reuse.
+                            setTickExprBindVariable("[2023-01-01]@Bad/Zone", isVarchar);
+                            assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), "invalid timezone: Bad/Zone");
+
+                            setTickExprBindVariable(dates1000London, isVarchar);
+                            assertQuery(bindSql)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("count\n5\n");
+                        }
+                    }
+
+                    setTickExprBindVariable(dates1000London, false);
+                    assertQuery("SELECT count() FROM t_tz_ns WHERE ts IN $1")
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .returns("count\n2\n");
+                }
+
+                // 2. Column RHS mixing STRING and VARCHAR expressions, different zones, overrides, and NULL.
+                execute("CREATE TABLE t_tz_col (id INT, ts TIMESTAMP, expr_str STRING, expr_vc VARCHAR) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("INSERT INTO t_tz_col VALUES "
+                        + "(1, '2024-06-01T00:00:00.000000Z', '" + dates1000London + "', '" + dates1000London + "'),"
+                        + "(2, '2024-06-01T13:00:00.000000Z', '" + range1000London + "', '" + range1000London + "'),"
+                        + "(3, '2024-06-01T13:00:00.000000Z', '[2024-06-01@America/New_York,2024-06-02]T[09:00,10:00]@Europe/London;15m', '[2024-06-01@America/New_York,2024-06-02]T[09:00,10:00]@Europe/London;15m'),"
+                        + "(4, '2024-06-02T08:00:00.000000Z', '[2024-06-01@America/New_York,2024-06-02]T[09:00,10:00]@Europe/London;15m', '[2024-06-01@America/New_York,2024-06-02]T[09:00,10:00]@Europe/London;15m'),"
+                        + "(5, '2024-10-27T01:30:00.000000Z', '" + fallBackTz + "', '" + fallBackTz + "'),"
+                        + "(6, '2024-03-31T01:30:00.000000Z', '" + springTz + "', '" + springTz + "'),"
+                        + "(7, '2025-09-26T23:00:00.000000Z', '" + dates1000London + "', '" + dates1000London + "'),"
+                        + "(8, '2025-09-26T23:00:00.000000Z', '[2025-09-26]@UTC', '[2025-09-26]@UTC'),"
+                        + "(9, '2025-09-26T23:00:00.000000Z', NULL, NULL)");
+                for (String rhs : new String[]{"expr_str", "expr_vc"}) {
+                    assertQuery("SELECT id FROM t_tz_col WHERE ts IN " + rhs + " ORDER BY id")
+                            .noLeakCheck()
+                            .returns("id\n1\n2\n3\n4\n5\n8\n");
+                }
+
+                Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private void assertQueryInterrupted(
             String sql,
             SqlExecutionContextImpl ctx,

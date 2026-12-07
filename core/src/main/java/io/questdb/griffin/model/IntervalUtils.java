@@ -1647,6 +1647,7 @@ public final class IntervalUtils {
                 expressionSteps.tzSeq = effectiveSeq;
                 expressionSteps.tzLo = tzLo;
                 expressionSteps.tzHi = tzHi;
+                expressionSteps.tzCacheOwner = mergeRange;
             }
             expressionSteps.exchangeSchedule = exchangeSchedule;
             expressionSteps.durationSeq = effectiveSeq;
@@ -2872,27 +2873,41 @@ public final class IntervalUtils {
             int tzHi,
             int position
     ) throws SqlException {
-        // Pre-parse timezone once outside the loop to avoid repeated parsing
-        long numericOffset;
-        TimeZoneRules tzRules;
-        DateLocale dateLocale = configuration.getDefaultDateLocale();
+        applyTimezoneToIntervals(timestampDriver, configuration, out, outSizeBeforeConversion, tz, tzLo, tzHi, position, null);
+    }
 
-        try {
-            long l = Dates.parseOffset(tz, tzLo, tzHi);
-            if (l != Long.MIN_VALUE) {
-                // Numeric offset - convert minutes to timestamp units
-                numericOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
-                applyFixedOffsetToUtc(numericOffset, out, outSizeBeforeConversion, false);
-            } else {
-                // Named timezone - get timezone rules
-                tzRules = dateLocale.getZoneRules(
-                        Numbers.decodeLowInt(dateLocale.matchZone(tz, tzLo, tzHi)),
-                        timestampDriver.getTZRuleResolution()
-                );
-                localIntervalsToUtc(tzRules, out, outSizeBeforeConversion);
+    private static void applyTimezoneToIntervals(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            LongList out,
+            int outSizeBeforeConversion,
+            CharSequence tz,
+            int tzLo,
+            int tzHi,
+            int position,
+            @Nullable MergeRange tzCache
+    ) throws SqlException {
+        if (tzCache != null) {
+            if (!tzCache.hasCachedTz) {
+                tzCache.resolveTimezone(timestampDriver, configuration, tz, tzLo, tzHi, position);
             }
-        } catch (NumericException e) {
-            throw SqlException.$(position, "invalid timezone: ").put(tz, tzLo, tzHi);
+            if (tzCache.tzNumericOffset != Long.MIN_VALUE) {
+                applyFixedOffsetToUtc(tzCache.tzNumericOffset, out, outSizeBeforeConversion, false);
+            } else {
+                assert tzCache.tzRules != null;
+                localIntervalsToUtc(tzCache.tzRules, out, outSizeBeforeConversion, tzCache.tzDstCache);
+            }
+            return;
+        }
+        // Pre-parse timezone once outside the loop to avoid repeated parsing
+        final long l = Dates.parseOffset(tz, tzLo, tzHi);
+        if (l != Long.MIN_VALUE) {
+            // Numeric offset - convert minutes to timestamp units
+            applyFixedOffsetToUtc(timestampDriver.fromMinutes(Numbers.decodeLowInt(l)), out, outSizeBeforeConversion, false);
+        } else {
+            // Named timezone - get timezone rules
+            final TimeZoneRules tzRules = resolveNamedTimeZone(timestampDriver, configuration, tz, tzLo, tzHi, position);
+            localIntervalsToUtc(tzRules, out, outSizeBeforeConversion);
         }
     }
 
@@ -4029,9 +4044,7 @@ public final class IntervalUtils {
                 listTzSeq = effectiveSeq;
                 listTzLo = tzMarkerPos + 1;
                 listTzHi = tzContentHi;
-                elementSteps.hasParsedTz = true;
-                elementSteps.numericTzOffset = numericTzOffset;
-                elementSteps.tzRules = tzRules;
+                compileMergeRange.attachPreParsedTz(elementSteps, numericTzOffset, tzRules);
             }
             if (isStaticOwnExtent) {
                 elementSteps.isDurationAfterCalendar = true;
@@ -5771,6 +5784,7 @@ public final class IntervalUtils {
                                         sink,
                                         outSizeBeforeExpansion,
                                         rangeMergeRange,
+                                        mergeRange,
                                         isDurationAfterCalendar,
                                         !suffixTimeUsed && listHasDayElement == 0,
                                         timeSuffixDateSink,
@@ -6140,6 +6154,9 @@ public final class IntervalUtils {
                         elementSteps.tzSeq = activeTzSeq;
                         elementSteps.tzLo = activeTzLo;
                         elementSteps.tzHi = activeTzHi;
+                        if (elemTzMarker < 0 && globalTzMarker >= 0) {
+                            mergeRange.attachCachedOrOwnedTz(elementSteps);
+                        }
                         elementSteps.exchangeSchedule = activeExchangeSchedule;
                         elementSteps.durationSeq = seq;
                         elementSteps.durationLo = globalDurationSemicolon >= 0 ? globalDurationSemicolon + 1 : -1;
@@ -6457,6 +6474,7 @@ public final class IntervalUtils {
             StringSink sink,
             int outSizeBeforeExpansion,
             MergeRange mergeRange,
+            MergeRange globalTzCache,
             boolean isDurationAfterCalendar,
             boolean validatePointInTimeSuffixNow,
             @Nullable StringSink timeSuffixDateSink,
@@ -6653,7 +6671,17 @@ public final class IntervalUtils {
 
             // Apply timezone AFTER day filter (converts local to UTC)
             if (activeTzLo >= 0) {
-                applyTimezoneToIntervals(timestampDriver, configuration, out, outSizeBeforeInterval, seq, activeTzLo, activeTzHi, errorPos);
+                applyTimezoneToIntervals(
+                        timestampDriver,
+                        configuration,
+                        out,
+                        outSizeBeforeInterval,
+                        seq,
+                        activeTzLo,
+                        activeTzHi,
+                        errorPos,
+                        elemTzMarker < 0 ? globalTzCache : null
+                );
             }
 
             // The tick calendar of the element after the timezone (UTC trading hours), then the
@@ -6871,6 +6899,9 @@ public final class IntervalUtils {
                 daySteps.tzSeq = activeTzSeq;
                 daySteps.tzLo = activeTzLo;
                 daySteps.tzHi = activeTzHi;
+                if (activeTzLo >= 0) {
+                    (elemTzMarker >= 0 ? mergeRange : globalTzCache).attachCachedOrOwnedTz(daySteps);
+                }
                 daySteps.exchangeSchedule = activeExchangeSchedule;
                 daySteps.durationSeq = seq;
                 daySteps.durationLo = durationSemicolon >= 0 ? durationSemicolon + 1 : -1;
@@ -7718,10 +7749,14 @@ public final class IntervalUtils {
                         slotSteps.hasParsedTz = true;
                         slotSteps.numericTzOffset = enclosingSteps.numericTzOffset;
                         slotSteps.tzRules = enclosingSteps.tzRules;
+                        slotSteps.nextDstCache = enclosingSteps.nextDstCache;
                     } else {
                         slotSteps.tzSeq = tzLo >= 0 ? seq : globalTzSeq;
                         slotSteps.tzLo = slotTzLo;
                         slotSteps.tzHi = tzLo >= 0 ? tzHi : globalTzHi;
+                        if (tzLo < 0) {
+                            slotSteps.tzCacheOwner = enclosingSteps.tzCacheOwner;
+                        }
                     }
                     if (isDayFiltered) {
                         slotSteps.isDayFiltered = true;
@@ -7747,7 +7782,7 @@ public final class IntervalUtils {
                                     applyFixedOffsetToUtc(enclosingSteps.numericTzOffset, clipWindows, 0, false);
                                 } else {
                                     assert enclosingSteps.tzRules != null;
-                                    localIntervalsToUtc(enclosingSteps.tzRules, clipWindows, 0);
+                                    localIntervalsToUtc(enclosingSteps.tzRules, clipWindows, 0, enclosingSteps.nextDstCache);
                                 }
                                 enclosingSteps.isTzUsed = true;
                             }
@@ -7849,6 +7884,12 @@ public final class IntervalUtils {
                             enclosingSteps.hasParsedTz = true;
                             enclosingSteps.numericTzOffset = slotSteps.numericTzOffset;
                             enclosingSteps.tzRules = slotSteps.tzRules;
+                            enclosingSteps.nextDstCache = slotSteps.nextDstCache;
+                            if (enclosingSteps.nextDstCache == null
+                                    && enclosingSteps.tzRules != null
+                                    && !enclosingSteps.tzRules.hasFixedOffset()) {
+                                enclosingSteps.nextDstCache = enclosingSteps.ensureOwnDstCache();
+                            }
                         }
                     }
                 }
@@ -9897,29 +9938,48 @@ public final class IntervalUtils {
         return hasDropSource ? (DROPPED_INTERVAL_LIMIT_MULTIPLIER + 1L) * intervalLimit : intervalLimit;
     }
 
+    private static TimeZoneRules resolveNamedTimeZone(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence tz,
+            int tzLo,
+            int tzHi,
+            int position
+    ) throws SqlException {
+        final DateLocale dateLocale = configuration.getDefaultDateLocale();
+        try {
+            return dateLocale.getZoneRules(
+                    Numbers.decodeLowInt(dateLocale.matchZone(tz, tzLo, tzHi)),
+                    timestampDriver.getTZRuleResolution()
+            );
+        } catch (NumericException e) {
+            throw SqlException.$(position, "invalid timezone: ").put(tz, tzLo, tzHi);
+        }
+    }
+
     private static void resolvePendingTimezone(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
             PendingSteps steps,
             int position
     ) throws SqlException {
-        final DateLocale dateLocale = configuration.getDefaultDateLocale();
-        try {
-            final long l = Dates.parseOffset(steps.tzSeq, steps.tzLo, steps.tzHi);
-            if (l != Long.MIN_VALUE) {
-                steps.numericTzOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
-                steps.tzRules = null;
-            } else {
-                steps.numericTzOffset = Long.MIN_VALUE;
-                steps.tzRules = dateLocale.getZoneRules(
-                        Numbers.decodeLowInt(dateLocale.matchZone(steps.tzSeq, steps.tzLo, steps.tzHi)),
-                        timestampDriver.getTZRuleResolution()
-                );
+        final MergeRange owner = steps.tzCacheOwner;
+        if (owner != null) {
+            if (!owner.hasCachedTz) {
+                owner.resolveTimezone(timestampDriver, configuration, steps.tzSeq, steps.tzLo, steps.tzHi, position);
             }
-            steps.hasParsedTz = true;
-        } catch (NumericException e) {
-            throw SqlException.$(position, "invalid timezone: ").put(steps.tzSeq, steps.tzLo, steps.tzHi);
+            owner.attachCachedOrOwnedTz(steps);
+            return;
         }
+        final long l = Dates.parseOffset(steps.tzSeq, steps.tzLo, steps.tzHi);
+        if (l != Long.MIN_VALUE) {
+            steps.numericTzOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
+            steps.tzRules = null;
+        } else {
+            steps.numericTzOffset = Long.MIN_VALUE;
+            steps.tzRules = resolveNamedTimeZone(timestampDriver, configuration, steps.tzSeq, steps.tzLo, steps.tzHi, position);
+        }
+        steps.hasParsedTz = true;
     }
 
     // Unions the current merge range, out[mergeBase, size), records the union as the merge watermark
@@ -11349,6 +11409,8 @@ public final class IntervalUtils {
         // expandDateList() so post-loop duration validation can run addDuration() without formatting
         // or extra allocations.
         private long emptyRangeFallbackDay = Numbers.LONG_NULL;
+        // True once this checkout caches its single enclosing timezone and optional DST range.
+        private boolean hasCachedTz;
         private boolean isAnyFormatDateOnly;
         // Drops intervals in [mergeBase, size) on each incremental merge instead of sorting/merging
         // them; validateTimeSuffix() sets this only when no interval limit check is active.
@@ -11390,6 +11452,10 @@ public final class IntervalUtils {
         // Cached interval cap while expanding a zoneless day of expandDateVariableRange() (or
         // Long.MAX_VALUE when limit checking is off); -1L outside a zoneless range day.
         private long rangeMaxIntervals = -1L;
+        // Lazily caches the DST transition-free range [safeLocalLo, safeLocalHi, offset] for tzRules.
+        private @Nullable long[] tzDstCache;
+        private long tzNumericOffset = Long.MIN_VALUE;
+        private @Nullable TimeZoneRules tzRules;
 
         @Override
         public void clear() {
@@ -11433,6 +11499,45 @@ public final class IntervalUtils {
             overCapMergeDebt = 0;
             ownMergeRangeDepth = 0;
             rangeMaxIntervals = -1L;
+            if (hasCachedTz) {
+                hasCachedTz = false;
+                tzNumericOffset = Long.MIN_VALUE;
+                tzRules = null;
+                if (tzDstCache != null) {
+                    tzDstCache[0] = Long.MAX_VALUE;
+                    tzDstCache[1] = Long.MIN_VALUE;
+                    tzDstCache[2] = 0L;
+                }
+            }
+        }
+
+        void attachCachedOrOwnedTz(PendingSteps steps) {
+            if (hasCachedTz) {
+                steps.hasParsedTz = true;
+                steps.numericTzOffset = tzNumericOffset;
+                steps.tzRules = tzRules;
+                steps.nextDstCache = tzDstCache;
+            } else {
+                steps.tzCacheOwner = this;
+            }
+        }
+
+        void attachPreParsedTz(PendingSteps steps, long numericOffset, @Nullable TimeZoneRules rules) {
+            if (!hasCachedTz) {
+                cacheTimezone(numericOffset, rules);
+            }
+            assert tzNumericOffset == numericOffset && tzRules == rules;
+            attachCachedOrOwnedTz(steps);
+        }
+
+        void cacheTimezone(long numericOffset, @Nullable TimeZoneRules rules) {
+            assert !hasCachedTz;
+            hasCachedTz = true;
+            tzNumericOffset = numericOffset;
+            tzRules = rules;
+            if (rules != null && !rules.hasFixedOffset() && tzDstCache == null) {
+                tzDstCache = new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L};
+            }
         }
 
         void checkAdditionalWorkUnits(long extraUnits, int errorPos) throws SqlException {
@@ -11693,6 +11798,10 @@ public final class IntervalUtils {
             assert leafCount == 0;
             assert monotoneDroppedCount == 0L;
             assert outerMergeCount == 0;
+            assert !hasCachedTz;
+            assert tzRules == null;
+            assert tzNumericOffset == Long.MIN_VALUE;
+            assert tzDstCache == null || (tzDstCache[0] == Long.MAX_VALUE && tzDstCache[1] == Long.MIN_VALUE && tzDstCache[2] == 0L);
             this.mergeBase = base;
             this.mergedLim = base;
             return this;
@@ -11806,6 +11915,22 @@ public final class IntervalUtils {
             this.canApplyListDurationEarly = true;
             this.listDurationDelta = runningDelta;
             this.listDurationMaxTimestamp = Long.MAX_VALUE - maxPrefix;
+        }
+
+        void resolveTimezone(
+                TimestampDriver timestampDriver,
+                CairoConfiguration configuration,
+                CharSequence tz,
+                int tzLo,
+                int tzHi,
+                int position
+        ) throws SqlException {
+            final long l = Dates.parseOffset(tz, tzLo, tzHi);
+            if (l != Long.MIN_VALUE) {
+                cacheTimezone(timestampDriver.fromMinutes(Numbers.decodeLowInt(l)), null);
+            } else {
+                cacheTimezone(Long.MIN_VALUE, resolveNamedTimeZone(timestampDriver, configuration, tz, tzLo, tzHi, position));
+            }
         }
 
         // Closes a nested merge range and restores the enclosing one.
@@ -12271,7 +12396,9 @@ public final class IntervalUtils {
         int lo;
         @Nullable long[] nextDstCache;
         long numericTzOffset = Long.MIN_VALUE;
+        @Nullable long[] ownDstCache;
         PendingSteps parent;
+        @Nullable MergeRange tzCacheOwner;
         int tzHi = -1;
         int tzLo = -1;
         TimeZoneRules tzRules;
@@ -12302,11 +12429,24 @@ public final class IntervalUtils {
             lo = 0;
             nextDstCache = null;
             numericTzOffset = Long.MIN_VALUE;
+            if (ownDstCache != null) {
+                ownDstCache[0] = Long.MAX_VALUE;
+                ownDstCache[1] = Long.MIN_VALUE;
+                ownDstCache[2] = 0L;
+            }
             parent = null;
+            tzCacheOwner = null;
             tzHi = -1;
             tzLo = -1;
             tzRules = null;
             tzSeq = null;
+        }
+
+        long[] ensureOwnDstCache() {
+            if (ownDstCache == null) {
+                ownDstCache = new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L};
+            }
+            return ownDstCache;
         }
 
         // Whether the clip, day filter and timezone steps of this element wait for its end, as its tick
