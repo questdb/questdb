@@ -5102,6 +5102,193 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTimestampFloorUtcReverseShiftWraparound() throws Exception {
+        assertMemoryLeak(() -> {
+            final long clock20261207 = parseMicros("2026-12-07T12:00:00.000000Z");
+            try {
+                setCurrentMicros(clock20261207);
+
+                // 1. TIMESTAMP (micros): effectiveOffset - tzOff overflow across AllConstFunc,
+                //    AllConstDstGapAwareFunc, and day-aligned AllConstTzFunc.
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t VALUES ('2025-01-01T00:00:00.000000Z', '2025-01-01T00:00:00.000000Z', 1)");
+                for (String predicate : new String[]{
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') IN '[$today - 106772785d, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') IN '$today - 106772785d'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') <= -9223372018854775809L::TIMESTAMP",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') = -9223372018854775809L::TIMESTAMP",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') <= dateadd('y', -5, now())",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', 'America/New_York') IN '[$today - 106772785d, $today - 5y]'",
+                        "timestamp_floor_utc('1d', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', 'America/New_York') IN '[$today - 106772785d, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372022400000000L::TIMESTAMP, '00:00', 'America/Anchorage') IN '[$today - 106772785d, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372022400000000L::TIMESTAMP, '00:00', 'America/New_York') IN '[$today - 106772785d];-4h'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372022400000000L::TIMESTAMP, '00:00', 'America/New_York') IN '$today - 106772785d@+04:00'",
+                        // Nested symmetric underflow on micros (2025-01-01 + 9221636347254775809L == Long.MIN_VALUE + 1):
+                        // k = 0 first bucket (fixed and day-level named zone), k >= 1 bucket, from+offset wrap, and pow2 LONG_NULL bucket.
+                        "timestamp_floor_utc('1d', {ts} + 9221636347254775809L, -9223372036854775807L::TIMESTAMP, '00:00', '+05:00') IN '[$today + 106731196d, $today - 5y]'",
+                        "timestamp_floor_utc('1d', {ts} + 9221636347254775809L, -9223372036854775807L::TIMESTAMP, '00:00', 'Asia/Tokyo') IN '[$today + 106731196d, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts} + 9221636347254775809L, -9223372036854775807L::TIMESTAMP, '00:00', '+05:30') >= '2026-01-01T00:00:00.000000Z'",
+                        "timestamp_floor_utc('1d', {ts} + 9221636347254775809L, 9223372036854775807L::TIMESTAMP, '+01:00', '+06:00') IN '[$today + 106731196d, $today - 5y]'",
+                        "timestamp_floor_utc('1073741824U', {ts} + 9221636347254775809L, null, '00:00', '+00:01') >= '2026-01-01T00:00:00.000000Z'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+
+                // Double-pass deterministic assertion on primary D4 query and plan-retention controls.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1h', ts, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') IN '[$today - 106772785d, $today - 5y]'")
+                        .noLeakCheck()
+                        .returns("v\n1\n");
+                // Bounds disjoint from the wrapped window keep Interval forward scan pruning.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1h', ts, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') IN '[$today - 5y, $today]'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanContaining("filter:")
+                        .returns("v\n");
+                // Negative effectiveOffset cannot overflow Long.MAX_VALUE on -tzOff.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1h', ts, -9223372036854775807L::TIMESTAMP, '00:00', '-05:00') <= '2025-01-02T00:00:00.000000Z'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanContaining("filter:")
+                        .returns("v\n1\n");
+                // Direct positive fixed offset cannot underflow Long.MIN_VALUE even when effectiveOffset == MIN + 1.
+                // 2025-01-01T00:00:00Z + 5h floors to 2025-01-01T04:59:05.224193Z on the MIN+1 hourly grid, returning 2024-12-31T23:59:05.224193Z.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1h', ts, -9223372036854775807L::TIMESTAMP, '00:00', '+05:00') >= '2024-12-31T23:00:00.000000Z'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanContaining("filter:")
+                        .returns("v\n1\n");
+                // Open-upper bound whose lower bound widens to LONG_NULL covers the full domain safely.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1h', ts, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') >= -9223372018854775809L::TIMESTAMP")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .returns("v\n1\n");
+                // Sub-day named TZ with standardOffset == 0 (Europe/London) skips both reverse-shift guards.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1h', ts, null, '00:00', 'Europe/London') <= '2025-01-02T00:00:00.000000Z'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanContaining("filter:")
+                        .returns("v\n1\n");
+                // Nested positive effectiveOffset clamps minFloorResult above 0 and keeps pruning.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1d', ts + 9221636347254775809L, '2025-01-01T00:00:00.000000Z'::TIMESTAMP, '00:00', '+05:00') IN '[$today + 106731196d, $today - 5y]'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .returns("v\n");
+                // returnUtc == false (timestamp_floor) does not apply a reverse shift (fixed and named TZ).
+                assertQuery("SELECT v FROM t WHERE timestamp_floor('1h', ts, 9223372036854775807L::TIMESTAMP, '00:00', '-05:00') IN '[$today - 106772785d, $today - 5y]'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .returns("v\n");
+                assertQuery("SELECT v FROM t WHERE timestamp_floor('1h', ts, 9223372036854775807L::TIMESTAMP, '00:00', 'America/New_York') IN '[$today - 106772785d, $today - 5y]'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .returns("v\n");
+                // Day-unit named TZ with non-wrapped direct query keeps Interval forward scan.
+                // 2025-01-01T00:00:00Z is 2024-12-31T19:00 EST -> floors to 2024-12-31T05:00:00Z.
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1d', ts, null, '00:00', 'America/New_York') >= '2024-12-31T00:00:00.000000Z'")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanContaining("filter:")
+                        .returns("v\n1\n");
+                execute("DROP TABLE t");
+
+                // 2. Historic positive-tail day zone: Pacific/Kiritimati has tail offset +14:00,
+                //    1990 offset -10:00, and historic LMT -10:29:20.
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t VALUES ('1990-01-01T00:00:00.000000Z', '1990-01-01T00:00:00.000000Z', 1)");
+                for (String predicate : new String[]{
+                        "timestamp_floor_utc('1d', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', 'Pacific/Kiritimati') IN '$today - 106772785d'",
+                        "timestamp_floor_utc('1d', {ts}, 9223372036854775807L::TIMESTAMP, '00:00', 'Pacific/Kiritimati') IN '[$today - 106772785d, $today - 40y]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+                execute("DROP TABLE t");
+
+                // 3. Direct (non-nested) huge-stride day-unit underflow: Pacific/Apia has 1970 offset
+                //    -11:00 and pre-1892 LMT +12:33:04, so 1970-01-01 floors below Long.MIN_VALUE + 12:33:04
+                //    and wraps to 294247-01-09 for both zero and MIN + 1 origins.
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t VALUES ('1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z', 1)");
+                for (String predicate : new String[]{
+                        "timestamp_floor_utc('106751991d', {ts}, null, '00:00', 'Pacific/Apia') IN '[$today + 106731196d, $today - 5y]'",
+                        "timestamp_floor_utc('106751991d', {ts}, -9223372036854775807L::TIMESTAMP, '00:00', 'Pacific/Apia') IN '[$today + 106731196d, $today - 5y]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+                execute("DROP TABLE t");
+
+                // 4. TIMESTAMP_NS: overflow on fixed/named TZ, ISO from + offset, and nested underflow
+                //    (including effectiveOffset == 0 '83h' and exact '1n'/'2n'/'3n' boundary).
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t VALUES ('2025-01-01T00:00:00.000000000Z', '2025-01-01T00:00:00.000000000Z', 1)");
+                for (String predicate : new String[]{
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP_NS, '00:00', '-05:00') IN '[1677-09-21T05, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP_NS, '00:00', 'America/New_York') IN '[1677-09-21T05, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP_NS, '00:00', '-03:00') IN '[1677-09-21T03, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP_NS, '00:00', '-05:00') IN '1677-09-21T05'",
+                        "timestamp_floor_utc('1h', {ts}, '2262-04-11T20:00:00.000000000Z'::TIMESTAMP_NS, '00:00', '-05:00') IN '[1677-09-21T01, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, '2262-04-11T00:00:00.000000000Z'::TIMESTAMP_NS, '+20:00', '-05:00') IN '[1677-09-21T01, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP_NS, '00:00', '-23:59') IN '[$today - 127545d, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts}, 9223372036854775807L::TIMESTAMP_NS, '00:00', '-23:59') IN '$today - 127545d'",
+                        // Nested underflow (2025-01-01 + 7487682436854775809L == Long.MIN_VALUE + 1)
+                        "timestamp_floor_utc('1d', {ts} + 7487682436854775809L, -9223372036854775807L::TIMESTAMP_NS, '00:00', '+05:00') IN '[2262-04-11T18, $today - 5y]'",
+                        "timestamp_floor_utc('1d', {ts} + 7487682436854775809L, -9223372036854775807L::TIMESTAMP_NS, '00:00', '+05:00') IN '2262-04-11T18'",
+                        "timestamp_floor_utc('1d', {ts} + 7487682436854775809L, -9223372036854775807L::TIMESTAMP_NS, '00:00', '+05:00') >= '2026-01-01T00:00:00.000000000Z'",
+                        "timestamp_floor_utc('2h', {ts} + 7487682436854775809L, -9223372036854775807L::TIMESTAMP_NS, '00:00', '+05:00') IN '[2262-04-11T22, $today - 5y]'",
+                        "timestamp_floor_utc('83h', {ts} + 7487682436854775809L, null, '00:00', '+05:00') IN '[2262-04-11T22, $today - 5y]'",
+                        "timestamp_floor_utc('3n', {ts} + 7487682436854775809L, null, '00:00', '+05:00') IN '[2262-04-11T23:47:16.854775807, $today - 5y]'",
+                        "timestamp_floor_utc('1h', {ts} + 7487682436854775809L, null, '00:00', 'Asia/Tokyo') IN '[2262-04-11T23:34, $today - 5y]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+                assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('1h', ts, 9223372036854775807L::TIMESTAMP_NS, '00:00', '-05:00') IN '[1677-09-21T05, $today - 5y]'")
+                        .noLeakCheck()
+                        .returns("v\n1\n");
+                // Tight boundary: '1n' (identity) and '2n' (floors to MIN + 5h -> LONG_NULL after -5h) do not wrap non-null values.
+                for (String nonWrappingUnit : new String[]{"1n", "2n"}) {
+                    assertQuery("SELECT v FROM t WHERE timestamp_floor_utc('" + nonWrappingUnit + "', ts + 7487682436854775809L, null, '00:00', '+05:00') IN '[2262-04-11T23:47:16.854775807, $today - 5y]'")
+                            .noLeakCheck()
+                            .withPlanContaining("Interval forward scan on: t")
+                            .withPlanContaining("filter:")
+                            .returns("v\n");
+                }
+                execute("DROP TABLE t");
+
+                // 5. Direct unit check: unbounded probe stays SUPERSET even for extreme origins so
+                //    runtime-deferred queries keep pruning for intervals outside the wrapped band.
+                final Interval io = new Interval();
+                final ObjList<Function> args = new ObjList<>();
+                args.add(StrConstant.newInstance("1h"));
+                args.add(buildFloorTestInput(ColumnType.TIMESTAMP_MICRO, false));
+                args.add(TimestampConstant.newInstance(Long.MAX_VALUE, ColumnType.TIMESTAMP_MICRO));
+                args.add(StrConstant.newInstance("00:00"));
+                args.add(StrConstant.newInstance("-05:00"));
+                try (Function fn = new TimestampFloorFromOffsetUtcFunctionFactory().newInstance(0, args, positions(5), configuration, sqlExecutionContext)) {
+                    final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                    io.of(Numbers.LONG_NULL, Long.MAX_VALUE);
+                    Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, floor.invertTimestampInterval(io));
+                    Assert.assertEquals(Numbers.LONG_NULL, io.getLo());
+                    Assert.assertEquals(Long.MAX_VALUE, io.getHi());
+
+                    // Exact boundary: Long.MIN_VALUE + 5h - 1 wraps and declines; one microsecond higher stays SUPERSET.
+                    final long fiveHoursUs = 5L * 3_600_000_000L;
+                    final long maxWrapped = Long.MIN_VALUE + fiveHoursUs - 1;
+                    io.of(maxWrapped, maxWrapped);
+                    Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+
+                    io.of(maxWrapped + 1, maxWrapped + 1);
+                    Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, floor.invertTimestampInterval(io));
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     /**
      * Creates table t with a row every stepMicros from the given time, the timestamp ts, its copy ts2,
      * which is not designated, and v, which counts the rows from one.

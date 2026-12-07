@@ -267,7 +267,34 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 return MonotonicTimestampFunction.EXACT;
             }
         }
-        return invertFloorSuperset(io, timestampDriver, unit, stride, effectiveOffset, maxPosForwardShift, maxNegForwardShift, minTimestamp, maxTimestamp);
+        final long minUtcTzOff;
+        final long maxUtcTzOff;
+        if (!returnUtc) {
+            minUtcTzOff = 0;
+            maxUtcTzOff = 0;
+        } else if (CommonUtils.isSubDayUnit(unit)) {
+            final long stdOff = tzRules.getStandardOffset();
+            minUtcTzOff = stdOff;
+            maxUtcTzOff = stdOff;
+        } else {
+            // Day-level timestamp_floor_utc() calls getOffset() at both the input timestamp and
+            // (flooredLocal - tzOff), so historic offsets can fall outside [minTailOffset, maxTailOffset].
+            minUtcTzOff = -tzMargin;
+            maxUtcTzOff = tzMargin;
+        }
+        return invertFloorSuperset(
+                io,
+                timestampDriver,
+                unit,
+                stride,
+                effectiveOffset,
+                maxPosForwardShift,
+                maxNegForwardShift,
+                minTimestamp,
+                maxTimestamp,
+                minUtcTzOff,
+                maxUtcTzOff
+        );
     }
 
     // Inverts the local floor of a named zone, see floorWithTz(), for a list of intervals exactly, where
@@ -436,7 +463,9 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             long maxPosForwardShift,
             long maxNegForwardShift,
             long minTimestamp,
-            long maxTimestamp
+            long maxTimestamp,
+            long minUtcTzOff,
+            long maxUtcTzOff
     ) {
         if (!CommonUtils.isFixedAlignedUnit(unit)
                 || TimestampFloorFunctions.isSubResolutionNanoFloor(unit, timestampDriver.getTimestampType())
@@ -474,6 +503,31 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         if (MonotonicTimestampFunction.shiftWrapsIntoRange(maxPosForwardShift, lo, hi, minTimestamp, maxTimestamp)
                 || MonotonicTimestampFunction.shiftWrapsIntoRange(maxNegForwardShift, lo, hi, minTimestamp, maxTimestamp)) {
             return MonotonicTimestampFunction.NONE;
+        }
+        assert minTimestamp <= 0;
+        assert minUtcTzOff <= maxUtcTzOff;
+        assert minUtcTzOff >= -margin && maxUtcTzOff <= margin;
+        // timestamp_floor_utc() subtracts the timezone offset after flooring; guard reverse-shift
+        // overflow past Long.MAX_VALUE (from effectiveOffset) and underflow below Long.MIN_VALUE
+        // (including zero-origin buckets and power-of-two buckets that floor to LONG_NULL).
+        if (minUtcTzOff < 0
+                && effectiveOffset > 0
+                && MonotonicTimestampFunction.shiftWrapsIntoRange(-minUtcTzOff, origLo, hi, 0, effectiveOffset)) {
+            return MonotonicTimestampFunction.NONE;
+        }
+        if (maxUtcTzOff > 0) {
+            final long minLocal = minUtcTzOff < 0 && minTimestamp < Long.MIN_VALUE - minUtcTzOff
+                    ? Long.MIN_VALUE
+                    : minTimestamp + minUtcTzOff;
+            long minFloorResult = minLocal < Long.MIN_VALUE + (bucket - 1)
+                    ? Long.MIN_VALUE
+                    : minLocal - (bucket - 1);
+            if (effectiveOffset != 0 && minFloorResult < effectiveOffset) {
+                minFloorResult = effectiveOffset;
+            }
+            if (MonotonicTimestampFunction.shiftWrapsIntoRange(-maxUtcTzOff, lo, origHi, minFloorResult, 0)) {
+                return MonotonicTimestampFunction.NONE;
+            }
         }
         if (effectiveOffset == 0 && bucket > 1 && (origLo != Numbers.LONG_NULL || origHi != Long.MAX_VALUE)) {
             final long wrapped = TimestampFloorFunctions.floorUnderflowWrapped(bucket);
@@ -1173,6 +1227,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             )) {
                 return MonotonicTimestampFunction.EXACT;
             }
+            final long utcTzOff = returnUtc ? tzOffset : 0;
             return invertFloorSuperset(
                     io,
                     timestampDriver,
@@ -1182,7 +1237,9 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                     tzOffset > 0 ? tzOffset : 0,
                     tzOffset < 0 ? tzOffset : 0,
                     minTimestamp,
-                    maxTimestamp
+                    maxTimestamp,
+                    utcTzOff,
+                    utcTzOff
             );
         }
 
