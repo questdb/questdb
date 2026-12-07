@@ -35,6 +35,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
@@ -204,6 +205,11 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
     @Test
     public void testAdaptiveNewTableWalIdSurvivesCrashWithoutFsWideSyncfs() throws Exception {
         assertNewTableWalIdSurvivesCrash("adaptive", new SingleFileSyncfsFacade());
+    }
+
+    @Test
+    public void testAdaptiveReindexPostingSurvivesPowerLoss() throws Exception {
+        assertReindexPostingSurvivesPowerLoss("adaptive");
     }
 
     @Test
@@ -587,6 +593,11 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
     @Test
     public void testSyncNewSequencerPartSurvivesCrash() throws Exception {
         assertNewSequencerPartSurvivesCrash("sync", new CrashFaultFilesFacade());
+    }
+
+    @Test
+    public void testSyncReindexPostingSurvivesPowerLoss() throws Exception {
+        assertReindexPostingSurvivesPowerLoss("sync");
     }
 
     @Test
@@ -1150,6 +1161,72 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
     }
 
     /**
+     * REINDEX of a POSTING column, with a power loss after each of its durability operations in turn, and last after
+     * it returns. In partition 2024-01-01 the column holds rows; in 2024-01-02, added after the partition's only row,
+     * it holds none. A first REINDEX gives both partitions a key that counted a sealTxn, so the REINDEX under test
+     * reserves a generation in each. After every power loss, the next chain of either partition starts no lower than
+     * before the REINDEX, so that a seal purge queued for an earlier generation cannot reach it. After the power loss
+     * that follows the REINDEX, the index finds every row.
+     */
+    private void assertReindexPostingSurvivesPowerLoss(String commitMode) throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
+        runWithCrashFacade(() -> {
+            crashFf.modelSharedJournal = false;
+            int op = 1;
+            for (; ; op++) {
+                final String table = "x" + op;
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO " + table + " VALUES ('2024-01-02T00:00:00.000000Z', 1)");
+                execute("ALTER TABLE " + table + " ADD COLUMN s SYMBOL INDEX TYPE POSTING");
+                execute("INSERT INTO " + table + " VALUES ('2024-01-01T00:00:00.000000Z', 2, 'a'), ('2024-01-01T01:00:00.000000Z', 3, 'b')");
+                execute("INSERT INTO " + table + " VALUES ('2024-01-01T02:00:00.000000Z', 4, 'a')");
+                execute("INSERT INTO " + table + " VALUES ('2024-01-01T03:00:00.000000Z', 5, 'a')");
+                engine.releaseAllWriters();
+                execute("REINDEX TABLE " + table + " COLUMN s LOCK EXCLUSIVE");
+                final TableToken token = engine.verifyTableName(table);
+                final long[] chainStarts = newChainSealTxns(token);
+                engine.releaseAllReaders();
+                engine.releaseAllWriters();
+                markDurableBaseline();
+
+                final int opsBefore = crashFf.durabilityOpCount();
+                crashFf.armCrashAt(opsBefore + op);
+                try {
+                    execute("REINDEX TABLE " + table + " COLUMN s LOCK EXCLUSIVE");
+                } catch (CrashSimulationError ignore) {
+                    // the power loss
+                }
+                final boolean isReindexDone = crashFf.isCrashArmed();
+                crashFf.armCrashAt(0);
+                final String where = isReindexDone
+                        ? "power loss after REINDEX"
+                        : "power loss at " + crashFf.durabilityOpLog().get(opsBefore + op - 1);
+                crashAndReopen();
+
+                final long[] chainStartsAfter = newChainSealTxns(token);
+                Assert.assertEquals(where, chainStarts.length, chainStartsAfter.length);
+                for (int i = 0; i < chainStarts.length; i++) {
+                    Assert.assertTrue(
+                            where + ": partition " + i + " starts its next chain at sealTxn " + chainStartsAfter[i]
+                                    + ", before the REINDEX at " + chainStarts[i],
+                            chainStartsAfter[i] >= chainStarts[i]
+                    );
+                }
+                if (isReindexDone) {
+                    assertQuery("SELECT count() FROM " + table + " WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+                    assertQuery("SELECT count() FROM " + table + " WHERE s = 'b'").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+                }
+                releaseEngineHandles();
+                execute("DROP TABLE " + table);
+                if (isReindexDone) {
+                    break;
+                }
+            }
+            Assert.assertTrue("operations swept: " + op, op > 4);
+        });
+    }
+
+    /**
      * Reads the renamed column through its new name txn, and through the covering values linked under it.
      */
     private void assertRenamedCoveredColumn() throws Exception {
@@ -1707,6 +1784,38 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
                     reader.getPartitionNameTxnByIndex(0)
             );
             return new File(path.toString());
+        }
+    }
+
+    /**
+     * The sealTxn at which the next chain of column {@code s} starts in each partition of the table, as
+     * {@link PostingIndexUtils#newChainSealTxn} gives it.
+     */
+    private long[] newChainSealTxns(TableToken token) {
+        try (TableReader reader = engine.getReader(token); Path path = new Path()) {
+            final long[] sealTxns = new long[reader.getPartitionCount()];
+            final int columnWriterIndex = reader.getMetadata().getWriterIndex(reader.getMetadata().getColumnIndex("s"));
+            final PostingIndexUtils.SealedFileTxns earlierSealTxns = new PostingIndexUtils.SealedFileTxns();
+            for (int i = 0; i < sealTxns.length; i++) {
+                final long partitionTimestamp = reader.getTxFile().getPartitionTimestampByIndex(i);
+                path.of(root).concat(token.getDirName());
+                TableUtils.setPathForNativePartition(
+                        path,
+                        reader.getTxFile().getTimestampType(),
+                        reader.getPartitionedBy(),
+                        partitionTimestamp,
+                        reader.getTxFile().getPartitionNameTxn(i)
+                );
+                sealTxns[i] = PostingIndexUtils.newChainSealTxn(
+                        engine.getConfiguration().getFilesFacade(),
+                        path,
+                        path.size(),
+                        "s",
+                        reader.getColumnVersionReader().getColumnNameTxn(partitionTimestamp, columnWriterIndex),
+                        earlierSealTxns
+                );
+            }
+            return sealTxns;
         }
     }
 

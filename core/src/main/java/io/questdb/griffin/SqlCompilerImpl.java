@@ -5256,6 +5256,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
         try (IndexBuilder indexBuilder = new IndexBuilder(configuration)) {
             indexBuilder.of(path.of(configuration.getDbRoot()).concat(tableToken.getDirName()));
+            indexBuilder.setCommitMode(engine.getResolvedCommitMode());
 
             tok = SqlUtil.fetchNext(lexer);
             CharSequence columnName = null;
