@@ -4839,12 +4839,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     public void openLastPartition() {
-        try {
-            openLastPartitionAndSetAppendPosition(txWriter.getLastPartitionTimestamp());
-        } catch (Throwable e) {
-            freeColumns(false);
-            throw e;
-        }
+        openLastPartition(Long.MAX_VALUE);
     }
 
     public void processCommandQueue(TableWriterTask cmd, Sequence commandSubSeq, long cursor, boolean contextAllowsAnyStructureChanges) {
@@ -8919,7 +8914,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         partitionRemoveCandidates.add(partitionTs, srcNameTxn);
 
         try {
-            if (sealPostingIndexForPartition(partitionTs, false)) {
+            if (sealPostingIndexForPartition(partitionTs, false, 0L)) {
                 restorePostingIndexersToLastPartition();
             }
         } catch (Throwable e2) {
@@ -9323,6 +9318,32 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         } finally {
             path.trimTo(pathSize);
+        }
+    }
+
+    private void configurePostingIndexerForSeal(
+            ColumnIndexer indexer,
+            int plen,
+            CharSequence colName,
+            long colNameTxn,
+            int colIdx,
+            long columnTop,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            boolean isInitIfUninitialised
+    ) {
+        if (isInitIfUninitialised) {
+            indexer.configureFollowerAndWriterOrInit(
+                    path.trimTo(plen), colName, colNameTxn,
+                    getPrimaryColumn(colIdx), columnTop,
+                    partitionTimestamp, partitionNameTxn
+            );
+        } else {
+            indexer.configureFollowerAndWriter(
+                    path.trimTo(plen), colName, colNameTxn,
+                    getPrimaryColumn(colIdx), columnTop,
+                    partitionTimestamp, partitionNameTxn, true
+            );
         }
     }
 
@@ -14088,7 +14109,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
 
         try {
-            if (sealPostingIndexForPartition(tailPartitionTs, false)) {
+            if (sealPostingIndexForPartition(tailPartitionTs, false, 0L)) {
                 restorePostingIndexersToLastPartition();
             }
         } catch (Throwable th) {
@@ -15135,7 +15156,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         // reaches it. Reseal it here, as compaction and squash do after their frame copies.
                         path.trimTo(pathSize);
                         try {
-                            if (sealPostingIndexForPartition(newSplitPartitionTimestamp, false)) {
+                            if (sealPostingIndexForPartition(newSplitPartitionTimestamp, false, 0L)) {
                                 restorePostingIndexersToLastPartition();
                             }
                         } catch (Throwable th) {
@@ -15503,7 +15524,20 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    private void openLastPartition(long initPostingFromTop) {
+        try {
+            openLastPartitionAndSetAppendPosition(txWriter.getLastPartitionTimestamp(), initPostingFromTop);
+        } catch (Throwable e) {
+            freeColumns(false);
+            throw e;
+        }
+    }
+
     private void openLastPartitionAndSetAppendPosition(long ts) {
+        openLastPartitionAndSetAppendPosition(ts, Long.MAX_VALUE);
+    }
+
+    private void openLastPartitionAndSetAppendPosition(long ts, long initPostingFromTop) {
         // A COMPOSITE partition is left closed for the same reason a parquet one is: nothing appends to it
         // in place, and a merge-append table takes no LAG.
         if (isLastPartitionAppendBlocked()) {
@@ -15516,7 +15550,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // Not composite past this point, so getLastPartitionFileRowCount() is the transient count alone
         // and the lag can be added on top.
         final long rowCount = getLastPartitionFileRowCount() + txWriter.getLagRowCount();
-        openPartition(ts, rowCount);
+        openPartition(ts, rowCount, initPostingFromTop);
         setAppendPosition(rowCount, false);
     }
 
@@ -15660,8 +15694,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void openPartition(long timestamp, long rowCount) {
+        openPartition(timestamp, rowCount, Long.MAX_VALUE);
+    }
+
+    private void openPartition(long timestamp, long rowCount, long initPostingFromTop) {
         // Every operation returns with path at the table root; a leak would create the partition inside another one
         assert path.size() == pathSize;
+        assert !isInCtorRecovery || initPostingFromTop == Long.MAX_VALUE;
         try {
             timestamp = txWriter.getPartitionTimestampByTimestamp(timestamp);
             lastOpenPartitionTxnName = setStateForTimestamp(path, timestamp);
@@ -15681,14 +15720,24 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     final CharSequence name = metadata.getColumnName(i);
                     long columnNameTxn = columnVersionWriter.getColumnNameTxn(lastOpenPartitionTs, i);
                     final ColumnIndexer indexer = metadata.isColumnIndexed(i) ? indexers.getQuick(i) : null;
+                    boolean isInitPostingIfUninitialised = false;
 
                     // prepare index writer if column requires indexing
                     if (indexer != null) {
-                        // we have to create files before columns are open
-                        // because we are reusing MAMemoryImpl object from columns' list
-                        // allowDestructiveRecovery only during constructor recovery: at runtime the
-                        // writer holds chain history that wiping would silently drop.
-                        createIndexFiles(name, columnNameTxn, metadata.getIndexValueBlockCapacity(i), metadata.getColumnIndexType(i), plen, rowCount < 1, isInCtorRecovery);
+                        final byte indexType = metadata.getColumnIndexType(i);
+                        if (initPostingFromTop != Long.MAX_VALUE && IndexType.isPosting(indexType)) {
+                            final int recIdx = columnVersionWriter.getRecordIndex(lastOpenPartitionTs, i);
+                            isInitPostingIfUninitialised = columnVersionWriter.getColumnTopByIndexOrDefault(
+                                    recIdx, lastOpenPartitionTs, i, rowCount
+                            ) >= initPostingFromTop;
+                        }
+                        if (!isInitPostingIfUninitialised) {
+                            // we have to create files before columns are open
+                            // because we are reusing MAMemoryImpl object from columns' list
+                            // allowDestructiveRecovery only during constructor recovery: at runtime the
+                            // writer holds chain history that wiping would silently drop.
+                            createIndexFiles(name, columnNameTxn, metadata.getIndexValueBlockCapacity(i), indexType, plen, rowCount < 1, isInCtorRecovery);
+                        }
                     }
 
                     openColumnFiles(lastOpenPartitionTs, name, columnNameTxn, i, plen);
@@ -15698,7 +15747,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         if (!o3FinishInFlight) {
                             indexer.getWriter().setCurrentTableTxn(txWriter.getTxn());
                         }
-                        indexer.configureFollowerAndWriter(path, name, columnNameTxn, getPrimaryColumn(i), columnTop, lastOpenPartitionTs, lastOpenPartitionTxnName);
+                        if (isInitPostingIfUninitialised) {
+                            indexer.configureFollowerAndWriterOrInit(path, name, columnNameTxn, getPrimaryColumn(i), columnTop, lastOpenPartitionTs, lastOpenPartitionTxnName);
+                        } else {
+                            indexer.configureFollowerAndWriter(path, name, columnNameTxn, getPrimaryColumn(i), columnTop, lastOpenPartitionTs, lastOpenPartitionTxnName);
+                        }
                         configureCoveringIfNeeded(indexer, i, lastOpenPartitionTs);
                         // Recover from a crash that left .pk's sealTxn advanced
                         // past what _txn committed. finishO3Commit runs
@@ -21568,21 +21621,30 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * @return true if at least one column indexer was touched.
      */
     private boolean sealPostingIndexForPartition(long partitionTimestamp, boolean canSkipRebuild) {
-        return sealPostingIndexForPartition(partitionTimestamp, canSkipRebuild, COVERING_INDEX_REBUILD, 0, 0);
+        return sealPostingIndexForPartition(partitionTimestamp, canSkipRebuild, Long.MAX_VALUE);
+    }
+
+    private boolean sealPostingIndexForPartition(long partitionTimestamp, boolean canSkipRebuild, long initPostingFromTop) {
+        return sealPostingIndexForPartition(partitionTimestamp, canSkipRebuild, COVERING_INDEX_REBUILD, 0, 0, initPostingFromTop);
     }
 
     /**
-     * @param coveringState    what the O3 write left the partition's COVERING posting indexes in - one of {@link
-     *                         #COVERING_INDEX_REBUILD}, {@link #COVERING_INDEX_PUBLISHED}, {@link #COVERING_INDEX_DEFERRED}
-     * @param oldPartitionSize with {@code COVERING_INDEX_DEFERRED}: the first row the write appended
-     * @param newPartitionSize with {@code COVERING_INDEX_DEFERRED}: the row after the last one it appended
+     * @param coveringState      what the O3 write left the partition's COVERING posting indexes in - one of {@link
+     *                           #COVERING_INDEX_REBUILD}, {@link #COVERING_INDEX_PUBLISHED}, {@link #COVERING_INDEX_DEFERRED}
+     * @param oldPartitionSize   with {@code COVERING_INDEX_DEFERRED}: the first row the write appended
+     * @param newPartitionSize   with {@code COVERING_INDEX_DEFERRED}: the row after the last one it appended
+     * @param initPostingFromTop columns with {@code columnTop >= initPostingFromTop} (when {@code !canSkipRebuild})
+     *                           open via {@link ColumnIndexer#configureFollowerAndWriterOrInit} so deferred frame-copy
+     *                           paths initialize absent key files and recover partial-init leftovers with no matching
+     *                           {@code .pv} files while leaving pre-existing chains and populated columns intact
      */
     private boolean sealPostingIndexForPartition(
             long partitionTimestamp,
             boolean canSkipRebuild,
             int coveringState,
             long oldPartitionSize,
-            long newPartitionSize
+            long newPartitionSize,
+            long initPostingFromTop
     ) {
         // Invariant: posting seal runs only after every O3 partition worker has
         // joined (finishO3Commit / post-await, or a writer-thread squash). It reads
@@ -21683,21 +21745,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     continue;
                 }
 
-                if (!canSkipRebuild) {
-                    // Frame-copy paths (squash, compaction rewrite, move-tail, split removal) defer posting
-                    // indexing so the copy neither rewrites an existing live .pk nor duplicates the build.
-                    // Ensure the key and initial value files exist for a fresh or previously column-topped
-                    // directory while leaving any existing .pk chain untouched.
-                    createIndexFiles(
-                            colName,
-                            colNameTxn,
-                            metadata.getIndexValueBlockCapacity(colIdx),
-                            metadata.getColumnIndexType(colIdx),
-                            plen,
-                            false,
-                            false
-                    );
-                }
+                // Frame-copy paths (squash, compaction rewrite, move-tail, split removal) defer posting
+                // indexing so the copy neither rewrites an existing live .pk nor duplicates the build.
+                // Columns without committed rows before the copy (columnTop >= initPostingFromTop) open
+                // through openOrInit() to initialize absent files or recover partial-init leftovers
+                // without .pv files while preserving any existing .pk chain monotonically.
+                final boolean isInitIfUninitialised = !canSkipRebuild && columnTop >= initPostingFromTop;
 
                 if (hasCovering) {
                     int coverCount = coveringCols.size();
@@ -21705,10 +21758,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     try {
                         mapCoveringColumnsForSeal(coveringCols, partitionTimestamp, partitionSize, plen, coverCount);
 
-                        indexer.configureFollowerAndWriter(
-                                path.trimTo(plen), colName, colNameTxn,
-                                getPrimaryColumn(colIdx), columnTop,
-                                partitionTimestamp, partitionNameTxn, true
+                        configurePostingIndexerForSeal(
+                                indexer, plen, colName, colNameTxn, colIdx,
+                                columnTop, partitionTimestamp, partitionNameTxn, isInitIfUninitialised
                         );
                         // REBUILD intermediate entry: getTxn()+1 keeps it
                         // invisible to T-pinned readers (it lacks a cover
@@ -21797,10 +21849,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         }
                     }
                 } else {
-                    indexer.configureFollowerAndWriter(
-                            path.trimTo(plen), colName, colNameTxn,
-                            getPrimaryColumn(colIdx), columnTop,
-                            partitionTimestamp, partitionNameTxn, true
+                    configurePostingIndexerForSeal(
+                            indexer, plen, colName, colNameTxn, colIdx,
+                            columnTop, partitionTimestamp, partitionNameTxn, isInitIfUninitialised
                     );
                     try {
                         // Same getTxn()+1 convention as O3CopyJob and the
@@ -21900,7 +21951,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         : "parquet partition row count changed without a new file [newSize=" + newPartitionSize
                         + ", oldSize=" + oldPartitionSize + ']';
                 if (!isParquetPartitionUnchanged
-                        && sealPostingIndexForPartition(partitionTimestamp, canSkipRebuildForPartition, coveringState, oldPartitionSize, newPartitionSize)) {
+                        && sealPostingIndexForPartition(partitionTimestamp, canSkipRebuildForPartition, coveringState, oldPartitionSize, newPartitionSize, Long.MAX_VALUE)) {
                     anyPartitionProcessed = true;
                 }
             }
@@ -22689,6 +22740,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             other.trimTo(pathSize);
         }
 
+        // Columns without committed rows in targetPartition before the squash
+        // (columnTop >= targetExtent, or all columns in a freshly copied directory)
+        // open through openOrInit() in both the active-partition reopen and the
+        // trailing reseal so partial-init .pk leftovers with no .pv files recover
+        // without weakening fail-closed checks on pre-existing populated columns.
+        final long initPostingFromTop = copyTargetFrame ? 0L : targetExtent;
         if (lastPartitionSquashed || targetIsOpenPartition) {
             // The squash appended through the frame's own file descriptors into a
             // partition this writer holds open, so the writer's column append
@@ -22735,7 +22792,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     // it, because its writes go through processCompositePartition's own descriptors rather
                     // than the writer's append memories.
                     if (!isLastPartitionComposite()) {
-                        openLastPartition();
+                        openLastPartition(initPostingFromTop);
                     }
                 } else {
                     // Same reason as the lastPartitionSquashed close above: freeIndexers ->
@@ -22758,7 +22815,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     // A merge-append table writes every partition through the executor's own fds, so nothing
                     // appends through this mapping and it would only go stale. Leave columns[] closed.
                     if (!isMergeAppendTable()) {
-                        openPartition(targetPartition, targetRowCount);
+                        openPartition(targetPartition, targetRowCount, initPostingFromTop);
                         setAppendPosition(targetRowCount, false);
                     }
                     partitionTimestampHi = lastPartitionTimestampHi;
@@ -22788,7 +22845,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // so distress it before propagating so the pool replaces it instead of
         // handing it back to the next caller.
         try {
-            if (sealPostingIndexForPartition(targetPartition, false)) {
+            if (sealPostingIndexForPartition(targetPartition, false, initPostingFromTop)) {
                 restorePostingIndexersToLastPartition();
             }
         } catch (Throwable e) {

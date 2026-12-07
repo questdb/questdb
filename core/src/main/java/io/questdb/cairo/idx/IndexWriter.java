@@ -283,6 +283,16 @@ public interface IndexWriter extends Closeable, Mutable {
     default void openFromO3Context(boolean isInit) {
     }
 
+    /**
+     * Opens an existing index key file or initializes a fresh one when the file is absent
+     * or holds an uninitialised partial-init leftover with no matching value files.
+     * Implementations that do not support partial-init recovery delegate to
+     * {@link #of(Path, CharSequence, long, long, long)}.
+     */
+    default void openOrInit(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn) {
+        of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn);
+    }
+
     default void publishPendingPurges(
             MessageBus messageBus,
             TableToken tableToken,

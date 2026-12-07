@@ -27,6 +27,7 @@ package io.questdb.test.cairo;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnIndexer;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.IndexType;
@@ -40,6 +41,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.frm.Frame;
 import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.frm.file.ContiguousFileIndexedFrameColumn;
+import io.questdb.cairo.idx.BitmapIndexWriter;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.idx.IndexWriter;
@@ -54,7 +56,9 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
+import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
@@ -2165,6 +2169,746 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testAutoSquashRecoversPartialInitKeyFileNonWal() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
+        node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 1);
+
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:10:00.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            execute("ALTER TABLE t ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+
+            final TableToken token = engine.verifyTableName("t");
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+            final long colNameTxn = getColumnNameTxn(token, day24, "sym_top");
+            final long partNameTxn = getPartitionNameTxn(token, day24);
+            final FilesFacade ff = configuration.getFilesFacade();
+            try (Path p = partitionPath(token, day24, partNameTxn)) {
+                assertTrue(ff.touch(PostingIndexUtils.keyFileName(p, "sym_top", colNameTxn)));
+            }
+
+            execute("INSERT INTO t VALUES ('2022-02-24T00:05:00.000000Z', 10, 'S1')");
+            assertEquals(1, countPartitionsForDay(token, day24));
+            execute("INSERT INTO t VALUES ('2022-02-24T00:03:00.000000Z', 20, 'S2')");
+            assertEquals(1, countPartitionsForDay(token, day24));
+            execute("INSERT INTO t VALUES ('2022-02-24T00:07:00.000000Z', 30, 'S3')");
+            assertEquals(1, countPartitionsForDay(token, day24));
+            execute("INSERT INTO t VALUES ('2022-02-25T00:01:00.000000Z', 40, 'S4')");
+            assertEquals(1, countPartitionsForDay(token, day24));
+
+            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'S1'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T00:05:00.000000Z\t10\tS1
+                            """);
+            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'S2'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T00:03:00.000000Z\t20\tS2
+                            """);
+            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'S3'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T00:07:00.000000Z\t30\tS3
+                            """);
+            assertQuery("SELECT ts, v, sym_top FROM t WHERE sym_top = 'S4'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-25T00:01:00.000000Z\t40\tS4
+                            """);
+            assertQuery("SELECT count() FROM t WHERE sym_top IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            3
+                            """);
+        });
+    }
+
+    @Test
+    public void testInPlaceSquashFailsClosedOnCorruptOrPopulatedColumnKeyFile() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 10);
+        final AtomicBoolean failLength = new AtomicBoolean(false);
+        final AtomicReference<String> targetPk = new AtomicReference<>("");
+        final FilesFacade faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public long length(LPSZ name) {
+                final String target = targetPk.get();
+                if (failLength.get() && !target.isEmpty() && name != null && Utf8s.containsAscii(name, target)) {
+                    return -1L;
+                }
+                return super.length(name);
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+
+            // 1. 0-byte .pk paired with an existing .pv.<colTxn>.0 fails closed.
+            execute("CREATE TABLE t_pv (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_pv VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:10:00.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            execute("ALTER TABLE t_pv ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            execute("INSERT INTO t_pv VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S1')");
+            final TableToken pvToken = engine.verifyTableName("t_pv");
+            final long pvColTxn = getColumnNameTxn(pvToken, day24, "sym_top");
+            try (Path p = partitionPath(pvToken, day24, getPartitionNameTxn(pvToken, day24))) {
+                final int dLen = p.size();
+                assertTrue(faultFf.touch(PostingIndexUtils.keyFileName(p.trimTo(dLen), "sym_top", pvColTxn)));
+                assertTrue(faultFf.touch(PostingIndexUtils.valueFileName(p.trimTo(dLen), "sym_top", pvColTxn, 0L)));
+            }
+            assertSquashFailsDistressed(pvToken, "Index file too short");
+            assertEquals(2, countPartitionsForDay(pvToken, day24));
+            try (Path p = partitionPath(pvToken, day24, getPartitionNameTxn(pvToken, day24))) {
+                assertEquals(0L, faultFf.length(PostingIndexUtils.keyFileName(p, "sym_top", pvColTxn)));
+            }
+
+            // 2. Non-uninitialised corrupt seqlock (3, 5, 0, 0) with no .pv fails closed.
+            execute("CREATE TABLE t_corrupt (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_corrupt VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:10:00.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            execute("ALTER TABLE t_corrupt ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            execute("INSERT INTO t_corrupt VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S1')");
+            final TableToken corruptToken = engine.verifyTableName("t_corrupt");
+            final long corruptColTxn = getColumnNameTxn(corruptToken, day24, "sym_top");
+            try (Path p = partitionPath(corruptToken, day24, getPartitionNameTxn(corruptToken, day24))) {
+                writeRawKeyFile(faultFf, p, "sym_top", corruptColTxn, PostingIndexUtils.KEY_FILE_RESERVED, 3L, 5L, 0L, 0L);
+            }
+            assertSquashFailsDistressed(corruptToken, "posting index header unreadable");
+            assertEquals(2, countPartitionsForDay(corruptToken, day24));
+
+            // 3. Transient ff.length() == -1 on .pk fails closed without deleting .pk.
+            execute("CREATE TABLE t_stat (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_stat VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:10:00.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            execute("ALTER TABLE t_stat ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            execute("INSERT INTO t_stat VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S1')");
+            final TableToken statToken = engine.verifyTableName("t_stat");
+            final long statColTxn = getColumnNameTxn(statToken, day24, "sym_top");
+            try (Path p = partitionPath(statToken, day24, getPartitionNameTxn(statToken, day24))) {
+                assertTrue(faultFf.touch(PostingIndexUtils.keyFileName(p, "sym_top", statColTxn)));
+            }
+            targetPk.set("t_stat");
+            failLength.set(true);
+            try {
+                assertSquashFailsDistressed(statToken, "Index file too short");
+            } finally {
+                failLength.set(false);
+                targetPk.set("");
+            }
+            assertEquals(2, countPartitionsForDay(statToken, day24));
+
+            // 4. Pre-existing populated column (0 <= columnTop < targetExtent) fails closed
+            //    even when all .pv files are deleted and .pk is truncated to 0 bytes, on both
+            //    historic-day reseal and last-partition openPartition.
+            for (boolean isLastDay : new boolean[]{false, true}) {
+                final String tbl = isLastDay ? "t_pop_last" : "t_pop_old";
+                execute("CREATE TABLE " + tbl + " (ts TIMESTAMP, sym_old SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                if (isLastDay) {
+                    execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:00:00.000000Z', 'A'), ('2022-02-24T00:10:00.000000Z', 'B')");
+                } else {
+                    execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:00:00.000000Z', 'A'), ('2022-02-24T00:10:00.000000Z', 'B'), ('2022-02-25T00:00:00.000000Z', 'C')");
+                }
+                execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:05:00.000000Z', 'M')");
+                final TableToken popToken = engine.verifyTableName(tbl);
+                final long oldColTxn = getColumnNameTxn(popToken, day24, "sym_old");
+                try (Path p = partitionPath(popToken, day24, getPartitionNameTxn(popToken, day24))) {
+                    final int dLen = p.size();
+                    assertFalse(PostingIndexUtils.removeAllSealedFiles(faultFf, p, dLen, "sym_old", oldColTxn));
+                    final LPSZ pk = PostingIndexUtils.keyFileName(p.trimTo(dLen), "sym_old", oldColTxn);
+                    assertTrue(faultFf.removeQuiet(pk));
+                    assertTrue(faultFf.touch(pk));
+                }
+                assertSquashFailsDistressed(popToken, "Index file too short");
+                assertEquals(2, countPartitionsForDay(popToken, day24));
+            }
+
+            // 5. Default openOrInit / configureFollowerAndWriterOrInit delegations forward cleanly.
+            try (Path dir = new Path().of(configuration.getDbRoot()).concat("default_open_or_init")) {
+                TableUtils.createDirsOrFail(faultFf, dir, configuration.getMkDirMode());
+                final int dLen = dir.size();
+                try (BitmapIndexWriter bmp = new BitmapIndexWriter(configuration)) {
+                    bmp.of(dir.trimTo(dLen), "b", TableUtils.COLUMN_NAME_TXN_NONE, 16);
+                    bmp.add(0, 0);
+                    bmp.setMaxValue(0);
+                    bmp.commit();
+                }
+                try (BitmapIndexWriter bmp = new BitmapIndexWriter(configuration)) {
+                    bmp.openOrInit(dir.trimTo(dLen), "b", TableUtils.COLUMN_NAME_TXN_NONE, day24, -1L);
+                    assertEquals(0L, bmp.getMaxValue());
+                }
+                final AtomicBoolean isDelegated = new AtomicBoolean(false);
+                final ColumnIndexer ifaceOnly = new ColumnIndexer() {
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public void configureFollowerAndWriter(
+                            Path path,
+                            CharSequence name,
+                            long columnNameTxn,
+                            MemoryMA columnMem,
+                            long columnTop,
+                            long partitionTimestamp,
+                            long partitionNameTxn
+                    ) {
+                        isDelegated.set(true);
+                    }
+
+                    @Override
+                    public void configureWriter(Path path, CharSequence name, long columnNameTxn, long columnTop, long partitionTimestamp, long partitionNameTxn) {
+                    }
+
+                    @Override
+                    public void distress(Throwable cause) {
+                    }
+
+                    @Override
+                    public Throwable getDistressCause() {
+                        return null;
+                    }
+
+                    @Override
+                    public long getFd() {
+                        return -1L;
+                    }
+
+                    @Override
+                    public long getSequence() {
+                        return 0L;
+                    }
+
+                    @Override
+                    public IndexWriter getWriter() {
+                        return null;
+                    }
+
+                    @Override
+                    public void index(FilesFacade ff, long fd, long loRow, long hiRow) {
+                    }
+
+                    @Override
+                    public void refreshSourceAndIndex(long loRow, long hiRow) {
+                    }
+
+                    @Override
+                    public void releaseIndexWriter() {
+                    }
+
+                    @Override
+                    public void releaseIndexWriterNoTruncate() {
+                    }
+
+                    @Override
+                    public void resetColumnTop() {
+                    }
+
+                    @Override
+                    public void rollback(long maxRow) {
+                    }
+
+                    @Override
+                    public void seal() {
+                    }
+
+                    @Override
+                    public void sync(boolean async) {
+                    }
+
+                    @Override
+                    public boolean tryLock(long expectedSequence) {
+                        return false;
+                    }
+                };
+                ifaceOnly.configureFollowerAndWriterOrInit(dir.trimTo(dLen), "b", TableUtils.COLUMN_NAME_TXN_NONE, null, 0L, day24, -1L);
+                assertTrue(isDelegated.get());
+            }
+        });
+    }
+
+    @Test
+    public void testInPlaceSquashInitFaultCleansUpAndDoubleFaultRecovers() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 10);
+        for (boolean isDoubleFault : new boolean[]{false, true}) {
+            final AtomicBoolean isArmed = new AtomicBoolean(false);
+            final AtomicBoolean isFailRemoveOnce = new AtomicBoolean(false);
+            final AtomicBoolean isRemoveSawOpenFd = new AtomicBoolean(false);
+            final AtomicInteger allocFailCount = new AtomicInteger(0);
+            final ConcurrentHashMap<Long, Boolean> openPkFds = new ConcurrentHashMap<>();
+
+            final FilesFacade faultFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean allocate(long fd, long size) {
+                    if (isArmed.get() && openPkFds.containsKey(fd) && allocFailCount.compareAndSet(0, 1)) {
+                        return false;
+                    }
+                    return super.allocate(fd, size);
+                }
+
+                @Override
+                public boolean close(long fd) {
+                    openPkFds.remove(fd);
+                    return super.close(fd);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    long fd = super.openRW(name, opts);
+                    if (isArmed.get() && fd >= 0 && Utf8s.containsAscii(name, "/" + DAY_DIR + "/sym_top.pk")) {
+                        openPkFds.put(fd, Boolean.TRUE);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public boolean removeQuiet(LPSZ name) {
+                    if (Utf8s.containsAscii(name, "/" + DAY_DIR + "/sym_top.pk") && allocFailCount.get() > 0) {
+                        if (!openPkFds.isEmpty()) {
+                            isRemoveSawOpenFd.set(true);
+                        }
+                        if (isFailRemoveOnce.compareAndSet(true, false)) {
+                            return false;
+                        }
+                    }
+                    return super.removeQuiet(name);
+                }
+            };
+
+            assertMemoryLeak(faultFf, () -> {
+                final String tbl = isDoubleFault ? "tf_double" : "tf_single";
+                execute("CREATE TABLE " + tbl + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:00:00.000000Z', 1), ('2022-02-24T00:10:00.000000Z', 2), ('2022-02-25T00:00:00.000000Z', 3)");
+                execute("ALTER TABLE " + tbl + " ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+                execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S1')");
+
+                final TableToken token = engine.verifyTableName(tbl);
+                final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+                final long colNameTxn = getColumnNameTxn(token, day24, "sym_top");
+                final long partNameTxn = getPartitionNameTxn(token, day24);
+
+                isArmed.set(true);
+                isFailRemoveOnce.set(isDoubleFault);
+                try {
+                    execute("ALTER TABLE " + tbl + " SQUASH PARTITIONS");
+                    fail("expected allocate failure on initial .pk creation");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "No space left");
+                } finally {
+                    isArmed.set(false);
+                    isFailRemoveOnce.set(false);
+                }
+
+                assertEquals(1, allocFailCount.get());
+                assertFalse("removeQuiet must run after closing keyMem fd", isRemoveSawOpenFd.get());
+                try (Path p = partitionPath(token, day24, partNameTxn)) {
+                    final LPSZ pk = PostingIndexUtils.keyFileName(p, "sym_top", colNameTxn);
+                    assertEquals(isDoubleFault, faultFf.exists(pk));
+                    if (isDoubleFault) {
+                        assertEquals(0L, faultFf.length(pk));
+                    }
+                }
+
+                // Retry recovers cleanly in both single-fault and double-fault cases.
+                execute("ALTER TABLE " + tbl + " SQUASH PARTITIONS");
+                assertEquals(1, countPartitionsForDay(token, day24));
+                assertQuery("SELECT ts, v, sym_top FROM " + tbl + " WHERE sym_top = 'S1'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tv\tsym_top
+                                2022-02-24T00:05:00.000000Z\t5\tS1
+                                """);
+                assertQuery("SELECT count() FROM " + tbl + " WHERE sym_top IS NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count
+                                3
+                                """);
+            });
+        }
+    }
+
+    @Test
+    public void testInPlaceSquashRecoversPartialInitKeyFileNonWal() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 10);
+        final long fullSize = PostingIndexUtils.KEY_FILE_RESERVED;
+        final long[][] layouts = {
+                {0L, 0L, 0L, 0L, 0L},
+                {4096L, 0L, 0L, 0L, 0L},
+                {fullSize, 0L, 0L, 0L, 0L},
+                {fullSize, 2L, 0L, 0L, 0L},
+                {fullSize, 0L, 2L, 0L, 0L},
+        };
+
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+
+            for (boolean isCovering : new boolean[]{false, true}) {
+                for (int i = 0; i < layouts.length; i++) {
+                    final long[] layout = layouts[i];
+                    final String tbl = (isCovering ? "tcov_" : "tplain_") + i;
+                    execute("CREATE TABLE " + tbl + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:00:00.000000Z', 1), ('2022-02-24T00:10:00.000000Z', 2), ('2022-02-25T00:00:00.000000Z', 3)");
+                    if (isCovering) {
+                        execute("ALTER TABLE " + tbl + " ADD COLUMN sym_top SYMBOL");
+                        execute("ALTER TABLE " + tbl + " ALTER COLUMN sym_top ADD INDEX TYPE POSTING INCLUDE (v)");
+                    } else {
+                        execute("ALTER TABLE " + tbl + " ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+                    }
+                    execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S1')");
+
+                    final TableToken token = engine.verifyTableName(tbl);
+                    assertEquals(2, countPartitionsForDay(token, day24));
+                    final long colNameTxn = getColumnNameTxn(token, day24, "sym_top");
+                    final long partNameTxn = getPartitionNameTxn(token, day24);
+
+                    final boolean isCheckHardLink = !isCovering && i == 2;
+                    try (Path dir = partitionPath(token, day24, partNameTxn);
+                         Path hardLink = new Path()) {
+                        final int dLen = dir.size();
+                        if (layout[0] == 0L) {
+                            assertTrue(ff.touch(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_top", colNameTxn)));
+                        } else {
+                            writeRawKeyFile(ff, dir.trimTo(dLen), "sym_top", colNameTxn, layout[0], layout[1], layout[2], layout[3], layout[4]);
+                        }
+                        if (isCheckHardLink) {
+                            hardLink.of(dir.trimTo(dLen)).concat("sym_top.pk.sibling");
+                            assertEquals(0, ff.hardLink(PostingIndexUtils.keyFileName(dir.trimTo(dLen), "sym_top", colNameTxn), hardLink.$()));
+                        }
+
+                        try (TableWriter writer = getWriter(token)) {
+                            writer.squashPartitions();
+                            assertFalse(writer.isDistressed());
+                        }
+                        assertEquals(1, countPartitionsForDay(token, day24));
+                        if (isCheckHardLink) {
+                            assertFalse("hard-linked sibling must not be mutated in place",
+                                    PostingIndexUtils.hasInitialisedKeyFileHeader(ff, hardLink.$()));
+                        }
+                    }
+
+                    final var q = assertQuery("SELECT ts, v, sym_top FROM " + tbl + " WHERE sym_top = 'S1'")
+                            .noLeakCheck()
+                            .timestamp("ts");
+                    if (isCovering) {
+                        q.noRandomAccess().expectSize();
+                    }
+                    q.returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T00:05:00.000000Z\t5\tS1
+                            """);
+                    assertQuery("SELECT count() FROM " + tbl + " WHERE sym_top IS NULL")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    count
+                                    3
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInPlaceSquashRecoversPartialInitKeyFileWalServerDefaults() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 10);
+
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+
+            // 1. Explicit ALTER TABLE ... SQUASH PARTITIONS over 0-byte and zero-filled .pk.
+            for (long pkSize : new long[]{0L, PostingIndexUtils.KEY_FILE_RESERVED}) {
+                final String tbl = pkSize == 0L ? "tw_zero" : "tw_filled";
+                execute("CREATE TABLE " + tbl + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:00:00.000000Z', 1), ('2022-02-24T00:10:00.000000Z', 2), ('2022-02-25T00:00:00.000000Z', 3)");
+                drainWalQueue();
+                execute("ALTER TABLE " + tbl + " ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+                drainWalQueue();
+                execute("INSERT INTO " + tbl + " VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S1')");
+                drainWalQueue();
+
+                final TableToken token = engine.verifyTableName(tbl);
+                assertEquals(2, countPartitionsForDay(token, day24));
+                final long colNameTxn = getColumnNameTxn(token, day24, "sym_top");
+                try (Path p = partitionPath(token, day24, getPartitionNameTxn(token, day24))) {
+                    if (pkSize == 0L) {
+                        assertTrue(ff.touch(PostingIndexUtils.keyFileName(p, "sym_top", colNameTxn)));
+                    } else {
+                        writeRawKeyFile(ff, p, "sym_top", colNameTxn, pkSize, 0L, 0L, 0L, 0L);
+                    }
+                }
+
+                execute("ALTER TABLE " + tbl + " SQUASH PARTITIONS");
+                drainWalQueue();
+                final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
+                assertFalse("WAL table must not suspend: " + tracker.getErrorMessage(), tracker.isSuspended());
+                assertEquals(1, countPartitionsForDay(token, day24));
+
+                assertQuery("SELECT ts, v, sym_top FROM " + tbl + " WHERE sym_top = 'S1'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tv\tsym_top
+                                2022-02-24T00:05:00.000000Z\t5\tS1
+                                """);
+            }
+        });
+
+        // 2. Automatic squash in housekeep() during WAL apply.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+
+            execute("CREATE TABLE tw_auto (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO tw_auto VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:10:00.000000Z', 2),
+                    ('2022-02-25T00:00:00.000000Z', 3)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE tw_auto ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("tw_auto");
+            final long colNameTxn = getColumnNameTxn(token, day24, "sym_top");
+            try (Path p = partitionPath(token, day24, getPartitionNameTxn(token, day24))) {
+                assertTrue(ff.touch(PostingIndexUtils.keyFileName(p, "sym_top", colNameTxn)));
+            }
+
+            execute("INSERT INTO tw_auto VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S1')");
+            drainWalQueue();
+            execute("INSERT INTO tw_auto VALUES ('2022-02-25T00:01:00.000000Z', 6, 'S2')");
+            drainWalQueue();
+
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
+            assertFalse("WAL table must not suspend: " + tracker.getErrorMessage(), tracker.isSuspended());
+            assertEquals(1, countPartitionsForDay(token, day24));
+            assertQuery("SELECT ts, v, sym_top FROM tw_auto WHERE sym_top = 'S1'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T00:05:00.000000Z\t5\tS1
+                            """);
+            assertQuery("SELECT ts, v, sym_top FROM tw_auto WHERE sym_top = 'S2'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-25T00:01:00.000000Z\t6\tS2
+                            """);
+        });
+    }
+
+    @Test
+    public void testLastPartitionAndParquetTailSquashRecoverPartialInitKeyFile() throws Exception {
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+
+            // 1. lastPartitionSquashed with populated pre-existing POSTING + BITMAP columns and data rows in sym_top.
+            execute("CREATE TABLE tl_data (ts TIMESTAMP, sym_old SYMBOL INDEX TYPE POSTING, sym_bmp SYMBOL INDEX TYPE BITMAP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO tl_data VALUES
+                    ('2022-02-24T00:00:00.000000Z', 'O1', 'B1'),
+                    ('2022-02-24T00:10:00.000000Z', 'O2', 'B2')
+                    """);
+            execute("INSERT INTO tl_data VALUES ('2022-02-24T00:05:00.000000Z', 'O3', 'B3')");
+            execute("ALTER TABLE tl_data ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            execute("INSERT INTO tl_data VALUES ('2022-02-24T00:15:00.000000Z', 'O4', 'B4', 'S1')");
+
+            final TableToken tlData = engine.verifyTableName("tl_data");
+            assertEquals(2, countPartitionsForDay(tlData, day24));
+            final long dataColTxn = getColumnNameTxn(tlData, day24, "sym_top");
+            try (Path p = partitionPath(tlData, day24, getPartitionNameTxn(tlData, day24))) {
+                assertTrue(ff.touch(PostingIndexUtils.keyFileName(p, "sym_top", dataColTxn)));
+            }
+            execute("ALTER TABLE tl_data SQUASH PARTITIONS");
+            assertEquals(1, countPartitionsForDay(tlData, day24));
+            assertQuery("SELECT ts, sym_old, sym_bmp, sym_top FROM tl_data WHERE sym_top = 'S1'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym_old\tsym_bmp\tsym_top
+                            2022-02-24T00:15:00.000000Z\tO4\tB4\tS1
+                            """);
+            assertQuery("SELECT ts, sym_old FROM tl_data WHERE sym_old = 'O1'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym_old
+                            2022-02-24T00:00:00.000000Z\tO1
+                            """);
+
+            // 2. lastPartitionSquashed with all-column-top-NULL source (columnTop == rowCount; reseal skips column).
+            execute("CREATE TABLE tl_null (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO tl_null VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:10:00.000000Z', 2)
+                    """);
+            execute("INSERT INTO tl_null VALUES ('2022-02-24T00:05:00.000000Z', 3)");
+            execute("ALTER TABLE tl_null ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+
+            final TableToken tlNull = engine.verifyTableName("tl_null");
+            assertEquals(2, countPartitionsForDay(tlNull, day24));
+            final long nullColTxn = getColumnNameTxn(tlNull, day24, "sym_top");
+            try (Path p = partitionPath(tlNull, day24, getPartitionNameTxn(tlNull, day24))) {
+                assertTrue(ff.touch(PostingIndexUtils.keyFileName(p, "sym_top", nullColTxn)));
+            }
+            execute("ALTER TABLE tl_null SQUASH PARTITIONS");
+            assertEquals(1, countPartitionsForDay(tlNull, day24));
+            execute("INSERT INTO tl_null VALUES ('2022-02-24T00:20:00.000000Z', 4, 'S2')");
+            assertQuery("SELECT ts, v, sym_top FROM tl_null WHERE sym_top = 'S2'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T00:20:00.000000Z\t4\tS2
+                            """);
+
+            // 3. WAL table with a Parquet last partition (SET FORMAT PARQUET, nosync, merge-append off)
+            //    squashing an older split native day with a 0-byte .pk.
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+        });
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+
+            execute("CREATE TABLE tl_open (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO tl_open VALUES
+                    ('2022-02-24T00:00:00.000000Z', 1),
+                    ('2022-02-24T00:10:00.000000Z', 2)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE tl_open SET FORMAT PARQUET");
+            drainWalQueue();
+            execute("INSERT INTO tl_open VALUES ('2022-02-25T00:00:00.000000Z', 4)");
+            drainWalQueue();
+            execute("ALTER TABLE tl_open ADD COLUMN sym_top SYMBOL INDEX TYPE POSTING");
+            drainWalQueue();
+            execute("INSERT INTO tl_open VALUES ('2022-02-24T00:05:00.000000Z', 5, 'S3')");
+            drainWalQueue();
+
+            final TableToken tlOpen = engine.verifyTableName("tl_open");
+            assertEquals(2, countPartitionsForDay(tlOpen, day24));
+            final long openColTxn = getColumnNameTxn(tlOpen, day24, "sym_top");
+            try (Path p = partitionPath(tlOpen, day24, getPartitionNameTxn(tlOpen, day24))) {
+                assertTrue(ff.touch(PostingIndexUtils.keyFileName(p, "sym_top", openColTxn)));
+            }
+            execute("ALTER TABLE tl_open SQUASH PARTITIONS");
+            drainWalQueue();
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tlOpen);
+            assertFalse("WAL table must not suspend: " + tracker.getErrorMessage(), tracker.isSuspended());
+            assertEquals(1, countPartitionsForDay(tlOpen, day24));
+            assertQuery("SELECT ts, v, sym_top FROM tl_open WHERE sym_top = 'S3'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv\tsym_top
+                            2022-02-24T00:05:00.000000Z\t5\tS3
+                            """);
+        });
+    }
+
+    @Test
+    public void testOpenOrInitConsumesCurrentTableTxnWithoutLeaking() throws Exception {
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final long colTxn = 1L;
+            final long day24 = MicrosFormatUtils.parseTimestamp("2022-02-24T00:00:00.000000Z");
+            final long day25 = MicrosFormatUtils.parseTimestamp("2022-02-25T00:00:00.000000Z");
+
+            try (Path liveDir = new Path().of(configuration.getDbRoot()).concat("txn_leak_live");
+                 Path freshDir = new Path().of(configuration.getDbRoot()).concat("txn_leak_fresh");
+                 Path missingDir = new Path().of(configuration.getDbRoot()).concat("txn_leak_missing")) {
+                TableUtils.createDirsOrFail(ff, liveDir, configuration.getMkDirMode());
+                TableUtils.createDirsOrFail(ff, freshDir, configuration.getMkDirMode());
+                TableUtils.createDirsOrFail(ff, missingDir, configuration.getMkDirMode());
+                final int liveLen = liveDir.size();
+                final int freshLen = freshDir.size();
+                final int missingLen = missingDir.size();
+
+                try (PostingIndexWriter seed = new PostingIndexWriter(configuration)) {
+                    seed.openOrInit(liveDir.trimTo(liveLen), "sym", colTxn, day24, -1L);
+                    seed.setNextTxnAtSeal(10L);
+                    seed.add(0, 7L);
+                    seed.setMaxValue(7L);
+                    seed.commitDense();
+                }
+
+                // 1. isEffectiveInit == true must consume currentTableTxn instead of leaking it to the next of().
+                try (PostingIndexWriter reused = new PostingIndexWriter(configuration)) {
+                    reused.setCurrentTableTxn(2L);
+                    reused.openOrInit(freshDir.trimTo(freshLen), "sym", colTxn, day25, -1L);
+                    assertEquals(-1L, reused.getMaxValue());
+
+                    // Reopen liveDir without calling setCurrentTableTxn: entry at txnAtSeal=10 must survive.
+                    reused.of(liveDir.trimTo(liveLen), "sym", colTxn, day24, -1L);
+                    assertEquals(7L, reused.getMaxValue());
+
+                    // 2. A failed of() before runRecoveryWalkIfRequested must also clear currentTableTxn.
+                    reused.setCurrentTableTxn(2L);
+                    try {
+                        reused.of(missingDir.trimTo(missingLen), "sym", colTxn, day25, -1L);
+                        fail("expected index does not exist");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "index does not exist");
+                    }
+
+                    reused.of(liveDir.trimTo(liveLen), "sym", colTxn, day24, -1L);
+                    assertEquals(7L, reused.getMaxValue());
+                }
+
+                try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                        configuration, liveDir.trimTo(liveLen), "sym", colTxn, -1L, 0L)) {
+                    assertCursorRows(reader, 0, 7L, 7L);
+                }
+            }
+        });
+    }
+
     private static void assertCursorRows(IndexReader indexReader, int indexKey, long maxRowId, long... expectedRowIds) {
         final LongList actual = new LongList();
         try (RowCursor cursor = indexReader.getCursor(indexKey, 0, maxRowId)) {
@@ -2541,6 +3285,31 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                 purgeJobRef.set(null);
             }
         });
+    }
+
+    private void assertSquashFailsDistressed(TableToken token, String expectedMessage) {
+        try (TableWriter writer = getWriter(token)) {
+            try {
+                writer.squashPartitions();
+                fail("expected squash failure containing: " + expectedMessage);
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), expectedMessage);
+                assertTrue("writer must be distressed on squash failure", writer.isDistressed());
+            }
+        }
+    }
+
+    private int countPartitionsForDay(TableToken token, long dayTs) {
+        int count = 0;
+        try (TableReader reader = engine.getReader(token)) {
+            for (int i = 0, n = reader.getPartitionCount(); i < n; i++) {
+                final long pts = reader.getPartitionTimestampByIndex(i);
+                if (pts >= dayTs && pts < dayTs + 86_400_000_000L) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     private long getColumnNameTxn(TableToken token, long partitionTs, String colName) {

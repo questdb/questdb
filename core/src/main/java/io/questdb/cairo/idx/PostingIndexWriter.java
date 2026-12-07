@@ -1695,6 +1695,10 @@ public class PostingIndexWriter implements IndexWriter {
             }
             throw e;
         } finally {
+            // Enforce the single-shot setCurrentTableTxn contract even when isEffectiveInit skips
+            // runRecoveryWalkIfRequested or an open throws before reaching it, so an older txn never
+            // leaks onto a subsequent reopen of another partition.
+            this.currentTableTxn = -1L;
             path.trimTo(plen);
         }
     }
@@ -1754,6 +1758,13 @@ public class PostingIndexWriter implements IndexWriter {
      * without modifying the file on disk.
      */
     public void openOrInit(Path path, CharSequence name, long columnNameTxn) {
+        of(path, name, columnNameTxn, false, false, true);
+    }
+
+    @Override
+    public void openOrInit(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn) {
+        this.partitionTimestamp = partitionTimestamp;
+        this.partitionNameTxn = partitionNameTxn;
         of(path, name, columnNameTxn, false, false, true);
     }
 
