@@ -889,6 +889,265 @@ public class WalTickExprTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAlterPartitionWhereRuntimeConstLimitsFailClosedWithoutSuspending() throws Exception {
+        // Runtime-constant TICK predicates ($1 binds and concat(..., now())) crossing any
+        // isTickEvalLimit bound between compile time t1 and WAL commit time t2 must fail closed
+        // as WAL-recoverable with 0 partitions modified and without suspending the table, across
+        // all partition actions, IN/NOT IN/compound predicates, TIMESTAMP and TIMESTAMP_NS, and
+        // STRING/VARCHAR binds, while non-WAL ALTERs stay synchronous and WAL UPDATEs stay lenient.
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        assertMemoryLeak(() -> {
+            try {
+                final long overflowT1 = MicrosFormatUtils.parseTimestamp("2025-01-09T23:59:59.999999Z");
+                final long overflowT2 = MicrosFormatUtils.parseTimestamp("2025-01-10T00:00:00.000000Z");
+                final long leavesT1 = MicrosFormatUtils.parseTimestamp("2025-04-29T23:59:59.999999Z");
+                final long leavesT2 = MicrosFormatUtils.parseTimestamp("2025-04-30T00:00:00.000000Z");
+                final long nsT1 = MicrosFormatUtils.parseTimestamp("2026-12-09T23:59:59.999999Z");
+                final long nsT2 = MicrosFormatUtils.parseTimestamp("2026-12-10T00:00:00.000000Z");
+                final long capT1 = MicrosFormatUtils.parseTimestamp("2025-03-30T23:59:59.999999Z");
+                final long capT2 = MicrosFormatUtils.parseTimestamp("2025-03-31T00:00:00.000000Z");
+                final long repT1 = MicrosFormatUtils.parseTimestamp("2025-01-04T23:59:59.999999Z");
+                final long repT2 = MicrosFormatUtils.parseTimestamp("2025-01-05T00:00:00.000000Z");
+
+                final String overflowExpr = "$todayT09:00;292222y";
+                final String leavesExpr = "[$today - 2M..$today]T[00..18]:[00..59]:[00..59];2d";
+                final String nsDurExpr = "$today + 85953dT09:00;2d";
+                final String nsDayExpr = "$today + 85954dT09:00";
+                final String nsLoExpr = "$today - 127548dT09:00";
+                final String capExpr = "[$today - 1M..$today]T[00..10]:[00,20,40]:00;1m";
+
+                // 1. All 4 partition actions, IN/NOT IN/NOT(...)/compound predicates, STRING & VARCHAR
+                // $1 binds, and concat(...) crossing a 1-us UTC midnight TIMESTAMP duration overflow.
+                setCurrentMicros(overflowT1);
+                execute("CREATE TABLE w_rc_actions (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_rc_actions VALUES "
+                        + "('2024-01-01T12:00:00.000000Z', 1), "
+                        + "('2024-01-02T12:00:00.000000Z', 2), "
+                        + "('2024-01-03T12:00:00.000000Z', 3)");
+                execute("ALTER TABLE w_rc_actions CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                drainWalQueue();
+                final TableToken actionsToken = engine.verifyTableName("w_rc_actions");
+                assertPartitionState(actionsToken, 3, 1, 3);
+
+                final String[] actions = {
+                        "DROP PARTITION",
+                        "DETACH PARTITION",
+                        "CONVERT PARTITION TO PARQUET",
+                        "CONVERT PARTITION TO NATIVE"
+                };
+                for (String action : actions) {
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        bindVariableService.clear();
+                        if (isVarchar) {
+                            bindVariableService.setVarchar(0, new Utf8String(overflowExpr));
+                        } else {
+                            bindVariableService.setStr(0, overflowExpr);
+                        }
+                        try {
+                            for (String pred : new String[]{
+                                    "ts IN $1",
+                                    "ts NOT IN $1",
+                                    "ts NOT IN ($1)",
+                                    "NOT (ts IN $1)",
+                                    "ts IN '2024-01-01' OR ts IN $1",
+                                    "ts = '2024-01-01T00:00:00.000000Z' AND ts NOT IN $1"
+                            }) {
+                                compileAtT1ExecuteAtT2("ALTER TABLE w_rc_actions " + action + " WHERE " + pred, overflowT1, overflowT2);
+                            }
+                        } finally {
+                            bindVariableService.clear();
+                        }
+                    }
+                    for (String op : new String[]{"IN", "NOT IN"}) {
+                        // Date-variable runtime constant and static-date addDuration overflow via concat(..., now()).
+                        compileAtT1ExecuteAtT2(
+                                "ALTER TABLE w_rc_actions " + action + " WHERE ts " + op + " concat('" + overflowExpr + "', left(to_str(now(), 'yyyy'), 0))",
+                                overflowT1,
+                                overflowT2
+                        );
+                        compileAtT1ExecuteAtT2(
+                                "ALTER TABLE w_rc_actions " + action + " WHERE ts " + op + " concat('2025-01-', to_str(now(), 'dd'), 'T09:00;292222y')",
+                                overflowT1,
+                                overflowT2
+                        );
+                    }
+                }
+                drainWalQueue();
+                assertWalHealthyAndWritesApply(actionsToken, "w_rc_actions", 3, 1, 3, "2024-01-04T12:00:00.000000Z");
+
+                // 2. Default 4,194,304 expanded leaves, TIMESTAMP_NS upper/lower bounds, 1,024 cap,
+                // and bare encoded repeat leaf cap crossing 1-us UTC midnight boundaries.
+                final Object[][] limitCrossingCases = {
+                        {"w_rc_leaves", "TIMESTAMP", leavesExpr, "concat('" + leavesExpr + "', left(to_str(now(), 'yyyy'), 0))", leavesT1, leavesT2},
+                        {"w_rc_ns_dur", "TIMESTAMP_NS", nsDurExpr, "concat('" + nsDurExpr + "', left(to_str(now(), 'yyyy'), 0))", nsT1, nsT2},
+                        {"w_rc_ns_day", "TIMESTAMP_NS", nsDayExpr, "concat('" + nsDayExpr + "', left(to_str(now(), 'yyyy'), 0))", nsT1, nsT2},
+                        {"w_rc_ns_lo", "TIMESTAMP_NS", nsLoExpr, "concat('" + nsLoExpr + "', left(to_str(now(), 'yyyy'), 0))", nsT2, nsT1},
+                        {"w_rc_cap", "TIMESTAMP", capExpr, "concat('" + capExpr + "', left(to_str(now(), 'yyyy'), 0))", capT1, capT2},
+                        {"w_rc_repeat", "TIMESTAMP", null, "concat('2025-06-01;1h;1s;', to_str(now(), 'dd'), '000000')", repT1, repT2}
+                };
+                for (Object[] c : limitCrossingCases) {
+                    final String name = (String) c[0];
+                    final String tsType = (String) c[1];
+                    final String bindVal = (String) c[2];
+                    final String concatExpr = (String) c[3];
+                    final long t1 = (Long) c[4];
+                    final long t2 = (Long) c[5];
+
+                    setCurrentMicros(t1);
+                    execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                    drainWalQueue();
+                    final TableToken token = engine.verifyTableName(name);
+
+                    for (String op : new String[]{"IN", "NOT IN"}) {
+                        if (bindVal != null) {
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, bindVal);
+                            try {
+                                compileAtT1ExecuteAtT2("ALTER TABLE " + name + " DROP PARTITION WHERE ts " + op + " $1", t1, t2);
+                            } finally {
+                                bindVariableService.clear();
+                            }
+                        }
+                        compileAtT1ExecuteAtT2("ALTER TABLE " + name + " DROP PARTITION WHERE ts " + op + " " + concatExpr, t1, t2);
+                    }
+                    drainWalQueue();
+                    assertWalHealthyAndWritesApply(token, name, 3, 0, 3, "2024-01-04T12:00:00.000000Z");
+                }
+
+                // 3. Bare tick-calendar duration leaf budgets (applyDurationToIntervals and
+                // ParsedIntervalSuffix.recordVariableStep with mergeRange == null) crossing a
+                // lowered leaf cap via concat(..., now()).
+                setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES, 2_000);
+                final String bigDur = "1M1d".repeat(820);
+                setCurrentMicros(repT1);
+                execute("CREATE TABLE w_rc_cal (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_rc_cal VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+                drainWalQueue();
+                final TableToken calToken = engine.verifyTableName("w_rc_cal");
+                // XHKG has 2 sessions/day on 2025-01-24: 2 * 1,640 = 3,280 > 2,000; single 1d fits at t1.
+                compileAtT1ExecuteAtT2(
+                        "ALTER TABLE w_rc_cal DROP PARTITION WHERE ts NOT IN concat('2025-01-24#XHKG;', CASE WHEN now() < '2025-01-05' THEN '1d' ELSE '" + bigDur + "' END)",
+                        repT1,
+                        repT2
+                );
+                // XNYS with 2,400 variable steps > 2,000 hits ParsedIntervalSuffix.recordVariableStep.
+                final String xnysBigDur = "1M1d".repeat(1200);
+                compileAtT1ExecuteAtT2(
+                        "ALTER TABLE w_rc_cal DROP PARTITION WHERE ts NOT IN concat('2025-01-24#XNYS;', CASE WHEN now() < '2025-01-05' THEN '1d' ELSE '" + xnysBigDur + "' END)",
+                        repT1,
+                        repT2
+                );
+                drainWalQueue();
+                assertWalHealthyAndWritesApply(calToken, "w_rc_cal", 2, 0, 2, "2024-01-03T12:00:00.000000Z");
+
+                // 4. Non-WAL ALTER with runtime-constant over-limit / overflow stays synchronous.
+                setCurrentMicros(overflowT2);
+                execute("CREATE TABLE nw_rc (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO nw_rc VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+                final String nwConcat = "ALTER TABLE nw_rc DROP PARTITION WHERE ts NOT IN concat('2025-01-', to_str(now(), 'dd'), 'T09:00;292222y')";
+                assertExceptionNoLeakCheck(
+                        nwConcat,
+                        nwConcat.indexOf("concat"),
+                        "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]"
+                );
+                final String nwRep = "ALTER TABLE nw_rc DROP PARTITION WHERE ts IN concat('2025-06-01;1h;1s;', to_str(now(), 'dd'), '000000')";
+                assertExceptionNoLeakCheck(nwRep, nwRep.indexOf("concat"), "Interval expansion exceeds maximum leaf count (max 2000)");
+                assertPartitionState(engine.verifyTableName("nw_rc"), 2, 0, 2);
+
+                // 5. WAL UPDATE stays lenient on the same runtime-constant expressions (acts as NULL).
+                final TableToken updInToken = createTable(true);
+                compileAtT1ExecuteAtT2(
+                        "UPDATE " + updInToken.getTableName() + " SET v = 2 WHERE ts IN concat('2025-01-', to_str(now(), 'dd'), 'T09:00;292222y')",
+                        overflowT1,
+                        overflowT2
+                );
+                assertApplied(updInToken, "11111");
+                final TableToken updNotInToken = createTable(true);
+                compileAtT1ExecuteAtT2(
+                        "UPDATE " + updNotInToken.getTableName() + " SET v = 2 WHERE ts NOT IN concat('2025-01-', to_str(now(), 'dd'), 'T09:00;292222y')",
+                        overflowT1,
+                        overflowT2
+                );
+                assertApplied(updNotInToken, "22222");
+
+                // 6. Restart survival: a reopened engine sees the table unsuspended with the
+                // runtime-constant ALTER skipped and subsequent inserts applied.
+                final File dbDir = temp.newFolder("w_rc_restart_db");
+                final long[] clockRef = {overflowT1};
+                final DefaultCairoConfiguration restartConf = new DefaultCairoConfiguration(dbDir.getAbsolutePath()) {
+                    @Override
+                    public MicrosecondClock getMicrosecondClock() {
+                        return () -> clockRef[0];
+                    }
+                };
+                try (
+                        CairoEngine eng1 = new CairoEngine(restartConf);
+                        SqlExecutionContextImpl ctx1 = new SqlExecutionContextImpl(eng1, 1);
+                        ApplyWal2TableJob apply1 = new ApplyWal2TableJob(eng1, 1)
+                ) {
+                    ctx1.with(AllowAllSecurityContext.INSTANCE);
+                    eng1.execute("CREATE TABLE w_rc_restart (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx1);
+                    eng1.execute("INSERT INTO w_rc_restart VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)", ctx1);
+                    apply1.drain(0);
+                    try (SqlCompiler compiler = eng1.getSqlCompiler()) {
+                        clockRef[0] = overflowT1;
+                        final CompiledQuery cq = compiler.compile(
+                                "ALTER TABLE w_rc_restart DROP PARTITION WHERE ts NOT IN concat('2025-01-', to_str(now(), 'dd'), 'T09:00;292222y')",
+                                ctx1
+                        );
+                        clockRef[0] = overflowT2;
+                        try (OperationFuture fut = cq.execute(null)) {
+                            fut.await();
+                        }
+                    }
+                    eng1.execute("INSERT INTO w_rc_restart VALUES ('2024-01-03T12:00:00.000000Z', 3)", ctx1);
+                    apply1.drain(0);
+                    final TableToken tok1 = eng1.verifyTableName("w_rc_restart");
+                    Assert.assertFalse(eng1.getTableSequencerAPI().isSuspended(tok1));
+                    Assert.assertEquals(3L, eng1.getTableSequencerAPI().getTxnTracker(tok1).getWriterTxn());
+                }
+                try (
+                        CairoEngine eng2 = new CairoEngine(restartConf);
+                        SqlExecutionContextImpl ctx2 = new SqlExecutionContextImpl(eng2, 1);
+                        CheckWalTransactionsJob check2 = new CheckWalTransactionsJob(eng2);
+                        ApplyWal2TableJob apply2 = new ApplyWal2TableJob(eng2, 1)
+                ) {
+                    ctx2.with(AllowAllSecurityContext.INSTANCE);
+                    check2.run();
+                    apply2.drain(0);
+                    final TableToken tok2 = eng2.verifyTableName("w_rc_restart");
+                    Assert.assertFalse(eng2.getTableSequencerAPI().isSuspended(tok2));
+                    Assert.assertEquals(3L, eng2.getTableSequencerAPI().getTxnTracker(tok2).getWriterTxn());
+                    assertQuery("SELECT ts, v FROM w_rc_restart ORDER BY ts")
+                            .withEngine(eng2)
+                            .withContext(ctx2)
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2024-01-01T12:00:00.000000Z\t1
+                                    2024-01-02T12:00:00.000000Z\t2
+                                    2024-01-03T12:00:00.000000Z\t3
+                                    """);
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testAlterWherePastRangeOrderAtCommitTimeKeepsTableApplying() throws Exception {
         // The client compiles the ALTER at 12:00, when the range is valid, and the WAL commits it the
         // next day at 03:00, when the range starts after it ends. Both IN and NOT IN fail closed as

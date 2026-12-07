@@ -354,6 +354,12 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         return this;
     }
 
+    public SqlException setWalRecoverable() {
+        assert error == 0 || error == EXCEPTION_WAL_RECOVERABLE;
+        this.error = EXCEPTION_WAL_RECOVERABLE;
+        return this;
+    }
+
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.putAscii('[').put(position).putAscii("]: ").put(message);

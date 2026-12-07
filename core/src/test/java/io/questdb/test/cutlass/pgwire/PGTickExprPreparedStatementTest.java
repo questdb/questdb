@@ -112,26 +112,37 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     public void testAlterPartitionDeferredBindFailsClosedAtWalApply() throws Exception {
         // Deferred PGWire extended-protocol binds on WAL ALTER TABLE ... DROP/DETACH/CONVERT
         // PARTITION WHERE pass Parse while $1 is null and reach WAL apply with the bound value.
-        // Malformed, empty, invalid-timezone, and over-limit values must fail closed at WAL apply
-        // (suspending the table with every partition intact) rather than turning NOT IN into
-        // match-all. Reversed date-variable ranges at 03:00 fail closed as WAL-recoverable without
-        // suspending, and valid ranges execute at 12:00.
+        // Malformed, empty, and invalid-timezone values fail closed at WAL apply (suspending the
+        // table with every partition intact) rather than turning NOT IN into match-all. Over-limit
+        // and overflow values and reversed date-variable ranges at 03:00 fail closed as
+        // WAL-recoverable without suspending, and valid ranges execute at 12:00.
         assertWithPgServer(CONN_AWARE_EXTENDED_LIMITED, (connection, binary, mode, port) -> {
             setCurrentMicros(NOW_1200);
             final String[][] badCases = {
                     {"pg_b1_drop_mal", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "not-a-timestamp"},
                     {"pg_b1_drop_empty", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", ""},
                     {"pg_b1_drop_tz", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "2024-01-02@Invalid/Zone"},
-                    {"pg_b1_drop_lim", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "[$today..$today + 2000d]T09:00"},
                     {"pg_b1_drop_notp", "TIMESTAMP", "DROP PARTITION WHERE NOT (ts IN ?)", "not-a-timestamp"},
                     {"pg_b1_detach_mal", "TIMESTAMP", "DETACH PARTITION WHERE ts NOT IN ?", "not-a-timestamp"},
                     {"pg_b1_conv_mal", "TIMESTAMP", "CONVERT PARTITION TO PARQUET WHERE ts NOT IN ?", "not-a-timestamp"},
                     {"pg_b1_pos_mal", "TIMESTAMP", "DROP PARTITION WHERE ts IN ?", "not-a-timestamp"},
                     {"pg_b1_ns_mal", "TIMESTAMP_NS", "DROP PARTITION WHERE ts NOT IN ?", "not-a-timestamp"}
             };
+            final String[][] limitCases = {
+                    {"pg_b1_drop_lim", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "[$today..$today + 2000d]T09:00"},
+                    {"pg_b1_drop_lim_in", "TIMESTAMP", "DROP PARTITION WHERE ts IN ?", "[$today..$today + 2000d]T09:00"},
+                    {"pg_b1_detach_lim", "TIMESTAMP", "DETACH PARTITION WHERE ts NOT IN ?", "[$today..$today + 2000d]T09:00"},
+                    {"pg_b1_conv_lim", "TIMESTAMP", "CONVERT PARTITION TO PARQUET WHERE ts NOT IN ?", "[$today..$today + 2000d]T09:00"},
+                    {"pg_b1_drop_ovf", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "2025-01-10T09:00;292222y"},
+                    {"pg_b1_drop_rep", "TIMESTAMP", "DROP PARTITION WHERE ts IN ?", "2024-01-01;1h;1s;5000000"},
+                    {"pg_b1_ns_lim", "TIMESTAMP_NS", "DROP PARTITION WHERE ts NOT IN ?", "2262-04-10T09:00;2d"}
+            };
 
             try (Statement st = connection.createStatement()) {
                 for (String[] c : badCases) {
+                    createHourlyWalTable(st, c[0], c[1]);
+                }
+                for (String[] c : limitCases) {
                     createHourlyWalTable(st, c[0], c[1]);
                 }
                 createHourlyWalTable(st, "pg_b1_rev_bind", "TIMESTAMP");
@@ -140,6 +151,13 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
             drainWalQueue();
 
             for (String[] c : badCases) {
+                try (PreparedStatement ps = connection.prepareStatement("ALTER TABLE " + c[0] + " " + c[2])) {
+                    Assert.assertNotNull(ps.getParameterMetaData());
+                    ps.setString(1, c[3]);
+                    ps.execute();
+                }
+            }
+            for (String[] c : limitCases) {
                 try (PreparedStatement ps = connection.prepareStatement("ALTER TABLE " + c[0] + " " + c[2])) {
                     Assert.assertNotNull(ps.getParameterMetaData());
                     ps.setString(1, c[3]);
@@ -158,6 +176,27 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
                         Assert.assertFalse(c[0] + " must not convert to parquet", reader.getTxFile().isPartitionParquet(i));
                     }
                 }
+            }
+            for (String[] c : limitCases) {
+                final TableToken token = engine.verifyTableName(c[0]);
+                Assert.assertFalse(c[0] + " must not suspend on over-limit deferred bind", engine.getTableSequencerAPI().isSuspended(token));
+                final long seqTxn = engine.getTableSequencerAPI().lastTxn(token);
+                Assert.assertEquals(c[0] + " writerTxn must catch up to sequencerTxn", seqTxn, engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals(c[0] + " partitions intact", 4, reader.getPartitionCount());
+                    Assert.assertEquals(c[0] + " rows intact", 4L, reader.size());
+                    for (int i = 0; i < 4; i++) {
+                        Assert.assertFalse(c[0] + " must not convert to parquet", reader.getTxFile().isPartitionParquet(i));
+                    }
+                }
+                try (Statement st = connection.createStatement()) {
+                    st.execute("INSERT INTO " + c[0] + " VALUES ('2024-01-02T14:00:00.000000Z', 5)");
+                }
+            }
+            drainWalQueue();
+            for (String[] c : limitCases) {
+                Assert.assertFalse(c[0] + " must stay unsuspended after follow-up insert", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(c[0])));
+                assertTableVs(connection, c[0], "v[INTEGER]\n1\n2\n3\n4\n5\n");
             }
 
             // Reversed date-variable range in a deferred bind at 03:00 drops nothing and keeps the
@@ -420,6 +459,102 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
                 final String name = (String) c[0];
                 final TableToken token = engine.verifyTableName(name);
                 Assert.assertFalse(name + " must stay unsuspended after insert", engine.getTableSequencerAPI().isSuspended(token));
+                assertTableVs(connection, name, "v[INTEGER]\n1\n2\n3\n4\n");
+            }
+        });
+    }
+
+    @Test
+    public void testAlterPartitionPreparedRuntimeConstCrossesLimitsAtWalApply() throws Exception {
+        // Reusing a PGWire named prepared ALTER TABLE ... PARTITION WHERE statement with a
+        // runtime-constant TICK expression (concat(..., to_str(now(), ...))) across 1-us UTC
+        // midnight boundaries without recompiling must fail closed without suspending the WAL table.
+        assertWithPgServer(CONN_AWARE_EXTENDED_LIMITED, (connection, binary, mode, port) -> {
+            final long overflowT1 = MicrosFormatUtils.parseTimestamp("2025-01-09T23:59:59.999999Z");
+            final long overflowT2 = MicrosFormatUtils.parseTimestamp("2025-01-10T00:00:00.000000Z");
+            final long nsT1 = MicrosFormatUtils.parseTimestamp("2026-12-09T23:59:59.999999Z");
+            final long nsT2 = MicrosFormatUtils.parseTimestamp("2026-12-10T00:00:00.000000Z");
+            final long capT1 = MicrosFormatUtils.parseTimestamp("2025-03-30T23:59:59.999999Z");
+            final long capT2 = MicrosFormatUtils.parseTimestamp("2025-03-31T00:00:00.000000Z");
+            final long repT1 = MicrosFormatUtils.parseTimestamp("2025-01-04T23:59:59.999999Z");
+            final long repT2 = MicrosFormatUtils.parseTimestamp("2025-01-05T00:00:00.000000Z");
+
+            final String overflowConcat = "concat('$todayT09:00;292222y', left(to_str(now(), 'yyyy'), 0))";
+            final String staticOverflowConcat = "concat('2025-01-', to_str(now(), 'dd'), 'T09:00;292222y')";
+            final String nsDurConcat = "concat('$today + 85953dT09:00;2d', left(to_str(now(), 'yyyy'), 0))";
+            final String nsDayConcat = "concat('$today + 85954dT09:00', left(to_str(now(), 'yyyy'), 0))";
+            final String capConcat = "concat('[$today - 1M..$today]T[00..10]:[00,20,40]:00;1m', left(to_str(now(), 'yyyy'), 0))";
+            final String repeatConcat = "concat('2025-06-01;1h;1s;', to_str(now(), 'dd'), '000000')";
+
+            final Object[][] cases = {
+                    {"pg_rc_drop_in", "TIMESTAMP", "DROP PARTITION WHERE ts IN " + overflowConcat, overflowT1, overflowT2},
+                    {"pg_rc_drop_notin", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN " + overflowConcat, overflowT1, overflowT2},
+                    {"pg_rc_detach", "TIMESTAMP", "DETACH PARTITION WHERE ts IN " + overflowConcat, overflowT1, overflowT2},
+                    {"pg_rc_conv", "TIMESTAMP", "CONVERT PARTITION TO PARQUET WHERE ts IN " + overflowConcat, overflowT1, overflowT2},
+                    {"pg_rc_static_ovf", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN " + staticOverflowConcat, overflowT1, overflowT2},
+                    {"pg_rc_ns_dur", "TIMESTAMP_NS", "DROP PARTITION WHERE ts NOT IN " + nsDurConcat, nsT1, nsT2},
+                    {"pg_rc_ns_day", "TIMESTAMP_NS", "DROP PARTITION WHERE ts NOT IN " + nsDayConcat, nsT1, nsT2},
+                    {"pg_rc_cap", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN " + capConcat, capT1, capT2},
+                    {"pg_rc_repeat", "TIMESTAMP", "DROP PARTITION WHERE ts IN " + repeatConcat, repT1, repT2}
+            };
+
+            setCurrentMicros(overflowT1);
+            try (Statement st = connection.createStatement()) {
+                for (Object[] c : cases) {
+                    final String name = (String) c[0];
+                    final String tsType = (String) c[1];
+                    st.execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    st.execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                }
+            }
+            drainWalQueue();
+
+            try (RawPGClient raw = new RawPGClient(port)) {
+                for (int i = 0; i < cases.length; i++) {
+                    final Object[] c = cases[i];
+                    final String name = (String) c[0];
+                    final String alter = (String) c[2];
+                    final long t1 = (Long) c[3];
+                    final long t2 = (Long) c[4];
+                    final String stmtName = "s_rc_" + i;
+
+                    currentMicros = t1;
+                    raw.parseOrFail(stmtName, "ALTER TABLE " + name + " " + alter);
+                    if (!alter.contains("NOT IN")) {
+                        raw.bindExecuteOrFail(stmtName);
+                        drainWalQueue();
+                    }
+                    currentMicros = t2;
+                    raw.bindExecuteOrFail(stmtName);
+                }
+            }
+            drainWalQueue();
+
+            for (Object[] c : cases) {
+                final String name = (String) c[0];
+                final TableToken token = engine.verifyTableName(name);
+                Assert.assertFalse(name + " must not suspend", engine.getTableSequencerAPI().isSuspended(token));
+                final long seqTxn = engine.getTableSequencerAPI().lastTxn(token);
+                Assert.assertEquals(name + " writerTxn must catch up to sequencerTxn", seqTxn, engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals(name + " partitions intact", 3, reader.getPartitionCount());
+                    Assert.assertEquals(name + " rows intact", 3L, reader.size());
+                    for (int p = 0; p < 3; p++) {
+                        Assert.assertFalse(name + " must not convert to parquet", reader.getTxFile().isPartitionParquet(p));
+                    }
+                }
+                try (Statement st = connection.createStatement()) {
+                    st.execute("INSERT INTO " + name + " VALUES ('2024-01-04T12:00:00.000000Z', 4)");
+                }
+            }
+            drainWalQueue();
+
+            for (Object[] c : cases) {
+                final String name = (String) c[0];
+                Assert.assertFalse(name + " must stay unsuspended after insert", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(name)));
                 assertTableVs(connection, name, "v[INTEGER]\n1\n2\n3\n4\n");
             }
         });

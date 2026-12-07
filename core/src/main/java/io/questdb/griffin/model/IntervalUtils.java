@@ -2132,7 +2132,7 @@ public final class IntervalUtils {
             }
             timestamp = DateExpressionEvaluator.safeAdd(timestampDriver, timestamp, c, period);
             if (timestamp == Numbers.LONG_NULL) {
-                throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
+                throw DateExpressionEvaluator.timestampRangeException(position, timestampDriver);
             }
             if ((++partCount & ParsedIntervalSuffix.CIRCUIT_BREAKER_PART_MASK) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
@@ -2598,8 +2598,7 @@ public final class IntervalUtils {
                 } else {
                     final long totalSteps = (long) ((size - startIndex) / 2) * parsedDuration.variableStepCount;
                     if (totalSteps > maxExpandedLeaves) {
-                        throw SqlException.$(position, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
-                                .put(" (max ").put(maxExpandedLeaves).put(')');
+                        throw maxExpandedLeavesException(position, maxExpandedLeaves);
                     }
                 }
             }
@@ -2926,8 +2925,7 @@ public final class IntervalUtils {
                     maxLeaves = Math.max(maxLeaves, configuration.getSqlIntervalMaxIntervalsAfterMerge());
                     if (count > maxLeaves) {
                         out.setPos(outStart);
-                        throw SqlException.$(errorPos, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
-                                .put(" (max ").put(maxLeaves).put(')');
+                        throw maxExpandedLeavesException(errorPos, maxLeaves);
                     }
                 }
                 if (count >= 1024 && circuitBreaker != null) {
@@ -12188,8 +12186,7 @@ public final class IntervalUtils {
                 if (mergeRange != null) {
                     mergeRange.checkWorkUnit(position);
                 } else if (variableStepCount > maxExpandedLeaves) {
-                    throw SqlException.$(position, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
-                            .put(" (max ").put(maxExpandedLeaves).put(')');
+                    throw maxExpandedLeavesException(position, maxExpandedLeaves);
                 }
             }
         }

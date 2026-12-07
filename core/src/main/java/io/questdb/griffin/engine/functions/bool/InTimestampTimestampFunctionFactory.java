@@ -728,6 +728,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         }
                         // the parser can point into the value, which is not part of the SQL text
                         e.setPosition(intervalFuncPos);
+                        if (e.isTickEvalLimit() && (checks & IntervalUtils.TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0) {
+                            e.setWalRecoverable();
+                        }
                         throw e;
                     }
                     break;

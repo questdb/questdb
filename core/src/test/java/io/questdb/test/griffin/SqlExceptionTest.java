@@ -194,6 +194,42 @@ public class SqlExceptionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetWalRecoverableMarksFlyweightInPlaceAndResets() throws Exception {
+        final SqlException exception = SqlException.$(17, "Interval expansion exceeds maximum leaf count (max 16)").setTickEvalLimit(true);
+        Assert.assertFalse(exception.isWalRecoverable());
+        Assert.assertSame(exception, exception.setWalRecoverable());
+        Assert.assertTrue(exception.isWalRecoverable());
+        Assert.assertTrue(exception.isTickEvalLimit());
+        Assert.assertEquals(17, exception.getPosition());
+        TestUtils.assertEquals("[17] Interval expansion exceeds maximum leaf count (max 16)", exception.getMessage());
+        // Idempotent when already marked WAL-recoverable.
+        Assert.assertSame(exception, exception.setWalRecoverable());
+        Assert.assertTrue(exception.isWalRecoverable());
+
+        // Overwriting a distinct sentinel error code triggers the assertion guard.
+        final SqlException missing = SqlException.tableDoesNotExist(5, "t");
+        try {
+            missing.setWalRecoverable();
+            Assert.fail("expected AssertionError when overwriting non-zero error code");
+        } catch (AssertionError expected) {
+            Assert.assertTrue(missing.isTableDoesNotExist());
+        }
+
+        // Under -da, position() reuses the flyweight and resets error back to 0.
+        final Class<?> exceptionClass = TestUtils.loadSqlExceptionWithAssertionsDisabled();
+        Assert.assertFalse(exceptionClass.desiredAssertionStatus());
+        final Method position = exceptionClass.getMethod("position", int.class);
+        final Method isWalRecoverable = exceptionClass.getMethod("isWalRecoverable");
+        final Object recoverable = position.invoke(null, 17);
+        exceptionClass.getMethod("setWalRecoverable").invoke(recoverable);
+        Assert.assertEquals(true, isWalRecoverable.invoke(recoverable));
+
+        final Object next = position.invoke(null, 23);
+        Assert.assertSame(recoverable, next);
+        Assert.assertEquals(false, isWalRecoverable.invoke(next));
+    }
+
+    @Test
     public void testUnsupportedCast() {
         TestUtils.assertEquals("[10]: unsupported cast [column=columnName, from=SYMBOL, to=BINARY]",
                 SqlException.unsupportedCast(10, "columnName", ColumnType.SYMBOL, ColumnType.BINARY));

@@ -1841,6 +1841,163 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                             }
                         }
                     }
+
+                    // 9. Runtime-constant InTimestampRuntimeConstIntervalFunction marks reversed
+                    // ranges and isTickEvalLimit() failures (including static-date addDuration
+                    // overflow, bare encoded repeat leaf cap, and mergeRange==null calendar
+                    // duration leaf caps) WAL-recoverable in place under strict WAL apply, while
+                    // malformed values and non-WAL strict executions stay non-recoverable and
+                    // WAL UPDATE stays lenient.
+                    final Function runtimeConstStrArg = new StrFunction() {
+                        @Override
+                        public CharSequence getStrA(Record rec) {
+                            return currentExpr[0];
+                        }
+
+                        @Override
+                        public CharSequence getStrB(Record rec) {
+                            return currentExpr[0];
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+                    };
+                    final Function nsTsArg = new TimestampFunction(ColumnType.TIMESTAMP_NANO) {
+                        @Override
+                        public long getTimestamp(Record rec) {
+                            return dec2Nano;
+                        }
+                    };
+                    final ObjList<Function> rcMicroArgs = new ObjList<>();
+                    rcMicroArgs.add(tsArg);
+                    rcMicroArgs.add(runtimeConstStrArg);
+                    final ObjList<Function> rcNanoArgs = new ObjList<>();
+                    rcNanoArgs.add(nsTsArg);
+                    rcNanoArgs.add(runtimeConstStrArg);
+
+                    final Object[][] rcLimitCases = {
+                            {micro, smallCapCfg, at0300, "$today + 570m..$now", RANGE_ORDER_ERROR, Boolean.FALSE},
+                            {micro, smallCapCfg, monday, "[$today..$today + 30d]T09:00", LIMIT_ERROR, Boolean.TRUE},
+                            {micro, smallLeavesCfg, monday, "[$today..$today + 10d]T[09..10]:00;2h", "Interval expansion exceeds maximum leaf count", Boolean.TRUE},
+                            {micro, smallCapCfg, monday, "2025-01-10T09:00;292222y", "outside valid TIMESTAMP range", Boolean.TRUE},
+                            {nano, smallCapCfg, dec2Nano, "$today - 127541d", "outside valid TIMESTAMP_NS range", Boolean.TRUE},
+                            {nano, smallCapCfg, dec10_2026Nano, "$today + 85954d", "outside valid full-day TIMESTAMP_NS range", Boolean.TRUE},
+                            {nano, smallCapCfg, dec2Nano, "$today - 127540dT03:15@Australia/Sydney;-7d", "outside valid TIMESTAMP_NS range", Boolean.TRUE},
+                            {nano, smallCapCfg, dec2Nano, "2262-04-10T09:00;2d", "outside valid TIMESTAMP_NS range", Boolean.TRUE},
+                            {micro, smallLeavesCfg, jan06_2025Micro, "2024-01-01;2d;1d;20", "Interval expansion exceeds maximum leaf count", Boolean.TRUE},
+                            {micro, medLeavesCfg, jan06_2025Micro, "2025-01-24#XHKG;" + oversizedVarDuration, "Interval expansion exceeds maximum leaf count", Boolean.TRUE},
+                            {micro, smallLeavesCfg, jan06_2025Micro, "2025-01-24#XNYS;" + oversizedVarDuration, "Interval expansion exceeds maximum leaf count", Boolean.TRUE}
+                    };
+                    int rcCaseIdx = 0;
+                    for (Object[] c : rcLimitCases) {
+                        final TimestampDriver d = (TimestampDriver) c[0];
+                        final CairoConfiguration baseCfg = (CairoConfiguration) c[1];
+                        final long nowTs = (Long) c[2];
+                        final String expr = (String) c[3];
+                        final String expectedMsg = (String) c[4];
+                        final boolean expectedLimitFlag = (Boolean) c[5];
+                        final ObjList<Function> args = ColumnType.isTimestampNano(d.getTimestampType()) ? rcNanoArgs : rcMicroArgs;
+                        final CairoConfiguration cfg = new DefaultCairoConfiguration(temp.newFolder("rc_cfg_" + (++rcCaseIdx)).getAbsolutePath()) {
+                            @Override
+                            public @NotNull FactoryProvider getFactoryProvider() {
+                                return tickCalFactory;
+                            }
+
+                            @Override
+                            public int getSqlIntervalIncrementalMergeThreshold() {
+                                return baseCfg.getSqlIntervalIncrementalMergeThreshold();
+                            }
+
+                            @Override
+                            public int getSqlIntervalMaxExpandedLeaves() {
+                                return baseCfg.getSqlIntervalMaxExpandedLeaves();
+                            }
+
+                            @Override
+                            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                                return baseCfg.getSqlIntervalMaxIntervalsAfterMerge();
+                            }
+                        };
+                        try (
+                                CairoEngine customEng = new CairoEngine(cfg);
+                                SqlExecutionContextImpl customWalStrict = new SqlExecutionContextImpl(customEng, 1) {
+                                    @Override
+                                    public boolean isBackgroundJob() {
+                                        return true;
+                                    }
+
+                                    @Override
+                                    public boolean isWalApplication() {
+                                        return true;
+                                    }
+                                };
+                                SqlExecutionContextImpl customNonWalStrict = new SqlExecutionContextImpl(customEng, 1);
+                                SqlExecutionContextImpl customWalUpdate = new SqlExecutionContextImpl(customEng, 1) {
+                                    @Override
+                                    public boolean isBackgroundJob() {
+                                        return true;
+                                    }
+
+                                    @Override
+                                    public boolean isWalApplication() {
+                                        return true;
+                                    }
+                                };
+                                Function rcFn = factory.newInstance(0, args, fnArgPositions, cfg, customWalStrict)
+                        ) {
+                            customWalStrict.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg), null);
+                            customWalStrict.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                            customWalStrict.setNowAndFixClock(nowTs, d.getTimestampType());
+                            customNonWalStrict.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg), null);
+                            customNonWalStrict.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                            customNonWalStrict.setNowAndFixClock(nowTs, d.getTimestampType());
+                            customWalUpdate.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg), null);
+                            customWalUpdate.setNowAndFixClock(nowTs, d.getTimestampType());
+
+                            currentExpr[0] = expr;
+                            for (boolean isWalStrict : new boolean[]{true, false}) {
+                                final SqlExecutionContextImpl ctx = isWalStrict ? customWalStrict : customNonWalStrict;
+                                try {
+                                    rcFn.init(null, ctx);
+                                    Assert.fail("expected failure for " + expr);
+                                } catch (SqlException e) {
+                                    Assert.assertEquals("isWalRecoverable mismatch for " + expr, isWalStrict, e.isWalRecoverable());
+                                    Assert.assertEquals("isTickEvalLimit mismatch for " + expr, expectedLimitFlag, e.isTickEvalLimit());
+                                    Assert.assertEquals(23, e.getPosition());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), expectedMsg);
+                                }
+                            }
+                            // WAL UPDATE context (TICK_EVAL_DEFAULT) stays lenient and does not throw.
+                            rcFn.init(null, customWalUpdate);
+                            Assert.assertFalse(rcFn.getBool(null));
+                        }
+                    }
+
+                    // Malformed runtime-constant expressions stay non-recoverable even under strict WAL apply.
+                    try (Function rcFn = factory.newInstance(0, rcMicroArgs, fnArgPositions, smallCapCfg, walStrict)) {
+                        for (String[] bad : new String[][]{
+                                {"2024/01/04", "Invalid date: 2024/01/04"},
+                                {"", "Invalid date: "},
+                                {"2024-01-02@Invalid/Zone", "invalid timezone: Invalid/Zone"},
+                                {"$today;1x", "Invalid duration unit: x"}
+                        }) {
+                            currentExpr[0] = bad[0];
+                            for (SqlExecutionContextImpl ctx : new SqlExecutionContextImpl[]{walStrict, nonWalStrict}) {
+                                ctx.setNowAndFixClock(monday, ColumnType.TIMESTAMP_MICRO);
+                                try {
+                                    rcFn.init(null, ctx);
+                                    Assert.fail("expected malformed failure for " + bad[0]);
+                                } catch (SqlException e) {
+                                    Assert.assertFalse("malformed must not be WAL-recoverable: " + bad[0], e.isWalRecoverable());
+                                    Assert.assertFalse("malformed must not set isTickEvalLimit: " + bad[0], e.isTickEvalLimit());
+                                    Assert.assertEquals(23, e.getPosition());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), bad[1]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
