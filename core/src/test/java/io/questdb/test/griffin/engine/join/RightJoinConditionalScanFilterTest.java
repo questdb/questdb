@@ -78,20 +78,41 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     public void testBindReuseSwitchingAcrossShapesAndEmptyTables() throws Exception {
         assertMemoryLeak(() -> {
             createCoreTables();
-            final String[] queries = {
+            final String[][] queries = {
                     // Shape X: CROSS JOIN prefix, RIGHT JOIN keyed on t1
-                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                    {
+                            "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                            "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM (SELECT t0.c, t0.k, t1.k AS k1, t2.k AS k2 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k LIMIT 1_000_000_000) t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1, t0.k2"
+                    },
                     // Shape Y: CROSS JOIN prefix, RIGHT JOIN keyed on t0
-                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                    {
+                            "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                            "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM (SELECT t0.c, t0.k, t1.k AS k1, t2.k AS k2 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000) t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1, t0.k2"
+                    },
                     // Shape XY: CROSS JOIN prefix, RIGHT JOIN keyed on both t0 and t1
-                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k AND t2.k = t1.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                    {
+                            "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k AND t2.k = t1.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k",
+                            "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM (SELECT t0.c, t0.k, t1.k AS k1, t2.k AS k2 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k AND t2.k = t1.k LIMIT 1_000_000_000) t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1, t0.k2"
+                    },
                     // Direct RIGHT JOIN and FULL JOIN
-                    "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k",
-                    "SELECT t0.c, t0.k, t2.k FROM t0 FULL JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k",
+                    {
+                            "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k",
+                            "SELECT t0.c, t0.k, t0.k1 FROM (SELECT t0.c, t0.k, t2.k AS k1 FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000) t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1"
+                    },
+                    {
+                            "SELECT t0.c, t0.k, t2.k FROM t0 FULL JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k",
+                            "SELECT t0.c, t0.k, t0.k1 FROM (SELECT t0.c, t0.k, t2.k AS k1 FROM t0 FULL JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000) t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1"
+                    },
                     // Negated equality: NULL != NULL is false (filters scan), NULL != 1 is true (unfiltered scan)
-                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c != $1 ORDER BY t0.k, t1.k, t2.k",
+                    {
+                            "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c != $1 ORDER BY t0.k, t1.k, t2.k",
+                            "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM (SELECT t0.c, t0.k, t1.k AS k1, t2.k AS k2 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000) t0 WHERE t0.c != $1 ORDER BY t0.k, t0.k1, t0.k2"
+                    },
                     // coalesce with runtime bind variable
-                    "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE coalesce(t0.c, $1) = 1 ORDER BY t0.k, t1.k, t2.k"
+                    {
+                            "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE coalesce(t0.c, $1) = 1 ORDER BY t0.k, t1.k, t2.k",
+                            "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM (SELECT t0.c, t0.k, t1.k AS k1, t2.k AS k2 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000) t0 WHERE coalesce(t0.c, $1) = 1 ORDER BY t0.k, t0.k1, t0.k2"
+                    }
             };
 
             final BindVariableTestSetter[] binds = {
@@ -103,21 +124,21 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     s -> s.setInt(0, 1)
             };
 
-            for (String sql : queries) {
-                assertConditionalPlanAndMatchesReference(sql, binds);
+            for (String[] pair : queries) {
+                assertConditionalPlanAndMatchesReference(pair[0], pair[1], binds);
             }
 
             // Empty t1 in Shape X: every t2 row is NULL-extended; must still match reference for NULL & non-null $1
             execute("TRUNCATE TABLE t1");
-            for (String sql : new String[]{queries[0], queries[1], queries[5]}) {
-                assertConditionalPlanAndMatchesReference(sql, binds);
+            for (String[] pair : new String[][]{queries[0], queries[1], queries[5]}) {
+                assertConditionalPlanAndMatchesReference(pair[0], pair[1], binds);
             }
 
             // Empty t0: every t2 row is NULL-extended
             execute("INSERT INTO t1 VALUES (0), (1), (5)");
             execute("TRUNCATE TABLE t0");
-            for (String sql : new String[]{queries[0], queries[1], queries[3], queries[4]}) {
-                assertConditionalPlanAndMatchesReference(sql, binds);
+            for (String[] pair : new String[][]{queries[0], queries[1], queries[3], queries[4]}) {
+                assertConditionalPlanAndMatchesReference(pair[0], pair[1], binds);
             }
         });
     }
@@ -129,7 +150,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // Two conditional conjuncts on t0: scan filters whenever EITHER $1 or $2 is non-null
             final String twoBinds = "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.c = $1 AND t0.k = $2 ORDER BY t0.k, t1.k, t2.k";
-            assertConditionalPlanAndMatchesReference(twoBinds,
+            final String twoBindsRef = "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM ("
+                    + "SELECT t0.c, t0.k, t1.k AS k1, t2.k AS k2 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.c = $1 AND t0.k = $2 ORDER BY t0.k, t0.k1, t0.k2";
+            assertConditionalPlanAndMatchesReference(twoBinds, twoBindsRef,
                     s -> {
                         s.setInt(0, 1);
                         s.setInt(1, 0);
@@ -155,7 +179,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // Runtime conjunct + compile-time non-rejecting conjunct: both combined in conditional scan filter
             final String mixedConstAndBind = "SELECT t0.c, t0.k, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.c = $1 AND t0.k != 999 ORDER BY t0.k, t1.k, t2.k";
-            assertConditionalPlanAndMatchesReference(mixedConstAndBind,
+            final String mixedConstAndBindRef = "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM ("
+                    + "SELECT t0.c, t0.k, t1.k AS k1, t2.k AS k2 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.c = $1 AND t0.k != 999 ORDER BY t0.k, t0.k1, t0.k2";
+            assertConditionalPlanAndMatchesReference(mixedConstAndBind, mixedConstAndBindRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2)
@@ -165,17 +192,21 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             setCurrentMicros(1_704_416_400_000_000L); // 2024-01-05T01:00:00.000000Z
             final String nowSql = "SELECT t0.c, t0.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.ts = now() ORDER BY t0.k, t2.k";
+            final String nowRefSql = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1, t0.ts FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.ts = now() ORDER BY t0.k, t0.k1";
             assertQuery(nowSql)
                     .noLeakCheck()
                     .assertsPlanContaining("Conditional Filter", "Interval forward scan on: t0");
+            assertReferencePlanHasNoConditionalFilter(nowRefSql);
             try (RecordCursorFactory factory = select(nowSql)) {
-                assertFactoryMatchesReference(factory, nowSql);
+                assertFactoryMatchesReference(factory, nowRefSql);
                 // Advance clock to another matching timestamp on the same compiled factory
                 setCurrentMicros(1_704_420_000_000_000L); // 2024-01-05T02:00:00.000000Z
-                assertFactoryMatchesReference(factory, nowSql);
+                assertFactoryMatchesReference(factory, nowRefSql);
                 // Advance clock to non-matching timestamp
                 setCurrentMicros(1_704_500_000_000_000L);
-                assertFactoryMatchesReference(factory, nowSql);
+                assertFactoryMatchesReference(factory, nowRefSql);
             }
         });
     }
@@ -192,10 +223,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             //    frees probeFilter/nullRecord/filter, and returns the unwrapped base scan.
             final String overFactoryProbeTrue = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE (t0.c = $1 OR true) ORDER BY t0.k, t2.k";
+            final String overFactoryProbeTrueRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1 FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE (t0.c = $1 OR true) ORDER BY t0.k, t0.k1";
             assertQuery(overFactoryProbeTrue)
                     .noLeakCheck()
                     .assertsPlanNotContaining("Conditional Filter");
-            assertMatchesReferenceForBinds(overFactoryProbeTrue,
+            assertMatchesReferenceForBinds(overFactoryProbeTrue, overFactoryProbeTrueRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2)
@@ -224,13 +258,16 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             //    hitting the filter.isConstant() && filter.getBool(null) cleanup and returning base.
             final String overFactoryFilterTrueProbeNonConst = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE (t0.c = $1 OR true) AND md5(t0.s) = $2 ORDER BY t0.k, t2.k";
+            final String overFactoryFilterTrueProbeNonConstRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1, t0.s FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE (t0.c = $1 OR true) AND md5(t0.s) = $2 ORDER BY t0.k, t0.k1";
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             bindVariableService.setStr(1, "abc");
             assertQuery(overFactoryFilterTrueProbeNonConst)
                     .noLeakCheck()
                     .assertsPlanNotContaining("Conditional Filter");
-            assertMatchesReferenceForBinds(overFactoryFilterTrueProbeNonConst,
+            assertMatchesReferenceForBinds(overFactoryFilterTrueProbeNonConst, overFactoryFilterTrueProbeNonConstRef,
                     s -> {
                         s.setInt(0, 1);
                         s.setStr(1, "abc");
@@ -250,13 +287,16 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             //    freeing unfiltered and returning filtered.
             final String tableQueryProbeFalse = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.ts >= $1 AND ((t0.c = $2 AND false) OR false) ORDER BY t0.k, t2.k";
+            final String tableQueryProbeFalseRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1, t0.ts FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.ts >= $1 AND ((t0.c = $2 AND false) OR false) ORDER BY t0.k, t0.k1";
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-05");
             bindVariableService.setInt(1, 1);
             assertQuery(tableQueryProbeFalse)
                     .noLeakCheck()
                     .assertsPlanNotContaining("Conditional Filter");
-            assertMatchesReferenceForBinds(tableQueryProbeFalse,
+            assertMatchesReferenceForBinds(tableQueryProbeFalse, tableQueryProbeFalseRef,
                     s -> {
                         s.setStr(0, "2024-01-05");
                         s.setInt(1, 1);
@@ -272,12 +312,15 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             //    freeing filtered and returning the unfiltered table scan.
             final String tableQueryProbeTrue = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.ts NOT IN '2024-01-06#workday' AND (t0.c = $1 OR true) ORDER BY t0.k, t2.k";
+            final String tableQueryProbeTrueRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1, t0.ts FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.ts NOT IN '2024-01-06#workday' AND (t0.c = $1 OR true) ORDER BY t0.k, t0.k1";
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             assertQuery(tableQueryProbeTrue)
                     .noLeakCheck()
                     .assertsPlanNotContaining("Conditional Filter");
-            assertMatchesReferenceForBinds(tableQueryProbeTrue,
+            assertMatchesReferenceForBinds(tableQueryProbeTrue, tableQueryProbeTrueRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2)
@@ -299,14 +342,19 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             execute("CREATE TABLE b (k INT, v INT)");
             execute("INSERT INTO b VALUES (1, 50), (2, 150), (9, 250)");
 
+            final String nonEquiJoin = "RIGHT JOIN b ON a.v > b.v";
+            final String equiRightJoin = "RIGHT JOIN b ON a.id = b.k";
+            final String equiFullJoin = "FULL JOIN b ON a.id = b.k";
+
             // RESCANNED (non-equi RIGHT JOIN / JOIN_CROSS_RIGHT): per-row a.c = $1 is stripped cleanly
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            final String rescannedPerRow = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.c = $1 ORDER BY a.id, b.k";
+            final String rescannedPerRow = "SELECT a.id, b.k FROM a " + nonEquiJoin + " WHERE a.c = $1 ORDER BY a.id, b.k";
+            final String rescannedPerRowRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.c FROM a " + nonEquiJoin + " LIMIT 1_000_000_000) a WHERE a.c = $1 ORDER BY a.id, a.k";
             final String rescannedPlan = planFrom(rescannedPerRow, "Nested Loop Right Join");
             Assert.assertFalse(rescannedPlan, rescannedPlan.contains("Conditional Filter"));
             Assert.assertFalse(rescannedPlan, rescannedPlan.contains("Filter"));
-            assertMatchesReferenceForBinds(rescannedPerRow,
+            assertMatchesReferenceForBinds(rescannedPerRow, rescannedPerRowRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2)
@@ -315,11 +363,12 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // RESCANNED with timestamp interval: interval access path IS kept conditionally!
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-06");
-            final String rescannedInterval = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.ts >= $1 ORDER BY a.id, b.k";
+            final String rescannedInterval = "SELECT a.id, b.k FROM a " + nonEquiJoin + " WHERE a.ts >= $1 ORDER BY a.id, b.k";
+            final String rescannedIntervalRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.ts FROM a " + nonEquiJoin + " LIMIT 1_000_000_000) a WHERE a.ts >= $1 ORDER BY a.id, a.k";
             final String rescannedIntervalPlan = planFrom(rescannedInterval, "Nested Loop Right Join");
             Assert.assertTrue(rescannedIntervalPlan, rescannedIntervalPlan.contains("Conditional Filter"));
             Assert.assertTrue(rescannedIntervalPlan, rescannedIntervalPlan.contains("Interval forward scan on: a"));
-            assertMatchesReferenceForBinds(rescannedInterval,
+            assertMatchesReferenceForBinds(rescannedInterval, rescannedIntervalRef,
                     s -> s.setStr(0, "2024-01-06"),
                     s -> s.setStr(0, null),
                     s -> s.setStr(0, "2024-01-05")
@@ -328,11 +377,12 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // Expensive DIRECT (md5(a.s) = $1): pruned completely (no Conditional Filter below RIGHT JOIN)
             bindVariableService.clear();
             bindVariableService.setStr(0, "abc");
-            final String expensiveDirect = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE md5(a.s) = $1 ORDER BY a.id, b.k";
+            final String expensiveDirect = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE md5(a.s) = $1 ORDER BY a.id, b.k";
+            final String expensiveDirectRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.s FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE md5(a.s) = $1 ORDER BY a.id, a.k";
             final String expensivePlan = planFrom(expensiveDirect, "Hash Right Outer Join Light");
             Assert.assertFalse(expensivePlan, expensivePlan.contains("Conditional Filter"));
             Assert.assertFalse(expensivePlan, expensivePlan.contains("md5("));
-            assertMatchesReferenceForBinds(expensiveDirect,
+            assertMatchesReferenceForBinds(expensiveDirect, expensiveDirectRef,
                     s -> s.setStr(0, "abc"),
                     s -> s.setStr(0, null)
             );
@@ -342,12 +392,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             bindVariableService.setStr(1, "abc");
-            final String mixedDirect = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c = $1 AND md5(a.s) = $2 ORDER BY a.id, b.k";
+            final String mixedDirect = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE a.c = $1 AND md5(a.s) = $2 ORDER BY a.id, b.k";
+            final String mixedDirectRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.c, a.s FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE a.c = $1 AND md5(a.s) = $2 ORDER BY a.id, a.k";
             final String mixedPlan = planFrom(mixedDirect, "Hash Right Outer Join Light");
             Assert.assertTrue(mixedPlan, mixedPlan.contains("Conditional Filter"));
             Assert.assertTrue(mixedPlan, mixedPlan.contains("filter: c=$0::int"));
             Assert.assertTrue(mixedPlan, mixedPlan.contains("guard: (c=$0::int and $1::string=md5(s))"));
-            assertMatchesReferenceForBinds(mixedDirect,
+            assertMatchesReferenceForBinds(mixedDirect, mixedDirectRef,
                     s -> {
                         s.setInt(0, 1);
                         s.setStr(1, "abc");
@@ -365,11 +416,12 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // Expensive string-op DIRECT (concat(a.s, '_x') = $1) alone: pruned completely (no Conditional Filter)
             bindVariableService.clear();
             bindVariableService.setStr(0, "alpha1_x");
-            final String concatAlone = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE concat(a.s, '_x') = $1 ORDER BY a.id, b.k";
+            final String concatAlone = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE concat(a.s, '_x') = $1 ORDER BY a.id, b.k";
+            final String concatAloneRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.s FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE concat(a.s, '_x') = $1 ORDER BY a.id, a.k";
             final String concatAlonePlan = planFrom(concatAlone, "Hash Right Outer Join Light");
             Assert.assertFalse(concatAlonePlan, concatAlonePlan.contains("Conditional Filter"));
             Assert.assertFalse(concatAlonePlan, concatAlonePlan.contains("concat("));
-            assertMatchesReferenceForBinds(concatAlone,
+            assertMatchesReferenceForBinds(concatAlone, concatAloneRef,
                     s -> s.setStr(0, "alpha1_x"),
                     s -> s.setStr(0, null)
             );
@@ -379,18 +431,20 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // (eliminating double evaluation on non-null executions) and probe guard retains full conjunction.
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            for (String[] pair : new String[][]{
-                    {"Hash Right Outer Join Light", "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k"},
-                    {"Hash Full Outer Join Light", "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k WHERE a.c >= $1 AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k"},
-                    {"Hash Right Outer Join Light", "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND trim(a.s) != '' ORDER BY a.id, b.k"},
-                    {"Hash Right Outer Join Light", "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND substring(a.s, 1, 3) != '' ORDER BY a.id, b.k"},
+            for (String[] triple : new String[][]{
+                    {"Hash Right Outer Join Light", equiRightJoin, "a.c >= $1 AND concat(a.s, '_x', a.s) != ''"},
+                    {"Hash Full Outer Join Light", equiFullJoin, "a.c >= $1 AND concat(a.s, '_x', a.s) != ''"},
+                    {"Hash Right Outer Join Light", equiRightJoin, "a.c >= $1 AND trim(a.s) != ''"},
+                    {"Hash Right Outer Join Light", equiRightJoin, "a.c >= $1 AND substring(a.s, 1, 3) != ''"},
             }) {
-                final String below = planFrom(pair[1], pair[0]);
-                Assert.assertTrue(pair[1] + '\n' + below, below.contains("Conditional Filter"));
-                Assert.assertTrue(pair[1] + '\n' + below, below.contains(EXPECTED_ASYNC_FILTER) && below.contains("filter: c>=$0::int"));
+                final String sql = "SELECT a.id, b.k FROM a " + triple[1] + " WHERE " + triple[2] + " ORDER BY a.id, b.k";
+                final String refSql = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.c, a.s FROM a " + triple[1] + " LIMIT 1_000_000_000) a WHERE " + triple[2] + " ORDER BY a.id, a.k";
+                final String below = planFrom(sql, triple[0]);
+                Assert.assertTrue(sql + '\n' + below, below.contains("Conditional Filter"));
+                Assert.assertTrue(sql + '\n' + below, below.contains(EXPECTED_ASYNC_FILTER) && below.contains("filter: c>=$0::int"));
                 // The scan filter line itself must only carry c>=$0::int (guard retains full conjunction)
-                Assert.assertFalse(pair[1] + '\n' + below, below.contains("filter: (c>=$0::int and "));
-                assertMatchesReferenceForBinds(pair[1],
+                Assert.assertFalse(sql + '\n' + below, below.contains("filter: (c>=$0::int and "));
+                assertMatchesReferenceForBinds(sql, refSql,
                         s -> s.setInt(0, 1),
                         s -> s.setInt(0, Numbers.INT_NULL),
                         s -> s.setInt(0, 0),
@@ -400,14 +454,16 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
 
             // Runtime now() + concat on DIRECT RIGHT JOIN: concat dropped from scan filter, interval/cheap sibling kept
             setCurrentMicros(1_704_416_400_000_000L);
-            final String nowConcat = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.ts <= now() AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k";
+            final String nowConcat = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE a.ts <= now() AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k";
+            final String nowConcatRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.s, a.ts FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE a.ts <= now() AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, a.k";
             final String nowConcatBelow = planFrom(nowConcat, "Hash Right Outer Join Light");
             Assert.assertTrue(nowConcatBelow, nowConcatBelow.contains("Conditional Filter"));
             Assert.assertFalse(nowConcatBelow, nowConcatBelow.contains("filter: (now()>=ts and "));
+            assertReferencePlanHasNoConditionalFilter(nowConcatRef);
             try (RecordCursorFactory factory = select(nowConcat)) {
-                assertFactoryMatchesReference(factory, nowConcat);
+                assertFactoryMatchesReference(factory, nowConcatRef);
                 setCurrentMicros(1_704_506_400_000_000L);
-                assertFactoryMatchesReference(factory, nowConcat);
+                assertFactoryMatchesReference(factory, nowConcatRef);
             }
         });
     }
@@ -417,6 +473,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createCoreTables();
             final String sql = "SELECT t0.k, t0.c, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t2.k";
+            final String refSql = "SELECT t0.k, t0.c, t0.k1 FROM ("
+                    + "SELECT t0.k, t0.c, t2.k AS k1 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1";
             final int origJit = sqlExecutionContext.getJitMode();
             final boolean origParallel = sqlExecutionContext.isParallelFilterEnabled();
             try {
@@ -434,7 +493,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         } else {
                             Assert.assertFalse(below, below.contains("Async"));
                         }
-                        assertMatchesReferenceForBinds(sql,
+                        assertMatchesReferenceForBinds(sql, refSql,
                                 s -> s.setInt(0, 1),
                                 s -> s.setInt(0, Numbers.INT_NULL),
                                 s -> s.setInt(0, 2)
@@ -447,7 +506,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelFilterEnabled(true);
                 for (String limit : new String[]{"LIMIT 1", "LIMIT 2", "LIMIT -1", "LIMIT -2"}) {
                     final String limitSql = "SELECT t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 " + limit;
-                    assertMatchesReferenceForBinds(limitSql,
+                    final String limitRefSql = "SELECT t0.k, t0.k1 FROM ("
+                            + "SELECT t0.k, t2.k AS k1, t0.c FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                            + ") t0 WHERE t0.c = $1 " + limit;
+                    assertMatchesReferenceForBinds(limitSql, limitRefSql,
                             s -> s.setInt(0, 1),
                             s -> s.setInt(0, Numbers.INT_NULL),
                             s -> s.setInt(0, 2)
@@ -662,12 +724,15 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
 
             final String sql = "SELECT t0.k, t0.s, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.s = $1 ORDER BY t0.k, t2.k";
+            final String refSql = "SELECT t0.k, t0.s, t0.k1 FROM ("
+                    + "SELECT t0.k, t0.s, t2.k AS k1 FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.s = $1 ORDER BY t0.k, t0.k1";
             bindVariableService.clear();
             bindVariableService.setStr(0, "a");
             final String coveringBelow = planFrom(sql, "Cross Join");
             Assert.assertTrue(coveringBelow, coveringBelow.contains("Conditional Filter"));
             Assert.assertTrue(coveringBelow, coveringBelow.contains("CoveringIndex"));
-            assertMatchesReferenceForBinds(sql,
+            assertMatchesReferenceForBinds(sql, refSql,
                     s -> s.setStr(0, "a"),
                     s -> s.setStr(0, null),
                     s -> s.setStr(0, "b"),
@@ -696,7 +761,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             final String indexedBelow = planFrom(sql, "Cross Join");
             Assert.assertTrue(indexedBelow, indexedBelow.contains("Conditional Filter"));
             Assert.assertTrue(indexedBelow, indexedBelow.contains("Index forward scan on: s"));
-            assertMatchesReferenceForBinds(sql,
+            assertMatchesReferenceForBinds(sql, refSql,
                     s -> s.setStr(0, "a"),
                     s -> s.setStr(0, null),
                     s -> s.setStr(0, "b"),
@@ -715,7 +780,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // 1) t0 already carries an INNER JOIN ON predicate (t0.whereClause != null) alongside conditional WHERE
             final String innerOnAndCond = "SELECT t0.k, t0.c, t1.k, t2.k FROM t0 JOIN t1 ON t1.k = t0.k AND t0.k < 3"
                     + " RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = $1 ORDER BY t0.k, t1.k, t2.k";
-            assertConditionalPlanAndMatchesReference(innerOnAndCond,
+            final String innerOnAndCondRef = "SELECT t0.k, t0.c, t0.k1, t0.k2 FROM ("
+                    + "SELECT t0.k, t0.c, t1.k AS k1, t2.k AS k2 FROM t0 JOIN t1 ON t1.k = t0.k AND t0.k < 3"
+                    + " RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1, t0.k2";
+            assertConditionalPlanAndMatchesReference(innerOnAndCond, innerOnAndCondRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2)
@@ -815,7 +884,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             final String pushedSubq = "SELECT sub.c, sub.k, sub.rk FROM ("
                     + "SELECT t0.c, t0.k, t2.k AS rk FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
                     + ") sub WHERE sub.c = $1 ORDER BY sub.k, sub.rk";
-            assertConditionalPlanAndMatchesReference(pushedSubq,
+            final String pushedSubqRef = "SELECT sub.c, sub.k, sub.rk FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS rk FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") sub WHERE sub.c = $1 ORDER BY sub.k, sub.rk";
+            assertConditionalPlanAndMatchesReference(pushedSubq, pushedSubqRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2)
@@ -900,17 +972,22 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             createCoreTables();
             execute("CREATE TABLE t3 (k INT)");
             execute("INSERT INTO t3 VALUES (1), (2), (NULL), (NULL)");
-            // t0 RIGHT JOIN t1 ON t1.k = t0.k CROSS JOIN t_mid RIGHT JOIN t3 ON t3.k = t0.c
+            // t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c
             // Both t0 scan AND the intermediate t1 RIGHT JOIN get Conditional Filter!
             final String sql = "SELECT t0.c, t0.k, t1.k, t3.k FROM t0"
                     + " RIGHT JOIN t1 ON t1.k = t0.k"
                     + " RIGHT JOIN t3 ON t3.k = t0.c"
                     + " WHERE t0.c = $1 ORDER BY t0.k, t1.k, t3.k";
+            final String refSql = "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM ("
+                    + "SELECT t0.c, t0.k, t1.k AS k1, t3.k AS k2 FROM t0"
+                    + " RIGHT JOIN t1 ON t1.k = t0.k"
+                    + " RIGHT JOIN t3 ON t3.k = t0.c LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.c = $1 ORDER BY t0.k, t0.k1, t0.k2";
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             final String plan = explainPlan(sql);
             Assert.assertEquals(plan, 2, countOccurrences(plan, "Conditional Filter"));
-            assertMatchesReferenceForBinds(sql,
+            assertMatchesReferenceForBinds(sql, refSql,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2),
@@ -923,12 +1000,17 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     + " RIGHT JOIN t1 ON t1.k = t0.k"
                     + " RIGHT JOIN t3 ON t3.k = t0.c"
                     + " WHERE t0.ts >= $1 AND t0.ts <= $2 ORDER BY t0.k, t1.k, t3.k";
+            final String rangeMultiRefSql = "SELECT t0.c, t0.k, t0.k1, t0.k2 FROM ("
+                    + "SELECT t0.c, t0.k, t1.k AS k1, t3.k AS k2, t0.ts FROM t0"
+                    + " RIGHT JOIN t1 ON t1.k = t0.k"
+                    + " RIGHT JOIN t3 ON t3.k = t0.c LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.ts >= $1 AND t0.ts <= $2 ORDER BY t0.k, t0.k1, t0.k2";
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-05");
             bindVariableService.setStr(1, "2024-01-05T02:00:00.000000Z");
             final String rangeMultiPlan = explainPlan(rangeMultiSql);
             Assert.assertEquals(rangeMultiPlan, 2, countOccurrences(rangeMultiPlan, "Conditional Filter"));
-            assertMatchesReferenceForBinds(rangeMultiSql,
+            assertMatchesReferenceForBinds(rangeMultiSql, rangeMultiRefSql,
                     s -> {
                         s.setStr(0, "2024-01-05");
                         s.setStr(1, "2024-01-05T02:00:00.000000Z");
@@ -979,53 +1061,50 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             execute("CREATE TABLE t2 (k INT)");
             execute("INSERT INTO t2 VALUES (0), (1), (2), (9)");
 
-            final String base = "SELECT t_types.k, t2.k FROM t_types CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t_types.k WHERE ";
-            final String suffix = " ORDER BY t_types.k, t2.k";
-
-            assertConditionalPlanAndMatchesReference(base + "t_types.b = $1" + suffix,
+            assertTypedColumnMatchesReference("b",
                     s -> s.setBoolean(0, true),
                     s -> s.setBoolean(0, false),
                     s -> s.setBoolean(0, true)
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.by = $1" + suffix,
+            assertTypedColumnMatchesReference("by",
                     s -> s.setByte(0, (byte) 1),
                     s -> s.setByte(0, (byte) 0),
                     s -> s.setByte(0, (byte) -1)
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.sh = $1" + suffix,
+            assertTypedColumnMatchesReference("sh",
                     s -> s.setShort(0, (short) 1),
                     s -> s.setShort(0, (short) 0),
                     s -> s.setShort(0, (short) -1)
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.ch = $1" + suffix,
+            assertTypedColumnMatchesReference("ch",
                     s -> s.setChar(0, 'a'),
                     s -> s.setChar(0, '\0'),
                     s -> s.setChar(0, 'z')
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.d = $1" + suffix,
+            assertTypedColumnMatchesReference("d",
                     s -> s.setDouble(0, 1.5),
                     s -> s.setDouble(0, Double.NaN),
                     s -> s.setDouble(0, -2.5)
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.f = $1" + suffix,
+            assertTypedColumnMatchesReference("f",
                     s -> s.setFloat(0, 1.5f),
                     s -> s.setFloat(0, Float.NaN),
                     s -> s.setFloat(0, -2.5f)
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.v = $1" + suffix,
+            assertTypedColumnMatchesReference("v",
                     s -> s.setStr(0, "alpha"),
                     s -> s.setStr(0, null),
                     s -> s.setStr(0, "zeta")
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.u = $1" + suffix,
+            assertTypedColumnMatchesReference("u",
                     s -> s.setStr(0, "11111111-1111-1111-1111-111111111111"),
                     s -> s.setStr(0, null)
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.ip = $1" + suffix,
+            assertTypedColumnMatchesReference("ip",
                     s -> s.setStr(0, "1.2.3.4"),
                     s -> s.setStr(0, null)
             );
-            assertConditionalPlanAndMatchesReference(base + "t_types.dec = $1" + suffix,
+            assertTypedColumnMatchesReference("dec",
                     s -> s.setDecimal(0, 0, 0, 0, 125, ColumnType.getDecimalType(18, 2)),
                     s -> s.setDecimal(0, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, ColumnType.getDecimalType(18, 2))
             );
@@ -1034,6 +1113,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
 
     @Test
     public void testParquetPartitionsAndReadParquet() throws Exception {
+        // Encode pq_nat's 500-row 2024-01-05 partition into 5 row groups of 100 rows so non-null
+        // binds prune row groups while NULL binds fall back to the unfiltered scan.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         assertMemoryLeak(() -> {
             final String savedInputRoot = inputRoot;
             final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
@@ -1063,6 +1145,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
 
                 final String nativePqSql = "SELECT pq_nat.id, pq_t2.k FROM pq_nat RIGHT JOIN pq_t2 ON pq_t2.k = pq_nat.k"
                         + " WHERE pq_nat.id = $1 ORDER BY pq_nat.id, pq_t2.k";
+                final String nativePqRefSql = "SELECT pq_nat.id, pq_nat.k FROM ("
+                        + "SELECT pq_nat.id, pq_t2.k FROM pq_nat RIGHT JOIN pq_t2 ON pq_t2.k = pq_nat.k LIMIT 1_000_000_000"
+                        + ") pq_nat WHERE pq_nat.id = $1 ORDER BY pq_nat.id, pq_nat.k";
                 final int savedJit = sqlExecutionContext.getJitMode();
                 try {
                     for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
@@ -1080,7 +1165,22 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         // Two Frame forward scan children (filtered Parquet-pruned + unfiltered fallback)
                         // prove generateConditionalTableQuery() took the Parquet row-group pruning path.
                         Assert.assertEquals(nativePlan, 2, countOccurrences(nativePlan, "Frame forward scan on: pq_nat"));
-                        assertMatchesReferenceForBinds(nativePqSql,
+
+                        // Verify row-group pruning toggles on a single compiled factory:
+                        // non-null binds prune 4/5 row groups (5/5 for 501), NULL binds skip 0.
+                        try (RecordCursorFactory factory = select(nativePqSql)) {
+                            Assert.assertEquals(4, countRowGroupsSkippedInSinglePass(factory));
+                            bindVariableService.setInt(0, Numbers.INT_NULL);
+                            Assert.assertEquals(0, countRowGroupsSkippedInSinglePass(factory));
+                            bindVariableService.setInt(0, 5);
+                            Assert.assertEquals(4, countRowGroupsSkippedInSinglePass(factory));
+                            bindVariableService.setInt(0, 501);
+                            Assert.assertEquals(5, countRowGroupsSkippedInSinglePass(factory));
+                            bindVariableService.setInt(0, Numbers.INT_NULL);
+                            Assert.assertEquals(0, countRowGroupsSkippedInSinglePass(factory));
+                        }
+
+                        assertMatchesReferenceForBinds(nativePqSql, nativePqRefSql,
                                 s -> s.setInt(0, 250),
                                 s -> s.setInt(0, Numbers.INT_NULL),
                                 s -> s.setInt(0, 5),
@@ -1140,7 +1240,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     Assert.assertTrue(pqPlan, pqPlan.contains("Conditional Filter"));
 
                     // Verify on a single compiled factory: non-null -> NULL -> non-null produces exact rows
-                    // (proving read_parquet() was NOT mutated with an unconditional pushdown filter).
+                    // and skips 0 row groups (proving read_parquet() did not mutate shared pushdown state).
                     ParquetRowGroupFilter.resetRowGroupsSkipped();
                     assertQuery(readPqSql)
                             .noLeakCheck()
@@ -1150,6 +1250,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                                     BindVarTuple.ok("NULL", "id\tk\nnull\t0\nnull\t9\n", s -> s.setInt(0, Numbers.INT_NULL)),
                                     BindVarTuple.ok("1", "id\tk\n1\t1\n", s -> s.setInt(0, 1))
                             ));
+                    Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
                 }
             } finally {
                 bindVariableService.clear();
@@ -1357,6 +1458,21 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertReferencePlanHasNoConditionalFilter(String refSql) throws SqlException {
+        final String refPlan = explainPlan(refSql);
+        Assert.assertFalse("Reference query must not take Conditional Filter path: " + refSql + '\n' + refPlan,
+                refPlan.contains("Conditional Filter"));
+        if (refPlan.contains("Empty table")) {
+            return;
+        }
+        final int limitIdx = refPlan.indexOf("Limit value: 1000000000");
+        Assert.assertTrue("Reference query must carry post-join LIMIT fence: " + refSql + '\n' + refPlan,
+                limitIdx >= 0);
+        final int joinIdx = refPlan.indexOf("Join");
+        Assert.assertTrue("Reference query LIMIT must sit above the join: " + refSql + '\n' + refPlan,
+                joinIdx > limitIdx);
+    }
+
     private static ObjList<BindVarTuple> cases(BindVarTuple... cases) {
         final ObjList<BindVarTuple> list = new ObjList<>(cases.length);
         for (BindVarTuple c : cases) {
@@ -1373,6 +1489,16 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             from += needle.length();
         }
         return count;
+    }
+
+    private static int countRowGroupsSkippedInSinglePass(RecordCursorFactory factory) throws SqlException {
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            while (cursor.hasNext()) {
+                // drain a single pass to measure exact row-group pruning count
+            }
+        }
+        return ParquetRowGroupFilter.getRowGroupsSkipped();
     }
 
     private static void createCoreTables() throws SqlException {
@@ -1424,35 +1550,19 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         return plan.substring(idx);
     }
 
-    private static String referenceSql(String sql) {
-        // Wrap the first FROM table in a LIMIT-fenced subquery so no scan-filter copy can be pushed into it,
-        // and evaluate the exact SQL semantics as an oracle.
-        return sql.replaceFirst("FROM (t0|t_types|a|pq_nat) ", "FROM (SELECT * FROM $1 LIMIT 1000000) $1 ");
-    }
-
-    private void assertConditionalPlanAndMatchesReference(String sql, BindVariableTestSetter... binds) throws Exception {
+    private void assertConditionalPlanAndMatchesReference(String sql, String refSql, BindVariableTestSetter... binds) throws Exception {
         bindVariableService.clear();
         binds[0].assignBindVariables(bindVariableService);
         assertQuery(sql)
                 .noLeakCheck()
                 .assertsPlanContaining("Conditional Filter");
-        assertMatchesReferenceForBinds(sql, binds);
+        assertMatchesReferenceForBinds(sql, refSql, binds);
     }
 
-    private void assertFactoryMatchesReference(RecordCursorFactory factory, String sql) throws Exception {
-        final String refSql = referenceSql(sql);
-        final String expected;
-        if (!refSql.equals(sql)) {
-            sink.clear();
-            printSql(refSql);
-            expected = sink.toString();
-        } else {
-            sink.clear();
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                println(factory, cursor);
-            }
-            expected = sink.toString();
-        }
+    private void assertFactoryMatchesReference(RecordCursorFactory factory, String refSql) throws Exception {
+        sink.clear();
+        printSql(refSql);
+        final String expected = sink.toString();
         assertFactory(factory)
                 .withContext(sqlExecutionContext)
                 .inferRandomAccess()
@@ -1461,16 +1571,28 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
-    private void assertMatchesReferenceForBinds(String sql, BindVariableTestSetter... binds) throws Exception {
+    private void assertMatchesReferenceForBinds(String sql, String refSql, BindVariableTestSetter... binds) throws Exception {
+        Assert.assertNotEquals("Reference query must differ from query under test", sql, refSql);
         bindVariableService.clear();
         binds[0].assignBindVariables(bindVariableService);
+        assertReferencePlanHasNoConditionalFilter(refSql);
         // Compile ONCE and execute across all bind values (switching filtered <-> unfiltered on the same factory!)
         try (RecordCursorFactory factory = select(sql)) {
             for (BindVariableTestSetter bind : binds) {
                 bindVariableService.clear();
                 bind.assignBindVariables(bindVariableService);
-                assertFactoryMatchesReference(factory, sql);
+                assertFactoryMatchesReference(factory, refSql);
             }
         }
+    }
+
+    private void assertTypedColumnMatchesReference(String col, BindVariableTestSetter... binds) throws Exception {
+        final String sql = "SELECT t_types.k, t2.k FROM t_types CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t_types.k"
+                + " WHERE t_types." + col + " = $1 ORDER BY t_types.k, t2.k";
+        final String refSql = "SELECT t_types.k, t_types.k1 FROM ("
+                + "SELECT t_types.k, t2.k AS k1, t_types." + col
+                + " FROM t_types CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t_types.k LIMIT 1_000_000_000"
+                + ") t_types WHERE t_types." + col + " = $1 ORDER BY t_types.k, t_types.k1";
+        assertConditionalPlanAndMatchesReference(sql, refSql, binds);
     }
 }
