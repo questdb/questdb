@@ -3364,6 +3364,130 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testOrderByNonProjectedColumnUnderNonColumnProjection() throws Exception {
+        // ORDER BY a column the projection does not select puts a choose model under the projection.
+        // The choose model selects the columns that the projection reads, and nothing else: a constant,
+        // a bind variable or an array expression whose alias matches a column, in any letter case,
+        // used to take that column's place in the choose model.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, j INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (0, 10, ARRAY[1.5, 2.5], '2024-01-01T00:00:00.000000Z'),
+                        (-2, 20, ARRAY[3.5], '2024-01-02T00:00:00.000000Z'),
+                        (NULL, 30, NULL, '2024-01-03T00:00:00.000000Z')
+                    """);
+
+            assertQuery("SELECT CASE k WHEN 0 THEN 'zero' WHEN -2 THEN 'neg' END c, 'K' FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c\tK
+                            \tK
+                            neg\tK
+                            zero\tK
+                            """);
+            // the CASE has the type of NULL, as SELECT NULL does
+            assertQuery("SELECT CASE k WHEN 0 THEN NULL END c, 'K' FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c\tK
+                            null\tK
+                            null\tK
+                            null\tK
+                            """);
+
+            final String constantQuery = "SELECT abs(k) a, j, 1 AS k FROM t ORDER BY ts DESC";
+            assertQuery(constantQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                VirtualRecord
+                                  functions: [abs(k),j,1,ts]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t
+                            """);
+            assertQuery(constantQuery)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tj\tk
+                            null\t30\t1
+                            2\t20\t1
+                            0\t10\t1
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "B");
+            assertQuery("SELECT abs(k) a, $1 AS k FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tk
+                            null\tB
+                            2\tB
+                            0\tB
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setStr("k", "N");
+            assertQuery("SELECT abs(k) a, :k AS K FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tK
+                            null\tN
+                            2\tN
+                            0\tN
+                            """);
+
+            assertQuery("SELECT abs(k) a, arr[1] e FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\te
+                            null\tnull
+                            2\t3.5
+                            0\t1.5
+                            """);
+            assertQuery("SELECT arr[1] AS k, abs(k) a FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ta
+                            null\tnull
+                            3.5\t2
+                            1.5\t0
+                            """);
+            assertQuery("SELECT ARRAY[j, j + 1] a FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a
+                            [30.0,31.0]
+                            [20.0,21.0]
+                            [10.0,11.0]
+                            """);
+
+            // under a filter and a LIMIT, as a CTE and as a sub-query
+            assertQuery("WITH q AS (SELECT abs(k) a, 'K' FROM t WHERE j > 10 ORDER BY ts DESC LIMIT 1) SELECT * FROM q")
+                    .noLeakCheck()
+                    .returns("""
+                            a\tK
+                            null\tK
+                            """);
+            assertQuery("SELECT * FROM (SELECT abs(k) a, 'K' FROM t ORDER BY ts DESC LIMIT -1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tK
+                            0\tK
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderByNotChooseByParent() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table tab (f1 float, f2 float, ts timestamp) timestamp(ts)");

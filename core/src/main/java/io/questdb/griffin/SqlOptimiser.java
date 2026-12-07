@@ -12221,10 +12221,14 @@ public class SqlOptimiser implements Mutable {
                                     synthetic.setSelectModelType(IQueryModel.SELECT_MODEL_CHOOSE);
                                     for (int j = 0, z = baseParent.getBottomUpColumns().size(); j < z; j++) {
                                         QueryColumn qc = baseParent.getBottomUpColumns().getQuick(j);
-                                        if (qc.getAst().type == FUNCTION || qc.getAst().type == OPERATION) {
-                                            emitLiterals(qc.getAst(), synthetic, null, baseParent.getNestedModel(), false, false, false);
-                                        } else {
+                                        if (qc.getAst().type == LITERAL) {
                                             synthetic.addBottomUpColumnIfNotExists(qc);
+                                        } else {
+                                            // A choose model only selects columns. Constants, bind variables,
+                                            // array element reads and array constructors stay in baseParent,
+                                            // like functions do, and the choose model selects the columns
+                                            // that they read.
+                                            emitLiterals(qc.getAst(), synthetic, null, baseParent.getNestedModel(), false, false, false);
                                         }
                                     }
                                     synthetic.setNestedModel(base);
