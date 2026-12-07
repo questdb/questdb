@@ -511,7 +511,13 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             if (multiKeyPageFrameCursor != null) {
                 if (patternKeys != null) {
                     multiKeyPageFrameCursor.multiKeys = patternKeys;
-                    multiKeyPageFrameCursor.of(frameCursor, configMaxRows, false, executionContext.getMemoryTracker());
+                    multiKeyPageFrameCursor.of(
+                            frameCursor,
+                            configMaxRows,
+                            false,
+                            executionContext.getMemoryTracker(),
+                            executionContext.getCircuitBreaker()
+                    );
                     return multiKeyPageFrameCursor;
                 }
                 resolveKeys(frameCursor, executionContext, multiKeyPageFrameCursor.multiKeys);
@@ -520,14 +526,26 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 checkHintPromise(frameCursor, multiKeyPageFrameCursor.multiKeys.contains(SymbolTable.VALUE_IS_NULL));
                 // Always wire the frame cursor; callers may probe getSymbolTable()
                 // before iteration. Empty multiKeys list yields no frames.
-                multiKeyPageFrameCursor.of(frameCursor, configMaxRows, false, executionContext.getMemoryTracker());
+                multiKeyPageFrameCursor.of(
+                        frameCursor,
+                        configMaxRows,
+                        false,
+                        executionContext.getMemoryTracker(),
+                        executionContext.getCircuitBreaker()
+                );
                 return multiKeyPageFrameCursor;
             }
             final int resolvedKey = resolveKey(frameCursor, executionContext);
             // See the multi-key branch above.
             checkHintPromise(frameCursor, resolvedKey == SymbolTable.VALUE_IS_NULL);
             singleKeyPageFrameCursor.resolvedKey = resolvedKey;
-            singleKeyPageFrameCursor.of(frameCursor, configMaxRows, descending, executionContext.getMemoryTracker());
+            singleKeyPageFrameCursor.of(
+                    frameCursor,
+                    configMaxRows,
+                    descending,
+                    executionContext.getMemoryTracker(),
+                    executionContext.getCircuitBreaker()
+            );
             return singleKeyPageFrameCursor;
         } catch (Throwable th) {
             Misc.free(frameCursor);
@@ -1302,6 +1320,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         // frame's ABSOLUTE covered row range, which the worker-side covered arm
         // hands to getDetachedCursor to reproduce the frame.
         protected long framePostingCursorMinValue;
+        protected SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         protected PartitionFrameCursor frameCursor;
         protected boolean isExhausted;
         // Resume state for chunked fillFrameForKey. When a key+partition
@@ -2138,7 +2157,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     indexKey,
                     requiredIncludeIndices,
                     timestampLo,
-                    timestampHi
+                    timestampHi,
+                    circuitBreaker
             );
             final CoveringIndexCursor coveringCursor;
             if (sourceCursor != null) {
@@ -2227,7 +2247,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 PartitionFrameCursor frameCursor,
                 int configMaxRows,
                 boolean descending,
-                MemoryTracker memoryTracker
+                MemoryTracker memoryTracker,
+                SqlExecutionCircuitBreaker circuitBreaker
         ) {
             closePendingCursor();
             resetIterationState();
@@ -2235,6 +2256,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             // execution's frames against the tracker that paid for them before binding
             // the new execution's tracker.
             freeBuffers();
+            this.circuitBreaker = circuitBreaker != null ? circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             this.memoryTracker = memoryTracker;
             this.frameCursor = frameCursor;
             this.tableReader = frameCursor.getTableReader();
@@ -3249,7 +3271,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     n,
                     requiredIncludeIndices,
                     partFrame.getTimestampLo(),
-                    partFrame.getTimestampHi()
+                    partFrame.getTimestampHi(),
+                    circuitBreaker
             );
             if (mergeSourceCursor != null) {
                 return true;

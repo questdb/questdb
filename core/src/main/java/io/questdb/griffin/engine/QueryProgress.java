@@ -621,6 +621,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+            baseCursor.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
         public void close() {
             close0(null);
         }

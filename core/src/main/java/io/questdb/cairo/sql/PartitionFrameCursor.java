@@ -38,6 +38,10 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     default void calculateSize(RecordCursor.Counter counter) {
     }
 
+    default void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        calculateSize(counter);
+    }
+
     /**
      * Returns the table reader. The same TableReader is available on each partition frame.
      *

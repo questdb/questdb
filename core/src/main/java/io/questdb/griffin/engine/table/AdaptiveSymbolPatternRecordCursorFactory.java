@@ -703,12 +703,41 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
                 for (int i = 0; i < effectiveKeyCount; i++) {
                     estimateIndexKeys[i] = TableUtils.toIndexKey(effectiveKeys.getQuick(i));
                 }
+                final long remainingMatches = maxIndexRows - matchedRows;
+                final int remainingProbes = maxEstimateProbes - traversedIndexEntries;
+                final long estimated = reader.estimateMatches(
+                        estimateIndexKeys,
+                        effectiveKeyCount,
+                        frame.getTimestampLo(),
+                        frame.getTimestampHi(),
+                        remainingMatches,
+                        remainingBlockHops,
+                        remainingProbes,
+                        circuitBreaker
+                );
+                if (estimated == AbstractPostingIndexReader.ESTIMATE_REJECT) {
+                    return false;
+                }
+                if (estimated != Numbers.LONG_NULL) {
+                    remainingBlockHops -= reader.getLastEstimateBlockHops();
+                    final int probesUsed = reader.getLastEstimateProbes();
+                    traversedIndexEntries += probesUsed;
+                    if (isEstimatorCounterEnabled && probesUsed > 0) {
+                        testEstimatorIndexEntryReads.addAndGet(probesUsed);
+                    }
+                    matchedRows += estimated;
+                    if (matchedRows > maxIndexRows) {
+                        return false;
+                    }
+                    continue;
+                }
                 final SourceRowCursor sourceCursor = reader.getSourceRowCursor(
                         estimateIndexKeys,
                         effectiveKeyCount,
                         null,
                         frame.getTimestampLo(),
-                        frame.getTimestampHi()
+                        frame.getTimestampHi(),
+                        circuitBreaker
                 );
                 if (sourceCursor != null) {
                     try (sourceCursor) {
@@ -803,8 +832,9 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
                         // budget spans the whole estimate, so neither row share nor table size can make the
                         // fallback read more than maxEstimateProbes index entries before selecting the scan.
                         count = 0;
-                        try (RowCursor rowCursor = openCountCursor(reader, indexKey, frame, rangeLo, rangeHiInclusive)) {
+                        try (RowCursor rowCursor = openCountCursor(reader, indexKey, frame, rangeLo, rangeHiInclusive, circuitBreaker)) {
                             while (rowCursor.hasNext()) {
+                                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
                                 if (traversedIndexEntries >= maxEstimateProbes) {
                                     return false;
                                 }
@@ -833,12 +863,20 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
 
     // Without page-frame memory, a Delta reader cannot return data-row ids. The estimate counts its
     // source rows over the frame's timestamp range instead, as the covering delegate reads them.
-    private RowCursor openCountCursor(IndexReader reader, int indexKey, PartitionFrame frame, long rangeLo, long rangeHi) {
+    private RowCursor openCountCursor(
+            IndexReader reader,
+            int indexKey,
+            PartitionFrame frame,
+            long rangeLo,
+            long rangeHi,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
         final SourceRowCursor sourceCursor = reader.getSourceRowCursor(
                 indexKey,
                 null,
                 frame.getTimestampLo(),
-                frame.getTimestampHi()
+                frame.getTimestampHi(),
+                circuitBreaker
         );
         if (sourceCursor != null) {
             return sourceRowCountCursor.of(sourceCursor);

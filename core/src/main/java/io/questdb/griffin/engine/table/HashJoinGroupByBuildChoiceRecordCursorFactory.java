@@ -166,8 +166,15 @@ public final class HashJoinGroupByBuildChoiceRecordCursorFactory extends Abstrac
             if (size > -1 || !frames.supportsSizeCalculation()) {
                 return size;
             }
+            // Never decode inexact cold Delta dedup windows just to pick build vs probe side;
+            // logical row count is already a metadata upper bound (and this heuristic ignores row filters).
+            if (frames.hasInexactFrames()) {
+                return frames instanceof TablePageFrameCursor tableFrames && tableFrames.getTableReader() != null
+                        ? tableFrames.getTableReader().getLogicalRowCount()
+                        : -1;
+            }
             counter.clear();
-            frames.calculateSize(counter);
+            frames.calculateSize(executionContext.getCircuitBreaker(), counter);
             return counter.get();
         }
     }

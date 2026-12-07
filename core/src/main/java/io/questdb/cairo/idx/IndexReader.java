@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.DirectBitSet;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
@@ -114,6 +115,35 @@ public interface IndexReader extends Closeable {
 
     default RowCursor getCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns) {
         return getCursor(key, minValue, maxValue);
+    }
+
+    /**
+     * Estimates an upper bound on matching rows for the first {@code keyCount} keys within
+     * the inclusive {@code [timestampLo, timestampHi]} range without decoding data windows.
+     * <p>
+     * Returns a non-negative count (at most {@code maxMatches}),
+     * {@link AbstractPostingIndexReader#ESTIMATE_REJECT} when the count, block-hop budget,
+     * or probe budget is exceeded, or {@link Numbers#LONG_NULL} when unsupported.
+     */
+    default long estimateMatches(
+            int[] keys,
+            int keyCount,
+            long timestampLo,
+            long timestampHi,
+            long maxMatches,
+            int maxBlockHops,
+            int maxProbes,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return Numbers.LONG_NULL;
+    }
+
+    default int getLastEstimateBlockHops() {
+        return 0;
+    }
+
+    default int getLastEstimateProbes() {
+        return 0;
     }
 
     /**

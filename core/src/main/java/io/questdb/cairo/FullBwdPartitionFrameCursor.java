@@ -28,17 +28,32 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 
 public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCursor {
 
     @Override
     public void calculateSize(RecordCursor.Counter counter) {
+        calculateSize(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, counter);
+    }
+
+    @Override
+    public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        final SqlExecutionCircuitBreaker cb = circuitBreaker != null
+                ? circuitBreaker
+                : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         // Metadata counts exact partitions without opening them, including size-0 partitions
         // that have no directory; only inexact windows decode their timestamps and dedup keys.
         while (partitionIndex > -1) {
-            counter.add(reader.getResolvedPartitionRowCount(partitionIndex));
+            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            counter.add(reader.getResolvedPartitionRowCount(partitionIndex, cb));
             partitionIndex--;
         }
+    }
+
+    @Override
+    public long getFrameCountUpperBound() {
+        return Math.max(0, partitionIndex + 1);
     }
 
     @Override

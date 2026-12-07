@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlExecutionContext;
@@ -219,6 +220,11 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
      */
     @Override
     public void calculateSize(RecordCursor.Counter counter) {
+        calculateSize(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, counter);
+    }
+
+    @Override
+    public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
         if (!isDiskExhausted) {
             if (diskRoutedRows >= 0) {
                 // Order matters: getRemainingRowsInInterval() reads the state this branch
@@ -233,7 +239,7 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
                 // rows - and equally it is the only case that may delegate, since a base
                 // that CAN size itself counts through size() and leaves calculateSize a
                 // no-op (AbstractFullPartitionFrameCursor never overrides it).
-                base.calculateSize(counter);
+                base.calculateSize(circuitBreaker, counter);
             }
             isDiskExhausted = true;
         }

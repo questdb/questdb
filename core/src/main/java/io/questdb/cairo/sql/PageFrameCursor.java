@@ -63,6 +63,10 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      */
     void calculateSize(RecordCursor.Counter counter);
 
+    default void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        calculateSize(counter);
+    }
+
     /**
      * Returns column mapping that bundles local (query) column indexes
      * and writer indexes (field_ids) for parquet column mapping.

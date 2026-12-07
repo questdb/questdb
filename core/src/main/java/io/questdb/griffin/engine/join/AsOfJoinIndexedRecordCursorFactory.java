@@ -196,7 +196,8 @@ public final class AsOfJoinIndexedRecordCursorFactory extends AbstractJoinRecord
                         symbolKey,
                         null,
                         slaveTimeFrame.getTimestampLo(),
-                        Math.min(slaveTimeFrame.getTimestampHi() - 1, slaveTimestampHi)
+                        Math.min(slaveTimeFrame.getTimestampHi() - 1, slaveTimestampHi),
+                        circuitBreaker
                 );
                 if (sourceCursor != null) {
                     try (sourceCursor) {

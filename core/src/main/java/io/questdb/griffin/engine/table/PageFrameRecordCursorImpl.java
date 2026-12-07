@@ -129,7 +129,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
 
         counter.add(frameCursor.getRemainingRowsInInterval());
 
-        frameCursor.calculateSize(counter);
+        frameCursor.calculateSize(circuitBreaker, counter);
         isExhausted = true;
     }
 

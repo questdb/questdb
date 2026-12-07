@@ -76,6 +76,15 @@ public interface PartitionFrameStateFactory extends QuietCloseable {
         return getLogicalRowCount(state);
     }
 
+    default long getResolvedRowCount(
+            TableReader reader,
+            long state,
+            int partitionIndex,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return getResolvedRowCount(reader, state, partitionIndex);
+    }
+
     /**
      * The rows a full scan of inexact {@code window} of the bound {@code state} yields, when a
      * reader resolved them before; {@code -1} otherwise. Implementations may know of counts

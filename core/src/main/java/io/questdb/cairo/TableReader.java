@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.MemoryCMRDetachedImpl;
@@ -756,6 +757,10 @@ public class TableReader implements Closeable, SymbolTableSource {
      * only the timestamp and dedup-key columns needed to resolve inexact windows.
      */
     public long getResolvedPartitionRowCount(int partitionIndex) {
+        return getResolvedPartitionRowCount(partitionIndex, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+    }
+
+    public long getResolvedPartitionRowCount(int partitionIndex, SqlExecutionCircuitBreaker circuitBreaker) {
         final long state = getOrOpenPartitionState(partitionIndex);
         if (state == 0) {
             return txFile.getPartitionSize(partitionIndex);
@@ -764,7 +769,12 @@ public class TableReader implements Closeable, SymbolTableSource {
             return partitionFrameStateFactory.getLogicalRowCount(state);
         }
         openPartitionWithoutColumns(partitionIndex);
-        return partitionFrameStateFactory.getResolvedRowCount(this, state, partitionIndex);
+        return partitionFrameStateFactory.getResolvedRowCount(
+                this,
+                state,
+                partitionIndex,
+                circuitBreaker != null ? circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
     }
 
     /**
