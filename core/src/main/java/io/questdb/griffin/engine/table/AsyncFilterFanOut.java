@@ -192,9 +192,6 @@ public class AsyncFilterFanOut implements QuietCloseable {
             }
             final RecordFanOut fanOut = slot == -1 ? ownerFanOut : workerFanOuts.getQuick(slot);
             final DirectLongList countedRows = slot == -1 ? ownerCountedRows : workerCountedRows.getQuick(slot);
-            // allocates the list on its first frame
-            countedRows.reopen();
-            countedRows.clear();
             record.init(task.getFrameMemory());
             long fanOutRowCount = 0;
             long countedRowCount = 0;
@@ -205,6 +202,9 @@ public class AsyncFilterFanOut implements QuietCloseable {
             // ahead of the failing row within this frame satisfy the remaining rows). Throwing
             // out of reduce() would cancel the whole sequence and discard earlier frames.
             try {
+                // allocates the list on its first frame
+                countedRows.reopen();
+                countedRows.clear();
                 if (hasDescendingOrder) {
                     for (long i = 0; i < rowCount && fanOutRowCount < this.remainingRowLimit; i++, countedRowCount++) {
                         if ((countedRowCount & 63) == 0 && !frameSequence.isActive()) {
@@ -225,16 +225,21 @@ public class AsyncFilterFanOut implements QuietCloseable {
                     throw th;
                 }
                 if (th instanceof CairoException ce && ce.isOutOfMemory()) {
-                    // Leave rows untouched as raw filtered row indexes so the owner can drain in-flight
-                    // tasks, free all worker fan-out buffers, and count sequentially on its single copy.
-                    // If this frame lies past the LIMIT window, the owner discards it without error.
-                    this.isWorkerOomFallback = true;
-                    if (slot != -1) {
-                        workerFanOuts.getQuick(slot).clear();
-                    }
+                    onOomFallback(slot, countedRows);
                     return;
                 }
                 fanOutError = th;
+            }
+            // Grow rows before clearing it: if reallocation hits the global RSS limit, rows
+            // keeps its raw filtered row indexes intact for the owner's sequential OOM fallback.
+            if (countedRows.size() > rows.getCapacity()) {
+                try {
+                    rows.setCapacity(countedRows.size());
+                } catch (CairoException ce) {
+                    assert ce.isOutOfMemory() && !isImmediateFailure(ce);
+                    onOomFallback(slot, countedRows);
+                    return;
+                }
             }
             rows.clear();
             if (countedRows.size() > 0) {
@@ -380,5 +385,16 @@ public class AsyncFilterFanOut implements QuietCloseable {
             return ce.isInterruption() || ce.isCancellation() || ce.isCritical();
         }
         return false;
+    }
+
+    // Leave rows untouched as raw filtered row indexes so the owner can drain in-flight tasks,
+    // free all worker fan-out buffers, and count sequentially on its single copy. If this frame
+    // lies past the LIMIT window, the owner discards it without error.
+    private void onOomFallback(int slot, DirectLongList countedRows) {
+        this.isWorkerOomFallback = true;
+        countedRows.close();
+        if (slot != -1) {
+            workerFanOuts.getQuick(slot).clear();
+        }
     }
 }

@@ -184,6 +184,212 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testArrayNegativeLimitGlobalRssOomFallback() throws Exception {
+        // Under tight global RSS headroom, countedRows.reopen() and pre-sizing task.filteredRows
+        // before copying counted pairs must trigger OOM fallback instead of aborting the query,
+        // preserving exact rows (no silent drop), zero leaks, and clean factory reuse across both
+        // worker-pool and owner-inline execution.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000_000);
+        final long colOverhead = 2L * configuration.getPageFrameReduceColumnListCapacity() * Long.BYTES;
+        withPool(context -> {
+            execute("""
+                    CREATE TABLE t10k_rss AS (
+                        SELECT x::INT id, 1::INT x,
+                            ARRAY[x::DOUBLE] arr,
+                            timestamp_sequence('2024-01-01', 1_000L) ts
+                        FROM long_sequence(10_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE t25k_8192_rss AS (
+                        SELECT x::INT id,
+                            CASE WHEN x > 25_000 - 8_192 THEN 1 ELSE 0 END::INT x,
+                            ARRAY[x::DOUBLE] arr,
+                            timestamp_sequence('2024-01-01', 1_000L) ts
+                        FROM long_sequence(25_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE t_empty_rss AS (
+                        SELECT x::INT id, 1::INT x,
+                            ARRAY[]::DOUBLE[] arr,
+                            timestamp_sequence('2024-01-01', 1_000L) ts
+                        FROM long_sequence(1_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+
+            final String sql10k = "SELECT t.id, u.v FROM t10k_rss t, UNNEST(t.arr) u(v) WHERE t.x > 0 LIMIT -10_000";
+            final String sql8192 = "SELECT t.id, u.v FROM t25k_8192_rss t, UNNEST(t.arr) u(v) WHERE t.x > 0 LIMIT -8192";
+            final String sqlLim1 = "SELECT t.id, u.v FROM t25k_8192_rss t, UNNEST(t.arr) u(v) WHERE t.x > 0 LIMIT -1";
+            final String sqlEmpty = "SELECT t.id, u.v FROM t_empty_rss t, UNNEST(t.arr) u(v) WHERE t.x > 0 LIMIT -10";
+
+            // Warm up the reduce pool so one-time task ring setup does not perturb RSS headroom.
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertArrayRange(context, sql10k, 10_000, 1, 10_000, -1L, false);
+            }
+
+            // JIT on 10k single-element frame:
+            //   filterPeak = 80_000 + colOverhead
+            //   :196 band  = [filterPeak, filterPeak + 127] (128 B)
+            //   fallback   = [filterPeak + 128, filterPeak + 262_143]
+            //   :241 band  = [filterPeak + 262_144, filterPeak + 262_144 + 79_999] (80_000 B)
+            final long jitFilterPeak = 10_000L * Long.BYTES + colOverhead;
+            final long[] jitHeadrooms = {
+                    jitFilterPeak,
+                    jitFilterPeak + 127L,
+                    jitFilterPeak + 128L,
+                    jitFilterPeak + 262_144L,
+                    jitFilterPeak + 262_144L + 79_999L,
+                    jitFilterPeak + 262_144L + 80_000L
+            };
+            context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            for (long h : jitHeadrooms) {
+                assertArrayRange(context, sql10k, 10_000, 1, 10_000, h, true);
+            }
+
+            // Non-JIT on 10k single-element frame:
+            //   filterPeak = 16_384 * 8 + colOverhead = 131_072 + colOverhead
+            //   :241 band  = [filterPeak + 262_144, filterPeak + 262_144 + 28_927] (28_928 B)
+            final long nonJit10kPeak = 16_384L * Long.BYTES + colOverhead;
+            final long[] nonJit10kHeadrooms = {
+                    nonJit10kPeak,
+                    nonJit10kPeak + 127L,
+                    nonJit10kPeak + 128L,
+                    nonJit10kPeak + 262_144L,
+                    nonJit10kPeak + 262_144L + 28_927L,
+                    nonJit10kPeak + 262_144L + 28_928L
+            };
+            context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            for (long h : nonJit10kHeadrooms) {
+                assertArrayRange(context, sql10k, 10_000, 1, 10_000, h, true);
+            }
+
+            // Non-JIT matching 8_192 single-element rows in a 25k frame (+65_536 B window at :241)
+            // and LIMIT -1 (128 B window at :196).
+            final long nonJit8192Peak = 8_192L * Long.BYTES + colOverhead;
+            final long[] nonJit8192Headrooms = {
+                    nonJit8192Peak,
+                    nonJit8192Peak + 127L,
+                    nonJit8192Peak + 128L,
+                    nonJit8192Peak + 131_072L,
+                    nonJit8192Peak + 131_072L + 65_535L,
+                    nonJit8192Peak + 131_072L + 65_536L
+            };
+            for (long h : nonJit8192Headrooms) {
+                assertArrayRange(context, sql8192, 8_192, 16_809, 25_000, h, true);
+            }
+            for (long h : new long[]{nonJit8192Peak, nonJit8192Peak + 127L, nonJit8192Peak + 128L}) {
+                assertArrayRange(context, sqlLim1, 1, 25_000, 25_000, h, true);
+            }
+
+            // Zero-fan-out frame (all empty arrays -> countedRows.size() == 0) must not call
+            // DirectLongList.setCapacity(0) or shrink task.filteredRows.
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertArrayRange(context, sqlEmpty, 0, -1, -1, -1L, true);
+            }
+        });
+
+        // Owner-inline path (slot == -1, no background pool workers) hits the same fallback bands
+        // and keeps a cached factory reusable across runs.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t10k_owner_rss AS (
+                        SELECT x::INT id, 1::INT x,
+                            ARRAY[x::DOUBLE] arr,
+                            timestamp_sequence('2024-01-01', 1_000L) ts
+                        FROM long_sequence(10_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String sql = "SELECT t.id, u.v FROM t10k_owner_rss t, UNNEST(t.arr) u(v) WHERE t.x > 0 LIMIT -10_000";
+            final long jitFilterPeak = 10_000L * Long.BYTES + colOverhead;
+            try (SqlExecutionContextImpl context = newContext()) {
+                context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                assertArrayRange(context, sql, 10_000, 1, 10_000, -1L, false);
+                final long offloadBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    for (long h : new long[]{jitFilterPeak, jitFilterPeak + 262_144L, jitFilterPeak + 262_144L + 79_999L}) {
+                        runArrayRangeWithRssHeadroom(factory, context, 10_000, 1, 10_000, h);
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        // Reuse the same cached factory with unrestricted RSS.
+                        runArrayRangeWithRssHeadroom(factory, context, 10_000, 1, 10_000, -1L);
+                        Assert.assertTrue(fanOut.getOwnerCountedRowCount() > 0);
+                    }
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+            }
+        });
+    }
+
+    @Test
+    public void testArrayNegativeLimitGlobalRssOomFallbackWithDeferredError() throws Exception {
+        // When a per-row deferred non-OOM error fires after a large valid prefix in the same frame,
+        // pre-sizing task.filteredRows must still fall back on global RSS OOM instead of aborting
+        // with a spurious OOM: owner sequential evaluation then reports the real error when LIMIT
+        // reaches the failing row, or succeeds when LIMIT stops before it.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000_000);
+        final long colOverhead = 2L * configuration.getPageFrameReduceColumnListCapacity() * Long.BYTES;
+        withPool(context -> {
+            execute("""
+                    CREATE TABLE t_defer_rss AS (
+                        SELECT x::INT id, 1::INT x,
+                            CASE WHEN x = 1 THEN ARRAY[1.0, 2.0, 3.0] ELSE ARRAY[1.0] END a,
+                            CASE WHEN x = 1 THEN ARRAY[1.0, 2.0] ELSE ARRAY[1.0] END b,
+                            timestamp_sequence('2024-01-01', 1_000L) ts
+                        FROM long_sequence(10_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            final String baseSql = "SELECT t.id, u.v FROM t_defer_rss t, UNNEST(t.a * t.b) u(v) WHERE t.x > 0 ";
+            // Warm up pool
+            assertArrayRange(context, baseSql + "LIMIT -5", 5, 9_996, 10_000, -1L, false);
+
+            final long jitFilterPeak = 10_000L * Long.BYTES + colOverhead;
+            final long offloadBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+            // LIMIT -10_000 reaches row 1 after 9_999 valid rows (countedRows = 19_998 longs,
+            // rows realloc = +79_984 B). Leaving 64 B above filterPeak covers the owner's 8 B
+            // NATIVE_ND_ARRAY scratch buffer for t.a * t.b while staying inside the 128 B :196 band.
+            try (RecordCursorFactory factory = select(baseSql + "LIMIT -10_000", context)) {
+                final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                Assert.assertNotNull(fanOut);
+                for (long h : new long[]{jitFilterPeak + 64L, jitFilterPeak + 262_144L + 16_000L, jitFilterPeak + 262_144L + 60_000L}) {
+                    fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        final long rssAtOpen = Unsafe.getRssMemUsed();
+                        Unsafe.setRssMemLimit(rssAtOpen + h);
+                        try {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected incompatible shapes error at h=" + h);
+                        } catch (CairoException e) {
+                            Unsafe.setRssMemLimit(0);
+                            Assert.assertFalse("spurious OOM instead of real error at h=" + h + ": " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
+                    } finally {
+                        fanOut.getLocks().setTestAcquireLatch(null);
+                    }
+                    Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                }
+            }
+
+            // LIMIT -9999 stops right before failing row 1 and must succeed across both bands.
+            for (long h : new long[]{jitFilterPeak + 64L, jitFilterPeak + 262_144L + 16_000L, jitFilterPeak + 262_144L + 60_000L}) {
+                assertArrayRange(context, baseSql + "LIMIT -9999", 9_999, 2, 10_000, h, true);
+            }
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+        });
+    }
+
+    @Test
     public void testArrayRows() throws Exception {
         // two arrays run to the longer one, and WITH ORDINALITY numbers the elements; the copies count the
         // arrays alone. Rows 0 to 4 hold elements in one array or the other, the rest none.
@@ -1849,6 +2055,34 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         });
     }
 
+    private void assertArrayRange(
+            SqlExecutionContextImpl context,
+            String sql,
+            int expectedRows,
+            int expectedFirstId,
+            int expectedLastId,
+            long rssHeadroom,
+            boolean gateOnWorker
+    ) throws Exception {
+        final long offloadBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+        try (RecordCursorFactory factory = select(sql, context)) {
+            final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+            Assert.assertNotNull(fanOut);
+            if (gateOnWorker) {
+                fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+            }
+            try {
+                runArrayRangeWithRssHeadroom(factory, context, expectedRows, expectedFirstId, expectedLastId, rssHeadroom);
+            } finally {
+                if (gateOnWorker) {
+                    fanOut.getLocks().setTestAcquireLatch(null);
+                }
+            }
+            Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+        }
+        Assert.assertEquals("NATIVE_OFFLOAD leak at headroom=" + rssHeadroom, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+    }
+
     private void assertBoundRows(RecordCursorFactory factory, SqlExecutionContextImpl context, long limit, String expected) throws Exception {
         bindVariableService.setLong(0, limit);
         try (RecordCursor cursor = factory.getCursor(context)) {
@@ -2053,6 +2287,57 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
 
     private static SqlExecutionContextImpl newContext() {
         return new SqlExecutionContextImpl(engine, WORKER_COUNT).with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null);
+    }
+
+    private static void runArrayRangeWithRssHeadroom(
+            RecordCursorFactory factory,
+            SqlExecutionContextImpl context,
+            int expectedRows,
+            int expectedFirstId,
+            int expectedLastId,
+            long rssHeadroom
+    ) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            if (rssHeadroom >= 0) {
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + rssHeadroom);
+            }
+            try {
+                int rows = 0;
+                int firstId = -1;
+                int lastId = -1;
+                while (cursor.hasNext()) {
+                    final int id = cursor.getRecord().getInt(0);
+                    if (rows == 0) {
+                        firstId = id;
+                    }
+                    lastId = id;
+                    rows++;
+                }
+                Unsafe.setRssMemLimit(0);
+                Assert.assertEquals("row count at headroom=" + rssHeadroom, expectedRows, rows);
+                Assert.assertEquals("firstId at headroom=" + rssHeadroom, expectedFirstId, firstId);
+                Assert.assertEquals("lastId at headroom=" + rssHeadroom, expectedLastId, lastId);
+
+                // Verify second pass via toTop() stays consistent after OOM fallback.
+                cursor.toTop();
+                int secondRows = 0;
+                int secondFirstId = -1;
+                int secondLastId = -1;
+                while (cursor.hasNext()) {
+                    final int id = cursor.getRecord().getInt(0);
+                    if (secondRows == 0) {
+                        secondFirstId = id;
+                    }
+                    secondLastId = id;
+                    secondRows++;
+                }
+                Assert.assertEquals(expectedRows, secondRows);
+                Assert.assertEquals(expectedFirstId, secondFirstId);
+                Assert.assertEquals(expectedLastId, secondLastId);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+        }
     }
 
     private void withPool(PoolTest test) throws Exception {
