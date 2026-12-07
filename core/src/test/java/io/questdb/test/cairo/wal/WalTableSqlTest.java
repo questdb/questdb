@@ -37,6 +37,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.InsertOperation;
@@ -79,6 +80,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Comparator;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.PropertyKey.CAIRO_WAL_TXN_NOTIFICATION_QUEUE_CAPACITY;
@@ -1026,6 +1028,74 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             checkTableFilesExist(sysTableName1, "2022-02-24", "x.d", false);
             checkWalFilesRemoved(sysTableName1);
+        });
+    }
+
+    @Test
+    public void testDropRetryOverPartlyRemovedTableOpensNoWriter() throws Exception {
+        // the files an open WAL writer maps, which Windows refuses to remove
+        final String[] mappedFiles = {"sym.c", "sym.k", "sym.o", "sym.v", "_cv"};
+        AtomicBoolean areMappedFilesLocked = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (areMappedFilesLocked.get()) {
+                    for (String file : mappedFiles) {
+                        if (Utf8s.endsWithAscii(name, file)) {
+                            return false;
+                        }
+                    }
+                }
+                return super.removeQuiet(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " as (" +
+                    "select x, " +
+                    " rnd_symbol('AB', 'BC', 'CD') sym, " +
+                    " rnd_varchar(1, 40, 0) v, " +
+                    " timestamp_sequence('2022-02-24', 1000000L) ts " +
+                    " from long_sequence(2)" +
+                    ") timestamp(ts) partition by DAY WAL"
+            );
+            drainWalQueue();
+
+            TableToken tableToken = engine.verifyTableName(tableName);
+            execute("drop table " + tableName);
+
+            AtomicInteger writerOpenCount = new AtomicInteger();
+            PoolListener listener = engine.getPoolListener();
+            engine.setPoolListener((source, thread, table, event, segment, position) -> {
+                if (source == PoolListener.SRC_WRITER
+                        && (event == PoolListener.EV_CREATE || event == PoolListener.EV_CREATE_EX)
+                        && tableToken.equals(table)) {
+                    writerOpenCount.incrementAndGet();
+                }
+            });
+            areMappedFilesLocked.set(true);
+            try {
+                drainWalQueue();
+                drainWalQueue();
+            } finally {
+                engine.setPoolListener(listener);
+            }
+
+            try (Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(tableToken).concat(TXN_FILE_NAME);
+                Assert.assertTrue(Utf8s.toString(path), Files.exists(path.$()));
+            }
+            Assert.assertEquals(0, writerOpenCount.get());
+
+            areMappedFilesLocked.set(false);
+            if (Os.type == Os.WINDOWS) {
+                // Release WAL writers
+                engine.releaseInactive();
+            }
+            drainWalQueue();
+
+            checkTableFilesExist(tableToken, "2022-02-24", "x.d", false);
+            checkWalFilesRemoved(tableToken);
         });
     }
 

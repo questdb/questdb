@@ -346,12 +346,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
      * Attempts to remove writer from the pool and delete the files. In that order,
      * specifically for windows. Sometimes there is writer in the context of this call.
      * In any case, this method will try to lock the writer and hold the lock until
-     * table's files are removed.
+     * table's files are removed. Without a writer, it locks the table rather than open
+     * one: an earlier purge may have removed files a writer would open, such as the
+     * partitions the table's _txn still names, and the writer would create them again.
      *
      * @param tableToken table token of the table to be purged
      * @param writer     writer instance if we have one
      * @param engine     the engine, used for its writer pool
-     * @param tempPath   path used to check table dir existence
+     * @param tempPath   path used to list and remove the table's files
      */
     private static void purgeTableFiles(
             TableToken tableToken,
@@ -359,26 +361,34 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             CairoEngine engine,
             @Transient Path tempPath
     ) {
-        if (engine.lockReadersAndMetadata(tableToken)) {
-            TableWriter writerToClose = null;
+        if (writer == null) {
+            final String lockedReason;
             try {
-                final CairoConfiguration configuration = engine.getConfiguration();
-                if (writer == null && TableUtils.exists(configuration.getFilesFacade(), tempPath, configuration.getDbRoot(), tableToken.getDirName()) == TABLE_EXISTS) {
-                    try {
-                        writer = writerToClose = engine.getWriterUnsafe(tableToken, WAL_2_TABLE_WRITE_REASON);
-                    } catch (EntryUnavailableException ex) {
-                        // Table is being written to, we cannot destroy it at the moment
-                        return;
-                    } catch (CairoException ex) {
-                        // Ignore it, table can be half deleted.
-                    }
+                lockedReason = engine.lockAll(tableToken, WAL_2_TABLE_WRITE_REASON, false);
+            } catch (CairoException e) {
+                LOG.info().$("table is dropped, could not lock it to delete the table files [table=").$(tableToken)
+                        .$(", msg=").$safe(e.getFlyweightMessage())
+                        .I$();
+                return;
+            }
+            if (lockedReason != null) {
+                LOG.info().$("table is dropped, waiting to lock it to delete the table files [table=").$(tableToken)
+                        .$(", reason=").$(lockedReason)
+                        .I$();
+                return;
+            }
+            try {
+                if (engine.notifyDroppedTablePurge(tableToken)) {
+                    cleanDroppedTableDirectory(engine, tempPath, tableToken);
                 }
+            } finally {
+                engine.unlockAll(tableToken);
+            }
+        } else if (engine.lockReadersAndMetadata(tableToken)) {
+            try {
                 // we want to release files, so that we can remove them, but we do not want
                 // the writer to go back to the pool, in case someone else is about to use it.
-                if (writer != null) {
-                    // Force writer to close all the files.
-                    writer.destroy();
-                }
+                writer.destroy();
 
                 // while holding the writer and essentially the lock on the table,
                 // we can remove the files.
@@ -386,7 +396,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     cleanDroppedTableDirectory(engine, tempPath, tableToken);
                 }
             } finally {
-                Misc.free(writerToClose);
                 engine.unlockReadersAndMetadata(tableToken);
             }
         } else {

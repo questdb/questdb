@@ -4281,6 +4281,15 @@ public class CairoEngine implements Closeable, WriterSource {
         LOG.info().$("unlocked [table=").$(tableToken).$("]").$();
     }
 
+    /**
+     * Releases the locks {@link #lockAll} took. Unlike {@link #unlock}, it does not check that
+     * the token still names a table, so it also unlocks a dropped table.
+     */
+    public void unlockAll(TableToken tableToken) {
+        unlockTableUnsafe(tableToken, null, false);
+        LOG.info().$("unlocked [table=").$(tableToken).I$();
+    }
+
     public void unlockReaders(TableToken tableToken) {
         verifyTableToken(tableToken);
         readerPool.unlock(tableToken);
