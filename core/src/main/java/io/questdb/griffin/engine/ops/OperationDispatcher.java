@@ -113,7 +113,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 || (operation.isForceableWhenSuspended()
                 && engine.getConfiguration().isWalApplySuspendedWriteDenied()
                 && engine.isWalApplySuspended(tableToken));
-        try (TableWriterAPI writer = !forceWalBypass ? engine.getTableWriterAPI(tableToken, lockReason) : engine.getWriter(tableToken, FORCE_OPERATION_APPLY_REASON)) {
+        try (TableWriterAPI writer = prepareWriter(operation, tableToken, forceWalBypass)) {
             // Both-trees pre-externalization fire-point: fire the role-switch mint observer here, before
             // applyFenced acquires the role-switch read lock. The post-fence preApplyObserver below
             // fires only inside the fence, so a reverted/absent dispatcher fence would fire nothing and
@@ -280,6 +280,13 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         // read-only replica (the authorized maintenance path for a frozen replica table) but false under
         // an instance-level read-only lockdown (cairo.read.only), which refuses every write.
         return engine.isReadOnlyMode() && !(forceWalBypass && engine.isForceAlterAllowed());
+    }
+
+    // The writer the operation applies through, taken once the operation prepared its execution, see
+    // AbstractOperation.beforeApply().
+    private TableWriterAPI prepareWriter(T operation, TableToken tableToken, boolean forceWalBypass) {
+        operation.beforeApply();
+        return !forceWalBypass ? engine.getTableWriterAPI(tableToken, lockReason) : engine.getWriter(tableToken, FORCE_OPERATION_APPLY_REASON);
     }
 
     protected abstract long apply(T operation, TableWriterAPI writerFronted);

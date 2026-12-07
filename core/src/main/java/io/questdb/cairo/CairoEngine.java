@@ -2834,7 +2834,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * directory holds the write lock while it swaps the files and lets go of what the engine holds of the old ones. A job
      * only tries the lock, leaves its run or task for later when it does not get it, and waits on nothing while it holds
      * it, so that the caller can wait a bounded time for a run to end, holding nothing else. When the wait runs out, the
-     * caller tries the replacement again later.
+     * caller tries the replacement again later. The engine has one such lock, not one per table: a job runs the tasks
+     * of many tables under one hold, and a replacement, which is rare, pauses the purges of every table.
      */
     public ReadWriteLock getTableDirReplaceLock() {
         return tableDirReplaceLock;

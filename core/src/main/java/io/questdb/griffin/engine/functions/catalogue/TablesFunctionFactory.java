@@ -59,6 +59,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.StringSink;
 
 public class TablesFunctionFactory implements FunctionFactory {
@@ -68,6 +69,11 @@ public class TablesFunctionFactory implements FunctionFactory {
     // Row-expiry policy (45-46) - appended, keep at the end
     private static final int EXPIRE_CLEANUP_EVERY_COLUMN = 46;
     private static final int EXPIRE_CLAUSE_COLUMN = 45;
+    // The table definition extension's columns follow those of tables(), from this one on
+    private static final int EXTENSION_COLUMN_LO;
+    private static final int EXTENSION_COLUMN_NULL = 1;
+    private static final int EXTENSION_COLUMN_SET = 2;
+    private static final int EXTENSION_COLUMN_UNREAD = 0;
     // Base columns (0-11) - pre-existing, keep names
     private static final int ID_COLUMN = 0;
     private static final int IS_MAT_VIEW_COLUMN = 8;
@@ -75,11 +81,6 @@ public class TablesFunctionFactory implements FunctionFactory {
     private static final RecordMetadata METADATA;
     private static final int O3_MAX_LAG_COLUMN = 11;
     private static final int PARTITION_BY_COLUMN = 3;
-    // Remote tables (48-49) - appended after replicate_to
-    private static final int REMOTE_SOURCE_COLUMN = 48;
-    private static final int REMOTE_TABLE_COLUMN = 49;
-    // Replication destinations (47) - appended, keep at the end
-    private static final int REPLICATE_TO_COLUMN = 47;
     // Replica metrics (39-44) - replica_* prefix
     private static final int REPLICA_BATCH_COUNT_COLUMN = 39;
     private static final int REPLICA_BATCH_SIZE_MAX_COLUMN = 43;
@@ -174,7 +175,9 @@ public class TablesFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new TablesCursorFactory(configuration)) {
+        final ReadOnlyObjList<String> extensionColumnNames = sqlExecutionContext.getCairoEngine().getTableDefinitionExtension()
+                .getTablesColumnNames();
+        return new CursorFunction(new TablesCursorFactory(configuration, extensionColumnNames)) {
             @Override
             public boolean isRuntimeConstant() {
                 return true;
@@ -187,10 +190,10 @@ public class TablesFunctionFactory implements FunctionFactory {
         private final TablesRecordCursor cursor;
         private final VisibleTablesSnapshot tables;
 
-        public TablesCursorFactory(CairoConfiguration configuration) {
-            super(METADATA);
+        public TablesCursorFactory(CairoConfiguration configuration, ReadOnlyObjList<String> extensionColumnNames) {
+            super(newMetadata(extensionColumnNames));
             tables = new VisibleTablesSnapshot(configuration);
-            cursor = new TablesRecordCursor(tables);
+            cursor = new TablesRecordCursor(tables, extensionColumnNames.size());
         }
 
         @Override
@@ -218,8 +221,20 @@ public class TablesFunctionFactory implements FunctionFactory {
             cursor.close();
         }
 
+        // The columns of tables() and, after them, those of the engine's table definition extension.
+        private static RecordMetadata newMetadata(ReadOnlyObjList<String> extensionColumnNames) {
+            if (extensionColumnNames.size() == 0) {
+                return METADATA;
+            }
+            final GenericRecordMetadata metadata = GenericRecordMetadata.copyOfNew(METADATA);
+            for (int i = 0, n = extensionColumnNames.size(); i < n; i++) {
+                metadata.add(new TableColumnMetadata(extensionColumnNames.getQuick(i), ColumnType.STRING));
+            }
+            return metadata;
+        }
+
         private static class TablesRecordCursor implements NoRandomAccessRecordCursor {
-            private final TableListRecord record = new TableListRecord();
+            private final TableListRecord record;
             private final VisibleTablesSnapshot tables;
             private SqlExecutionCircuitBreaker circuitBreaker;
             private int iteratorIdx = -1;
@@ -227,7 +242,8 @@ public class TablesFunctionFactory implements FunctionFactory {
             private RecentWriteTracker recentWriteTracker;
             private TableSequencerAPI tableSequencerAPI;
 
-            public TablesRecordCursor(VisibleTablesSnapshot tables) {
+            public TablesRecordCursor(VisibleTablesSnapshot tables, int extensionColumnCount) {
+                this.record = new TableListRecord(extensionColumnCount);
                 this.tables = tables;
                 this.iteratorLim = tables.size() - 1;
             }
@@ -280,18 +296,14 @@ public class TablesFunctionFactory implements FunctionFactory {
             private static class TableListRecord implements Record {
                 private final StringSink expiryCleanupEverySink = new StringSink();
                 private final StringSink expiryPredicateSink = new StringSink();
-                private final StringSink remoteSourceSink = new StringSink();
-                private final StringSink remoteTableSink = new StringSink();
-                private final StringSink replicateToSink = new StringSink();
+                private final ObjList<StringSink> extensionColumnSinks = new ObjList<>();
+                // per extension column: EXTENSION_COLUMN_UNREAD, or whether the table has a value there
+                private final IntList extensionColumnStates = new IntList();
                 private TableDefinitionExtension.Reader definitionReader;
                 private SqlExecutionContext executionContext;
                 private boolean hasDelta;
                 private boolean hasExpiryCleanupEvery;
                 private boolean hasExpiryPredicate;
-                private boolean hasRemote;
-                private boolean hasRemoteResolved;
-                private boolean hasReplicateTo;
-                private boolean hasReplicateToResolved;
                 private boolean hasTableStats;
                 private StringSink lazyStringSink = null;
                 private long rowCount;
@@ -302,6 +314,12 @@ public class TablesFunctionFactory implements FunctionFactory {
                 private TimestampDriver timestampDriver;
                 private RecentWriteTracker.WriteStats writeStats;
                 private long writerTxn;
+
+                private TableListRecord(int extensionColumnCount) {
+                    for (int i = 0; i < extensionColumnCount; i++) {
+                        extensionColumnSinks.add(new StringSink());
+                    }
+                }
 
                 @Override
                 public boolean getBool(int col) {
@@ -422,9 +440,6 @@ public class TablesFunctionFactory implements FunctionFactory {
                         case TTL_UNIT_COLUMN -> getTtlUnit(table.getTtlHoursOrMonths());
                         case EXPIRE_CLAUSE_COLUMN -> hasExpiryPredicate ? expiryPredicateSink : null;
                         case EXPIRE_CLEANUP_EVERY_COLUMN -> hasExpiryCleanupEvery ? expiryCleanupEverySink : null;
-                        case REPLICATE_TO_COLUMN -> getReplicateTo();
-                        case REMOTE_SOURCE_COLUMN -> hasRemote() ? remoteSourceSink : null;
-                        case REMOTE_TABLE_COLUMN -> hasRemote() ? remoteTableSink : null;
                         case DESIGNATED_TIMESTAMP_COLUMN -> table.getTimestampName();
                         case DIRECTORY_NAME_COLUMN -> {
                             if (table.isSoftLink()) {
@@ -437,7 +452,7 @@ public class TablesFunctionFactory implements FunctionFactory {
                             }
                             yield table.getDirectoryName();
                         }
-                        default -> null;
+                        default -> col >= EXTENSION_COLUMN_LO ? getExtensionColumn(col - EXTENSION_COLUMN_LO) : null;
                     };
                 }
 
@@ -470,6 +485,20 @@ public class TablesFunctionFactory implements FunctionFactory {
                     };
                 }
 
+                // Resolved on first read, once per record: it reads the table's definition files.
+                private CharSequence getExtensionColumn(int index) {
+                    int state = extensionColumnStates.getQuick(index);
+                    final StringSink sink = extensionColumnSinks.getQuick(index);
+                    if (state == EXTENSION_COLUMN_UNREAD) {
+                        sink.clear();
+                        state = getDefinitionReader().putTablesColumn(table.getTableToken(), index, sink)
+                                ? EXTENSION_COLUMN_SET
+                                : EXTENSION_COLUMN_NULL;
+                        extensionColumnStates.setQuick(index, state);
+                    }
+                    return state == EXTENSION_COLUMN_SET ? sink : null;
+                }
+
                 private TableDefinitionExtension.Reader getDefinitionReader() {
                     if (definitionReader == null) {
                         definitionReader = executionContext.getCairoEngine().getTableDefinitionExtension().newReader();
@@ -477,28 +506,6 @@ public class TablesFunctionFactory implements FunctionFactory {
                     return definitionReader;
                 }
 
-                // Resolved on first read, once per record: it reads the table's definition files.
-                private CharSequence getReplicateTo() {
-                    if (!hasReplicateToResolved) {
-                        replicateToSink.clear();
-                        hasReplicateTo = getDefinitionReader().putReplicateTo(table.getTableToken(), replicateToSink);
-                        hasReplicateToResolved = true;
-                    }
-                    return hasReplicateTo ? replicateToSink : null;
-                }
-
-                // Resolved on first read of either column, once per record, as getReplicateTo() is.
-                private boolean hasRemote() {
-                    if (!hasRemoteResolved) {
-                        remoteSourceSink.clear();
-                        remoteTableSink.clear();
-                        final TableDefinitionExtension.Reader reader = getDefinitionReader();
-                        hasRemote = reader.putRemoteSource(table.getTableToken(), remoteSourceSink)
-                                && reader.putRemoteTable(table.getTableToken(), remoteTableSink);
-                        hasRemoteResolved = true;
-                    }
-                    return hasRemote;
-                }
 
                 private void loadTableStats() {
                     if (hasTableStats) {
@@ -538,8 +545,7 @@ public class TablesFunctionFactory implements FunctionFactory {
                     this.timestampDriver = ColumnType.getTimestampDriver(table.getTimestampType());
                     this.hasDelta = writeStats != null && writeStats.hasDelta();
                     this.hasTableStats = false;
-                    this.hasReplicateToResolved = false;
-                    this.hasRemoteResolved = false;
+                    extensionColumnStates.setAll(extensionColumnSinks.size(), EXTENSION_COLUMN_UNREAD);
 
                     expiryPredicateSink.clear();
                     hasExpiryPredicate = table.getExpiryPredicate() != null;
@@ -616,12 +622,9 @@ public class TablesFunctionFactory implements FunctionFactory {
         // Row-expiry policy (45-46)
         metadata.add(new TableColumnMetadata("expire_clause", ColumnType.STRING));             // 45
         metadata.add(new TableColumnMetadata("expire_cleanup_every", ColumnType.STRING));         // 46
-        // Replication destinations (47)
-        metadata.add(new TableColumnMetadata("replicate_to", ColumnType.STRING));                 // 47
-        // Remote tables (48-49)
-        metadata.add(new TableColumnMetadata("remote_source", ColumnType.STRING));                // 48
-        metadata.add(new TableColumnMetadata("remote_table", ColumnType.STRING));                 // 49
+        // The columns of the engine's table definition extension follow, see TablesCursorFactory.newMetadata()
 
         METADATA = metadata;
+        EXTENSION_COLUMN_LO = metadata.getColumnCount();
     }
 }

@@ -48,7 +48,7 @@ import org.jetbrains.annotations.Nullable;
  */
 public interface TableDefinitionExtension {
     TableDefinitionExtension NONE = new TableDefinitionExtension() {
-        private final ReadOnlyObjList<String> fileNames = new ObjList<>();
+        private final ReadOnlyObjList<String> names = new ObjList<>();
 
         @Override
         public void convertDefinitionFiles(
@@ -63,7 +63,12 @@ public interface TableDefinitionExtension {
 
         @Override
         public ReadOnlyObjList<String> getDefinitionFileNames() {
-            return fileNames;
+            return names;
+        }
+
+        @Override
+        public ReadOnlyObjList<String> getTablesColumnNames() {
+            return names;
         }
 
         @Override
@@ -173,6 +178,12 @@ public interface TableDefinitionExtension {
     ReadOnlyObjList<String> getDefinitionFileNames();
 
     /**
+     * Names of the columns that {@code tables()} shows after its own, in order: STRING columns that
+     * {@link Reader#putTablesColumn} fills.
+     */
+    ReadOnlyObjList<String> getTablesColumnNames();
+
+    /**
      * Whether the WAL table follows the transaction log of a table in another database rather than keeping its
      * own. The TTL and the renames that log carries belong to that other table: the table's writer applies
      * neither, so the table keeps its partitions and its name. That database may run a later version, so the WAL
@@ -220,17 +231,7 @@ public interface TableDefinitionExtension {
             }
 
             @Override
-            public boolean putRemoteSource(TableToken tableToken, CharSink<?> sink) {
-                return false;
-            }
-
-            @Override
-            public boolean putRemoteTable(TableToken tableToken, CharSink<?> sink) {
-                return false;
-            }
-
-            @Override
-            public boolean putReplicateTo(TableToken tableToken, CharSink<?> sink) {
+            public boolean putTablesColumn(TableToken tableToken, int columnIndex, CharSink<?> sink) {
                 return false;
             }
         };
@@ -243,28 +244,11 @@ public interface TableDefinitionExtension {
         void putCreateClauses(TableToken tableToken, CharSink<?> sink);
 
         /**
-         * Puts the location that a table follows its data from into {@code sink}, for the
-         * {@code remote_source} column of {@code tables()}.
+         * Puts the value of a table into {@code sink}, for the column of {@code tables()} that
+         * {@link #getTablesColumnNames()} names at {@code columnIndex}.
          *
-         * @return false when the table holds data of its own, which {@code tables()} shows as NULL
+         * @return false when the table has no value there, which {@code tables()} shows as NULL
          */
-        boolean putRemoteSource(TableToken tableToken, CharSink<?> sink);
-
-        /**
-         * Puts the name of the table that a table follows, as its location named it then, into
-         * {@code sink}, for the {@code remote_table} column of {@code tables()}.
-         *
-         * @return false when the table holds data of its own, which {@code tables()} shows as NULL
-         */
-        boolean putRemoteTable(TableToken tableToken, CharSink<?> sink);
-
-
-        /**
-         * Puts the replication destinations of a table into {@code sink}, comma-separated, for the
-         * {@code replicate_to} column of {@code tables()}.
-         *
-         * @return false when the table replicates nowhere, which {@code tables()} shows as NULL
-         */
-        boolean putReplicateTo(TableToken tableToken, CharSink<?> sink);
+        boolean putTablesColumn(TableToken tableToken, int columnIndex, CharSink<?> sink);
     }
 }

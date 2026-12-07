@@ -56,6 +56,7 @@ import io.questdb.std.Os;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 
 import static io.questdb.cairo.wal.WalTxnType.LIVE_VIEW_DATA;
@@ -409,6 +410,39 @@ public class WalUtils {
         } finally {
             tableDirPath.trimTo(len);
         }
+    }
+
+    /**
+     * Validate equivalent of "^\d+$" regex: a WAL segment directory or a sequencer part file.
+     */
+    public static boolean matchesNumberPattern(Utf8Sequence name) {
+        for (int i = 0, n = name.size(); i < n; i++) {
+            final byte b = name.byteAt(i);
+            if (b < '0' || b > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Validate equivalent of "^wal\d+$" regex: a WAL directory, whose id follows {@link #WAL_NAME_BASE}.
+     */
+    public static boolean matchesWalNamePattern(Utf8Sequence name) {
+        final int len = name.size();
+        if (len < (WAL_NAME_BASE.length() + 1)) {
+            return false;
+        }
+        if (name.byteAt(0) != 'w' || name.byteAt(1) != 'a' || name.byteAt(2) != 'l') {
+            return false;  // Not a "wal" prefix.
+        }
+        for (int i = 3; i < len; ++i) {
+            final byte b = name.byteAt(i);
+            if (b < '0' || b > '9') {
+                return false; // Not a number.
+            }
+        }
+        return true;
     }
 
     /**

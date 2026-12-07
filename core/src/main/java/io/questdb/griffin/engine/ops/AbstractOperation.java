@@ -57,6 +57,15 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
      */
     public abstract void authorize();
 
+    /**
+     * Prepares one execution of the operation, on the thread that executes it, before the dispatcher takes
+     * the table's writer and the role-switch fence: the place for work that must not hold them up, such as
+     * I/O. Runs once per execution, so an operation compiled but never executed prepares nothing. Throws to
+     * fail the execution. Does nothing by default.
+     */
+    public void beforeApply() {
+    }
+
     public void clearCommandCorrelationId() {
         setCommandCorrelationId(NO_CORRELATION_ID);
     }

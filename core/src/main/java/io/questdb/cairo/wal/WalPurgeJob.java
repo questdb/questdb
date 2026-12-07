@@ -61,7 +61,6 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8StringZ;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
-import io.questdb.std.str.Utf8Sequence;
 
 import java.io.Closeable;
 import java.util.concurrent.TimeUnit;
@@ -140,39 +139,6 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
      */
     public void delayByHalfInterval() {
         this.last = clock.getTicks() - (checkInterval / 2);
-    }
-
-    /**
-     * Validate equivalent of "^\d+$" regex.
-     */
-    private static boolean matchesNumberPattern(Utf8Sequence name) {
-        for (int i = 0, n = name.size(); i < n; i++) {
-            final byte b = name.byteAt(i);
-            if (b < '0' || b > '9') {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Validate equivalent of "^wal\d+$" regex.
-     */
-    private static boolean matchesWalNamePattern(Utf8Sequence name) {
-        final int len = name.size();
-        if (len < (WalUtils.WAL_NAME_BASE.length() + 1)) {
-            return false;
-        }
-        if (name.byteAt(0) != 'w' || name.byteAt(1) != 'a' || name.byteAt(2) != 'l') {
-            return false;  // Not a "wal" prefix.
-        }
-        for (int i = 3; i < len; ++i) {
-            final byte b = name.byteAt(i);
-            if (b < '0' || b > '9') {
-                return false; // Not a number.
-            }
-        }
-        return true;
     }
 
     // True when a timestamp in ms is set (not 0) and less than one interval before now. A backward clock step
@@ -350,7 +316,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                         int type = ff.findType(p);
                         long pUtf8NameZ = ff.findName(p);
 
-                        if (type == Files.DT_FILE && matchesNumberPattern(walName.of(pUtf8NameZ))) {
+                        if (type == Files.DT_FILE && WalUtils.matchesNumberPattern(walName.of(pUtf8NameZ))) {
                             try {
                                 final long partNo = Numbers.parseLong(walName);
                                 logic.trackSeqPart(partNo);
@@ -385,7 +351,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                     int type = ff.findType(p);
                     long pUtf8NameZ = ff.findName(p);
 
-                    if (type == Files.DT_DIR && matchesWalNamePattern(walName.of(pUtf8NameZ))) {
+                    if (type == Files.DT_DIR && WalUtils.matchesWalNamePattern(walName.of(pUtf8NameZ))) {
                         try {
                             final int walId = Numbers.parseInt(walName, 3, walName.size());
                             onDiskWalIDSet.add(walId);
@@ -418,7 +384,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                                             type = ff.findType(sp);
                                             pUtf8NameZ = ff.findName(sp);
 
-                                            if (type == Files.DT_DIR && matchesNumberPattern(walName.of(pUtf8NameZ))) {
+                                            if (type == Files.DT_DIR && WalUtils.matchesNumberPattern(walName.of(pUtf8NameZ))) {
                                                 try {
                                                     final int segmentId = Numbers.parseInt(walName);
                                                     if ((segmentId < WalUtils.SEG_MIN_ID) || (segmentId > WalUtils.SEG_MAX_ID)) {

@@ -194,6 +194,11 @@ public class CheckpointDefinitionFilesTest extends AbstractCairoTest {
         }
 
         @Override
+        public ReadOnlyObjList<String> getTablesColumnNames() {
+            return TableDefinitionExtension.NONE.getTablesColumnNames();
+        }
+
+        @Override
         public boolean isTransactionLogForeign(TableToken tableToken) {
             return false;
         }
