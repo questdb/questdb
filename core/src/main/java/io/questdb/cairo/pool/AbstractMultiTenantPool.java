@@ -584,11 +584,11 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     );
 
     @Override
-    protected boolean releaseAll(long deadline) {
+    protected boolean releaseAll(long deadline, boolean isInUseDetached) {
         long thread = Thread.currentThread().threadId();
         boolean removed = false;
         int casFailures = 0;
-        int closeReason = deadline < Long.MAX_VALUE ? PoolConstants.CR_IDLE : PoolConstants.CR_POOL_CLOSE;
+        int closeReason = isInUseDetached ? PoolConstants.CR_POOL_CLOSE : PoolConstants.CR_IDLE;
 
         TableToken leftBehind = null;
         for (Entry<T> e : entries.values()) {
@@ -611,7 +611,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                             Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                         } else {
                             casFailures++;
-                            if (deadline == Long.MAX_VALUE) {
+                            if (isInUseDetached) {
                                 r.goodbye();
                                 Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                                 var rec = LOG.infoW().$("shutting down, table is left behind [table=").$(r.getTableToken()).$(']');
@@ -645,9 +645,9 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         // WAL'd table leaves its entry behind flagged dropped -- cleared only once WalPurgeJob fully
         // deletes the dir and calls removeTableToken -- and a later reuse of the same dir name (tests
         // reset the table-id generator and recreate e.g. base_price~1) inherits that stale flag and
-        // disposes every writer on return. Gated to Long.MAX_VALUE: releaseInactive() runs concurrently
+        // disposes every writer on return. Gated to isInUseDetached: releaseInactive() runs concurrently
         // with get() in production, where removing an entry out from under a live borrow is unsafe.
-        if (deadline == Long.MAX_VALUE) {
+        if (isInUseDetached) {
             for (Map.Entry<CharSequence, Entry<T>> me : entries.entrySet()) {
                 final Entry<T> e = me.getValue();
                 if (isEntryEmpty(e)) {

@@ -212,7 +212,7 @@ public class WalEventReader implements Closeable {
 
     /**
      * Until the reader closes, reads an event of any type this version does not know as an
-     * unknown event, see {@link WalTxnTypeHandler#isUnknownWalTxnTypeAccepted}.
+     * unknown event, see {@link io.questdb.cairo.TableDefinitionExtension#isTransactionLogForeign}.
      */
     public void setUnknownTypeAccepted(boolean isUnknownTypeAccepted) {
         eventCursor.setUnknownTypeAccepted(isUnknownTypeAccepted);

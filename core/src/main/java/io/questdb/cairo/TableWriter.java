@@ -559,7 +559,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private boolean fullyConstructed;
     private boolean isParquetIndexPurgePending;
     // The table follows another database's transaction log: the TTL and the renames that log carries are
-    // that database's, see TableDefinitionExtension.isTransactionLogForeign().
+    // that database's, and its WAL may hold events of a later version, see
+    // TableDefinitionExtension.isTransactionLogForeign().
     private boolean isTransactionLogForeign;
     private int lastErrno;
     private boolean lastOpenPartitionIsReadOnly;
@@ -4937,7 +4938,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (walTxnDetails == null) {
             // Lazy creation
             walTxnDetails = new WalTxnDetails(configuration, getWalMaxLagRows());
-            walTxnDetails.setUnknownWalTxnTypeAccepted(engine.getWalTxnTypeHandler().isUnknownWalTxnTypeAccepted(tableToken));
+            walTxnDetails.setUnknownWalTxnTypeAccepted(isTransactionLogForeign);
         }
         if (configuration.getWalApplyBlockSize() > 0) {
             walTxnDetails.setBlockLookaheadRows(getWalMaxBlockRows());

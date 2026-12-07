@@ -92,7 +92,7 @@ public class WalTxnDetails implements QuietCloseable {
     // Whether the last calculateInsertTransactionBlock() call stopped at the row limit, i.e. more
     // transactions were loaded and a bigger limit would have made the block bigger.
     private boolean isLastBlockCutByRowLimit;
-    // Whether the WAL may hold events of a later version, see WalTxnTypeHandler.isUnknownWalTxnTypeAccepted().
+    // Whether the WAL may hold events of a later version, see TableDefinitionExtension.isTransactionLogForeign().
     private boolean isUnknownWalTxnTypeAccepted;
     // How many txns to load in the first batch of a look-ahead read, and how few loaded txns left over
     // make the apply job read more. Starts from cairo.wal.apply.look.ahead.txn.count; with

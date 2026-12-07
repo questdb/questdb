@@ -54,7 +54,8 @@ import java.util.PriorityQueue;
 import java.util.concurrent.locks.Lock;
 
 public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
-
+    // the name of the purge log, after the system table prefix
+    public static final String TABLE_NAME = "posting_seal_purge_log";
     private static final int COLUMN_NAME_COLUMN = 3;
     // Hitting this many consecutive errors switches the job into throttled
     // mode: subsequent iterations are skipped until ERROR_BACKOFF_MICROS
@@ -257,7 +258,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             SqlCompiler compiler,
             SqlExecutionContextImpl sqlExecutionContext
     ) throws SqlException {
-        String tableName = configuration.getSystemTableNamePrefix() + "posting_seal_purge_log";
+        String tableName = configuration.getSystemTableNamePrefix() + TABLE_NAME;
         return compiler.query()
                 .$("CREATE TABLE IF NOT EXISTS \"")
                 .$(tableName)

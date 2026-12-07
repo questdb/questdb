@@ -24,19 +24,8 @@
 
 package io.questdb.cairo.wal;
 
-import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 
 public interface WalTxnTypeHandler {
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
-
-    /**
-     * Whether the WAL of the table may hold events of a later version, such as the WAL of a table another database
-     * writes. The WAL apply then reads an event of any type this version does not know as an unknown event, which
-     * {@link #applyUnknownWalTxn} gets, rather than refuse it as a corrupt record: only the downstream range is unknown
-     * otherwise, see {@link WalTxnType#isDownstreamType}. Asked once for each table writer.
-     */
-    default boolean isUnknownWalTxnTypeAccepted(TableToken tableToken) {
-        return false;
-    }
 }

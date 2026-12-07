@@ -58,6 +58,8 @@ import java.util.PriorityQueue;
 import java.util.concurrent.locks.Lock;
 
 public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
+    // the name of the purge log, after the system table prefix
+    public static final String TABLE_NAME = "column_versions_purge_log";
     private static final int COLUMN_NAME_COLUMN = 2;
     private static final int COLUMN_TYPE_COLUMN = 5;
     private static final int COLUMN_VERSION_COLUMN = 8;
@@ -111,7 +113,7 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
             this.clock = configuration.getMicrosecondClock();
             this.inQueue = engine.getMessageBus().getColumnPurgeQueue();
             this.inSubSequence = engine.getMessageBus().getColumnPurgeSubSeq();
-            String tableName = configuration.getSystemTableNamePrefix() + "column_versions_purge_log";
+            String tableName = configuration.getSystemTableNamePrefix() + TABLE_NAME;
             this.taskPool = new WeakMutableObjectPool<>(ColumnPurgeRetryTask::new, configuration.getColumnPurgeTaskPoolCapacity());
             this.retryQueue = new PriorityQueue<>(configuration.getColumnPurgeQueueCapacity(), ColumnPurgeJob::compareRetryTasks);
             this.retryDelayLimit = configuration.getColumnPurgeRetryDelayLimit();

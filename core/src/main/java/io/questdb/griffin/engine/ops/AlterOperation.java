@@ -39,6 +39,7 @@ import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -86,8 +87,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     // SET_DEDUP_ENABLE, which carries only the dedup key writer indexes, implies the UPSERT mode. The builder
     // keeps emitting SET_DEDUP_ENABLE for UPSERT so that versions predating the dedup mode can still apply it.
     public final static short SET_DEDUP_ENABLE_WITH_MODE = FORCE_REINDEX + 1; // 30
-    // A non-structural change that an extension of the engine defines and applies, see applyExtension().
-    // It travels the WAL as its SQL text, as other non-structural changes do, so the code is never stored.
+    // A non-structural change that an extension of the engine defines, see appendExtensionEvent(). It travels the WAL
+    // as an event of the extension's own, so the code is never stored.
     public final static short EXTENSION = SET_DEDUP_ENABLE_WITH_MODE + 1; // 31
     private static final int ADD_COLUMN_FLAGS_OFFSET = 3;
     private static final int ADD_COLUMN_PARAM_COUNT = 6;
@@ -161,6 +162,20 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             flags |= BIT_DEDUP_KEY;
         }
         return flags;
+    }
+
+    /**
+     * Commits an {@link #EXTENSION} command to the table's WAL, which only a subclass that an extension of
+     * the engine builds can carry: the subclass appends an event of the extension's own with
+     * {@link WalWriter#appendCustomEvent}, and every node that applies the table's WAL applies it at its
+     * transaction, see {@link io.questdb.cairo.wal.WalTxnTypeHandler}. Runs once per execution of the
+     * command, on the node that runs it.
+     *
+     * @return the transaction of the event
+     */
+    public long appendExtensionEvent(WalWriter writer) {
+        throw CairoException.critical(0).put("invalid alter table command [code=").put(command)
+                .put(", table=").put(writer.getTableToken().getTableName()).put(']');
     }
 
     // todo: supply bitset to indicate which ops are supported and which arent
@@ -909,9 +924,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             case SET_TABLE_FORMAT:
                 applyTableFormat(svc);
                 break;
-            case EXTENSION:
-                applyExtension(svc);
-                break;
             default:
                 LOG.error()
                         .$("invalid alter table command [code=").$(command)
@@ -1027,16 +1039,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     private void squashPartitions(MetadataService svc) {
         svc.squashPartitions();
-    }
-
-    /**
-     * Applies an {@link #EXTENSION} command, which only a subclass that an extension of the engine
-     * builds can carry. Runs where the other commands run: on every node that applies the table's WAL,
-     * at the command's transaction.
-     */
-    protected void applyExtension(MetadataService svc) {
-        throw CairoException.critical(0).put("invalid alter table command [code=").put(command)
-                .put(", table=").put(svc.getTableToken().getTableName()).put(']');
     }
 
     private interface CharSequenceList extends Mutable {

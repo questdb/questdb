@@ -175,7 +175,11 @@ public interface TableDefinitionExtension {
     /**
      * Whether the WAL table follows the transaction log of a table in another database rather than keeping its
      * own. The TTL and the renames that log carries belong to that other table: the table's writer applies
-     * neither, so the table keeps its partitions and its name. The writer asks once, when it opens the table.
+     * neither, so the table keeps its partitions and its name. That database may run a later version, so the WAL
+     * apply reads an event of any type this version does not know as an unknown event, which
+     * {@link io.questdb.cairo.wal.WalTxnTypeHandler#applyUnknownWalTxn} gets, rather than refuse it as a corrupt
+     * record: only the downstream range is unknown otherwise, see
+     * {@link io.questdb.cairo.wal.WalTxnType#isDownstreamType}. The writer asks once, when it opens the table.
      */
     boolean isTransactionLogForeign(TableToken tableToken);
 

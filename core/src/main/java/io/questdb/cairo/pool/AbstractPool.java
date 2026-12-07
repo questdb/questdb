@@ -70,7 +70,7 @@ public abstract class AbstractPool implements Closeable {
     }
 
     public boolean releaseAll() {
-        return releaseAll(Long.MAX_VALUE);
+        return releaseAll(Long.MAX_VALUE, true);
     }
 
     /**
@@ -78,11 +78,11 @@ public abstract class AbstractPool implements Closeable {
      * TTL. A tenant in use stays, unlike with {@link #releaseAll()}, which detaches it as the pool closes.
      */
     public boolean releaseIdle() {
-        return releaseAll(Long.MAX_VALUE - 1);
+        return releaseAll(Long.MAX_VALUE, false);
     }
 
     public boolean releaseInactive() {
-        return releaseAll(clock.getTicks() - inactiveTtlUs);
+        return releaseAll(clock.getTicks() - inactiveTtlUs, false);
     }
 
     @TestOnly
@@ -95,7 +95,7 @@ public abstract class AbstractPool implements Closeable {
     }
 
     protected void closePool() {
-        releaseAll(Long.MAX_VALUE);
+        releaseAll(Long.MAX_VALUE, true);
         notifyListener(Thread.currentThread().threadId(), null, PoolListener.EV_POOL_CLOSED);
     }
 
@@ -110,5 +110,9 @@ public abstract class AbstractPool implements Closeable {
         }
     }
 
-    protected abstract boolean releaseAll(long deadline);
+    /**
+     * Closes the tenants that are not in use and were last released before {@code deadline}. With
+     * {@code isInUseDetached}, as when the pool closes, the tenants in use go too: the pool lets them go.
+     */
+    protected abstract boolean releaseAll(long deadline, boolean isInUseDetached);
 }

@@ -37,6 +37,13 @@ public class SqlKeywords {
     protected static final LowerCaseCharSequenceHashSet KEYWORDS = new LowerCaseCharSequenceHashSet();
     private static final LowerCaseCharSequenceHashSet TIMESTAMP_PART_SET = new LowerCaseCharSequenceHashSet();
 
+    public static void assertNameIsQuotedOrNotAKeyword(CharSequence keyword, int position) throws SqlException {
+        final boolean quoted = Chars.isQuoted(keyword);
+        if (!quoted && SqlKeywords.isKeyword(keyword)) {
+            throw SqlException.$(position, "table and column names that are SQL keywords have to be enclosed in double quotes, such as \"").put(keyword).put('"');
+        }
+    }
+
     // Used to abort enterprise backups
     @SuppressWarnings("unused")
     public static boolean isAbortKeyword(CharSequence tok) {
@@ -2885,13 +2892,6 @@ public class SqlKeywords {
                 && (tok.charAt(4) | 32) == 'a'
                 && (tok.charAt(5) | 32) == 's'
                 && (tok.charAt(6) | 32) == 'h';
-    }
-
-    static void assertNameIsQuotedOrNotAKeyword(CharSequence keyword, int position) throws SqlException {
-        final boolean quoted = Chars.isQuoted(keyword);
-        if (!quoted && SqlKeywords.isKeyword(keyword)) {
-            throw SqlException.$(position, "table and column names that are SQL keywords have to be enclosed in double quotes, such as \"").put(keyword).put('"');
-        }
     }
 
     static {

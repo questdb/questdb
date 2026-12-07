@@ -355,6 +355,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         if (alterOp.isStructural()) {
             return applyStructural(alterOp);
         }
+        if (alterOp.getCommand() == AlterOperation.EXTENSION) {
+            if (alterOp.getTableId() != metadata.getTableId()) {
+                throw TableReferenceOutOfDateException.of(tableToken, metadata.getTableId(), alterOp.getTableId(), getColumnStructureVersion(), alterOp.getTableVersion());
+            }
+            return alterOp.appendExtensionEvent(this);
+        }
         return applyNonStructural(alterOp, false);
     }
 
