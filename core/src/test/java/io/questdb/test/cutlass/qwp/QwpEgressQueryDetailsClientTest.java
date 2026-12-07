@@ -156,10 +156,12 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
                 Assert.assertEquals(1, insert.execDoneCount);
                 Assert.assertFalse(insert.hasDesignatedTimestampIndex);
 
+                // QUERY_ERROR carries no details: QwpEgressQueryDetailsWireTest checks that the
+                // frame ends without the trailer
                 final SchemaCollector failed = new SchemaCollector();
                 client.execute("SELECT x FROM qd_missing", failed, new QwpQueryOptions().designatedTimestamp(true));
                 Assert.assertEquals(1, failed.errorCount);
-                Assert.assertFalse(failed.hasDesignatedTimestampIndex);
+                Assert.assertEquals(0, failed.endCount);
 
                 // through the pooled facade, which copies the options
                 try (QuestDB db = QuestDB.connect("ws::addr=127.0.0.1:" + HTTP_PORT

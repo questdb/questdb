@@ -57,7 +57,10 @@ public final class QwpEgressMsgKind {
      * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP} and
      * {@link #QUERY_FLAG_OMIT_BINARY_VALUES}. Clients set those bits only when
      * this bit is set: a server without it ignores them and answers with the
-     * baseline frames.
+     * baseline frames. The last two came with QWP version 3, after servers that
+     * set this bit had shipped, so clients set them only on a connection that
+     * negotiated version 3: a server that sets this bit but speaks only version
+     * 1 ignores them.
      */
     public static final int CAP_QUERY_DETAILS = 0x00000010;
     /**
@@ -134,7 +137,9 @@ public final class QwpEgressMsgKind {
      * {@link #QUERY_FLAG_STATS} is set too: the zero-based index of that column
      * in the schema of the first {@code RESULT_BATCH}, or
      * {@link #NO_DESIGNATED_TIMESTAMP}, as the {@code timestamp} of /exec
-     * reports it. Ignored by statements that do not produce rows.
+     * reports it. Ignored by statements that do not produce rows. Clients set
+     * it only on a connection that negotiated version 3, see
+     * {@link #CAP_QUERY_DETAILS}.
      */
     public static final int QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
     /**
@@ -162,7 +167,8 @@ public final class QwpEgressMsgKind {
      * non-NULL BINARY value as an empty one, and a NULL as NULL: the column keeps
      * its null bitmap and its {@code (N + 1)} offsets, all of them zero, and has
      * no value bytes. The server neither copies nor sends the bytes. Ignored by
-     * statements that do not produce rows.
+     * statements that do not produce rows. Clients set it only on a connection
+     * that negotiated version 3, see {@link #CAP_QUERY_DETAILS}.
      */
     public static final int QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
     /**
