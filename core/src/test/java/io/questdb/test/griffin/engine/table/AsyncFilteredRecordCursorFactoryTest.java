@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
@@ -68,6 +69,7 @@ import io.questdb.griffin.engine.join.ArrayUnnestSource;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.UnnestFanOut;
 import io.questdb.griffin.engine.join.UnnestSource;
+import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
@@ -93,6 +95,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.CustomisableRunnable;
@@ -105,8 +108,11 @@ import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
@@ -349,6 +355,526 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter(LongConstant.newInstance(-3))) {
                 assertBackwardScanIds(factory, "3,2,1");
                 Assert.assertEquals(configuration.getSqlParallelFilterDispatchLimit(), factory.getNegativeLimitDispatchLimit());
+            }
+        });
+    }
+
+    @Test
+    public void testFanOutLimitMidFrameCancellationAndErrorClassification() throws Exception {
+        // Exercises recoverable non-critical OOM fallback on a backward scan, immediate failure
+        // rethrow for critical OOM, and mid-frame !frameSequence.isActive() exits every 64 rows
+        // in both descending and ascending scan directions.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (id INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ta
+                    SELECT x::INT, ARRAY[]::DOUBLE[], timestamp_sequence('2024-01-01', 1_000_000L)
+                    FROM long_sequence(200)
+                    """);
+
+            // 1. Recoverable non-critical OOM on backward scan falls back to owner and succeeds.
+            final int[] oomAttempts = {0};
+            try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                factory.setFanOutLimit(LongConstant.newInstance(-2));
+                final RecordFanOut ownerFanOut = record -> 1;
+                final ArrayFunction oomOnceFunc = new ArrayFunction() {
+                    @Override
+                    public ArrayView getArray(Record rec) {
+                        if (oomAttempts[0]++ == 0) {
+                            throw CairoException.nonCritical().setOutOfMemory(true).put("synthetic recoverable oom");
+                        }
+                        return null;
+                    }
+
+                    @Override
+                    public int getType() {
+                        return arrType;
+                    }
+                };
+                final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                functions.add(oomOnceFunc);
+                final ObjList<UnnestSource> sources = new ObjList<>();
+                sources.add(new ArrayUnnestSource(oomOnceFunc));
+                final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, record -> {
+                    if (oomAttempts[0]++ == 0) {
+                        throw CairoException.nonCritical().setOutOfMemory(true).put("synthetic recoverable oom");
+                    }
+                    return 1;
+                }, 1);
+                workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                factory.setFanOut(ownerFanOut, workerFanOut);
+                assertBackwardScanIds(factory, "2,1");
+                Assert.assertTrue(oomAttempts[0] >= 1);
+            }
+
+            // 2. Immediate failures (critical OOM, interruption, cancellation) abort immediately instead
+            // of falling back or deferring; non-CairoException errors defer and preserve their type.
+            for (int f = 0; f < 3; f++) {
+                final int idx = f;
+                final Runnable throwFailure = () -> {
+                    switch (idx) {
+                        case 0 -> throw CairoException.critical(0).setOutOfMemory(true).put("synthetic critical oom");
+                        case 1 -> throw CairoException.nonCritical().setInterruption(true).put("synthetic interruption");
+                        default -> throw CairoException.nonCritical().setCancellation(true).put("synthetic cancellation");
+                    }
+                };
+                try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                    final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                    final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                    factory.setFanOutLimit(LongConstant.newInstance(-2));
+                    final ArrayFunction failingFunc = new ArrayFunction() {
+                        @Override
+                        public ArrayView getArray(Record rec) {
+                            throwFailure.run();
+                            return null;
+                        }
+
+                        @Override
+                        public int getType() {
+                            return arrType;
+                        }
+                    };
+                    final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                    functions.add(failingFunc);
+                    final ObjList<UnnestSource> sources = new ObjList<>();
+                    sources.add(new ArrayUnnestSource(failingFunc));
+                    final RecordFanOut throwingFanOut = record -> {
+                        throwFailure.run();
+                        return 0;
+                    };
+                    final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, throwingFanOut, 1);
+                    workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                    factory.setFanOut(throwingFanOut, workerFanOut);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected immediate failure at case " + idx);
+                    } catch (CairoException e) {
+                        if (idx == 0) {
+                            Assert.assertTrue(e.isCritical());
+                            Assert.assertTrue(e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "synthetic critical oom");
+                        } else if (idx == 1) {
+                            Assert.assertTrue(e.isInterruption());
+                        } else {
+                            Assert.assertTrue(e.isCancellation() || e.isInterruption());
+                        }
+                    }
+                }
+            }
+
+            // Non-CairoException (ImplicitCastException) defers on the task and preserves its type.
+            try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                factory.setFanOutLimit(LongConstant.newInstance(-2));
+                final ArrayFunction castErrFunc = new ArrayFunction() {
+                    @Override
+                    public ArrayView getArray(Record rec) {
+                        throw ImplicitCastException.instance().put("synthetic cast error");
+                    }
+
+                    @Override
+                    public int getType() {
+                        return arrType;
+                    }
+                };
+                final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                functions.add(castErrFunc);
+                final ObjList<UnnestSource> sources = new ObjList<>();
+                sources.add(new ArrayUnnestSource(castErrFunc));
+                final RecordFanOut throwingFanOut = record -> {
+                    throw ImplicitCastException.instance().put("synthetic cast error");
+                };
+                final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, throwingFanOut, 1);
+                workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                factory.setFanOut(throwingFanOut, workerFanOut);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.fail("expected ImplicitCastException");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "synthetic cast error");
+                }
+            }
+
+            // 3. Mid-frame cancellation exits the 200-row loop at row 64 in both scan directions,
+            // remaining limit of 0 skips countRows() with 0 rows counted, and a sequence cancelled
+            // during filtering skips countRows() on entry with 0 rows counted.
+            for (boolean descending : new boolean[]{true, false}) {
+                final RecordCursorFactory base = select(descending ? "SELECT * FROM ta ORDER BY ts DESC" : "SELECT * FROM ta");
+                final AtomicBoolean cancelDuringFilter = new AtomicBoolean();
+                final AtomicReference<PageFrameSequence<?>> seqRef = new AtomicReference<>();
+                final BooleanFunction filterFunc = new BooleanFunction() {
+                    @Override
+                    public boolean getBool(Record rec) {
+                        if (cancelDuringFilter.get()) {
+                            seqRef.get().cancel(SqlExecutionCircuitBreaker.STATE_OK);
+                        }
+                        return true;
+                    }
+                };
+                final AsyncFilteredRecordCursorFactory factory;
+                try {
+                    factory = new AsyncFilteredRecordCursorFactory(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            base,
+                            filterFunc,
+                            new IntHashSet(),
+                            () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER),
+                            null,
+                            ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, "true", 0, 0),
+                            null,
+                            0,
+                            1,
+                            false
+                    );
+                } catch (Throwable th) {
+                    Misc.free(base);
+                    throw th;
+                }
+                try (factory) {
+                    final AtomicInteger counted = new AtomicInteger();
+                    final RecordFanOut cancelAtRow10 = record -> {
+                        if (counted.incrementAndGet() == 10) {
+                            seqRef.get().cancel(SqlExecutionCircuitBreaker.STATE_OK);
+                        }
+                        return 0;
+                    };
+                    final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                    final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                    final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                    functions.add(ArrayColumn.newInstance(arrIndex, arrType));
+                    final ObjList<UnnestSource> sources = new ObjList<>();
+                    sources.add(new ArrayUnnestSource(functions.getQuick(0)));
+                    factory.setFanOutLimit(LongConstant.newInstance(-5));
+                    final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, cancelAtRow10, 1);
+                    workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                    factory.setFanOut(cancelAtRow10, workerFanOut);
+
+                    factory.getAtom().setFanOutRowLimit(5);
+                    final PageFrameSequence<AsyncFilterAtom> sequence = factory.execute(
+                            sqlExecutionContext,
+                            null,
+                            descending ? PartitionFrameCursorFactory.ORDER_ASC : PartitionFrameCursorFactory.ORDER_DESC
+                    );
+                    seqRef.set(sequence);
+                    try {
+                        sequence.prepareForDispatch();
+                        final long cursor = sequence.next(1, false);
+                        Assert.assertTrue(cursor > -1);
+                        sequence.collect(cursor, false);
+                        // Cancelled at row 10: periodic check at countedRowCount == 64 stops before row 200.
+                        Assert.assertEquals(64, counted.get());
+                    } finally {
+                        sequence.await();
+                        sequence.reset();
+                    }
+
+                    // Remaining limit of 0 skips countRows() completely with 0 rows counted.
+                    counted.set(0);
+                    factory.getAtom().setFanOutRowLimit(5);
+                    final PageFrameSequence<AsyncFilterAtom> sequence2 = factory.execute(
+                            sqlExecutionContext,
+                            null,
+                            descending ? PartitionFrameCursorFactory.ORDER_ASC : PartitionFrameCursorFactory.ORDER_DESC
+                    );
+                    try {
+                        sequence2.prepareForDispatch();
+                        factory.getAtom().setFanOutRemainingRowLimit(0);
+                        final long cursor = sequence2.next(1, false);
+                        Assert.assertTrue(cursor > -1);
+                        Assert.assertEquals(0, sequence2.getTask(cursor).getFilteredRows().size());
+                        sequence2.collect(cursor, false);
+                        Assert.assertEquals(0, counted.get());
+                    } finally {
+                        sequence2.await();
+                        sequence2.reset();
+                    }
+
+                    // Cancelling the sequence during filtering makes countRows() see !isActive() on entry
+                    // while remainingRowLimit > 0 and skip counting with 0 rows kept.
+                    counted.set(0);
+                    cancelDuringFilter.set(true);
+                    factory.getAtom().setFanOutRowLimit(5);
+                    final PageFrameSequence<AsyncFilterAtom> sequence3 = factory.execute(
+                            sqlExecutionContext,
+                            null,
+                            descending ? PartitionFrameCursorFactory.ORDER_ASC : PartitionFrameCursorFactory.ORDER_DESC
+                    );
+                    seqRef.set(sequence3);
+                    try {
+                        sequence3.prepareForDispatch();
+                        final long cursor = sequence3.next(1, false);
+                        Assert.assertTrue(cursor > -1);
+                        Assert.assertEquals(0, sequence3.getTask(cursor).getFilteredRows().size());
+                        sequence3.collect(cursor, false);
+                        Assert.assertEquals(0, counted.get());
+                    } finally {
+                        cancelDuringFilter.set(false);
+                        sequence3.await();
+                        sequence3.reset();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFanOutLimitConcurrentOomFallbackAndSlotWait() throws Exception {
+        // Part A: Wave 2 dispatches Frames 1, 2, 3 concurrently. Frame 2 finishes worker counting
+        // (storing counted pair [0, 3] on a 1-row partition) before Frame 1 triggers recoverable
+        // OOM fallback. The owner falls back on Frame 1, then consumes Frame 2's already-counted
+        // pairs without re-counting or corrupting them, and counts Frame 3 on the owner.
+        withPool0((_, _, context) -> {
+            execute("CREATE TABLE tmix (id INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tmix VALUES
+                    (1, ARRAY[1.0], '2024-01-01T00:00:00.000000Z'),
+                    (2, ARRAY[2.0, 2.1, 2.2], '2024-01-02T00:00:00.000000Z'),
+                    (3, ARRAY[3.0], '2024-01-03T00:00:00.000000Z'),
+                    (4, ARRAY[4.0], '2024-01-04T00:00:00.000000Z')
+                    """);
+            final RecordCursorFactory base = select("SELECT * FROM tmix", context);
+            final AsyncFilteredRecordCursorFactory factory;
+            try {
+                factory = new AsyncFilteredRecordCursorFactory(
+                        engine,
+                        configuration,
+                        engine.getMessageBus(),
+                        base,
+                        BooleanConstant.TRUE,
+                        new IntHashSet(),
+                        () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER),
+                        null,
+                        ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, "true", 0, 0),
+                        null,
+                        0,
+                        2,
+                        false
+                );
+            } catch (Throwable th) {
+                Misc.free(base);
+                throw th;
+            }
+            try (factory) {
+                final int idIndex = factory.getMetadata().getColumnIndex("id");
+                final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                final AtomicBoolean frame1FailedOnce = new AtomicBoolean();
+                final AtomicInteger frame2Evaluations = new AtomicInteger();
+                final CountDownLatch frame2InsideCountRow = new CountDownLatch(1);
+                final ArrayColumn arrColumn = ArrayColumn.newInstance(arrIndex, arrType);
+
+                final RecordFanOut sharedBehavior = record -> {
+                    final int id = record.getInt(idIndex);
+                    if (id == 2) {
+                        frame2Evaluations.incrementAndGet();
+                        frame2InsideCountRow.countDown();
+                        return 3;
+                    }
+                    if (id == 3 && frame1FailedOnce.compareAndSet(false, true)) {
+                        try {
+                            Assert.assertTrue(frame2InsideCountRow.await(30, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        throw CairoException.nonCritical().setOutOfMemory(true).put("synthetic wave2 oom");
+                    }
+                    return 1;
+                };
+
+                factory.setFanOutLimit(LongConstant.newInstance(-6));
+                final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, sharedBehavior, 2);
+                for (int slot = 0; slot < 2; slot++) {
+                    final ArrayFunction slotArrayFunc = new ArrayFunction() {
+                        @Override
+                        public ArrayView getArray(Record rec) {
+                            final int id = rec.getInt(idIndex);
+                            if (id == 2) {
+                                frame2Evaluations.incrementAndGet();
+                                frame2InsideCountRow.countDown();
+                                return arrColumn.getArray(rec);
+                            }
+                            if (id == 3 && frame1FailedOnce.compareAndSet(false, true)) {
+                                try {
+                                    Assert.assertTrue(frame2InsideCountRow.await(30, TimeUnit.SECONDS));
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(e);
+                                }
+                                throw CairoException.nonCritical().setOutOfMemory(true).put("synthetic wave2 oom");
+                            }
+                            return arrColumn.getArray(rec);
+                        }
+
+                        @Override
+                        public int getType() {
+                            return arrType;
+                        }
+                    };
+                    final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                    functions.add(slotArrayFunc);
+                    final ObjList<UnnestSource> sources = new ObjList<>();
+                    sources.add(new ArrayUnnestSource(slotArrayFunc));
+                    workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                }
+                factory.setFanOut(sharedBehavior, workerFanOut);
+
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        final StringBuilder ids = new StringBuilder();
+                        while (cursor.hasNext()) {
+                            if (!ids.isEmpty()) {
+                                ids.append(',');
+                            }
+                            ids.append(cursor.getRecord().getInt(idIndex));
+                        }
+                        Assert.assertEquals("1,2,3,4", ids.toString());
+                        cursor.toTop();
+                    }
+                }
+                Assert.assertTrue(frame1FailedOnce.get());
+                Assert.assertEquals(1, frame2Evaluations.get());
+                Assert.assertEquals(0, workerFanOut.getLocks().getAcquiredSlotCount());
+            }
+        }, 2, 2);
+
+        // Part B: A second worker waiting in acquireSlot() when the first worker hits recoverable
+        // OOM and clears its slot re-checks isWorkerOomFallback after acquiring the slot and skips
+        // counting without invoking the cleared UnnestFanOut.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tslot (id INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tslot VALUES
+                    (1, ARRAY[1.0], '2024-01-01T00:00:00.000000Z'),
+                    (2, ARRAY[2.0], '2024-01-02T00:00:00.000000Z')
+                    """);
+            final RecordCursorFactory base = select("SELECT * FROM tslot");
+            final AsyncFilteredRecordCursorFactory factory;
+            try {
+                factory = new AsyncFilteredRecordCursorFactory(
+                        engine,
+                        configuration,
+                        engine.getMessageBus(),
+                        base,
+                        BooleanConstant.TRUE,
+                        new IntHashSet(),
+                        () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER),
+                        null,
+                        ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, "true", 0, 0),
+                        null,
+                        0,
+                        1,
+                        false
+                );
+            } catch (Throwable th) {
+                Misc.free(base);
+                throw th;
+            }
+            try (factory) {
+                final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                final AtomicInteger slot0Calls = new AtomicInteger();
+                final CountDownLatch slot0Held = new CountDownLatch(1);
+                final CountDownLatch thread2Spinning = new CountDownLatch(1);
+                final ArrayFunction slot0Func = new ArrayFunction() {
+                    @Override
+                    public ArrayView getArray(Record rec) {
+                        slot0Calls.incrementAndGet();
+                        slot0Held.countDown();
+                        try {
+                            Assert.assertTrue(thread2Spinning.await(30, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        throw CairoException.nonCritical().setOutOfMemory(true).put("synthetic slot wait oom");
+                    }
+
+                    @Override
+                    public int getType() {
+                        return arrType;
+                    }
+                };
+                final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                functions.add(slot0Func);
+                final ObjList<UnnestSource> sources = new ObjList<>();
+                sources.add(new ArrayUnnestSource(slot0Func));
+                final RecordFanOut ownerFanOut = record -> 1;
+                factory.setFanOutLimit(LongConstant.newInstance(-2));
+                final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, ownerFanOut, 1);
+                workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                factory.setFanOut(ownerFanOut, workerFanOut);
+                factory.getAtom().setFanOutRowLimit(2);
+
+                final PageFrameSequence<AsyncFilterAtom> sequence = factory.execute(
+                        sqlExecutionContext,
+                        null,
+                        PartitionFrameCursorFactory.ORDER_DESC
+                );
+                try {
+                    sequence.prepareForDispatch();
+                    try (
+                            PageFrameReduceTask task0 = new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER);
+                            PageFrameReduceTask task1 = new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER);
+                            PageFrameMemoryRecord rec0 = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                            PageFrameMemoryRecord rec1 = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
+                    ) {
+                        task0.of(sequence, 0, false);
+                        task0.populateFrameMemory();
+                        task0.getFilteredRows().add(0);
+
+                        task1.of(sequence, 1, false);
+                        task1.populateFrameMemory();
+                        task1.getFilteredRows().add(0);
+
+                        final AtomicReference<Throwable> thread1Error = new AtomicReference<>();
+                        final Thread thread1 = new Thread(() -> {
+                            try {
+                                workerFanOut.countRows(0, false, rec0, task0, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                            } catch (Throwable th) {
+                                thread1Error.set(th);
+                            } finally {
+                                Path.clearThreadLocals();
+                            }
+                        });
+                        final SqlExecutionCircuitBreaker signalOnSpinBreaker = new AtomicBooleanCircuitBreaker(engine) {
+                            @Override
+                            public void statefulThrowExceptionIfTrippedOrYield() {
+                                thread2Spinning.countDown();
+                            }
+                        };
+                        thread1.start();
+                        try {
+                            Assert.assertTrue(slot0Held.await(30, TimeUnit.SECONDS));
+                            workerFanOut.countRows(1, false, rec1, task1, signalOnSpinBreaker);
+                            thread1.join();
+                        } finally {
+                            thread2Spinning.countDown();
+                            thread1.join();
+                        }
+                        if (thread1Error.get() != null) {
+                            throw new AssertionError(thread1Error.get());
+                        }
+                        Assert.assertEquals(1, slot0Calls.get());
+                        Assert.assertFalse(task0.isFanOutCounted());
+                        Assert.assertFalse(task1.isFanOutCounted());
+                        Assert.assertEquals(1, task0.getFilteredRows().size());
+                        Assert.assertEquals(1, task1.getFilteredRows().size());
+                        Assert.assertEquals(0, workerFanOut.getLocks().getAcquiredSlotCount());
+                    }
+                } finally {
+                    sequence.await();
+                    sequence.reset();
+                }
             }
         });
     }

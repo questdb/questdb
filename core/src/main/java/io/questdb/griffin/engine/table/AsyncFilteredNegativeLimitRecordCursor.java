@@ -93,6 +93,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
     // the threads that filter the frames count the rows above the scan, see AsyncFilterFanOut
     private boolean isFanOutCounted;
     private boolean isOpen;
+    private boolean isSequenceAwaited;
     private PageFrameMemoryRecord recordB;
     private long rowCount;
     private long rowIndex;
@@ -132,9 +133,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                             .$(", frameCount=").$(frameLimit)
                             .I$();
 
-                    if (frameLimit > -1) {
+                    if (frameLimit > -1 && !isSequenceAwaited) {
                         frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
                         frameSequence.await();
+                        isSequenceAwaited = true;
                     }
                     frameSequence.reset();
                 }
@@ -275,15 +277,20 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         boolean allFramesActive = true;
         try {
             do {
-                final long cursor = frameSequence.next(
-                        fanOut != null
-                                ? fanOutDispatchLimit.get(
-                                frameSequence.getTaskCount(),
-                                frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
-                        )
-                                : dispatchLimit,
-                        false
-                );
+                final int currentDispatchLimit;
+                if (fanOut == null) {
+                    currentDispatchLimit = dispatchLimit;
+                } else if (frameIndex == -1 && dispatchLimit > 1) {
+                    // Probe the newest frame alone before widening parallel dispatch so a
+                    // tail-hitting negative LIMIT never speculatively parses older frames.
+                    currentDispatchLimit = 1;
+                } else {
+                    currentDispatchLimit = fanOutDispatchLimit.get(
+                            frameSequence.getTaskCount(),
+                            frameSequence.getUpcomingAverageFrameRowCount(fanOutDispatchLimit.getInitialLimit())
+                    );
+                }
+                final long cursor = frameSequence.next(currentDispatchLimit, false);
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
                     // the frames that the cursor drains once it reached the LIMIT are not part of the read
@@ -310,10 +317,25 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                     if (isReading && frameSequence.isActive()) {
                         if (frameRowCount > 0 && rowCount < rowLimit + 1) {
                             // Copy rows into the buffer.
-                            if (isFanOutCounted) {
-                                collectCountedFanOutRows(frameRows, frameRowCount);
-                            } else if (fanOut != null) {
-                                collectFanOutRows(task.getFrameMemory(), frameRows, frameRowCount);
+                            if (fanOut != null) {
+                                if (task.isFanOutCounted()) {
+                                    collectCountedFanOutRows(frameRows, frameRowCount);
+                                    if (isFanOutCounted) {
+                                        ((AsyncFilterAtom) frameSequence.getAtom()).setFanOutRemainingRowLimit(
+                                                Math.max(0L, rowLimit - fanOutRowCount)
+                                        );
+                                    }
+                                } else {
+                                    if (isFanOutCounted) {
+                                        // Worker fan-out hit a recoverable OOM; wait for already-dispatched
+                                        // tasks (which skip countFanOut), release all worker buffers, and
+                                        // count remaining uncounted frames sequentially on the owner.
+                                        frameSequence.awaitInFlightTasks();
+                                        ((AsyncFilterAtom) frameSequence.getAtom()).clearFanOut();
+                                        isFanOutCounted = false;
+                                    }
+                                    collectFanOutRows(task.getFrameMemory(), frameRows, frameRowCount);
+                                }
                             } else if (hasDescendingOrder) {
                                 for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {
                                     rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
@@ -370,6 +392,16 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         if (!allFramesActive) {
             throw buildInterruptionException();
         }
+
+        if (isFanOutCounted) {
+            if (frameLimit > -1) {
+                frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+                frameSequence.await();
+                isSequenceAwaited = true;
+            }
+            ((AsyncFilterAtom) frameSequence.getAtom()).clearFanOut();
+            isFanOutCounted = false;
+        }
     }
 
     private boolean isRowLimitReached() {
@@ -396,6 +428,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
             @Nullable RecordFanOut fanOut
     ) {
         this.isOpen = true;
+        this.isSequenceAwaited = false;
         this.frameSequence = frameSequence;
         this.frameIndex = -1;
         this.frameLimit = -1;

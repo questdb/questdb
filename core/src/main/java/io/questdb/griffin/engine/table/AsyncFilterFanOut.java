@@ -31,13 +31,13 @@ import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.join.UnnestFanOut;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -67,8 +67,15 @@ public class AsyncFilterFanOut implements QuietCloseable {
     private boolean hasDescendingOrder;
     private boolean initialized;
     private int initializedWorkerCount;
+    // Becomes true when countRows() catches a recoverable OOM (such as per-worker JSON buffers
+    // exceeding cairo.query.memory.limit.bytes). Workers then skip counting and leave raw
+    // filtered row indexes on tasks so the owner can drain, free worker buffers, and count on
+    // its single copy.
+    private volatile boolean isWorkerOomFallback;
     // the rows that the owner counted since the start of the read, see getOwnerCountedRowCount()
     private long ownerCountedRowCount;
+    // Monotonically non-increasing count of fan-out rows the owner still needs from uncollected frames.
+    private volatile long remainingRowLimit;
     // the rows above the scan that the read collects, 0 for a read that counts none
     private long rowLimit;
 
@@ -101,6 +108,8 @@ public class AsyncFilterFanOut implements QuietCloseable {
 
     public void clear() {
         rowLimit = 0;
+        remainingRowLimit = 0;
+        isWorkerOomFallback = false;
         if (!initialized && initializedWorkerCount == 0) {
             return;
         }
@@ -115,9 +124,9 @@ public class AsyncFilterFanOut implements QuietCloseable {
                 failure = addFailure(failure, th);
             }
         }
-        failure = closeAndDetach(failure, ownerCountedRows);
+        failure = Misc.freeBestEffort(failure, ownerCountedRows);
         for (int i = 0, n = workerCountedRows.size(); i < n; i++) {
-            failure = closeAndDetach(failure, workerCountedRows.getQuick(i));
+            failure = Misc.freeBestEffort(failure, workerCountedRows.getQuick(i));
         }
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -162,11 +171,25 @@ public class AsyncFilterFanOut implements QuietCloseable {
         if (rowCount == 0) {
             return;
         }
+        final PageFrameSequence<?> frameSequence = task.getFrameSequence();
+        if (this.remainingRowLimit < 1 || !frameSequence.isActive()) {
+            rows.clear();
+            task.setFilteredRowCount(0);
+            return;
+        }
+        if (this.isWorkerOomFallback) {
+            return;
+        }
         assert workerFanOuts.size() == workerCountedRowCounts.length;
         final int slot = workerId == -1 && owner ? -1 : locks.acquireSlot(workerId, circuitBreaker);
         // the slot is held from here on, so everything that can throw belongs inside the try that releases it,
         // see PerWorkerLocks.acquireSlot()
         try {
+            // Re-check after acquiring the slot: a worker that hit OOM sets isWorkerOomFallback
+            // before clearing and releasing its slot, so observing false guarantees an initialized slot.
+            if (this.isWorkerOomFallback) {
+                return;
+            }
             final RecordFanOut fanOut = slot == -1 ? ownerFanOut : workerFanOuts.getQuick(slot);
             final DirectLongList countedRows = slot == -1 ? ownerCountedRows : workerCountedRows.getQuick(slot);
             // allocates the list on its first frame
@@ -183,17 +206,33 @@ public class AsyncFilterFanOut implements QuietCloseable {
             // out of reduce() would cancel the whole sequence and discard earlier frames.
             try {
                 if (hasDescendingOrder) {
-                    for (long i = 0; i < rowCount && fanOutRowCount < rowLimit; i++, countedRowCount++) {
+                    for (long i = 0; i < rowCount && fanOutRowCount < this.remainingRowLimit; i++, countedRowCount++) {
+                        if ((countedRowCount & 63) == 0 && !frameSequence.isActive()) {
+                            break;
+                        }
                         fanOutRowCount += countRow(fanOut, record, rows.get(i), countedRows);
                     }
                 } else {
-                    for (long i = rowCount - 1; i > -1 && fanOutRowCount < rowLimit; i--, countedRowCount++) {
+                    for (long i = rowCount - 1; i > -1 && fanOutRowCount < this.remainingRowLimit; i--, countedRowCount++) {
+                        if ((countedRowCount & 63) == 0 && !frameSequence.isActive()) {
+                            break;
+                        }
                         fanOutRowCount += countRow(fanOut, record, rows.get(i), countedRows);
                     }
                 }
             } catch (Throwable th) {
                 if (isImmediateFailure(th)) {
                     throw th;
+                }
+                if (th instanceof CairoException ce && ce.isOutOfMemory()) {
+                    // Leave rows untouched as raw filtered row indexes so the owner can drain in-flight
+                    // tasks, free all worker fan-out buffers, and count sequentially on its single copy.
+                    // If this frame lies past the LIMIT window, the owner discards it without error.
+                    this.isWorkerOomFallback = true;
+                    if (slot != -1) {
+                        workerFanOuts.getQuick(slot).clear();
+                    }
+                    return;
                 }
                 fanOutError = th;
             }
@@ -202,6 +241,7 @@ public class AsyncFilterFanOut implements QuietCloseable {
                 rows.addAll(countedRows);
             }
             task.setFilteredRowCount(rows.size());
+            task.markFanOutCounted();
             if (slot == -1) {
                 ownerCountedRowCount += countedRowCount;
             } else {
@@ -246,17 +286,14 @@ public class AsyncFilterFanOut implements QuietCloseable {
     }
 
     /**
-     * Initializes the copies of a read that counts rows, with symbol tables of their own,
-     * and binds the query's memory tracker to the counted-row lists and worker copies.
+     * Initializes the worker fan-out copies with symbol tables of their own and binds the query's
+     * memory tracker to their sources. Bounded counted-row staging lists stay on the global
+     * {@link MemoryTag#NATIVE_OFFLOAD} counter (matching {@code negativeLimitRows} and
+     * {@code TailWindowDriver}) because {@code cairo.sql.max.negative.limit} bounds their size.
      */
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         if (rowLimit < 1) {
             return;
-        }
-        final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
-        ownerCountedRows.setMemoryTracker(memoryTracker);
-        for (int i = 0, n = workerCountedRows.size(); i < n; i++) {
-            workerCountedRows.getQuick(i).setMemoryTracker(memoryTracker);
         }
         initialized = true;
         initializedWorkerCount = 0;
@@ -290,11 +327,21 @@ public class AsyncFilterFanOut implements QuietCloseable {
     }
 
     /**
+     * Publishes how many fan-out rows the owner still needs from frames not yet collected.
+     * Workers stop counting once a frame covers this remaining budget, or skip counting at 0.
+     */
+    public void setRemainingRowLimit(long remaining) {
+        this.remainingRowLimit = Math.max(0L, remaining);
+    }
+
+    /**
      * Sets the rows above the scan that the next read collects, 0 for a read that counts none. Must run before
      * the frame sequence dispatches a task of the read, and before it initializes the atom, see init().
      */
     public void setRowLimit(long rowLimit) {
         this.rowLimit = rowLimit;
+        this.remainingRowLimit = rowLimit;
+        this.isWorkerOomFallback = false;
         if (rowLimit > 0) {
             ownerCountedRowCount = 0;
             for (int i = 0, n = workerCountedRowCounts.length; i < n; i++) {
@@ -310,12 +357,6 @@ public class AsyncFilterFanOut implements QuietCloseable {
         if (failure != th) {
             failure.addSuppressed(th);
         }
-        return failure;
-    }
-
-    private static Throwable closeAndDetach(Throwable failure, DirectLongList list) {
-        failure = Misc.freeBestEffort(failure, list);
-        list.setMemoryTracker(null);
         return failure;
     }
 
@@ -336,7 +377,7 @@ public class AsyncFilterFanOut implements QuietCloseable {
             return true;
         }
         if (th instanceof CairoException ce) {
-            return ce.isInterruption() || ce.isCancellation() || ce.isOutOfMemory() || ce.isCritical();
+            return ce.isInterruption() || ce.isCancellation() || ce.isCritical();
         }
         return false;
     }

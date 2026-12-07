@@ -124,6 +124,16 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    /**
+     * Releases worker fan-out runtime buffers and resets the fan-out row limit to 0.
+     * Callers must invoke this only when {@link #hasFanOut()} is true and all in-flight reducer
+     * tasks have finished.
+     */
+    public void clearFanOut() {
+        assert fanOut != null;
+        fanOut.clear();
+    }
+
     @Override
     public void close() {
         isFiltersInitialized = false;
@@ -345,6 +355,16 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     public void setFanOut(@Nullable AsyncFilterFanOut fanOut) {
         assert this.fanOut == null;
         this.fanOut = fanOut;
+    }
+
+    /**
+     * Updates how many fan-out rows the owner still needs from frames not yet collected, see
+     * {@link AsyncFilterFanOut#setRemainingRowLimit(long)}. Callers must invoke this only when
+     * {@link #hasFanOut()} is true.
+     */
+    public void setFanOutRemainingRowLimit(long remaining) {
+        assert fanOut != null;
+        fanOut.setRemainingRowLimit(remaining);
     }
 
     /**

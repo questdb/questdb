@@ -335,6 +335,16 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         }
     }
 
+    /**
+     * Waits until every already-dispatched task of a completion-tracked, laneless sequence has
+     * finished reducing, stealing queued tasks as needed so this cannot deadlock without pool
+     * workers. Keeps uncollected task outputs intact for subsequent {@link #next} calls.
+     */
+    public void awaitInFlightTasks() {
+        assert isCompletionTracked && laneCount == 0;
+        drainDispatchedTasks(false);
+    }
+
     public void awaitReduced() {
         awaitReduced(messageBus.getPageFrameReduceDispatcher(), isFiberSuspendable());
     }
@@ -1049,37 +1059,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
 
     // Waits until every dispatched task is reduced, stealing what it can, so that no task outlives the cursor.
     private void awaitReducedTasks() {
-        final MCSequence reduceSubSeq = messageBus.getPageFrameReduceSubSeq(shard);
-        final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
-        final boolean isFiberSuspendable = isFiberSuspendable();
-        final boolean canPark = dispatcher != null && isFiberSuspendable;
-        while (true) {
-            final long observedProgress = canPark ? getProgressVersion() : 0;
-            skipStagedTasks();
-            final Runnable stagedTasksSkippedHook = stagedTasksSkippedHookForTesting;
-            if (stagedTasksSkippedHook != null) {
-                stagedTasksSkippedHook.run();
-            }
-            if (reduceFinishedCounter.get() >= dispatchStartTaskIndex) {
-                break;
-            }
-            boolean isIdle = true;
-            try {
-                isIdle = PageFrameReduceJob.consumeQueue(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker, this, dispatcher);
-            } catch (Throwable th) {
-                LOG.error()
-                        .$("await error [id=").$(id)
-                        .$(", ex=").$(th)
-                        .I$();
-            }
-            if (isIdle) {
-                if (canPark) {
-                    awaitProgress(dispatcher, observedProgress, true);
-                } else {
-                    yieldOrPause(isFiberSuspendable);
-                }
-            }
-        }
+        drainDispatchedTasks(true);
         // Every task ended, so every lane is free, and a task that the owner still records as staged is one that a thread
         // took after skipStagedTasks() looked: ownedStagedTask() forgets it.
         for (int lane = 0; lane < laneCount; lane++) {
@@ -1371,6 +1351,42 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         } finally {
             if (dispatcher != null) {
                 dispatcher.releasePublication();
+            }
+        }
+    }
+
+    private void drainDispatchedTasks(boolean isSkipStagedTasks) {
+        final MCSequence reduceSubSeq = messageBus.getPageFrameReduceSubSeq(shard);
+        final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
+        final boolean isFiberSuspendable = isFiberSuspendable();
+        final boolean canPark = dispatcher != null && isFiberSuspendable;
+        while (true) {
+            final long observedProgress = canPark ? getProgressVersion() : 0;
+            if (isSkipStagedTasks) {
+                skipStagedTasks();
+                final Runnable stagedTasksSkippedHook = stagedTasksSkippedHookForTesting;
+                if (stagedTasksSkippedHook != null) {
+                    stagedTasksSkippedHook.run();
+                }
+            }
+            if (reduceFinishedCounter.get() >= dispatchStartTaskIndex) {
+                break;
+            }
+            boolean isIdle = true;
+            try {
+                isIdle = PageFrameReduceJob.consumeQueue(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker, this, dispatcher);
+            } catch (Throwable th) {
+                LOG.error()
+                        .$("await error [id=").$(id)
+                        .$(", ex=").$(th)
+                        .I$();
+            }
+            if (isIdle) {
+                if (canPark) {
+                    awaitProgress(dispatcher, observedProgress, true);
+                } else {
+                    yieldOrPause(isFiberSuspendable);
+                }
             }
         }
     }

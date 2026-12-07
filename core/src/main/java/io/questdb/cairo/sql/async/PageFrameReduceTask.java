@@ -72,6 +72,9 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     private int errorFrameIndex = -1;
     private byte errorKind = AsyncQueryErrorKind.KIND_NONE;
     private int errorMessagePosition;
+    // Highest sub-frame index in this run for which AsyncFilterFanOut.countRows() replaced
+    // filteredRows with (row, rowFanOut) pairs, or -1 when no reducer counted a sub-frame.
+    private int fanOutCountedMaxFrameIndex = -1;
     private long filteredRowCount;
     // Global frame index of this run's first sub-frame.
     private int firstFrameIndex;
@@ -283,12 +286,28 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         return isCountOnly;
     }
 
+    /**
+     * Returns true when a reducer replaced the current sub-frame's {@link #getFilteredRows()} with
+     * {@code (row, rowFanOut)} pairs via {@code AsyncFilterFanOut.countRows()}.
+     */
+    public boolean isFanOutCounted() {
+        return frameIndex <= fanOutCountedMaxFrameIndex;
+    }
+
     public boolean isOutOfMemory() {
         return isOutOfMemory;
     }
 
     public boolean isParquetFrame() {
         return frameSequence.getPageFrameAddressCache().getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
+    }
+
+    /**
+     * Records that {@link #getFilteredRows()} for the current sub-frame holds counted
+     * {@code (row, rowFanOut)} pairs rather than raw filtered row indexes.
+     */
+    public void markFanOutCounted() {
+        fanOutCountedMaxFrameIndex = frameIndex;
     }
 
     public void of(PageFrameSequence<?> frameSequence, int taskIndex, boolean countOnly) {
@@ -323,6 +342,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         errorMsg.clear();
         errorFrameIndex = -1;
         errorMessagePosition = 0;
+        fanOutCountedMaxFrameIndex = -1;
         errno = CairoException.NON_CRITICAL;
         errorKind = AsyncQueryErrorKind.KIND_NONE;
         interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
