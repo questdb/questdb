@@ -26,12 +26,16 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlException;
@@ -70,7 +74,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
 
@@ -1222,6 +1228,743 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         });
     }
 
+    @Test
+    public void testAllFoldableTypesDeferRuntimeErrorsUntilRead() throws SqlException {
+        // Every foldable wrapper must defer deferrable runtime errors from init() until a getter
+        // actually runs, throw a fresh exception on each read, rethrow non-deferrable errors
+        // immediately from init(), and clear hasInitError on a subsequent valid re-init().
+        // 0 = throw ImplicitCastException, 1 = throw non-critical CairoException,
+        // 2 = return value, 3 = throw NPE (non-deferrable), 4 = throw once in init then return value.
+        final int[] mode = {0};
+        final int[] reads = {0};
+
+        // BOOLEAN
+        assertDeferredErrorLifecycle(
+                new BooleanFunction() {
+                    @Override
+                    public boolean getBool(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.BOOLEAN, "bad_bool", "deferred bool error");
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getBool(null), true, "deferred bool error"
+        );
+
+        // BYTE
+        assertDeferredErrorLifecycle(
+                new ByteFunction() {
+                    @Override
+                    public byte getByte(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.BYTE, "bad_byte", "deferred byte error");
+                        return (byte) 7;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getByte(null), (byte) 7, "deferred byte error"
+        );
+
+        // SHORT
+        assertDeferredErrorLifecycle(
+                new ShortFunction() {
+                    @Override
+                    public short getShort(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.SHORT, "bad_short", "deferred short error");
+                        return (short) 123;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getShort(null), (short) 123, "deferred short error"
+        );
+
+        // CHAR
+        assertDeferredErrorLifecycle(
+                new CharFunction() {
+                    @Override
+                    public char getChar(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.CHAR, "bad_char", "deferred char error");
+                        return 'Z';
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getChar(null), 'Z', "deferred char error"
+        );
+
+        // INT (also checks widening getters getLong() and getDouble() when deferred)
+        assertDeferredErrorLifecycle(
+                new IntFunction() {
+                    @Override
+                    public int getInt(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.INT, "bad_int", "deferred int error");
+                        return 42;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getInt(null), 42, "deferred int error"
+        );
+        {
+            final RuntimeConstFunction f = RuntimeConstFunction.newInstance(new IntFunction() {
+                @Override
+                public int getInt(Record rec) {
+                    throw ImplicitCastException.inconvertibleValue("bad_widen", ColumnType.STRING, ColumnType.INT);
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+            });
+            try {
+                f.init(null, sqlExecutionContext);
+                try {
+                    f.getLong(null);
+                    fail("expected ImplicitCastException from getLong()");
+                } catch (ImplicitCastException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "bad_widen");
+                }
+                try {
+                    f.getDouble(null);
+                    fail("expected ImplicitCastException from getDouble()");
+                } catch (ImplicitCastException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "bad_widen");
+                }
+            } finally {
+                f.close();
+            }
+        }
+
+        // LONG
+        assertDeferredErrorLifecycle(
+                new LongFunction() {
+                    @Override
+                    public long getLong(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.LONG, "bad_long", "deferred long error");
+                        return 9_000_000_000L;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getLong(null), 9_000_000_000L, "deferred long error"
+        );
+
+        // FLOAT
+        assertDeferredErrorLifecycle(
+                new FloatFunction() {
+                    @Override
+                    public float getFloat(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.FLOAT, "bad_float", "deferred float error");
+                        return 1.5f;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getFloat(null), 1.5f, "deferred float error"
+        );
+
+        // DOUBLE
+        assertDeferredErrorLifecycle(
+                new DoubleFunction() {
+                    @Override
+                    public double getDouble(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.DOUBLE, "bad_double", "deferred double error");
+                        return 2.5;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getDouble(null), 2.5, "deferred double error"
+        );
+
+        // DATE
+        assertDeferredErrorLifecycle(
+                new DateFunction() {
+                    @Override
+                    public long getDate(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.DATE, "bad_date", "deferred date error");
+                        return 1_700_000_000_000L;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getDate(null), 1_700_000_000_000L, "deferred date error"
+        );
+
+        // TIMESTAMP
+        assertDeferredErrorLifecycle(
+                new TimestampFunction(ColumnType.TIMESTAMP_NANO) {
+                    @Override
+                    public long getTimestamp(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.TIMESTAMP_NANO, "bad_ts", "deferred ts error");
+                        return 555_000_000L;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getTimestamp(null), 555_000_000L, "deferred ts error"
+        );
+
+        // IPv4
+        assertDeferredErrorLifecycle(
+                new IPv4Function() {
+                    @Override
+                    public int getIPv4(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.IPv4, "bad_ip", "deferred ip error");
+                        return 0x7f000001;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getIPv4(null), 0x7f000001, "deferred ip error"
+        );
+
+        // GEOBYTE
+        assertDeferredErrorLifecycle(
+                new GeoByteFunction(ColumnType.getGeoHashTypeWithBits(5)) {
+                    @Override
+                    public byte getGeoByte(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.GEOBYTE, "bad_gb", "deferred gb error");
+                        return (byte) 9;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getGeoByte(null), (byte) 9, "deferred gb error"
+        );
+
+        // GEOSHORT
+        assertDeferredErrorLifecycle(
+                new GeoShortFunction(ColumnType.getGeoHashTypeWithBits(12)) {
+                    @Override
+                    public short getGeoShort(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.GEOSHORT, "bad_gs", "deferred gs error");
+                        return (short) 42;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getGeoShort(null), (short) 42, "deferred gs error"
+        );
+
+        // GEOINT
+        assertDeferredErrorLifecycle(
+                new GeoIntFunction(ColumnType.getGeoHashTypeWithBits(24)) {
+                    @Override
+                    public int getGeoInt(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.GEOINT, "bad_gi", "deferred gi error");
+                        return 12_345;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getGeoInt(null), 12_345, "deferred gi error"
+        );
+
+        // GEOLONG
+        assertDeferredErrorLifecycle(
+                new GeoLongFunction(ColumnType.getGeoHashTypeWithBits(40)) {
+                    @Override
+                    public long getGeoLong(Record rec) {
+                        maybeThrowDeferred(mode[0], ++reads[0], ColumnType.GEOLONG, "bad_gl", "deferred gl error");
+                        return 123_456_789L;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return true;
+                    }
+                },
+                mode, reads, f -> f.getGeoLong(null), 123_456_789L, "deferred gl error"
+        );
+
+        // UUID: throwing on lo, throwing on hi, non-deferrable NPE, and recovery on re-init
+        {
+            final int[] uuidMode = {0}; // 0=lo throws, 1=hi throws, 2=valid, 3=NPE
+            final int[] uuidReads = {0};
+            final RuntimeConstFunction f = RuntimeConstFunction.newInstance(new UuidFunction() {
+                @Override
+                public long getLong128Hi(Record rec) {
+                    uuidReads[0]++;
+                    if (uuidMode[0] == 1) {
+                        throw CairoException.nonCritical().put("deferred uuid hi");
+                    }
+                    if (uuidMode[0] == 3) {
+                        throw new NullPointerException("uuid bug");
+                    }
+                    return 0x1122334455667788L;
+                }
+
+                @Override
+                public long getLong128Lo(Record rec) {
+                    uuidReads[0]++;
+                    if (uuidMode[0] == 0) {
+                        throw ImplicitCastException.inconvertibleValue("bad_uuid_lo", ColumnType.STRING, ColumnType.UUID);
+                    }
+                    return 0x8877665544332211L;
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+            });
+            try {
+                // lo throws in init -> deferred; hi still delegates cleanly, lo throws fresh errors
+                uuidMode[0] = 0;
+                f.init(null, sqlExecutionContext);
+                assertEquals(0x1122334455667788L, f.getLong128Hi(null));
+                ImplicitCastException first = null;
+                try {
+                    f.getLong128Lo(null);
+                    fail("expected ImplicitCastException from getLong128Lo");
+                } catch (ImplicitCastException e) {
+                    first = e;
+                    TestUtils.assertContains(e.getFlyweightMessage(), "bad_uuid_lo");
+                }
+                try {
+                    f.getLong128Lo(null);
+                    fail("expected fresh ImplicitCastException");
+                } catch (ImplicitCastException second) {
+                    assertNotSame(first, second);
+                }
+
+                // hi throws in init -> deferred; lo delegates cleanly, hi throws
+                uuidMode[0] = 1;
+                f.init(null, sqlExecutionContext);
+                assertEquals(0x8877665544332211L, f.getLong128Lo(null));
+                try {
+                    f.getLong128Hi(null);
+                    fail("expected CairoException from getLong128Hi");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "deferred uuid hi");
+                }
+
+                // valid re-init clears hasInitError and caches both halves
+                uuidMode[0] = 2;
+                uuidReads[0] = 0;
+                f.init(null, sqlExecutionContext);
+                assertEquals(2, uuidReads[0]);
+                assertEquals(0x8877665544332211L, f.getLong128Lo(null));
+                assertEquals(0x1122334455667788L, f.getLong128Hi(null));
+                assertEquals(2, uuidReads[0]);
+
+                // non-deferrable NPE propagates directly from init()
+                uuidMode[0] = 3;
+                try {
+                    f.init(null, sqlExecutionContext);
+                    fail("expected NullPointerException from init()");
+                } catch (NullPointerException expected) {
+                    assertEquals("uuid bug", expected.getMessage());
+                }
+            } finally {
+                f.close();
+            }
+        }
+    }
+
+    @Test
+    public void testIsDeferrableRuntimeErrorClassification() throws SqlException {
+        // Deferrable value/data errors
+        assertTrue(RuntimeConstFunction.isDeferrableRuntimeError(
+                ImplicitCastException.inconvertibleValue("bad", ColumnType.STRING, ColumnType.INT)
+        ));
+        assertTrue(RuntimeConstFunction.isDeferrableRuntimeError(new UnsupportedOperationException("width mismatch")));
+        assertTrue(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.nonCritical().put("out of bounds")));
+        assertTrue(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.malformedUtf8().put("bad utf8")));
+        assertTrue(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.schemaMismatch().put("bad schema")));
+
+        // Non-deferrable CairoExceptions: non-NON_CRITICAL errnos (including non-critical table errors)
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.critical(1).put("io")));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(
+                CairoException.tableDropped(new TableToken("t", "t", null, 1, false, false, false))
+        ));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.tableDoesNotExist("t")));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.partitionManipulationRecoverable().put("p")));
+
+        // Non-deferrable CairoException flags on NON_CRITICAL errno
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.nonCritical().setOutOfMemory(true).put("oom")));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.queryTimedOut()));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.nonCritical().setCancellation(true).put("cancelled")));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.authorization().put("denied")));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.readOnlyAccess()));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(
+                CairoException.dataSyncFailureCarry(CairoException.NON_CRITICAL, "fsync")
+        ));
+        final CairoException housekeeping = CairoException.nonCritical().put("housekeeping");
+        housekeeping.setHousekeeping(true);
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(housekeeping));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(CairoException.preferencesOutOfDate(1, 2)));
+
+        // Non-deferrable programming errors
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(new NullPointerException("bug")));
+        assertFalse(RuntimeConstFunction.isDeferrableRuntimeError(new IllegalStateException("bug")));
+
+        // arg.init() errors (SqlException and RuntimeException) stay outside the try block and
+        // propagate directly from init(); java.lang.Error also propagates untouched.
+        final RuntimeConstFunction sqlExFn = RuntimeConstFunction.newInstance(new IntFunction() {
+            @Override
+            public int getInt(Record rec) {
+                return 0;
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+                throw SqlException.$(0, "init failed");
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return true;
+            }
+        });
+        try {
+            sqlExFn.init(null, sqlExecutionContext);
+            fail("expected SqlException from arg.init()");
+        } catch (SqlException expected) {
+            TestUtils.assertContains(expected.getFlyweightMessage(), "init failed");
+        } finally {
+            sqlExFn.close();
+        }
+
+        final RuntimeConstFunction runtimeInitExFn = RuntimeConstFunction.newInstance(new IntFunction() {
+            @Override
+            public int getInt(Record rec) {
+                return 0;
+            }
+
+            @Override
+            public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                throw ImplicitCastException.inconvertibleValue("from_init", ColumnType.STRING, ColumnType.INT);
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return true;
+            }
+        });
+        try {
+            runtimeInitExFn.init(null, sqlExecutionContext);
+            fail("expected ImplicitCastException from arg.init() not to be caught");
+        } catch (ImplicitCastException expected) {
+            TestUtils.assertContains(expected.getFlyweightMessage(), "from_init");
+        } finally {
+            runtimeInitExFn.close();
+        }
+
+        final RuntimeConstFunction errorFn = RuntimeConstFunction.newInstance(new IntFunction() {
+            @Override
+            public int getInt(Record rec) {
+                throw new AssertionError("fatal error");
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return true;
+            }
+        });
+        try {
+            errorFn.init(null, sqlExecutionContext);
+            fail("expected AssertionError from init()");
+        } catch (AssertionError expected) {
+            assertEquals("fatal error", expected.getMessage());
+        } finally {
+            errorFn.close();
+        }
+    }
+
+    @Test
+    public void testEndToEndGuardedThrowingSubtreesNotEvaluatedInInit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO t VALUES (0), (0)");
+            execute("CREATE TABLE empty_t (x INT)");
+
+            // CASE WHEN: direct boundary, nested inner boundary, and second WHEN with STRING bind
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "not_a_number");
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0 ELSE (1 + $1) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0 ELSE (x + (1 + $1)) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0 WHEN (1 + $1) > 0 THEN 1 ELSE 2 END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+
+            // SWITCH and COALESCE (direct and nested)
+            assertQuery("SELECT CASE x WHEN 0 THEN 0 ELSE (1 + $1) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+            assertQuery("SELECT coalesce(x, 1 + $1) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+            assertQuery("SELECT coalesce(x, x + (1 + $1)) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+
+            // AND and OR short-circuit (direct and nested)
+            assertQuery("SELECT x FROM t WHERE x = 1 AND (1 + $1) > 0")
+                    .noLeakCheck()
+                    .returns("x\n");
+            assertQuery("SELECT x FROM t WHERE x = 1 AND x < (1 + $1)")
+                    .noLeakCheck()
+                    .returns("x\n");
+            assertQuery("SELECT x FROM t WHERE x = 0 OR (1 + $1) > 0")
+                    .noLeakCheck()
+                    .returns("x\n0\n0\n");
+            assertQuery("SELECT x FROM t WHERE x = 0 OR x < (1 + $1)")
+                    .noLeakCheck()
+                    .returns("x\n0\n0\n");
+
+            // Empty table (0 rows) must not throw from folded runtime constants
+            assertQuery("SELECT x FROM empty_t WHERE x < (1 + $1)")
+                    .noLeakCheck()
+                    .returns("x\n");
+            assertQuery("SELECT x + (1 + $1) r FROM empty_t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n");
+
+            // CHAR -> INT cast in guarded CASE
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'a');
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0 ELSE cast($1 AS int) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+
+            // Column-guarded CASE with bind guard
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "str");
+            bindVariableService.setChar(1, 'a');
+            assertQuery("SELECT CASE WHEN x = 1 AND $1 = 'int' THEN cast($2 AS int) ELSE 0 END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+
+            // Out-of-range TIMESTAMP -> TIMESTAMP_NS cast in guarded CASE
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 253_402_214_400_000_000L);
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0::timestamp_ns ELSE cast($1 AS timestamp_ns) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n1970-01-01T00:00:00.000000000Z\n1970-01-01T00:00:00.000000000Z\n");
+
+            // Non-critical CairoException: dim_length out of bounds
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0 ELSE dim_length(ARRAY[1.0], $1 + 1) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+            assertQuery("SELECT x FROM t WHERE x = 1 AND dim_length(ARRAY[1.0], $1 + 1) > 0")
+                    .noLeakCheck()
+                    .returns("x\n");
+
+            // Non-critical CairoException: dateadd with null stride
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0::timestamp ELSE dateadd($1, null::int, now()) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n1970-01-01T00:00:00.000000Z\n1970-01-01T00:00:00.000000Z\n");
+
+            // No bind variables at all (now() is runtime constant)
+            bindVariableService.clear();
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0 ELSE (1 + cast(now() AS string)) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n0\n0\n");
+            assertQuery("SELECT CASE WHEN x = 0 THEN 0::timestamp_ns ELSE cast(dateadd('y', 1000, now()) AS timestamp_ns) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\n1970-01-01T00:00:00.000000000Z\n1970-01-01T00:00:00.000000000Z\n");
+            assertQuery("SELECT x FROM t WHERE x = 1 AND (1 + cast(now() AS string)) > 0")
+                    .noLeakCheck()
+                    .returns("x\n");
+
+            // DECIMAL overflow and division by zero inside foldable BOOLEAN comparisons
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 999);
+            assertQuery("SELECT CASE WHEN x = 0 THEN false ELSE (cast($1 AS decimal(2, 0)) > 0) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\nfalse\nfalse\n");
+            assertQuery("SELECT x FROM t WHERE x = 1 AND cast($1 AS decimal(2, 0)) > 0")
+                    .noLeakCheck()
+                    .returns("x\n");
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQuery("SELECT CASE WHEN x = 0 THEN false ELSE (1m / cast($1 AS decimal(10, 0)) > 0m) END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("r\nfalse\nfalse\n");
+
+            // Reached branches must still throw their exact runtime errors
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "bad_reached");
+            assertQueryThrows("SELECT CASE WHEN x = 1 THEN 0 ELSE (1 + $1) END r FROM t", ImplicitCastException.class, "bad_reached");
+            assertQueryThrows("SELECT x FROM t WHERE x = 0 AND (1 + $1) > 0", ImplicitCastException.class, "bad_reached");
+            assertQueryThrows("SELECT x FROM t WHERE x = 1 OR x < (1 + $1)", ImplicitCastException.class, "bad_reached");
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertQueryThrows("SELECT CASE WHEN x = 1 THEN 0 ELSE dim_length(ARRAY[1.0], $1 + 1) END r FROM t", CairoException.class, "array dimension out of bounds");
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQueryThrows("SELECT CASE WHEN x = 1 THEN false ELSE (1m / cast($1 AS decimal(10, 0)) > 0m) END r FROM t", CairoException.class, "Division by zero");
+
+            // Rebinding a single compiled factory across bad -> good -> bad2
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "bad_first");
+            try (RecordCursorFactory factory = select("SELECT CASE WHEN x = 1 THEN 0 ELSE (1 + $1) END r FROM t")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                    fail("expected ImplicitCastException for bad_first");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "bad_first");
+                }
+
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "41");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                }
+                TestUtils.assertEquals("r\n42\n42\n", sink);
+
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "bad_second");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                    fail("expected ImplicitCastException for bad_second");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "bad_second");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testEndToEndParallelFilterAndGroupByDeferThrowingSubtree() throws Exception {
+        final WorkerPool pool = new WorkerPool(() -> 4);
+        TestUtils.execute(
+                pool,
+                (engine, compiler, sqlExecutionContext) -> {
+                    engine.execute(
+                            "CREATE TABLE t AS (" +
+                                    "  SELECT (x * 1_000_000)::timestamp ts, (x % 4)::int k, x::int v" +
+                                    "  FROM long_sequence(1000)" +
+                                    ") TIMESTAMP(ts) PARTITION BY NONE",
+                            sqlExecutionContext
+                    );
+
+                    // Prove parallel Async Filter and Async Group By engage for these shapes
+                    sqlExecutionContext.getBindVariableService().clear();
+                    sqlExecutionContext.getBindVariableService().setStr(0, "not_a_number");
+
+                    assertQuery("SELECT v FROM t WHERE v < 0 AND v < (1 + $1)")
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .withPlanContaining("Async")
+                            .returns("v\n");
+
+                    assertQuery("SELECT k, sum(CASE WHEN v > 0 THEN v ELSE (1 + $1) END) s FROM t ORDER BY k")
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .withPlanContaining("Async Group By")
+                            .expectSize()
+                            .returns("""
+                                    k\ts
+                                    0\t125500
+                                    1\t124750
+                                    2\t125000
+                                    3\t125250
+                                    """);
+
+                    // When the branch IS reached across 4 parallel workers, each worker throws a
+                    // fresh ImplicitCastException (no shared mutable Throwable / self-suppression).
+                    try (RecordCursorFactory factory = compiler.compile("SELECT v FROM t WHERE v > 0 AND v < (1 + $1)", sqlExecutionContext).getRecordCursorFactory()) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                // consume
+                            }
+                            fail("expected ImplicitCastException on reached parallel filter");
+                        } catch (ImplicitCastException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "not_a_number");
+                        }
+                    }
+
+                    // Engine remains healthy after parallel failure
+                    sqlExecutionContext.getBindVariableService().clear();
+                    sqlExecutionContext.getBindVariableService().setStr(0, "3");
+                    assertQuery("SELECT v FROM t WHERE v > 0 AND v < (1 + $1) ORDER BY v")
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .returns("v\n1\n2\n3\n");
+                },
+                configuration,
+                LOG
+        );
+    }
+
     private void assertCachedRoundTrip(Function arg, int[] counter, ValueReader reader, Object expected) throws SqlException {
         assertCachedRoundTrip(arg, counter, reader, expected, 1);
     }
@@ -1244,6 +1987,106 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
             assertEquals("runtime-constant value must be cached, not re-evaluated per row", afterInit, counter[0]);
         } finally {
             f.close();
+        }
+    }
+
+    private void assertDeferredErrorLifecycle(
+            Function arg,
+            int[] mode,
+            int[] reads,
+            ValueReader reader,
+            Object validExpected,
+            String cairoErrorMsg
+    ) throws SqlException {
+        final RuntimeConstFunction f = RuntimeConstFunction.newInstance(arg);
+        try {
+            // 1. Deferrable ImplicitCastException in init() -> deferred until getter runs
+            mode[0] = 0;
+            reads[0] = 0;
+            f.init(null, sqlExecutionContext);
+            assertEquals(1, reads[0]);
+            ImplicitCastException first;
+            try {
+                reader.read(f);
+                fail("expected ImplicitCastException");
+                return;
+            } catch (ImplicitCastException e) {
+                first = e;
+            }
+            try {
+                reader.read(f);
+                fail("expected fresh ImplicitCastException on second read");
+            } catch (ImplicitCastException second) {
+                assertNotSame("each read must throw a fresh exception", first, second);
+            }
+
+            // 2. Deferrable non-critical CairoException in init() -> deferred until getter runs
+            mode[0] = 1;
+            f.init(null, sqlExecutionContext);
+            try {
+                reader.read(f);
+                fail("expected CairoException");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), cairoErrorMsg);
+            }
+
+            // 3. Subsequent valid re-init() clears hasInitError and caches the value
+            mode[0] = 2;
+            reads[0] = 0;
+            f.init(null, sqlExecutionContext);
+            assertEquals(1, reads[0]);
+            for (int i = 0; i < 8; i++) {
+                assertEquals(validExpected, reader.read(f));
+            }
+            assertEquals(1, reads[0]);
+
+            // 4. Non-deferrable RuntimeException propagates immediately from init()
+            mode[0] = 3;
+            try {
+                f.init(null, sqlExecutionContext);
+                fail("expected NullPointerException from init()");
+            } catch (NullPointerException expected) {
+                assertEquals("bug", expected.getMessage());
+            }
+
+            // 5. Degenerate arg that throws once in init() then succeeds on getter returns live value
+            mode[0] = 4;
+            reads[0] = 0;
+            f.init(null, sqlExecutionContext);
+            assertEquals(validExpected, reader.read(f));
+        } finally {
+            f.close();
+        }
+    }
+
+    private void assertQueryThrows(String sql, Class<? extends Throwable> expectedClass, String expectedMsg) throws Exception {
+        try (RecordCursorFactory factory = select(sql)) {
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                println(factory, cursor);
+            }
+            fail("Expected " + expectedClass.getSimpleName() + " for: " + sql);
+        } catch (Throwable t) {
+            if (!expectedClass.isInstance(t)) {
+                throw new AssertionError("Expected " + expectedClass.getSimpleName() + " for: " + sql + ", got " + t, t);
+            }
+            if (expectedMsg != null) {
+                TestUtils.assertContains(t.getMessage(), expectedMsg);
+            }
+        }
+    }
+
+    private static void maybeThrowDeferred(int mode, int readCount, int type, String tag, String cairoMsg) {
+        switch (mode) {
+            case 0 -> throw ImplicitCastException.inconvertibleValue(tag, ColumnType.STRING, type);
+            case 1 -> throw CairoException.nonCritical().put(cairoMsg);
+            case 3 -> throw new NullPointerException("bug");
+            case 4 -> {
+                if (readCount == 1) {
+                    throw ImplicitCastException.inconvertibleValue("once", ColumnType.STRING, type);
+                }
+            }
+            default -> {
+            }
         }
     }
 

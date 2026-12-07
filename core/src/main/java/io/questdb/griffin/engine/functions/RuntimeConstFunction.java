@@ -24,7 +24,9 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -50,6 +52,12 @@ import io.questdb.std.ObjList;
  * <p>
  * Every subclass is read-only after init(), so it inherits the argument's thread-safety
  * ({@link UnaryFunction#isThreadSafe()}) and a single instance serves every parallel worker.
+ * When evaluating the argument in {@code init()} throws a deferrable runtime error (see
+ * {@link #isDeferrableRuntimeError(RuntimeException)}), the wrapper records {@code hasInitError}
+ * and returns normally; if a row actually reaches the getter, the getter delegates to
+ * {@code arg.getXxx(null)} so each reaching thread raises a fresh exception and unreached guarded
+ * branches (e.g. {@code CASE}, {@code COALESCE}, short-circuit {@code AND}/{@code OR}, or empty
+ * inputs) never fail prematurely.
  * <p>
  * Transparent in plans ({@link #toPlan(PlanSink)} delegates to the argument).
  */
@@ -82,6 +90,29 @@ public interface RuntimeConstFunction extends UnaryFunction {
                 }
             }
         }
+    }
+
+    /**
+     * Returns true when a runtime failure thrown by evaluating a folded subtree in {@code init()}
+     * represents a data/value error that short-circuiting or an empty input could have avoided.
+     * Fatal, resource, security, cancellation, and programming errors propagate immediately from
+     * {@code init()}.
+     */
+    static boolean isDeferrableRuntimeError(RuntimeException e) {
+        if (e instanceof ImplicitCastException || e instanceof UnsupportedOperationException) {
+            return true;
+        }
+        if (e instanceof CairoException ce) {
+            return ce.getErrno() == CairoException.NON_CRITICAL
+                    && !ce.isOutOfMemory()
+                    && !ce.isInterruption()
+                    && !ce.isCancellation()
+                    && !ce.isAuthorizationError()
+                    && !ce.isDataSyncFailure()
+                    && !ce.isHousekeeping()
+                    && !ce.isPreferencesOutOfDateError();
+        }
+        return false;
     }
 
     /**
@@ -217,6 +248,7 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
     final class BooleanRuntimeConstFunction extends BooleanFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private boolean value;
 
         BooleanRuntimeConstFunction(Function arg) {
@@ -230,18 +262,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public boolean getBool(Record rec) {
+            if (hasInitError) {
+                return arg.getBool(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getBool(null);
+            try {
+                value = arg.getBool(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class ByteRuntimeConstFunction extends ByteFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private byte value;
 
         ByteRuntimeConstFunction(Function arg) {
@@ -255,18 +299,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public byte getByte(Record rec) {
+            if (hasInitError) {
+                return arg.getByte(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getByte(null);
+            try {
+                value = arg.getByte(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class CharRuntimeConstFunction extends CharFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private char value;
 
         CharRuntimeConstFunction(Function arg) {
@@ -280,18 +336,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public char getChar(Record rec) {
+            if (hasInitError) {
+                return arg.getChar(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getChar(null);
+            try {
+                value = arg.getChar(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class DateRuntimeConstFunction extends DateFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private long value;
 
         DateRuntimeConstFunction(Function arg) {
@@ -305,18 +373,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public long getDate(Record rec) {
+            if (hasInitError) {
+                return arg.getDate(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getDate(null);
+            try {
+                value = arg.getDate(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class DoubleRuntimeConstFunction extends DoubleFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private double value;
 
         DoubleRuntimeConstFunction(Function arg) {
@@ -330,18 +410,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public double getDouble(Record rec) {
+            if (hasInitError) {
+                return arg.getDouble(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getDouble(null);
+            try {
+                value = arg.getDouble(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class FloatRuntimeConstFunction extends FloatFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private float value;
 
         FloatRuntimeConstFunction(Function arg) {
@@ -355,18 +447,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public float getFloat(Record rec) {
+            if (hasInitError) {
+                return arg.getFloat(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getFloat(null);
+            try {
+                value = arg.getFloat(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class GeoByteRuntimeConstFunction extends GeoByteFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private byte value;
 
         GeoByteRuntimeConstFunction(Function arg) {
@@ -381,18 +485,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public byte getGeoByte(Record rec) {
+            if (hasInitError) {
+                return arg.getGeoByte(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getGeoByte(null);
+            try {
+                value = arg.getGeoByte(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class GeoIntRuntimeConstFunction extends GeoIntFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private int value;
 
         GeoIntRuntimeConstFunction(Function arg) {
@@ -407,18 +523,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public int getGeoInt(Record rec) {
+            if (hasInitError) {
+                return arg.getGeoInt(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getGeoInt(null);
+            try {
+                value = arg.getGeoInt(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class GeoLongRuntimeConstFunction extends GeoLongFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private long value;
 
         GeoLongRuntimeConstFunction(Function arg) {
@@ -433,18 +561,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public long getGeoLong(Record rec) {
+            if (hasInitError) {
+                return arg.getGeoLong(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getGeoLong(null);
+            try {
+                value = arg.getGeoLong(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class GeoShortRuntimeConstFunction extends GeoShortFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private short value;
 
         GeoShortRuntimeConstFunction(Function arg) {
@@ -459,18 +599,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public short getGeoShort(Record rec) {
+            if (hasInitError) {
+                return arg.getGeoShort(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getGeoShort(null);
+            try {
+                value = arg.getGeoShort(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class IPv4RuntimeConstFunction extends IPv4Function implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private int value;
 
         IPv4RuntimeConstFunction(Function arg) {
@@ -484,18 +636,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public int getIPv4(Record rec) {
+            if (hasInitError) {
+                return arg.getIPv4(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getIPv4(null);
+            try {
+                value = arg.getIPv4(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class IntRuntimeConstFunction extends IntFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private int value;
 
         IntRuntimeConstFunction(Function arg) {
@@ -509,23 +673,35 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public int getInt(Record rec) {
+            if (hasInitError) {
+                return arg.getInt(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
             // The cached int determines every other width: this class inherits
             // IntFunction.getLong(), which is Numbers.intToLong(getInt()), so one evaluation of the
-            // runtime-constant subtree suffices. The field is written only here, preserving the
-            // thread safety the interface javadoc relies on. NULL flows through unchanged, since
+            // runtime-constant subtree suffices. This method writes the fields only here, preserving
+            // the thread safety the interface javadoc relies on. NULL flows through unchanged, since
             // Numbers.intToLong maps INT_NULL to LONG_NULL.
-            value = arg.getInt(null);
+            try {
+                value = arg.getInt(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class LongRuntimeConstFunction extends LongFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private long value;
 
         LongRuntimeConstFunction(Function arg) {
@@ -539,18 +715,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public long getLong(Record rec) {
+            if (hasInitError) {
+                return arg.getLong(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getLong(null);
+            try {
+                value = arg.getLong(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class ShortRuntimeConstFunction extends ShortFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private short value;
 
         ShortRuntimeConstFunction(Function arg) {
@@ -564,18 +752,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public short getShort(Record rec) {
+            if (hasInitError) {
+                return arg.getShort(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getShort(null);
+            try {
+                value = arg.getShort(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class TimestampRuntimeConstFunction extends TimestampFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private long value;
 
         TimestampRuntimeConstFunction(Function arg) {
@@ -590,18 +790,30 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public long getTimestamp(Record rec) {
+            if (hasInitError) {
+                return arg.getTimestamp(null);
+            }
             return value;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            value = arg.getTimestamp(null);
+            try {
+                value = arg.getTimestamp(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 
     final class UuidRuntimeConstFunction extends UuidFunction implements RuntimeConstFunction {
         private final Function arg;
+        private boolean hasInitError;
         private long hi;
         private long lo;
 
@@ -616,19 +828,33 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public long getLong128Hi(Record rec) {
+            if (hasInitError) {
+                return arg.getLong128Hi(null);
+            }
             return hi;
         }
 
         @Override
         public long getLong128Lo(Record rec) {
+            if (hasInitError) {
+                return arg.getLong128Lo(null);
+            }
             return lo;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            hasInitError = false;
             arg.init(symbolTableSource, executionContext);
-            lo = arg.getLong128Lo(null);
-            hi = arg.getLong128Hi(null);
+            try {
+                lo = arg.getLong128Lo(null);
+                hi = arg.getLong128Hi(null);
+            } catch (RuntimeException e) {
+                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
+                    throw e;
+                }
+                hasInitError = true;
+            }
         }
     }
 }

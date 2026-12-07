@@ -1839,6 +1839,42 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .returns("k\tk1\n");
+            // Composite runtime-constant (1 + $1) folds via RuntimeConstFunction; empty or guarded
+            // outer joins must still return 0 rows without throwing in init().
+            assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b_empty b ON a.k = b.k WHERE a.x < (1 + $1)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("k\tk1\n");
+            assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.k IS NOT NULL AND a.x < (1 + $1)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("k\tk1\n");
+            assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE CASE WHEN a.x IS NOT NULL THEN a.x < (1 + $1) ELSE false END")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("k\tk1\n");
+
+            // Conditional Filter with guarded composite runtime-constant: when $2 = 1 rejects the
+            // NULL row, short-circuiting skips (1 + $1) on both the probe and real rows; when $2 is
+            // NULL, the NULL-extended row reaches (1 + $1) and throws ImplicitCastException.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "not_a_number");
+            bindVariableService.setInt(1, 1);
+            assertQuery("SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.k = $2 AND a.x < (1 + $1)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Conditional Filter")
+                    .returns("k\tk1\n");
+            bindVariableService.setInt(1, Numbers.INT_NULL);
+            assertThrowsImplicitCast("SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.k = $2 AND a.x < (1 + $1)");
+
+            // SqlCodeGenerator.conjoin() path (compileAndPruneDirectScanFilter splits AND)
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "not_a_number");
+            assertQuery("SELECT sub.k, b.k FROM (SELECT * FROM a_unmatched WHERE k = 1 AND (1 + $1) > 0) sub RIGHT JOIN b ON sub.k = b.k WHERE sub.x = 10")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("k\tk1\n");
 
             // Safe controls still downgrade to Hash Join Light unconditionally (no Conditional Filter)
             bindVariableService.clear();
