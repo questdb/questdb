@@ -671,6 +671,11 @@ public class UnionSymbolCastRecordCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return baseCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return baseCursor.size();
         }

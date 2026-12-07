@@ -87,8 +87,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final RecordCursor baseCursor = base.getCursor(executionContext);
         try {
-            cursor.of(baseCursor, executionContext);
-            if (cursor.canUseReversePageFrameScan(base) && executionContext.getCairoEngine() != null) {
+            final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
+            cursor.of(baseCursor, executionContext, supportsReverseScan);
+            if (cursor.canUseReversePageFrameScan(supportsReverseScan)) {
                 final long tailSkip = -cursor.hi;
                 final long take = cursor.hi - cursor.lo;
                 final boolean baseDescending = base.getScanDirection() == SCAN_DIRECTION_BACKWARD;
@@ -117,7 +118,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     }
                 }
                 final RecordCursor reopenedBase = base.getCursor(executionContext);
-                cursor.of(reopenedBase, executionContext);
+                cursor.of(reopenedBase, executionContext, false);
             }
             return cursor;
         } catch (Throwable th) {
@@ -388,18 +389,18 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             return baseRowsToTake != -1;
         }
 
-        private boolean canUseReversePageFrameScan(RecordCursorFactory baseFactory) {
-            if (isBaseSizeKnown() || areBoundsResolved()) {
-                return false;
-            }
+        private boolean canUseReversePageFrameScan(boolean supportsReverseScan) {
+            return supportsReverseScan
+                    && !isBaseSizeKnown()
+                    && !areBoundsResolved()
+                    && hasReverseScanBounds();
+        }
+
+        private boolean hasReverseScanBounds() {
             if (lo >= 0 || hi > 0 || lo >= hi || lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
                 return false;
             }
-            final long take = hi - lo;
-            if (take <= 0) {
-                return false;
-            }
-            return baseFactory.supportsReversePageFrameScan();
+            return hi - lo > 0;
         }
 
         private void ensureBoundsResolved() {
@@ -428,17 +429,26 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             return baseSize >= 0;
         }
 
-        private void resolveBoundsCheap() {
+        private void resolveBoundsCheap(boolean supportsReverseScan) {
             if (lo == hi) {
                 // There's either a single zero argument (LIMIT 0) or two equal arguments (LIMIT n, n).
                 // In both cases the result is an empty cursor.
                 size = baseRowsToSkip = baseRowsToTake = 0;
                 return;
             }
-            baseSize = base.size();
             if (lo >= 0 && hi >= 0) {
+                if (base.isSizeCheap()) {
+                    baseSize = base.size();
+                }
                 resolveBoundsTail(lo, hi);
-            } else if (baseSize >= 0) {
+                return;
+            }
+            if (supportsReverseScan && hasReverseScanBounds() && !base.isSizeCheap()) {
+                // Avoid O(P) base.size() on Delta tables; getCursor() will switch to reverse scan.
+                return;
+            }
+            baseSize = base.size();
+            if (baseSize >= 0) {
                 resolveBoundsFromNegativeArgs();
             }
         }
@@ -480,7 +490,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
-        void of(RecordCursor base, SqlExecutionContext executionContext) throws SqlException {
+        void of(RecordCursor base, SqlExecutionContext executionContext, boolean supportsReverseScan) throws SqlException {
             this.base = base;
             this.circuitBreaker = executionContext.getCircuitBreaker();
 
@@ -513,7 +523,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             baseRowsToTake = -1;
             remaining = -1;
             counter.clear();
-            resolveBoundsCheap();
+            resolveBoundsCheap(supportsReverseScan);
         }
     }
 

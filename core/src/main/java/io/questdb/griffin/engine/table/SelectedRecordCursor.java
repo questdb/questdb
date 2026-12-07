@@ -138,6 +138,11 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
     }

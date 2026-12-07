@@ -219,6 +219,17 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     boolean hasNext();
 
     /**
+     * Returns whether {@link #size()} can answer in O(1) from already-loaded metadata
+     * without opening partitions or doing catalog I/O. Cursors whose {@link #size()} walks
+     * per-partition state (such as tables with cold Delta partitions) return {@code false}
+     * so callers like {@code LIMIT} that do not strictly need the total row count can avoid
+     * O(P) work.
+     */
+    default boolean isSizeCheap() {
+        return true;
+    }
+
+    /**
      * Indicates whether this cursor is using an index for data access.
      * <p>
      * Index usage typically provides faster access patterns and more efficient

@@ -2304,6 +2304,59 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSizeSkipsHasInexactFramesWhenUnknownOrNonEntity() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            final int[] hasInexactCalls = {0};
+            final SyntheticInexactFrameCursor unknownSizeCursor = new SyntheticInexactFrameCursor(false, true) {
+                @Override
+                public boolean hasInexactFrames() {
+                    hasInexactCalls[0]++;
+                    return true;
+                }
+
+                @Override
+                public long size() {
+                    return -1;
+                }
+            };
+            try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                    configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                cursor.of(unknownSizeCursor, sqlExecutionContext);
+                Assert.assertFalse(cursor.isSizeCheap());
+                Assert.assertEquals(-1, cursor.size());
+                Assert.assertEquals("size() < 0 must short-circuit before hasInexactFrames()", 0, hasInexactCalls[0]);
+            }
+
+            final SyntheticInexactFrameCursor positiveSizeCursor = new SyntheticInexactFrameCursor(false, true) {
+                @Override
+                public boolean hasInexactFrames() {
+                    hasInexactCalls[0]++;
+                    return true;
+                }
+
+                @Override
+                public long size() {
+                    return 42;
+                }
+            };
+            try (PageFrameRecordCursorImpl nonEntityCursor = new PageFrameRecordCursorImpl(
+                    configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), false, null)) {
+                nonEntityCursor.of(positiveSizeCursor, sqlExecutionContext);
+                Assert.assertEquals(-1, nonEntityCursor.size());
+                Assert.assertEquals("non-entity cursor must short-circuit before hasInexactFrames()", 0, hasInexactCalls[0]);
+            }
+            try (PageFrameRecordCursorImpl entityCursor = new PageFrameRecordCursorImpl(
+                    configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                entityCursor.of(positiveSizeCursor, sqlExecutionContext);
+                Assert.assertEquals(-1, entityCursor.size());
+                Assert.assertEquals("entity cursor with size >= 0 still checks hasInexactFrames()", 1, hasInexactCalls[0]);
+            }
+        });
+    }
+
+    @Test
     public void testInexactKeysOnlyCountRowsAndBackwardZeroReadSkip() throws Exception {
         assertMemoryLeak(() -> {
             final int frameRows = 100;

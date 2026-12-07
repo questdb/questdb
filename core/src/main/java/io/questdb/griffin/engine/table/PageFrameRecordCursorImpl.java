@@ -207,6 +207,11 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return frameCursor == null || !frameCursor.hasCustomFrames();
+    }
+
+    @Override
     public boolean isUsingIndex() {
         return rowCursorFactory.isUsingIndex();
     }
@@ -249,10 +254,14 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         // Same gate as calculateSize() and skipRows(): pushdown pruning drops whole
         // non-matching parquet row groups, so frameCursor.size() reports physical rows
         // the cursor never yields. Report unknown size instead of that over-count.
-        if (frameCursor.hasActivePushdownFilter() || frameCursor.hasInexactFrames()) {
+        // Check entityCursor and frameCursor.size() before hasInexactFrames() so
+        // interval scans (whose size() is always -1) and non-entity cursors never open
+        // or bind Delta partition states just to return -1.
+        if (!entityCursor || frameCursor.hasActivePushdownFilter()) {
             return -1;
         }
-        return entityCursor ? frameCursor.size() : -1;
+        final long size = frameCursor.size();
+        return size < 0 || frameCursor.hasInexactFrames() ? -1 : size;
     }
 
     @Override

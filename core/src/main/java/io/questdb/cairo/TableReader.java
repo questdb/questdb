@@ -949,8 +949,14 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (!hasAnyDelta()) {
             return false;
         }
-        for (int i = partitionLo; i < partitionHi; i++) {
+        // Recent cold partitions hold uncompacted Runs while older ones are typically compacted;
+        // scan newest-to-oldest so an inexact tail short-circuits before opening older partitions.
+        int deltaCount = partitionLo == 0 && partitionHi == partitionCount
+                ? txFile.getPartitionDeltaCount()
+                : Integer.MAX_VALUE;
+        for (int i = partitionHi - 1; i >= partitionLo && deltaCount > 0; i--) {
             if (txFile.getPartitionHasDelta(i)) {
+                deltaCount--;
                 final long state = getOrOpenPartitionState(i);
                 if (state != 0 && partitionFrameStateFactory.hasInexactRowCount(state)) {
                     return true;

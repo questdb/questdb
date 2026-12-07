@@ -801,6 +801,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return base.isSizeCheap();
+        }
+
+        @Override
         public boolean isUsingIndex() {
             return base.isUsingIndex();
         }
