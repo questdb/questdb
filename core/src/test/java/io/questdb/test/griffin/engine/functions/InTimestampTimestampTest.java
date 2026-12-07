@@ -1255,9 +1255,26 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                 }
 
                                 // Verify compile count stays constant across worker counts (W = 1, 4, 16)
-                                // including PreparedSymbolPatternFilter (indexed symbol regex + tick residual).
+                                // including PreparedSymbolPatternFilter (covering posting index + non-thread-safe
+                                // sibling residual) and dynamic WINDOW JOIN RANGE BETWEEN bounds.
+                                eng.execute("CREATE TABLE t_wj (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                                eng.execute("""
+                                        INSERT INTO t_wj VALUES
+                                        ('2025-01-24T14:59:59.500000Z'),
+                                        ('2025-01-27T14:59:59.500000Z'),
+                                        ('2025-01-27T18:59:59.500000Z')
+                                        """, context);
                                 final String compoundSql = "SELECT count() FROM t WHERE tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m' AND s ~ 'abc'";
-                                final String symPatternSql = "SELECT count() FROM t WHERE sym ~ '^abc' AND tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'";
+                                final String symPatternSql = "SELECT sym, tm FROM t WHERE sym ~ '^abc' AND s ~ 'abc' AND tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'";
+                                final String symPatternCountSql = "SELECT count() FROM t WHERE sym ~ '^abc' AND s ~ 'abc' AND tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'";
+                                final String dynamicWindowJoinSql = """
+                                        SELECT sum(cnt) FROM (
+                                            SELECT count(q.ts) cnt
+                                            FROM t
+                                            WINDOW JOIN t_wj q
+                                            RANGE BETWEEN (CASE WHEN t.tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m' AND t.s ~ 'abc' THEN 1 ELSE 0 END) second PRECEDING
+                                                      AND 0 second FOLLOWING EXCLUDE PREVAILING
+                                        )""";
                                 for (int w : new int[]{1, 4, 16}) {
                                     try (SqlExecutionContext wCtx = TestUtils.createSqlExecutionCtx(eng, w)) {
                                         wCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
@@ -1269,9 +1286,50 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                             Assert.assertEquals("compound compile xnys lookups at W=" + w, 1, xnysLookups.get());
                                         }
 
+                                        final StringSink plan = new StringSink();
+                                        TestUtils.printSql(compiler, wCtx, "EXPLAIN " + symPatternSql, plan);
+                                        TestUtils.assertContains("symPatternSql plan at W=" + w, plan, "Async Filter");
+                                        TestUtils.assertContains("symPatternSql plan at W=" + w, plan, "AdaptiveSymbolPattern");
+                                        TestUtils.assertContains("symPatternSql plan at W=" + w, plan, "CoveringIndex");
+
+                                        for (boolean isRowCount : new boolean[]{true, false}) {
+                                            final String patSql = isRowCount ? symPatternSql : symPatternCountSql;
+                                            setCurrentMicros(FRIDAY_NOON);
+                                            wCtx.initNow();
+                                            xnysLookups.set(0);
+                                            final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                                            try (RecordCursorFactory factory = compiler.compile(patSql, wCtx).getRecordCursorFactory()) {
+                                                Assert.assertFalse(wCtx.isCompilingWorkerClone());
+                                                Assert.assertEquals("sym pattern compile xnys lookups at W=" + w, 1, xnysLookups.get());
+                                                Assert.assertEquals("sym pattern compile validate() count at W=" + w, 1, CompiledTickExpression.getValidateCallCountForTesting() - valBefore);
+                                                xnysLookups.set(0);
+                                                long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                                Assert.assertEquals(5L, executeCountOrRowCount(factory, wCtx, isRowCount));
+                                                Assert.assertEquals(0, xnysLookups.get());
+                                                Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+
+                                                setCurrentMicros(MONDAY_NOON);
+                                                wCtx.initNow();
+                                                xnysLookups.set(0);
+                                                evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                                Assert.assertEquals(10L, executeCountOrRowCount(factory, wCtx, isRowCount));
+                                                Assert.assertEquals(0, xnysLookups.get());
+                                                Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+                                            }
+                                        }
+
+                                        plan.clear();
+                                        setCurrentMicros(FRIDAY_NOON);
+                                        wCtx.initNow();
+                                        TestUtils.printSql(compiler, wCtx, "EXPLAIN " + dynamicWindowJoinSql, plan);
+                                        TestUtils.assertContains("dynamicWindowJoinSql plan at W=" + w, plan, "Async Window Join");
+
                                         xnysLookups.set(0);
-                                        try (RecordCursorFactory factory = compiler.compile(symPatternSql, wCtx).getRecordCursorFactory()) {
-                                            Assert.assertEquals("sym pattern compile xnys lookups at W=" + w, 1, xnysLookups.get());
+                                        final long wjValBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                                        try (RecordCursorFactory factory = compiler.compile(dynamicWindowJoinSql, wCtx).getRecordCursorFactory()) {
+                                            Assert.assertFalse(wCtx.isCompilingWorkerClone());
+                                            Assert.assertEquals("dynamic window join compile xnys lookups at W=" + w, 1, xnysLookups.get());
+                                            Assert.assertEquals("dynamic window join compile validate() count at W=" + w, 1, CompiledTickExpression.getValidateCallCountForTesting() - wjValBefore);
                                             xnysLookups.set(0);
                                             long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
                                             Assert.assertEquals(5L, executeCountOrRowCount(factory, wCtx, false));
@@ -1285,6 +1343,45 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                             Assert.assertEquals(10L, executeCountOrRowCount(factory, wCtx, false));
                                             Assert.assertEquals(0, xnysLookups.get());
                                             Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+                                        }
+                                    }
+                                }
+
+                                // Verify nested PreparedSymbolPatternFilter and dynamic WINDOW JOIN subqueries
+                                // preserve an outer isCompilingWorkerClone == true flag for trailing conjuncts.
+                                final String nestedSymPatternSql = "SELECT count() FROM t WHERE s ~ 'abc'"
+                                        + " AND x > (SELECT count() FROM t WHERE sym ~ '^abc' AND s ~ 'abc')"
+                                        + " AND tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'";
+                                final String nestedDynamicWindowJoinSql = """
+                                        SELECT count() FROM t WHERE s ~ 'abc'
+                                          AND x > (SELECT sum(cnt) FROM (
+                                              SELECT count(q.ts) cnt
+                                              FROM t
+                                              WINDOW JOIN t_wj q
+                                              RANGE BETWEEN (CASE WHEN t.s ~ 'abc' THEN 1 ELSE 0 END) second PRECEDING
+                                                        AND 0 second FOLLOWING EXCLUDE PREVAILING
+                                          ))
+                                          AND tm IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'""";
+                                try (SqlExecutionContext wCtx = TestUtils.createSqlExecutionCtx(eng, 4)) {
+                                    wCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                                    for (Object[] nested : new Object[][]{
+                                            {"nested sym pattern", nestedSymPatternSql, 0L, 10L},
+                                            {"nested dynamic window join", nestedDynamicWindowJoinSql, 5L, 10L}
+                                    }) {
+                                        final String label = (String) nested[0];
+                                        final String sql = (String) nested[1];
+                                        setCurrentMicros(FRIDAY_NOON);
+                                        wCtx.initNow();
+                                        xnysLookups.set(0);
+                                        final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
+                                        try (RecordCursorFactory factory = compiler.compile(sql, wCtx).getRecordCursorFactory()) {
+                                            Assert.assertFalse(wCtx.isCompilingWorkerClone());
+                                            Assert.assertEquals(label + " compile xnys lookups", 1, xnysLookups.get());
+                                            Assert.assertEquals(label + " compile validate() count", 1, CompiledTickExpression.getValidateCallCountForTesting() - valBefore);
+                                            Assert.assertEquals(label + " friday count", (long) nested[2], executeCountOrRowCount(factory, wCtx, false));
+                                            setCurrentMicros(MONDAY_NOON);
+                                            wCtx.initNow();
+                                            Assert.assertEquals(label + " monday count", (long) nested[3], executeCountOrRowCount(factory, wCtx, false));
                                         }
                                     }
                                 }
@@ -8920,7 +9017,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                  (
                     x LONG,
                     s STRING,
-                    sym SYMBOL INDEX,
+                    sym SYMBOL INDEX TYPE POSTING INCLUDE (s, tm),
                     sym_plain SYMBOL,
                     s_ts STRING,
                     tm TIMESTAMP,
@@ -8931,7 +9028,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         eng.execute("INSERT INTO " + tableName + """
                  SELECT x,
                        CASE WHEN x % 2 = 0 THEN 'abc1' ELSE 'def2' END::STRING,
-                       CASE WHEN x % 2 = 0 THEN 'abc1' ELSE 'def2' END::SYMBOL,
+                       CASE WHEN x % 2 = 0 OR x IN (21, 51) THEN 'abc1' ELSE 'def2' END::SYMBOL,
                        CASE WHEN x % 2 = 0 THEN 'abc1' ELSE 'def2' END::SYMBOL,
                        CASE
                            WHEN x <= 20 THEN '2025-01-24T10:00:00'

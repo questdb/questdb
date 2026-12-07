@@ -42,6 +42,8 @@ import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
+import io.questdb.griffin.engine.table.SymbolPatternIndexRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.CancellationBinding;
@@ -993,12 +995,40 @@ public class EqTimestampStrParallelCircuitBreakerTest extends AbstractCairoTest 
         assertMemoryLeak(() -> {
             final TestWorkerPool pool = new TestWorkerPool(WORKERS, mode);
             TestUtils.setupWorkerPool(pool, engine);
+            final boolean prevRouteCounterEnabled = SymbolPatternIndexRecordCursorFactory.isRouteCounterEnabled;
+            SymbolPatternIndexRecordCursorFactory.isRouteCounterEnabled = true;
             pool.start();
             try {
                 createTables(engine, sqlExecutionContext);
+                engine.execute(
+                        "CREATE TABLE t_cov (sym SYMBOL INDEX TYPE POSTING INCLUDE (s, v, ts), s STRING, v VARCHAR, ts TIMESTAMP) timestamp(ts) PARTITION BY DAY",
+                        sqlExecutionContext
+                );
+                engine.execute("INSERT INTO t_cov SELECT sym, s, v, ts FROM t", sqlExecutionContext);
+                engine.execute(
+                        "CREATE TABLE t_cov_sel (sym SYMBOL INDEX TYPE POSTING INCLUDE (s, ts), s STRING, ts TIMESTAMP) timestamp(ts) PARTITION BY DAY",
+                        sqlExecutionContext
+                );
+                engine.execute(
+                        "INSERT INTO t_cov_sel " +
+                                "SELECT ('K' || ((x - 1) % 64))::SYMBOL, " +
+                                "'2020-01-01;1d;1d;1024', " +
+                                "dateadd('s', ((x - 1) % 64)::INT, dateadd('d', ((x - 1) / 64)::INT, '2020-01-01T00:00:00.000000Z'::TIMESTAMP)) " +
+                                "FROM long_sequence(" + (DAYS * 64) + ")",
+                        sqlExecutionContext
+                );
                 final Object[][] cases = new Object[][]{
                         {"Filter IN STRING", "SELECT * FROM t WHERE ts IN s", "Async Filter", (long) TOTAL_ROWS},
                         {"Filter NOT IN VARCHAR", "SELECT * FROM t WHERE ts NOT IN v", "Async Filter", 0L},
+                        {"AdaptiveSymbolPattern scan route IN STRING",
+                                "SELECT sym, ts FROM t_cov WHERE sym ~ '^S' AND ts IN s",
+                                new String[]{"Async Filter", "AdaptiveSymbolPattern", "CoveringIndex"}, (long) TOTAL_ROWS},
+                        {"AdaptiveSymbolPattern scan route NOT IN VARCHAR",
+                                "SELECT sym, ts FROM t_cov WHERE sym ~ '^S' AND ts NOT IN v",
+                                new String[]{"Async Filter", "AdaptiveSymbolPattern", "CoveringIndex"}, 0L},
+                        {"AdaptiveSymbolPattern covering route IN STRING",
+                                "SELECT sym, ts FROM t_cov_sel WHERE sym ~ '^K0$' AND ts IN s",
+                                new String[]{"Async Filter", "AdaptiveSymbolPattern", "CoveringIndex"}, (long) DAYS},
                         {"GroupBy WHERE", "SELECT sym, count() FROM t WHERE ts IN s GROUP BY sym", "Async Group By", 4L},
                         {"GroupBy key expr", "SELECT ts IN s AS m, count() FROM t", "Async Group By", 1L},
                         {"TopK WHERE", "SELECT * FROM t WHERE ts IN s ORDER BY id DESC LIMIT 10", "Async Top K", 10L},
@@ -1015,6 +1045,18 @@ public class EqTimestampStrParallelCircuitBreakerTest extends AbstractCairoTest 
                         {"WindowJoin agg arg",
                                 "SELECT t.sym, t.ts, count(CASE WHEN t.ts IN t.s THEN q.price END) FROM t " +
                                         "WINDOW JOIN q RANGE BETWEEN 1 second preceding AND 1 second following",
+                                "Async Window Join", (long) TOTAL_ROWS},
+                        {"WindowJoin dynamic RANGE bounds",
+                                "SELECT t.sym, t.ts, count(q.price) FROM t " +
+                                        "WINDOW JOIN q " +
+                                        "RANGE BETWEEN (CASE WHEN t.ts IN t.s THEN 1 ELSE 2 END) second preceding " +
+                                        "AND (CASE WHEN t.ts IN t.v THEN 1 ELSE 2 END) second following",
+                                "Async Window Join", (long) TOTAL_ROWS},
+                        {"WindowJoin dynamic RANGE bounds ON sym",
+                                "SELECT t.sym, t.ts, count(q.price) FROM t " +
+                                        "WINDOW JOIN q ON (t.sym = q.sym) " +
+                                        "RANGE BETWEEN (CASE WHEN t.ts IN t.s THEN 1 ELSE 2 END) second preceding " +
+                                        "AND (CASE WHEN t.ts IN t.v THEN 1 ELSE 2 END) second following",
                                 "Async Window Join", (long) TOTAL_ROWS},
                         {"HorizonJoin WHERE",
                                 "SELECT t.sym, count(q.price) FROM t " +
@@ -1035,24 +1077,38 @@ public class EqTimestampStrParallelCircuitBreakerTest extends AbstractCairoTest 
                     for (Object[] tc : cases) {
                         final String label = (String) tc[0];
                         final String sql = (String) tc[1];
-                        final String expectedPlan = (String) tc[2];
                         final long expectedRows = (Long) tc[3];
                         final StrictOwnerOnlyCircuitBreaker cb = new StrictOwnerOnlyCircuitBreaker(Thread.currentThread(), 1_000_000L);
                         try (SqlExecutionContextImpl probeCtx = new SqlExecutionContextImpl(engine, WORKERS)) {
                             probeCtx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
                             final StringSink plan = new StringSink();
                             TestUtils.printSql(compiler, probeCtx, "EXPLAIN " + sql, plan);
-                            TestUtils.assertContains(label + " [" + mode + "]", plan, expectedPlan);
+                            if (tc[2] instanceof String expectedPlan) {
+                                TestUtils.assertContains(label + " [" + mode + "]", plan, expectedPlan);
+                            } else {
+                                for (String expectedPlan : (String[]) tc[2]) {
+                                    TestUtils.assertContains(label + " [" + mode + "]", plan, expectedPlan);
+                                }
+                            }
+                            Assert.assertFalse(label + " [" + mode + "] isCompilingWorkerClone", probeCtx.isCompilingWorkerClone());
 
                             cb.resetStats();
+                            AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
                             final long rows = countRows(compiler, probeCtx, sql);
+                            Assert.assertFalse(label + " [" + mode + "] isCompilingWorkerClone after compile", probeCtx.isCompilingWorkerClone());
                             Assert.assertEquals(label + " [" + mode + "] rows", expectedRows, rows);
                             Assert.assertEquals(label + " [" + mode + "] workerCalls", 0, cb.workerCalls.get());
                             Assert.assertTrue(label + " [" + mode + "] maxConcurrent=" + cb.maxConcurrent.get(), cb.maxConcurrent.get() <= 1);
+                            if (label.startsWith("AdaptiveSymbolPattern scan route")) {
+                                Assert.assertTrue(label + " [" + mode + "] expected scan route", AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                            } else if (label.startsWith("AdaptiveSymbolPattern covering route")) {
+                                Assert.assertTrue(label + " [" + mode + "] expected covering route", AdaptiveSymbolPatternRecordCursorFactory.testCoveringInvocations.get() > 0);
+                            }
                         }
                     }
                 }
             } finally {
+                SymbolPatternIndexRecordCursorFactory.isRouteCounterEnabled = prevRouteCounterEnabled;
                 pool.halt();
             }
         });
