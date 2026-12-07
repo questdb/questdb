@@ -372,12 +372,19 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     @Test
     public void testSeedSkipCostPassesASkipByCountAndFailsAWalkInNative() throws Exception {
         // A native partition decodes no frame, so only the rows the walk yields through hasNext() tell it from the skip.
-        assertSeedSkipCostPassesASkipByCountAndFailsAWalk(false);
+        assertSeedSkipCostPassesASkipByCountAndFailsAWalk(false, 100);
+    }
+
+    @Test
+    public void testSeedSkipCostPassesASkipByCountAndFailsAWalkInOneParquetRowGroup() throws Exception {
+        // Row groups of the server's default size: the 1_000 rows at TIE_TS fit in one, which a walk decodes as the
+        // skip by count does, so only the rows the walk yields through hasNext() tell it from the skip.
+        assertSeedSkipCostPassesASkipByCountAndFailsAWalk(true, 100_000);
     }
 
     @Test
     public void testSeedSkipCostPassesASkipByCountAndFailsAWalkInParquetRowGroups() throws Exception {
-        assertSeedSkipCostPassesASkipByCountAndFailsAWalk(true);
+        assertSeedSkipCostPassesASkipByCountAndFailsAWalk(true, 100);
     }
 
     @Test
@@ -441,6 +448,17 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             }
         }
         return skipped;
+    }
+
+    // The parquet frames a walk over the rows whose x is 1 to 550 left decoded, over createTieBaseOverTwoDays("{n}",
+    // isParquet) with row groups of rowGroupSize rows: none on a native partition, the one row group that holds them
+    // all, or the row groups the walk passed and the one it stopped in, as many of them as the pool keeps.
+    private static void assertWalkDecodedFrames(boolean isParquet, int rowGroupSize, int decodedFrames) {
+        if (isParquet && rowGroupSize < 550) {
+            Assert.assertTrue("decoded parquet frames: " + decodedFrames, decodedFrames > 1);
+        } else {
+            Assert.assertEquals(isParquet ? 1 : 0, decodedFrames);
+        }
     }
 
     // Seeds a view WHERE x > 0 over createTieBaseWithPrunedRowGroups(leadingRowCount, true), forty rows a turn, and
@@ -518,13 +536,17 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     }
 
     // 1_000 rows at TIE_TS, whose x is their row number, and ten on 2026-01-02 under a view without a filter, with
-    // 2026-01-01 a parquet partition of row groups of 100 rows when isParquet. On the view's own base scan, opened at
-    // TIE_TS and rewound as a seed turn opens it, a skip by count of 550 rows yields no row through hasNext() and
-    // decodes only the parquet frame it lands in, which the recorder passes. On a fresh scan, 550 calls of hasNext(),
-    // the walk a skip that regressed would take, yield those rows and decode the parquet row groups they pass, which
-    // the recorder fails. Both land on the row whose x is 551.
-    private void assertSeedSkipCostPassesASkipByCountAndFailsAWalk(boolean isParquet) throws Exception {
-        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+    // 2026-01-01 a parquet partition of row groups of rowGroupSize rows when isParquet. Each case runs on the view's
+    // own base scan, opened at TIE_TS and rewound as a seed turn opens it, and lands on the row whose x is 551. A skip
+    // by count of 550 rows yields no row through hasNext(), walks none inside skipRows() and decodes only the parquet
+    // frame it lands in, which the recorder passes. A skip of 549 rows from the row whose x is 1, on a scan whose
+    // frames an ordinary walk left cached, makes skipRows() walk them, the walk a skip that regressed would take: the
+    // rows yielded through hasNext() read 0 once it lands, and over native frames or one row group it decodes no more
+    // than the skip by count, so the recorder fails it by the rows skipRows() reports it walked. A skip by count from
+    // the top of that scan walks none again, which the recorder passes. On a fresh scan, 550 calls of hasNext(), the
+    // walk a seed turn that regressed would take around the skip, yield those rows, which the recorder fails too.
+    private void assertSeedSkipCostPassesASkipByCountAndFailsAWalk(boolean isParquet, int rowGroupSize) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, rowGroupSize);
         assertMemoryLeak(() -> {
             createTieBaseOverTwoDays("{n}", isParquet);
             execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT);
@@ -537,14 +559,15 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
                 final int xIndex = scanFactory.getMetadata().getColumnIndex("x");
                 final long tieTs = MicrosTimestampDriver.floor(TIE_TS);
                 final LiveViewSeedSkipCost seedSkipCost = new LiveViewSeedSkipCost();
+                final RecordCursor.Counter rowCount = new RecordCursor.Counter();
                 try (RecordCursor cursor = scanFactory.getCursorFromTimestamp(sqlExecutionContext, tieTs)) {
                     final PageFrameRecordCursorImpl scan = (PageFrameRecordCursorImpl) cursor;
                     scan.toTop();
-                    final RecordCursor.Counter rowCount = new RecordCursor.Counter();
                     rowCount.set(550);
                     scan.skipRows(rowCount, RecordCursor.UNBOUNDED_ROW_COUNT);
                     Assert.assertEquals(0, rowCount.get());
                     Assert.assertEquals(0, scan.getRowsProducedSinceSkip());
+                    Assert.assertEquals(0, scan.getRowsSkippedRowByRow());
                     Assert.assertEquals(isParquet ? 1 : 0, scan.getFrameMemoryPool().getCachedFrameCount());
                     seedSkipCost.accept(scan);
                     seedSkipCost.assertSkipsReadNoRow(1);
@@ -555,23 +578,63 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
                 try (RecordCursor cursor = scanFactory.getCursorFromTimestamp(sqlExecutionContext, tieTs)) {
                     final PageFrameRecordCursorImpl scan = (PageFrameRecordCursorImpl) cursor;
                     scan.toTop();
+                    long walkedRows = 0;
+                    while (scan.hasNext()) {
+                        walkedRows++;
+                    }
+                    Assert.assertEquals(1_010, walkedRows);
+                    // The ordinary walk's frames stay cached, and the cursor is past its first frame, so skipRows()
+                    // walks the rows it skips.
+                    scan.toTop();
+                    Assert.assertTrue(scan.hasNext());
+                    Assert.assertEquals(1, scan.getRecord().getLong(xIndex));
+                    rowCount.set(549);
+                    scan.skipRows(rowCount, RecordCursor.UNBOUNDED_ROW_COUNT);
+                    Assert.assertEquals(0, rowCount.get());
+                    Assert.assertEquals(0, scan.getRowsProducedSinceSkip());
+                    Assert.assertEquals(549, scan.getRowsSkippedRowByRow());
+                    final int walkDecodedFrames = scan.getFrameMemoryPool().getCachedFrameCount();
+                    assertWalkDecodedFrames(isParquet, rowGroupSize, walkDecodedFrames);
+                    final LiveViewSeedSkipCost walkSkipCost = new LiveViewSeedSkipCost();
+                    walkSkipCost.accept(scan);
+                    final AssertionError walkError = Assert.assertThrows(AssertionError.class, walkSkipCost::assertSkipsReadNoRow);
+                    Assert.assertEquals(
+                            "seed skip by count 1 of 1 read the base scan [rowsThroughHasNext=0, rowsSkippedRowByRow=549, "
+                                    + "decodedParquetFrames=" + walkDecodedFrames + ']',
+                            walkError.getMessage()
+                    );
+                    Assert.assertTrue(scan.hasNext());
+                    Assert.assertEquals(551, scan.getRecord().getLong(xIndex));
+
+                    // From the top, the skip drops the walk's frames and passes them by their row counts again.
+                    scan.toTop();
+                    rowCount.set(550);
+                    scan.skipRows(rowCount, RecordCursor.UNBOUNDED_ROW_COUNT);
+                    Assert.assertEquals(0, rowCount.get());
+                    Assert.assertEquals(0, scan.getRowsProducedSinceSkip());
+                    Assert.assertEquals(0, scan.getRowsSkippedRowByRow());
+                    Assert.assertEquals(isParquet ? 1 : 0, scan.getFrameMemoryPool().getCachedFrameCount());
+                    final LiveViewSeedSkipCost skipAfterWalkCost = new LiveViewSeedSkipCost();
+                    skipAfterWalkCost.accept(scan);
+                    skipAfterWalkCost.assertSkipsReadNoRow(1);
+                    Assert.assertTrue(scan.hasNext());
+                    Assert.assertEquals(551, scan.getRecord().getLong(xIndex));
+                }
+                try (RecordCursor cursor = scanFactory.getCursorFromTimestamp(sqlExecutionContext, tieTs)) {
+                    final PageFrameRecordCursorImpl scan = (PageFrameRecordCursorImpl) cursor;
+                    scan.toTop();
                     for (int row = 0; row < 550; row++) {
                         Assert.assertTrue(scan.hasNext());
                     }
                     Assert.assertEquals(550, scan.getRowsProducedSinceSkip());
+                    Assert.assertEquals(0, scan.getRowsSkippedRowByRow());
                     final int decodedFrames = scan.getFrameMemoryPool().getCachedFrameCount();
-                    if (isParquet) {
-                        // The walk decoded the five row groups it passed and the one it stopped in, as many of them
-                        // as the pool keeps.
-                        Assert.assertTrue("decoded parquet frames: " + decodedFrames, decodedFrames > 1);
-                    } else {
-                        Assert.assertEquals(0, decodedFrames);
-                    }
+                    assertWalkDecodedFrames(isParquet, rowGroupSize, decodedFrames);
                     seedSkipCost.accept(scan);
                     final AssertionError error = Assert.assertThrows(AssertionError.class, seedSkipCost::assertSkipsReadNoRow);
                     Assert.assertEquals(
-                            "seed skip by count 2 of 2 read the base scan [rowsThroughHasNext=550, decodedParquetFrames="
-                                    + decodedFrames + ']',
+                            "seed skip by count 2 of 2 read the base scan [rowsThroughHasNext=550, rowsSkippedRowByRow=0, "
+                                    + "decodedParquetFrames=" + decodedFrames + ']',
                             error.getMessage()
                     );
                     Assert.assertTrue(scan.hasNext());

@@ -50,6 +50,7 @@ import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewSeedResumePlan;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -497,6 +498,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SEED_RESUME_SHAPE_DECLINED_TIE_BEFORE_RESUME_AFTER_REMOVAL = 16;
     private static final int SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED = 10;
     private static final int SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT = 11;
+    private static final int SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_NATIVE_OR_ONE_ROW_GROUP = 22;
     private static final int SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_PAST_PAGE_FRAME = 13;
     private static final String[] SEED_RESUME_SHAPE_NAMES = {
             "a removal declined over rows the resume's root does not cover",
@@ -520,7 +522,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a removal and a commit that ties the newest row before CREATE both made with no resume walk to come over a view that reaches that row",
             "a commit above the newest row before CREATE made after a removal, before a restarted view's resume over a view that reaches that row",
             "a commit that ties the newest row before CREATE made with nothing removed, before a restarted view's resume that meets it",
-            "a removal made before a restarted view's resume over a view that reaches the newest row before CREATE, with no commit that ties that row made"
+            "a removal made before a restarted view's resume over a view that reaches the newest row before CREATE, with no commit that ties that row made",
+            "a filtered sweep turn whose skip by count, on a scan the pushdown prunes, passed rows of a native partition or of a parquet one of one row group"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_REMOVAL_BEFORE_RESUME_WITHOUT_TIE = 21;
@@ -544,8 +547,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned
             {-9215457530176785074L, -2411719764940844883L},
             // a filtered sweep turn whose skip by count passed whole native and parquet page frames under the pushdown,
-            // and a removal and a commit that ties the newest row before CREATE both made before a restarted view's
-            // resume over a view below that row: the removal comes after the commit
+            // others whose skip there passed rows of a native partition or of a parquet one of one row group, and a
+            // removal and a commit that ties the newest row before CREATE both made before a restarted view's resume
+            // over a view below that row: the removal comes after the commit
             {-6724512268421525018L, 8746944171092503090L},
             // a commit after CREATE that ran past its drawn rows to the end of the rows at the timestamp it ended at,
             // in a run that drops a day and restarts the seeding view once its sweep reached that timestamp: a commit
@@ -1677,11 +1681,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // pushdown pruned, resume on a base that lost rows below the root, rebuild the view from the base, and
         // re-open the base in a turn at a timestamp where the sweep fed or the filter rejected more rows than the
         // one it fed last, under a filter both running it again over those rows and skipping them by count, past a
-        // whole page frame of a scan the pushdown prunes too. And the removals, the restart and the commit the
-        // generator declines, a removal and a commit it makes where only one check of the guard on a removal and the
-        // commit that ties the newest row before CREATE lets them through, and a commit after CREATE that runs on to
-        // the end of the rows at the timestamp its drawn rows end at. A generator change that stops producing a shape
-        // fails here.
+        // whole page frame of a scan the pushdown prunes too, and over rows of a native partition or a parquet one of
+        // one row group on such a scan, where only the rows skipRows() reports it walked tell a walk from the skip.
+        // And the removals, the restart and the commit the generator declines, a removal and a commit it makes where
+        // only one check of the guard on a removal and the commit that ties the newest row before CREATE lets them
+        // through, and a commit after CREATE that runs on to the end of the rows at the timestamp its drawn rows end
+        // at. A generator change that stops producing a shape fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
             for (int s = 0; s < SEED_RESUME_SHAPE_SEEDS.length; s++) {
@@ -3037,17 +3042,23 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // starting at the timestamp holds a row group's rows at most, or a page frame's. A filtered view's resume from a
     // root counts the base rows at the root's newest timestamp through the root's last row on the scan the filter's
     // pushdown prunes, and its turn skips them by that count. The pass records the restart whose count passed a
-    // pruned row group: its turn skipped fewer rows than the base holds there.
+    // pruned row group: its turn skipped fewer rows than the base holds there. Last, it records the turn of a view
+    // whose plan pushes the filter down that skipped by count, as seedSkipCost counts, the rows at the timestamp the
+    // view last fed before the pass, in a native partition or a parquet one of one row group: a skip there that walked
+    // the rows would decode one parquet frame at most, so only the rows skipRows() reports it walked tell it from the
+    // skip.
     private static void runSeedResumeFuzzPass(
             LiveViewRefreshJob job,
             LiveViewInstance instance,
             boolean withWhere,
             boolean isPushdownScan,
+            LiveViewSeedSkipCost seedSkipCost,
             IntHashSet shapes
     ) throws SqlException {
         final LiveViewSeedResumePlan resumePlan = instance.getSeedResumePlan();
         final boolean isPositionOwed = withWhere
                 && (!instance.isSeedResumeAttempted() || resumePlan.isOwed(LiveViewSeedResumePlan.CHECK_POSITION));
+        final long lastFedTs = instance.getSeedLastFedTs();
         final long lastFedTsRows = instance.getSeedLastFedTsRows();
         final long lastFedTsBaseRows = instance.getSeedLastFedTsBaseRows();
         final boolean isSkipOverRejectedRowsDue = withWhere
@@ -3058,6 +3069,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final long resumesBefore = stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT);
         final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
         final long refilteredBefore = stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS);
+        final long countedSkipsBefore = seedSkipCost.getSkipCount();
         job.run();
         drainWalQueue();
         if (isSkipOverRejectedRowsDue
@@ -3081,6 +3093,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 < countBaseRowsThroughPassingRow(resumePlan.getKeyTs(), resumePlan.getKeyTsRows())) {
             shapes.add(SEED_RESUME_SHAPE_RESTART_FILTERED_PAST_PRUNED_ROW_GROUP);
         }
+        // A view that owes no resume position re-opens the base where it stood before the pass, at lastFedTs.
+        if (isPushdownScan
+                && !isPositionOwed
+                && seedSkipCost.getSkipCount() - countedSkipsBefore == 1
+                && isNativeOrOneRowGroupPartitionAt(lastFedTs)) {
+            shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_NATIVE_OR_ONE_ROW_GROUP);
+        }
     }
 
     // The base rows at ts, in the base's order, through the passingRows-th one WHERE i > 0 passes, or -1 when fewer
@@ -3100,6 +3119,18 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 }
             }
             return passed == passingRows ? rows : -1;
+        }
+    }
+
+    // Whether the base partition that holds ts is native, or parquet of one row group: a walk over its rows decodes one
+    // parquet frame at most. runSeedResumeFuzz converts partitions to parquet only, which keeps their rows, so the
+    // partition the seed's pinned snapshot holds at ts is native or of one row group too.
+    private static boolean isNativeOrOneRowGroupPartitionAt(long ts) {
+        try (TableReader reader = engine.getReader("base")) {
+            final int partitionIndex = reader.getPartitionIndexByTimestamp(ts);
+            reader.openPartition(partitionIndex);
+            return reader.getPartitionFormat(partitionIndex) == PartitionFormat.NATIVE
+                    || reader.getAndInitParquetPartitionDecoder(partitionIndex).metadata().getRowGroupCount() == 1;
         }
     }
 
@@ -10274,7 +10305,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             if (instance.getCompiledPlan() == null) {
                                 isPushdownScan = withWhere && hasParquetPartition("base");
                             }
-                            runSeedResumeFuzzPass(job, instance, withWhere, isPushdownScan, shapes);
+                            runSeedResumeFuzzPass(job, instance, withWhere, isPushdownScan, seedSkipCost, shapes);
                         }
                     }
                     case 2 -> {

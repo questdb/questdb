@@ -59,6 +59,9 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     private long maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
     private RowCursor rowCursor;
     private long rowsProducedSinceSkip;
+    // The rows the last skipRows() call passed one at a time through hasNext(), in its row-by-row branch; 0 when it
+    // passed them by page-frame row counts.
+    private long rowsSkippedRowByRow;
 
     public PageFrameRecordCursorImpl(
             CairoConfiguration configuration,
@@ -119,11 +122,20 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     /**
      * The rows {@link #hasNext()} yielded since the cursor opened, went back to its top or last
      * skipped: {@link #skipRows} zeroes the count as it starts, and again once a row-by-row skip
-     * lands.
+     * lands. The rows that skip walked are {@link #getRowsSkippedRowByRow()}.
      */
     @TestOnly
     public long getRowsProducedSinceSkip() {
         return rowsProducedSinceSkip;
+    }
+
+    /**
+     * The rows the last {@link #skipRows} call passed one at a time through {@link #hasNext()}, in
+     * its row-by-row branch: 0 when it passed them by page-frame row counts.
+     */
+    @TestOnly
+    public long getRowsSkippedRowByRow() {
+        return rowsSkippedRowByRow;
     }
 
     @Override
@@ -248,6 +260,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         final boolean canClamp = filter == null && rowCursorFactory.isEntity() && rowCursorFactory.isForwardScan();
         final long postSkipMaxRows = canClamp ? requestedMaxRowsAfterSkip : RecordCursor.UNBOUNDED_ROW_COUNT;
         rowsProducedSinceSkip = 0;
+        rowsSkippedRowByRow = 0;
         // Pushdown pruning drops whole non-matching parquet row groups, but only from the frames next() cuts:
         // the skip-target walk charges a partition that fits in the target by its physical row count, pruned
         // row groups included, and would land the skip short. So a pruned scan skips over the frames hasNext()
@@ -293,6 +306,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 rowCount.dec();
             }
             maxRowsAfterSkip = postSkipMaxRows;
+            rowsSkippedRowByRow = rowsProducedSinceSkip;
             rowsProducedSinceSkip = 0;
             return;
         }

@@ -34,9 +34,12 @@ import java.util.function.Consumer;
 /**
  * What each seed turn's skip by count cost the base scan's cursor, read right after the skip. The skip passes the
  * page frames ahead of the row it lands on by their row counts and decodes only the frame it lands on, from that
- * row: the cursor has yielded no row through {@code hasNext()} and holds one decoded parquet frame at most. A skip
- * that walks the rows instead yields every row it passes, and on a parquet partition decodes the row groups it
- * passes, though it lands on the same row and the turn reports the same counts. A skip that ran on a cursor other
+ * row: the cursor has yielded no row through {@code hasNext()}, inside {@code skipRows()} or around it, and holds one
+ * decoded parquet frame at most. A skip that walks the rows instead yields every row it passes, and on a parquet
+ * partition decodes the row groups it passes, though it lands on the same row and the turn reports the same counts.
+ * {@code skipRows()} zeroes its count of the rows {@code hasNext()} yielded once a walk of its own lands, so the
+ * recorder reads the rows that walk passed from {@link PageFrameRecordCursorImpl#getRowsSkippedRowByRow()}: over
+ * native frames or one parquet row group, nothing else tells the walk from the skip. A skip that ran on a cursor other
  * than the scan's page-frame cursor has a cost this cannot read, so it fails the bound too.
  * <p>
  * The recorder only records, so a skip that broke the bound fails {@link #assertSkipsReadNoRow()} rather than the
@@ -52,6 +55,8 @@ final class LiveViewSeedSkipCost implements Consumer<RecordCursor> {
     private long offenceOrdinal;
     // The rows the cursor had yielded through hasNext() right after the first skip that broke the bound.
     private long offenceRows;
+    // The rows the first skip that broke the bound walked through hasNext() inside skipRows().
+    private long offenceRowsSkippedRowByRow;
     private long skipCount;
 
     /**
@@ -69,10 +74,12 @@ final class LiveViewSeedSkipCost implements Consumer<RecordCursor> {
         }
         if (pageCursor instanceof PageFrameRecordCursorImpl cursor) {
             final long rows = cursor.getRowsProducedSinceSkip();
+            final long rowsSkippedRowByRow = cursor.getRowsSkippedRowByRow();
             final int decodedFrames = cursor.getFrameMemoryPool().getCachedFrameCount();
-            if (rows != 0 || decodedFrames > 1) {
+            if (rows != 0 || rowsSkippedRowByRow != 0 || decodedFrames > 1) {
                 offenceOrdinal = skipCount;
                 offenceRows = rows;
+                offenceRowsSkippedRowByRow = rowsSkippedRowByRow;
                 offenceDecodedFrames = decodedFrames;
             }
         } else {
@@ -83,7 +90,8 @@ final class LiveViewSeedSkipCost implements Consumer<RecordCursor> {
 
     /**
      * Asserts that every skip by count the recorder saw ran on the base scan's page-frame cursor, left it with no
-     * row yielded through {@code hasNext()}, and left it holding one decoded parquet frame at most.
+     * row yielded through {@code hasNext()}, inside {@code skipRows()} or around it, and left it holding one decoded
+     * parquet frame at most.
      */
     void assertSkipsReadNoRow() {
         if (offenceForeignCursorClass != null) {
@@ -92,7 +100,8 @@ final class LiveViewSeedSkipCost implements Consumer<RecordCursor> {
         }
         if (offenceOrdinal != 0) {
             Assert.fail("seed skip by count " + offenceOrdinal + " of " + skipCount + " read the base scan [rowsThroughHasNext="
-                    + offenceRows + ", decodedParquetFrames=" + offenceDecodedFrames + ']');
+                    + offenceRows + ", rowsSkippedRowByRow=" + offenceRowsSkippedRowByRow + ", decodedParquetFrames="
+                    + offenceDecodedFrames + ']');
         }
     }
 
