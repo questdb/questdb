@@ -132,6 +132,10 @@ public class ColumnVersionAheadOfTxnTest extends AbstractCairoTest {
             execute("DROP TABLE x");
             drainWalQueue();
             Assert.assertNull(engine.getTableTokenIfExists("x"));
+            // the purge removed the table's files, _txn last
+            try (Path path = new Path().of(configuration.getDbRoot()).concat(token).concat(TXN_FILE_NAME)) {
+                Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
+            }
             // the pool holds no writer of the suspended table, so the purge locked the writer entry rather than
             // open a writer: _cv was not opened again and nothing rolled it back
             Assert.assertEquals(cvOpenCount, ff.cvOpenCount.get());

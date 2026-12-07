@@ -28,9 +28,14 @@ package io.questdb.test.griffin.fuzz;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.SqlException;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -49,6 +54,13 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
     // precision, which sum() reports when the cursor reads the row; the sum of six exceeds 256 bits,
     // which sum() reports while a worker reduces the row's frame.
     private static final String NEAR_MAX = "9".repeat(73) + ".999m";
+    // what sum() raises when a worker reduces a frame whose values exceed 256 bits
+    private static final String REDUCE_OVERFLOW = "sum aggregation failed: Overflow in addition: result exceeds 256-bit capacity";
+    // The re-pass checks of QueryRunner that the queries below run, in the order they rewind the cursor, as they
+    // report a defect and a tolerated error. The streamed timestamp check runs only on a plan that streams a table-scan
+    // timestamp, which no WINDOW JOIN or GROUP BY does.
+    private static final String[] RE_PASS_DEFECTS = {"cursor re-iteration threw", "calculateSize() threw", "exported symbol key re-pass threw"};
+    private static final String[] RE_PASS_TOLERATIONS = {"toTop re-iteration surfaced", "calculateSize() surfaced", "exported symbol key re-pass surfaced"};
     private static final String WINDOW_JOIN = "SELECT t.ts AS e0, sum(p.d) AS a0 FROM m_p t WINDOW JOIN s_p p ";
 
     @Test
@@ -81,8 +93,8 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPerRowRuntimeError() {
-        final CairoException overflow = CairoException.nonCritical().put("sum aggregation failed: Overflow in addition: result exceeds 256-bit capacity");
+    public void testPerRowRuntimeError() throws Exception {
+        final CairoException overflow = CairoException.nonCritical().put(REDUCE_OVERFLOW);
         Assert.assertTrue(QueryRunner.isPerRowRuntimeError(overflow, true));
         Assert.assertFalse(QueryRunner.isPerRowRuntimeError(overflow, false));
         Assert.assertFalse(QueryRunner.isPerRowRuntimeError(CairoException.nonCritical().put("could not open file"), true));
@@ -92,6 +104,60 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
         final ImplicitCastException castError = ImplicitCastException.inconvertibleValue(1.5, ColumnType.DOUBLE, ColumnType.INT);
         Assert.assertTrue(QueryRunner.isPerRowRuntimeError(castError, true));
         Assert.assertTrue(QueryRunner.isPerRowRuntimeError(castError, false));
+        assertMemoryLeak(() -> {
+            // the getter of avg(x, scale) raises the overflow of its division when the cursor reads the row
+            execute("CREATE TABLE t (d DECIMAL(4, 4))");
+            execute("INSERT INTO t VALUES (0.5000m)");
+            try {
+                printSql("SELECT avg(d, 76) FROM t");
+                Assert.fail("avg(d, 76) must overflow");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "avg aggregation failed: Overflow in division");
+                Assert.assertFalse(QueryRunner.isPerRowRuntimeError(e, true));
+            }
+        });
+    }
+
+    @Test
+    public void testRePassOverflowPastWindowJoinLimitTolerated() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("2024-01-01T01:00:00", "2023-12-31T23:59:00", "2023-12-31T23:59:30");
+            // The first pass is clean, and the re-pass of each check meets the overflow that the workers of the
+            // parallel WINDOW JOIN raise as they reduce a frame past the LIMIT. The query returns a SYMBOL column, so
+            // that the exported symbol key check runs as well.
+            final String sql = "SELECT t.ts AS e0, t.sym, sum(p.d) AS a0 FROM m_p t WINDOW JOIN s_p p " + FRAME + " ORDER BY e0 LIMIT 2";
+            for (int i = 0; i < RE_PASS_TOLERATIONS.length; i++) {
+                Assert.assertEquals(
+                        RE_PASS_TOLERATIONS[i] + " CairoException absent on the first pass (parallel LIMIT non-determinism)",
+                        runWithRePassOverflow(sql, i + 1).getSkipReason()
+                );
+            }
+            // no further check rewinds the cursor, the streamed timestamp check included
+            final QueryRunner.Result result = runWithRePassOverflow(sql, RE_PASS_TOLERATIONS.length + 1);
+            Assert.assertFalse(result.isFailed() || result.isSkipped());
+            // The serial WINDOW JOIN computes only the rows the LIMIT reads, so an overflow on a re-pass is a defect.
+            final boolean wasParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
+            sqlExecutionContext.setParallelWindowJoinEnabled(false);
+            try {
+                for (int i = 0; i < RE_PASS_DEFECTS.length; i++) {
+                    assertRePassDefect(sql, i + 1, RE_PASS_DEFECTS[i]);
+                }
+            } finally {
+                sqlExecutionContext.setParallelWindowJoinEnabled(wasParallelWindowJoinEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testRePassOverflowUnderGroupByLimitFails() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("2024-01-01T01:00:00", "2023-12-31T23:59:00", "2023-12-31T23:59:30");
+            // a GROUP BY drains every frame before its LIMIT applies, so an overflow on a re-pass only is a defect
+            final String sql = "SELECT sym, sum(d) AS a0 FROM s_p GROUP BY sym ORDER BY sym LIMIT 1";
+            for (int i = 0; i < RE_PASS_DEFECTS.length; i++) {
+                assertRePassDefect(sql, i + 1, RE_PASS_DEFECTS[i]);
+            }
+        });
     }
 
     @Test
@@ -119,7 +185,8 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
     @Test
     public void testStorageOverflowUnderGroupByLimitFails() throws Exception {
         assertMemoryLeak(() -> {
-            createTables("2024-01-01T01:00:00", "2023-12-31T23:59:00", "2023-12-31T23:59:30");
+            // six values: the shadow's sum overflows while a worker reduces, as past a WINDOW JOIN's LIMIT
+            createTables("2024-01-01T01:00:00", sixSlaveTimestamps("2023-12-31T23:0"));
             final QueryRunner.Result result = newStorageRunner().run(new GeneratedQuery(
                     "SELECT sym, sum(d) AS a0 FROM s_p GROUP BY sym ORDER BY sym LIMIT 1", true));
             Assert.assertTrue("a GROUP BY overflow on one side only must fail", result.isFailed());
@@ -131,6 +198,12 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
     public void testStorageReadOverflowInsideWindowJoinLimitFails() throws Exception {
         // two values in the windows of both master rows LIMIT 2 returns; sum() reports them when the cursor reads
         assertStorageDivergence("2024-01-01T01:00:00", "2023-12-31T23:59:00", "2023-12-31T23:59:30");
+    }
+
+    private static void assertRePassDefect(String sql, int failingRewind, String defect) {
+        final QueryRunner.Result result = runWithRePassOverflow(sql, failingRewind);
+        Assert.assertTrue("an overflow on a re-pass only must fail: " + result.getSkipReason(), result.isFailed());
+        TestUtils.assertContains(result.getFailure().getMessage(), defect + " after a clean first pass");
     }
 
     private static void assertStorageDivergence(String thirdMasterTs, String... overflowTs) throws Exception {
@@ -169,6 +242,17 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
         return new QueryRunner(engine, sqlExecutionContext, false, true, false, false, null, true, tables, null);
     }
 
+    // Runs sql with its cursor raising REDUCE_OVERFLOW once QueryRunner has rewound it failingRewind times
+    private static QueryRunner.Result runWithRePassOverflow(String sql, int failingRewind) {
+        final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, true, new ObjList<>(), null) {
+            @Override
+            RecordCursor openCursor(RecordCursorFactory factory) throws SqlException {
+                return new RePassOverflowCursor(super.openCursor(factory), failingRewind);
+            }
+        };
+        return runner.run(new GeneratedQuery(sql, true));
+    }
+
     // One timestamp a minute: minutePrefix ends with the tens digit of the minute, the helper adds 1 to 6.
     private static String[] sixSlaveTimestamps(String minutePrefix) {
         final String[] ts = new String[6];
@@ -182,6 +266,72 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
         assertQuery(sql).noLeakCheck().assertsPlanContaining(operator);
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             Assert.assertEquals(sql, expected, QueryRunner.factoryHasLimitOverAsyncWindowJoin(factory));
+        }
+    }
+
+    // Reads as its base cursor until its failingRewind-th toTop(), then raises REDUCE_OVERFLOW on every row it reads
+    private static final class RePassOverflowCursor implements RecordCursor {
+        private final RecordCursor base;
+        private final int failingRewind;
+        private int rewindCount;
+
+        private RePassOverflowCursor(RecordCursor base, int failingRewind) {
+            this.base = base;
+            this.failingRewind = failingRewind;
+        }
+
+        @Override
+        public void close() {
+            base.close();
+        }
+
+        @Override
+        public Record getRecord() {
+            return base.getRecord();
+        }
+
+        @Override
+        public Record getRecordB() {
+            return base.getRecordB();
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return base.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (rewindCount == failingRewind) {
+                throw CairoException.nonCritical().put(REDUCE_OVERFLOW);
+            }
+            return base.hasNext();
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return base.newSymbolTable(columnIndex);
+        }
+
+        @Override
+        public long preComputedStateSize() {
+            return base.preComputedStateSize();
+        }
+
+        @Override
+        public void recordAt(Record record, long atRowId) {
+            base.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long size() {
+            return base.size();
+        }
+
+        @Override
+        public void toTop() {
+            rewindCount++;
+            base.toTop();
         }
     }
 }

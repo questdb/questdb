@@ -645,6 +645,15 @@ public class QueryRunner {
     }
 
     /**
+     * Test hook: {@link #runOnce} opens the cursor of each differential run through it. Returns the factory's cursor;
+     * a test overrides it to wrap the cursor, so that a re-pass of the cursor checks meets an error the first pass did
+     * not.
+     */
+    RecordCursor openCursor(RecordCursorFactory factory) throws SqlException {
+        return factory.getCursor(executionContext);
+    }
+
+    /**
      * Builds the per-output-column FLOAT/DOUBLE mask for a projection. Cell
      * {@code i} of a materialized row is FP-typed iff {@code mask[i]} is true;
      * only those cells get the floating-point reduction-order tolerance, so an
@@ -964,14 +973,14 @@ public class QueryRunner {
     }
 
     /**
-     * A decimal aggregation overflow other than "an overflow occurred", which the
-     * aggregate's getter raises only when the cursor reads the row. The rest come
-     * from the accumulator a worker fills while it reduces a frame, which may hold
-     * rows past a LIMIT.
+     * A decimal aggregation overflow of an addition: the accumulator a worker fills
+     * while it reduces a frame, which may hold rows past a LIMIT, adds each row's
+     * value. The aggregate's getter raises the rest, "an overflow occurred" or an
+     * overflow of its division or scale adjustment, only when the cursor reads the row.
      */
     private static boolean isReduceTimeDecimalOverflow(Throwable t) {
         return isDecimalAggregationOverflow(t)
-                && !Chars.contains(((CairoException) t).getFlyweightMessage(), "an overflow occurred");
+                && Chars.contains(((CairoException) t).getFlyweightMessage(), "Overflow in addition");
     }
 
     private static boolean isUnsatisfiableShortCircuitAsymmetry(Outcome erroring, Outcome succeeding) {
@@ -1498,8 +1507,7 @@ public class QueryRunner {
      * {@link RecordCursorFactory#hasTableScanTimestamp()} answer or in the plan's rows, and throws
      * {@link CursorCheckException}. Leaves the cursor exhausted.
      */
-    private void checkStreamedTimestamp(String sql, RecordCursorFactory factory, RecordCursor cursor, int direction,
-                                        boolean isLimitOverAsyncWindowJoin) {
+    private void checkStreamedTimestamp(String sql, RecordCursorFactory factory, RecordCursor cursor, int direction) {
         if (direction == RecordCursorFactory.SCAN_DIRECTION_OTHER) {
             return;
         }
@@ -1508,8 +1516,9 @@ public class QueryRunner {
             row = findStreamedTimestampViolation(cursor, factory.getMetadata().getTimestampIndex(), direction);
         } catch (Exception e) {
             // A per-row runtime error past a parallel cursor's LIMIT cutoff can surface on one pass and
-            // not another, as checkToTop() describes. Any other throw is a defect.
-            if (isPerRowRuntimeError(e, isLimitOverAsyncWindowJoin)) {
+            // not another, as checkToTop() describes. Any other throw is a defect. No WINDOW JOIN streams
+            // a table-scan timestamp, so its overflow past a LIMIT never reaches this check.
+            if (isPerRowRuntimeError(e, false)) {
                 throw new CursorCheckException("streamed timestamp re-pass surfaced " + e.getClass().getSimpleName()
                         + " absent on the first pass (parallel LIMIT non-determinism)", e, true);
             }
@@ -2053,7 +2062,7 @@ public class QueryRunner {
                     ? streamedTimestampDirection(factory)
                     : RecordCursorFactory.SCAN_DIRECTION_OTHER;
             isLimitOverAsyncWindowJoin = factoryHasLimitOverAsyncWindowJoin(factory);
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
+            try (RecordCursor cursor = openCursor(factory)) {
                 RecordMetadata metadata = factory.getMetadata();
                 int columnCount = metadata.getColumnCount();
                 // A CURSOR_BASED Parquet export picks the SYMBOL columns it keeps on the fresh cursor, so the
@@ -2079,7 +2088,7 @@ public class QueryRunner {
                     checkToTop(sql, cursor, metadata, columnCount, rows, rowsRead, deterministic, isLimitOverAsyncWindowJoin);
                     checkCalculateSize(sql, cursor, rows, rowsRead, isLimitOverAsyncWindowJoin);
                     checkExportedSymbolKeys(sql, cursor, metadata, isLimitOverAsyncWindowJoin);
-                    checkStreamedTimestamp(sql, factory, cursor, streamedTimestampDirection, isLimitOverAsyncWindowJoin);
+                    checkStreamedTimestamp(sql, factory, cursor, streamedTimestampDirection);
                 }
             }
             planSink.of(factory, executionContext);

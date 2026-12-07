@@ -855,11 +855,6 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDropFailedWhileDataFileLocked() throws Exception {
-        testDropRetriedWhenFileLocked("x.d", false);
-    }
-
-    @Test
     public void testDropFailedWhileSymbolFileLocked() throws Exception {
         testDropRetriedWhenFileLocked("sym.c", true);
     }
@@ -1005,7 +1000,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     @Test
     public void testDropRetriedWhenColumnVersionFileLocked() throws Exception {
-        testDropRetriedWhenFileLocked(TableUtils.COLUMN_VERSION_FILE_NAME, true);
+        testDropRetriedWhenFileLocked(TableUtils.COLUMN_VERSION_FILE_NAME, false);
     }
 
     @Test
@@ -1038,7 +1033,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     @Test
     public void testDropRetriedWhenTxnFileLocked() throws Exception {
-        testDropRetriedWhenFileLocked(TableUtils.TXN_FILE_NAME, true);
+        testDropRetriedWhenFileLocked(TableUtils.TXN_FILE_NAME, false);
     }
 
     @Test
@@ -2886,11 +2881,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
         });
     }
 
-    // The first purge of the dropped table fails on fileName, as Windows does on a file still open, and its retries
-    // remove the rest. They must not open a writer over the half-deleted table: _txn still counts the rows of the
-    // deleted VARCHAR column files. isTableDirFile: fileName sits in the table directory, whose sweep goes on past it
-    // and deletes the partitions.
-    private void testDropRetriedWhenFileLocked(final String fileName, boolean isTableDirFile) throws Exception {
+    // The first purge of the dropped table fails to remove fileName, a file in the table directory, as Windows does on
+    // a file still open, and goes on to delete the partitions. The retries must not open a writer over the half-deleted
+    // table: _txn still counts the rows of the deleted VARCHAR column files. Such a writer fails sooner, on the deleted
+    // symbol files, when the table has SYMBOL columns, so only the symbol file case, hasSymbols, creates them.
+    private void testDropRetriedWhenFileLocked(final String fileName, boolean hasSymbols) throws Exception {
         // a merge-append table keeps the last partition's columns closed, so a writer open would not map them
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         AtomicBoolean latch = new AtomicBoolean();
@@ -2907,8 +2902,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
             String tableName = testName.getMethodName();
             execute("create table " + tableName + " as (" +
                     "select x, " +
-                    " rnd_symbol('AB', 'BC', 'CD') sym, " +
-                    " rnd_symbol('DE', null, 'EF', 'FG') sym2, " +
+                    (hasSymbols ? " rnd_symbol('AB', 'BC', 'CD') sym, rnd_symbol('DE', null, 'EF', 'FG') sym2, " : "") +
                     " rnd_varchar(1, 40, 1) v, " +
                     " timestamp_sequence('2022-02-24', 1000000L) ts " +
                     " from long_sequence(6)" +
@@ -2921,12 +2915,10 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             latch.set(true);
             drainWalQueue();
-            if (isTableDirFile) {
-                Path path = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken).concat(fileName);
-                Assert.assertTrue(Utf8s.toString(path), Files.exists(path.$()));
-                path.of(configuration.getDbRoot()).concat(tableToken).concat("2022-02-24").concat("v.d");
-                Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
-            }
+            Path path = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken).concat(fileName);
+            Assert.assertTrue(Utf8s.toString(path), Files.exists(path.$()));
+            path.of(configuration.getDbRoot()).concat(tableToken).concat("2022-02-24").concat("v.d");
+            Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
 
             latch.set(false);
             if (Os.type == Os.WINDOWS) {
