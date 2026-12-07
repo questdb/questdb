@@ -628,14 +628,16 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCompositePlanOpenFailureWithCacheUnpopulatedFreesFrames() throws Exception {
+    public void testCompositePlanColumnOpenFailureSuspendsAndRecovers() throws Exception {
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, 4);
         final AtomicBoolean failNextOpen = new AtomicBoolean(false);
+        final AtomicInteger openFailures = new AtomicInteger();
         final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
             @Override
             public long openRW(LPSZ name, int opts) {
                 if (failNextOpen.get() && name != null && Utf8s.containsAscii(name, "sym_post.d")) {
+                    openFailures.incrementAndGet();
                     return -1;
                 }
                 return super.openRW(name, opts);
@@ -651,6 +653,7 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
                     """);
             drainWalQueue();
 
+            final TableToken token = engine.verifyTableName("t");
             execute("INSERT INTO t VALUES ('2022-02-24T00:00:05.000000Z', 5, 'D')");
             failNextOpen.set(true);
             try {
@@ -658,8 +661,12 @@ public class PostingIndexColumnTopResetTest extends AbstractCairoTest {
             } finally {
                 failNextOpen.set(false);
             }
+            assertTrue("expected sym_post.d openRW fault to fire", openFailures.get() > 0);
+            assertTrue("table must suspend after composite column open failure", engine.getTableSequencerAPI().isSuspended(token));
+
             execute("ALTER TABLE t RESUME WAL");
             drainWalQueue();
+            assertFalse("table must resume cleanly after clearing openRW fault", engine.getTableSequencerAPI().isSuspended(token));
             assertQuery("SELECT ts, v, sym_post FROM t WHERE sym_post = 'D'")
                     .noLeakCheck()
                     .timestamp("ts")

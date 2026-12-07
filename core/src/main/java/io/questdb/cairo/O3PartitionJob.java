@@ -1222,16 +1222,15 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             }
             // Once for the whole plan, however many of its actions wrote each column file.
             target.sync();
-            success = true;
-        } finally {
-            if (target != null) {
-                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                    final IndexWriter iw = target.getKeptIndexWriter(i);
-                    if (iw != null && IndexType.isPosting(iw.getIndexType())) {
-                        tableWriter.deferParquetPostingSealPurges(iw, tableWriter.getTxn());
-                    }
+            // Drain pending future seal purges before marking success; failed plans abort the commit and release them on close.
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                final IndexWriter iw = target.getKeptIndexWriter(i);
+                if (iw != null && IndexType.isPosting(iw.getIndexType())) {
+                    tableWriter.deferParquetPostingSealPurges(iw, tableWriter.getTxn());
                 }
             }
+            success = true;
+        } finally {
             if (cacheEntry != null) {
                 if (!cacheEntry.isPopulated()) {
                     // The open failed before the frames were handed to the cache: they are still this plan's own.
