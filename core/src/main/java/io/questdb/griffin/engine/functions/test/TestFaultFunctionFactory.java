@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -51,8 +52,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * throw instead, so tests can fail a specific per-worker clone compilation
  * mid-loop. An init-time arm ({@link #armToFailAfterInits}) makes the Nth
  * {@code Function.init} call throw, so tests can fail a specific clone list's
- * cursor-open initialization after the owner initialized. Outside dev mode it
- * folds to the BOOLEAN constant true, so it is inert in production.
+ * cursor-open initialization after the owner initialized. A stale-table arm
+ * ({@link #armToFailWithTableReferenceOutOfDateAfter}) makes the Nth per-row
+ * evaluation throw {@link TableReferenceOutOfDateException} instead of
+ * {@link CairoException}, so tests can trigger stale-plan invalidation mid-row.
+ * Outside dev mode it folds to the BOOLEAN constant true, so it is inert in
+ * production.
  */
 public class TestFaultFunctionFactory implements FunctionFactory {
     public static final String CALL = "test_fault()";
@@ -72,6 +77,7 @@ public class TestFaultFunctionFactory implements FunctionFactory {
     private static volatile boolean isCloseFailureArmed;
     private static final AtomicReference<Throwable> LAST_COMPILE_FAILURE = new AtomicReference<>();
     private static final AtomicInteger OFFER_COUNT = new AtomicInteger();
+    private static final AtomicReference<String> STALE_TABLE_NAME = new AtomicReference<>();
     private static final AtomicInteger TRIGGERED = new AtomicInteger();
 
     public static void armCloseFailures() {
@@ -85,6 +91,7 @@ public class TestFaultFunctionFactory implements FunctionFactory {
     }
 
     public static void armToFailAfter(int successfulCalls) {
+        STALE_TABLE_NAME.set(null);
         TRIGGERED.set(0);
         COUNTDOWN.set(successfulCalls);
     }
@@ -99,6 +106,13 @@ public class TestFaultFunctionFactory implements FunctionFactory {
         OFFER_COUNT.set(0);
         TRIGGERED.set(0);
         INIT_COUNTDOWN.set(successfulInits);
+    }
+
+    public static void armToFailWithTableReferenceOutOfDateAfter(int successfulCalls, String tableName) {
+        assert tableName != null;
+        STALE_TABLE_NAME.set(tableName);
+        TRIGGERED.set(0);
+        COUNTDOWN.set(successfulCalls);
     }
 
     public static int closeCalls() {
@@ -125,6 +139,7 @@ public class TestFaultFunctionFactory implements FunctionFactory {
         COMPILE_COUNTDOWN.set(-1);
         COUNTDOWN.set(-1);
         INIT_COUNTDOWN.set(-1);
+        STALE_TABLE_NAME.set(null);
         isCloseFailureArmed = false;
     }
 
@@ -199,6 +214,10 @@ public class TestFaultFunctionFactory implements FunctionFactory {
             }
             if (COUNTDOWN.getAndDecrement() == 0) {
                 TRIGGERED.incrementAndGet();
+                final String staleTable = STALE_TABLE_NAME.getAndSet(null);
+                if (staleTable != null) {
+                    throw TableReferenceOutOfDateException.of(staleTable);
+                }
                 throw CairoException.nonCritical().put("test_fault: injected failure");
             }
             return true;
