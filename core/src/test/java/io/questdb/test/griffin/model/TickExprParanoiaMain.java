@@ -162,6 +162,7 @@ public final class TickExprParanoiaMain {
         }
 
         assertZero("compileStaticMergeIntervalCount", IntervalUtils.getCompileStaticMergeIntervalCountForTesting());
+        assertZero("compileTickExprCallCount", IntervalUtils.getCompileTickExprCallCountForTesting());
         assertZero("dateVarRangeMergeIntervalCount", IntervalUtils.getDateVarRangeMergeIntervalCountForTesting());
         assertZero("droppedMergeIntervalCount", IntervalUtils.getDroppedMergeIntervalCountForTesting());
         assertZero("durationValidateCallCount", IntervalUtils.getDurationValidateCallCountForTesting());

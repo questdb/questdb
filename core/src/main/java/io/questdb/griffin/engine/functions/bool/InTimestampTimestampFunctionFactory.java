@@ -46,6 +46,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -55,6 +56,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Vect;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.model.IntervalUtils.isInIntervals;
 
@@ -71,7 +73,40 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             ObjList<Function> args,
             IntList argPositions,
             CairoConfiguration configuration,
-            SqlExecutionContext sqlExecutionContext) throws SqlException {
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        return newInstance0(args, argPositions, configuration, sqlExecutionContext, null);
+    }
+
+    /**
+     * Instantiates {@code in(NV)}, letting a primary residual filter claim {@code sharedInverter}
+     * to reuse its compiled TICK expression and per-open raw intervals.
+     */
+    public Function newInstanceWithSharedTick(
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext,
+            @Nullable TimestampMonotonicInverter sharedInverter
+    ) throws SqlException {
+        return newInstance0(args, argPositions, configuration, sqlExecutionContext, sharedInverter);
+    }
+
+    private static boolean isIntervalSearch(ObjList<Function> args) {
+        if (args.size() != 2) {
+            return false;
+        }
+        Function rightFn = args.getQuick(1);
+        return ColumnType.isVarcharOrString(rightFn.getType());
+    }
+
+    private static Function newInstance0(
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext,
+            @Nullable TimestampMonotonicInverter sharedInverter
+    ) throws SqlException {
         boolean allConst = true;
         boolean allRuntimeConst = true;
         for (int i = 1, n = args.size(); i < n && (allConst || allRuntimeConst); i++) {
@@ -132,19 +167,39 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         Misc.free(rightFn);
                         return result;
                     }
-                    CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                            driver, configuration, right, 0, right.length(), argPositions.getQuick(1), sqlExecutionContext.getCircuitBreaker());
-                    if (!sqlExecutionContext.isBackgroundJob()) {
+                    final boolean isSharing = sharedInverter != null && sharedInverter.canClaimForResidual(timestampType, right);
+                    final CompiledTickExpression compiled;
+                    if (isSharing) {
+                        compiled = sharedInverter.getTickExpr();
+                    } else {
+                        compiled = IntervalUtils.compileTickExpr(
+                                driver,
+                                configuration,
+                                right,
+                                0,
+                                right.length(),
+                                argPositions.getQuick(1),
+                                sqlExecutionContext.getCircuitBreaker()
+                        );
+                    }
+                    if (!sqlExecutionContext.isBackgroundJob() && (!isSharing || !sharedInverter.isTickValidated())) {
                         // the SQL that the engine runs on its own was validated when its user compiled it
                         try {
                             compiled.validate(sqlExecutionContext);
                         } catch (Throwable th) {
-                            Misc.free(compiled);
+                            if (!isSharing) {
+                                Misc.free(compiled);
+                            }
                             throw th;
+                        }
+                        if (isSharing) {
+                            sharedInverter.markTickValidated();
                         }
                     }
                     if (!sqlExecutionContext.allowNonDeterministicFunctions()) {
-                        Misc.free(compiled);
+                        if (!isSharing) {
+                            Misc.free(compiled);
+                        }
                         final String dateVar = DateExpressionEvaluator.firstDateVariableName(right, 0, right.length());
                         throw SqlException.nonDeterministicColumn(
                                 argPositions.getQuick(1),
@@ -152,7 +207,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                                 sqlExecutionContext.isLiveViewCompile() ? "live view" : "materialized view"
                         );
                     }
-                    final Function result = new EqTimestampCompiledTickExprFunction(args.getQuick(0), compiled);
+                    final Function result = isSharing
+                            ? new EqTimestampCompiledTickExprFunction(args.getQuick(0), sharedInverter)
+                            : new EqTimestampCompiledTickExprFunction(args.getQuick(0), compiled);
                     Misc.free(rightFn);
                     return result;
                 }
@@ -208,14 +265,6 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
         // have to copy, args is mutable
         return new InTimestampVarFunction(new ObjList<>(args), timestampType);
-    }
-
-    private static boolean isIntervalSearch(ObjList<Function> args) {
-        if (args.size() != 2) {
-            return false;
-        }
-        Function rightFn = args.getQuick(1);
-        return ColumnType.isVarcharOrString(rightFn.getType());
     }
 
     private static LongList parseDiscreteTimestampValues(int timestampType, ObjList<Function> args, IntList argPositions)
@@ -285,6 +334,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         private final LongList intervals = new LongList();
         private final Function left;
         private final int rightPosition;
+        private final TimestampMonotonicInverter sharedInverter;
         private CompiledTickExpression compiledExpr;
         private boolean isExpiryPolicy;
         private boolean isStateInherited;
@@ -293,10 +343,22 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             assert compiledExpr != null;
             this.left = left;
             this.compiledExpr = compiledExpr;
+            this.sharedInverter = null;
             this.driver = null;
             this.configuration = null;
             this.expression = null;
             this.rightPosition = 0;
+        }
+
+        public EqTimestampCompiledTickExprFunction(Function left, TimestampMonotonicInverter sharedInverter) {
+            assert sharedInverter != null;
+            this.left = left;
+            this.sharedInverter = sharedInverter;
+            this.driver = null;
+            this.configuration = null;
+            this.expression = null;
+            this.rightPosition = 0;
+            sharedInverter.claimResidual(intervals);
         }
 
         public EqTimestampCompiledTickExprFunction(
@@ -308,6 +370,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         ) {
             assert driver != null && configuration != null && expression != null;
             this.left = left;
+            this.sharedInverter = null;
             this.driver = driver;
             this.configuration = configuration;
             this.expression = expression;
@@ -316,7 +379,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            Misc.free(compiledExpr);
+            if (sharedInverter != null) {
+                sharedInverter.releaseResidual(intervals);
+            } else {
+                Misc.free(compiledExpr);
+            }
             UnaryFunction.super.close();
         }
 
@@ -336,6 +403,10 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             isStateInherited = false;
             UnaryFunction.super.init(symbolTableSource, executionContext);
             if (!inherited) {
+                if (sharedInverter != null) {
+                    sharedInverter.ensureRawTickIntervals(intervals, executionContext);
+                    return;
+                }
                 intervals.clear();
                 if (compiledExpr == null) {
                     final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
@@ -387,7 +458,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         @Override
         public void setExpiryPolicy(boolean isExpiryPolicy) {
             this.isExpiryPolicy = isExpiryPolicy;
-            if (compiledExpr != null) {
+            if (sharedInverter != null) {
+                sharedInverter.getTickExpr().setExpiryPolicy(isExpiryPolicy);
+            } else if (compiledExpr != null) {
                 compiledExpr.setExpiryPolicy(isExpiryPolicy);
             }
         }

@@ -2065,6 +2065,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    private static boolean hasSymbolColumn(IntHashSet columnIndexes, RecordMetadata metadata) {
+        for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+            if (ColumnType.isSymbol(metadata.getColumnType(columnIndexes.get(i)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Returns true when the base factory delivers rows in ascending designated-timestamp order, which the
      * TWAP and sparkline aggregates require: their single-batch step-function integration trusts each page
@@ -6023,7 +6032,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             // survives.
                             final boolean wasCompileProbe = executionContext.isCompileProbe();
                             executionContext.setCompileProbe(true);
-                            try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ANY)) {
+                            try (PageFrameCursor cursor = hasSymbolColumn(filterUsedColumnIndexes, factory.getMetadata())
+                                    ? factory.getPageFrameCursor(executionContext, ORDER_ANY)
+                                    : null) {
                                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                                 jitIRSerializer.of(jitIRMem, executionContext, factory.getMetadata(), cursor, bindVarFunctions);
                                 jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);

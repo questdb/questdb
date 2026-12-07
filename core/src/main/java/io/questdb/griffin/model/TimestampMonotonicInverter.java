@@ -34,10 +34,12 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.UntypedFunction;
+import io.questdb.std.Chars;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Runtime helper that produces a designated-timestamp interval from a predicate
@@ -72,7 +74,13 @@ public class TimestampMonotonicInverter extends UntypedFunction {
     private final CompiledTickExpression tickExpr;
     private final LongList tickIntervals;
     private final TimestampDriver timestampDriver;
+    private boolean hasPublishedRaw;
+    private boolean isClosed;
     private boolean isLenient;
+    private boolean isTickValidated;
+    private byte publishedEvalFlags;
+    private long publishedNow;
+    private @Nullable LongList residualIntervals;
 
     public TimestampMonotonicInverter(
             Function head,
@@ -116,12 +124,35 @@ public class TimestampMonotonicInverter extends UntypedFunction {
             boolean isExact,
             int position
     ) {
+        this(head, tickExpr, timestampDriver, isExact, position, false);
+    }
+
+    /**
+     * Inverts {@code g(ts) IN 'tick'}, where {@code tickExpr} is the compiled TICK expression,
+     * resolved in the output domain of the chain.
+     *
+     * @param isExact         whether the query keeps no residual filter for the predicate, which the
+     *                        caller decides with {@link #invertTickIntervals}: an inversion that is
+     *                        not exact when the scan opens then fails the query
+     * @param position        the position of the TICK expression in the SQL text
+     * @param isTickValidated whether the caller already validated {@code tickExpr} against the
+     *                        current compilation context
+     */
+    public TimestampMonotonicInverter(
+            Function head,
+            CompiledTickExpression tickExpr,
+            TimestampDriver timestampDriver,
+            boolean isExact,
+            int position,
+            boolean isTickValidated
+    ) {
         this.head = head;
         this.tickExpr = tickExpr;
         this.tickIntervals = new LongList();
         this.timestampDriver = timestampDriver;
         this.isExact = isExact;
         this.position = position;
+        this.isTickValidated = isTickValidated;
         this.loBound = null;
         this.loBoundAdjustment = 0;
         this.loConst = Long.MIN_VALUE;
@@ -169,8 +200,30 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         return grade;
     }
 
+    public boolean canClaimForResidual(int timestampType, CharSequence expr) {
+        return !isClosed
+                && !isExact
+                && residualIntervals == null
+                && tickExpr != null
+                && timestampDriver.getTimestampType() == timestampType
+                && Chars.equals(tickExpr.getExpression(), expr);
+    }
+
+    public void claimResidual(LongList dst) {
+        assert !isClosed && !isExact && residualIntervals == null && tickExpr != null && dst != null;
+        residualIntervals = dst;
+        hasPublishedRaw = false;
+    }
+
+    public void clearPublishedRaw() {
+        hasPublishedRaw = false;
+    }
+
     @Override
     public void close() {
+        isClosed = true;
+        residualIntervals = null;
+        hasPublishedRaw = false;
         // head, loBound, hiBound and tickExpr are distinct owners hidden inside the inverter; the
         // outer best-effort dynamic-range list cleanup only reaches this close(), not the functions
         // it holds. A close() failure on an earlier owner must not abandon the later ones, so free
@@ -183,6 +236,25 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         }
         failure = Misc.freeBestEffort(failure, tickExpr);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Populates {@code dst} with the raw TICK intervals for the current cursor open. When
+     * {@link #evaluate(LongList, SqlExecutionContext, boolean)} already copied them into
+     * {@code dst} for the same {@code now} and evaluation flags, this consumes that single-use
+     * publication; otherwise it evaluates {@code tickExpr} directly into {@code dst}.
+     */
+    public void ensureRawTickIntervals(LongList dst, SqlExecutionContext executionContext) {
+        assert dst == residualIntervals;
+        final boolean isHit = hasPublishedRaw
+                && publishedNow == executionContext.getNow(timestampDriver.getTimestampType())
+                && publishedEvalFlags == IntervalUtils.tickEvalFlags(executionContext);
+        // Consume unconditionally so a subsequent same-clock open evaluates fresh.
+        hasPublishedRaw = false;
+        if (!isHit) {
+            dst.clear();
+            tickExpr.evaluate(dst, executionContext);
+        }
     }
 
     /**
@@ -244,15 +316,31 @@ public class TimestampMonotonicInverter extends UntypedFunction {
     }
 
     public void evaluate(LongList out, SqlExecutionContext executionContext) throws SqlException {
+        evaluate(out, executionContext, true);
+    }
+
+    public void evaluate(LongList out, SqlExecutionContext executionContext, boolean canPublish) throws SqlException {
         if (tickExpr != null) {
+            hasPublishedRaw = false;
             isLenient = IntervalUtils.isTickEvaluationLenient(executionContext);
             tickIntervals.clear();
             tickExpr.evaluate(tickIntervals, executionContext);
+            if (canPublish && residualIntervals != null && !executionContext.isCompileProbe()) {
+                residualIntervals.clear();
+                residualIntervals.add(tickIntervals);
+                publishedNow = executionContext.getNow(timestampDriver.getTimestampType());
+                publishedEvalFlags = IntervalUtils.tickEvalFlags(executionContext);
+                hasPublishedRaw = true;
+            }
             finishTickExpr(out);
             return;
         }
         init(null, executionContext);
         evaluate(out);
+    }
+
+    public CompiledTickExpression getTickExpr() {
+        return tickExpr;
     }
 
     @Override
@@ -284,12 +372,28 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         return true;
     }
 
+    public boolean isTickValidated() {
+        return isTickValidated;
+    }
+
+    public void markTickValidated() {
+        isTickValidated = true;
+    }
+
+    public void releaseResidual(LongList dst) {
+        if (residualIntervals == dst) {
+            residualIntervals = null;
+            hasPublishedRaw = false;
+        }
+    }
+
     @Override
     public void toPlan(PlanSink sink) {
         sink.val("monotonic_ts_interval");
     }
 
     private void evaluateTickExpr(LongList out) {
+        hasPublishedRaw = false;
         tickIntervals.clear();
         tickExpr.evaluate(tickIntervals);
         finishTickExpr(out);

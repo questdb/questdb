@@ -70,6 +70,7 @@ public class TickExprParanoiaTest extends AbstractTest {
         final LongList out = new LongList();
         final StringSink sink = new StringSink();
 
+        final long compileBefore = IntervalUtils.getCompileTickExprCallCountForTesting();
         final long staticBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
         final long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
         final long valBefore = CompiledTickExpression.getValidateCallCountForTesting();
@@ -83,6 +84,7 @@ public class TickExprParanoiaTest extends AbstractTest {
                 0
         );
         compiled.validate(now, out);
+        Assert.assertEquals(1L, IntervalUtils.getCompileTickExprCallCountForTesting() - compileBefore);
         Assert.assertEquals(2L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticBefore);
         Assert.assertEquals(1L, CompiledTickExpression.getValidateCallCountForTesting() - valBefore);
         Assert.assertEquals(1L, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);

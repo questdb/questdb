@@ -107,8 +107,7 @@ public class CompiledFilterTickBounds implements QuietCloseable {
 
     public void init(SqlExecutionContext executionContext) {
         final long now = executionContext.getNow(timestampType);
-        final byte evalFlags = (byte) ((IntervalUtils.isTickEvaluationLenient(executionContext) ? 1 : 0)
-                | (IntervalUtils.isTickRangeOrderChecked(executionContext) ? 2 : 0));
+        final byte evalFlags = IntervalUtils.tickEvalFlags(executionContext);
         if (isEvaluated && now == evaluatedNow && evalFlags == evaluatedFlags) {
             // Another slot of this expression evaluated it for this execution already. The result
             // depends on "now", leniency, and range-order enforcement only (the serializer sets

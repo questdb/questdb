@@ -25,8 +25,10 @@
 package io.questdb.test.griffin.model;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
+import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.AsciiCharSequence;
 import io.questdb.std.str.Utf8String;
@@ -221,6 +223,26 @@ public class ExpressionNodeTest {
 
         node.clear();
         Assert.assertNull(node.scalarBoundHolder);
+    }
+
+    @Test
+    public void testDeepCloneAndCopyFromCarrySharedTickInverter() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
+        try (TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(
+                null, null, (short) 0, Long.MIN_VALUE, null, (short) 0, Long.MAX_VALUE, false, MicrosTimestampDriver.INSTANCE
+        )) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "in", 0, 0);
+            node.sharedTickInverter = inverter;
+
+            final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
+            Assert.assertSame(inverter, clone.sharedTickInverter);
+
+            final ExpressionNode copy = pool.next().copyFrom(node);
+            Assert.assertSame(inverter, copy.sharedTickInverter);
+
+            node.clear();
+            Assert.assertNull(node.sharedTickInverter);
+        }
     }
 
     @Test

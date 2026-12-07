@@ -172,6 +172,7 @@ public final class WhereClauseParser implements Mutable {
     // MonotonicTimestampFunction.shiftInputCeiling, which asks the same question of a function chain.
     private long andOffsetInputFloor;
     private boolean isInsideAndOffset;
+    private boolean isTickInversionValidated;
     private boolean noIndex;
     private CharSequence preferredKeyColumn;
     private int reentryDepth;
@@ -1906,6 +1907,7 @@ public final class WhereClauseParser implements Mutable {
         // Outermost analyzeAndOffset() rebuilds non-literal timestamp predicates into dateadd(...)
         // before setting isInsideAndOffset, so monotonic inversion never runs under a hidden shift.
         assert !isInsideAndOffset;
+        node.sharedTickInverter = null;
         Function head = compileMonotonicChain(operandNode, functionParser, metadata, executionContext);
         if (head == null) {
             return false;
@@ -1923,6 +1925,9 @@ public final class WhereClauseParser implements Mutable {
                     // and rejects the date variable with the standard non-deterministic error.
                     return false;
                 }
+                if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
+                    return false;
+                }
                 CompiledTickExpression tickExpr = null;
                 try {
                     tickExpr = IntervalUtils.compileTickExpr(
@@ -1935,14 +1940,19 @@ public final class WhereClauseParser implements Mutable {
                             executionContext.getCircuitBreaker()
                     );
                     tickExpr.setExpiryPolicy(inArg.isExpiryPolicy);
-                    if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
-                        return false;
-                    }
                     // Keep the residual filter for EXPIRE ROWS policies so a cached plan
                     // neither fails a read nor drops matches under lenient evaluation if
                     // the clock later moves past the monotonic chain's invertible range.
+                    isTickInversionValidated = false;
                     final boolean isExact = !inArg.isExpiryPolicy && isTickInversionExact(head, tickExpr, executionContext);
-                    final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(head, tickExpr, outDriver, isExact, inArg.position);
+                    final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(
+                            head,
+                            tickExpr,
+                            outDriver,
+                            isExact,
+                            inArg.position,
+                            isTickInversionValidated
+                    );
                     // ownership transferred to the inverter
                     head = null;
                     tickExpr = null;
@@ -1951,8 +1961,9 @@ public final class WhereClauseParser implements Mutable {
                         node.intrinsicValue = IntrinsicModel.TRUE;
                         return true;
                     }
-                    // the inversion may select more rows than the predicate holds for, or none it
-                    // can narrow the scan to, so the predicate stays a residual filter
+                    // Expose the inverter so the primary residual in() filter shares its compiled
+                    // expression and per-open raw intervals instead of compiling and evaluating twice.
+                    node.sharedTickInverter = inverter;
                     return false;
                 } catch (SqlException | CairoException e) {
                     if (e instanceof CairoException ce && ce.isInterruption()) {
@@ -3502,6 +3513,7 @@ public final class WhereClauseParser implements Mutable {
         tempInIntervals.clear();
         try {
             tickExpr.validate(executionContext, tempInIntervals);
+            isTickInversionValidated = true;
         } catch (SqlException e) {
             return false;
         }

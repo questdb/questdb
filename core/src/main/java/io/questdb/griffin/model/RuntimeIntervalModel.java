@@ -92,37 +92,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
 
     @Override
     public LongList calculateIntervals(SqlExecutionContext sqlExecutionContext) throws SqlException {
-        if (isStatic()) {
-            return intervals;
-        }
-
-        final long currentIntervalPlanGeneration = sqlExecutionContext.getIntervalPlanGeneration();
-        intervalPlanContext = null;
-        intervalPlanGeneration = 0;
-        if (outIntervals == null) {
-            outIntervals = new LongList();
-        } else {
-            outIntervals.clear();
-        }
-
-        // Copy static part
-        int dynamicStart = intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-        outIntervals.add(intervals, 0, dynamicStart);
-
-        // Evaluate intervals involving functions
-        int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
-        try {
-            sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
-            addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext);
-        } finally {
-            sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
-        }
-
-        if (currentIntervalPlanGeneration < 0) {
-            intervalPlanContext = sqlExecutionContext;
-            intervalPlanGeneration = -currentIntervalPlanGeneration;
-        }
-        return outIntervals;
+        return calculateIntervals(sqlExecutionContext, true);
     }
 
     @Override
@@ -191,7 +161,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                         && intervalPlanGeneration != 0
                         && intervalPlanGeneration == executionContext.getIntervalPlanGeneration()
                         ? outIntervals
-                        : calculateIntervals(executionContext);
+                        : calculateIntervals(executionContext, false);
                 for (int i = 0, n = planIntervals.size(); i < n; i += 2) {
                     if (i > 0) {
                         sink.val(',');
@@ -222,7 +192,11 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
     }
 
-    private void addEvaluateDynamicIntervals(LongList outIntervals, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    private void addEvaluateDynamicIntervals(
+            LongList outIntervals,
+            SqlExecutionContext sqlExecutionContext,
+            boolean canPublish
+    ) throws SqlException {
         int size = intervals.size();
         int dynamicStart = size - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
         int cursorFunctionIndex = 0;
@@ -287,9 +261,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                         IntervalUtils.invert(outIntervals, divider);
                     }
                 }
-                case TimestampMonotonicInverter inverter -> {
-                    inverter.evaluate(outIntervals, sqlExecutionContext);
-                }
+                case TimestampMonotonicInverter inverter ->
+                        inverter.evaluate(outIntervals, sqlExecutionContext, canPublish);
                 default -> {
                     long lo = IntervalUtils.decodeIntervalLo(intervals, i);
                     long hi = IntervalUtils.decodeIntervalHi(intervals, i);
@@ -350,6 +323,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             }
                             if (!negated) {
                                 // return an empty set if it's not negated
+                                disarmRemainingTickInverters(dynamicIndex);
                                 outIntervals.clear();
                                 return;
                             } else {
@@ -363,6 +337,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             // a strict bound just past the timestamp domain matches nothing;
                             // the adjustment would wrap around to Long.MIN_VALUE and select every row
                             if (!negated) {
+                                disarmRemainingTickInverters(dynamicIndex);
                                 outIntervals.clear();
                                 return;
                             } else {
@@ -402,6 +377,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                                 // not parse, see parseStrInterval()
                                 if (operation == IntervalOperation.INTERSECT_INTERVALS) {
                                     // a null interval matches nothing: return an empty set
+                                    disarmRemainingTickInverters(dynamicIndex);
                                     outIntervals.clear();
                                     return;
                                 }
@@ -461,6 +437,48 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private void applyInterval(LongList outIntervals, Interval interval) {
         IntervalUtils.encodeInterval(interval, IntervalOperation.INTERSECT, outIntervals);
         IntervalUtils.applyLastEncodedInterval(timestampDriver, outIntervals);
+    }
+
+    private LongList calculateIntervals(SqlExecutionContext sqlExecutionContext, boolean canPublish) throws SqlException {
+        if (isStatic()) {
+            return intervals;
+        }
+
+        final long currentIntervalPlanGeneration = sqlExecutionContext.getIntervalPlanGeneration();
+        intervalPlanContext = null;
+        intervalPlanGeneration = 0;
+        if (outIntervals == null) {
+            outIntervals = new LongList();
+        } else {
+            outIntervals.clear();
+        }
+
+        // Copy static part
+        int dynamicStart = intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        outIntervals.add(intervals, 0, dynamicStart);
+
+        // Evaluate intervals involving functions
+        int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
+        try {
+            sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
+            addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext, canPublish);
+        } finally {
+            sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
+        }
+
+        if (currentIntervalPlanGeneration < 0) {
+            intervalPlanContext = sqlExecutionContext;
+            intervalPlanGeneration = -currentIntervalPlanGeneration;
+        }
+        return outIntervals;
+    }
+
+    private void disarmRemainingTickInverters(int fromDynamicIndex) {
+        for (int j = fromDynamicIndex, n = dynamicRangeList.size(); j < n; j++) {
+            if (dynamicRangeList.getQuick(j) instanceof TimestampMonotonicInverter inverter) {
+                inverter.clearPublishedRaw();
+            }
+        }
     }
 
     private int getCursorFunctionPosition(int cursorFunctionIndex) {

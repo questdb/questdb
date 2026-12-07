@@ -44,6 +44,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastCharToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastGeoHashToGeoHashFunctionFactory;
@@ -866,7 +867,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     .$(" -> ").$safe(factory.getSignature())
                     .$("[factory=").$(factory)
                     .I$();
-            function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+            if (node.sharedTickInverter != null && factory instanceof InTimestampTimestampFunctionFactory inFactory) {
+                function = inFactory.newInstanceWithSharedTick(
+                        args,
+                        argPositions,
+                        configuration,
+                        sqlExecutionContext,
+                        node.sharedTickInverter
+                );
+            } else {
+                function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+            }
         } catch (SqlException | ImplicitCastException e) {
             // Best-effort cleanup: keep closing args even if one close() throws, and fold any
             // close failure into the original error as suppressed instead of masking it.

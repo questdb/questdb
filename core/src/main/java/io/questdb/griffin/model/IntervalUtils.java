@@ -186,6 +186,7 @@ public final class IntervalUtils {
     // Test-only observability counters gated on ParanoiaState.TICK_EXPR_PARANOIA_MODE so
     // production builds (which run with -ea) eliminate all counter updates via C2 constant folding.
     private static final AtomicLong compileStaticMergeIntervalCount = new AtomicLong();
+    private static final AtomicLong compileTickExprCallCount = new AtomicLong();
     private static final AtomicLong dateVarRangeMergeIntervalCount = new AtomicLong();
     private static final AtomicLong droppedMergeIntervalCount = new AtomicLong();
     private static final AtomicLong durationValidateCallCount = new AtomicLong();
@@ -343,6 +344,9 @@ public final class IntervalUtils {
             int position,
             @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
+        if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+            compileTickExprCallCount.incrementAndGet();
+        }
         StringSink sink = tlCompileSink1.get();
         sink.clear();
         final LongList tmp = acquireCompileTmp();
@@ -521,6 +525,17 @@ public final class IntervalUtils {
     @TestOnly
     public static long getCompileStaticMergeIntervalCountForTesting() {
         return compileStaticMergeIntervalCount.get();
+    }
+
+    /**
+     * Returns the cumulative number of {@link #compileTickExpr} invocations since class load.
+     * Tests capture the count before a compile or query and assert on the delta afterwards.
+     * Only calls inside JUnit/Surefire ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment
+     * this counter.
+     */
+    @TestOnly
+    public static long getCompileTickExprCallCountForTesting() {
+        return compileTickExprCallCount.get();
     }
 
     /**
@@ -1851,6 +1866,15 @@ public final class IntervalUtils {
     public static void subtract(LongList intervals, int divider) {
         IntervalUtils.invert(intervals, divider);
         IntervalUtils.intersectInPlace(intervals, divider);
+    }
+
+    /**
+     * Packs the TICK evaluation flags that affect {@link CompiledTickExpression#evaluate} results
+     * (leniency and range-order enforcement) into a single byte for reuse checks.
+     */
+    public static byte tickEvalFlags(SqlExecutionContext executionContext) {
+        return (byte) ((isTickEvaluationLenient(executionContext) ? 1 : 0)
+                | (isTickRangeOrderChecked(executionContext) ? 2 : 0));
     }
 
     /**
