@@ -505,7 +505,9 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
             // Multi-arg CASE with unstable branch must abort stability and keep probeConstNodes clean.
             final String caseUnstable = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
                     + " WHERE CASE WHEN a.x = 10 THEN 1 + 2 WHEN a.x = 2 THEN rnd_int(0, 5, 0) ELSE 3 END > 0";
-            Assert.assertFalse(planOf(caseUnstable).contains("Async Filter"));
+            assertQuery(caseUnstable)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Async Filter");
 
             // Multi-arg CASE with QUERY inside args must abort without compiling subquery as scan copy.
             final String caseQueryArg = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
@@ -593,7 +595,9 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
             // Unstable lhs and rhs constant expressions, plus unstable conjunct and bind variable after a
             // cheap null-rejector (stability-only path where checkFoldable == false).
             final String unstableLhs = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (rnd_int(0, 5, 0) + 1) = a.x";
-            Assert.assertFalse(planOf(unstableLhs).contains("Async"));
+            assertQuery(unstableLhs)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Async");
             final String unstableAfterCheap = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
                     + " WHERE a.x > 0 AND a.y = $1 AND a.y = rnd_int(0, 5, 0)";
             bindVariableService.clear();

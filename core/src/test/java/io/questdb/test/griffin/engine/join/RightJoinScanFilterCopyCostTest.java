@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
@@ -62,6 +63,7 @@ import org.junit.Test;
  * </ul>
  */
 public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
+    private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
 
     @Test
     public void testChainedMixedNonEquiAndNestedSubqueryPostJoinElision() throws Exception {
@@ -202,7 +204,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 assertMatchesReference(mixedSql);
                 final String plan = explainPlan(mixedSql);
                 Assert.assertTrue(plan, plan.contains("Hash Join Light"));
-                Assert.assertTrue(plan, plan.contains("Async JIT Filter"));
+                Assert.assertTrue(plan, plan.contains(EXPECTED_ASYNC_FILTER));
                 Assert.assertEquals(plan, 1, countOccurrences(plan, "0<id"));
                 Assert.assertFalse(plan, plan.contains("0<a.id"));
             }
@@ -895,7 +897,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 assertMatchesReference(sql);
                 final String below = planFrom(sql, "Hash Join Light");
                 Assert.assertTrue("Expected JIT scan filter on cheap sibling for: " + sql + '\n' + below,
-                        below.contains("Async JIT Filter") && below.contains("filter: 0<id"));
+                        below.contains(EXPECTED_ASYNC_FILTER) && below.contains("filter: 0<id"));
                 Assert.assertFalse("Expected expensive conjunct dropped from scan for: " + sql + '\n' + below,
                         below.contains("md5(") || below.contains("sha256(") || below.contains("regexp_replace")
                                 || below.contains(" ~ ") || below.contains("!~") || below.contains("json_extract")
@@ -1004,7 +1006,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String equiFull = "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
             assertMatchesReference(equiFull);
             final String equiFullBelow = planFrom(equiFull, "Hash Left Outer Join Light");
-            Assert.assertTrue(equiFullBelow, equiFullBelow.contains("Async JIT Filter") && equiFullBelow.contains("filter: 0<id"));
+            Assert.assertTrue(equiFullBelow, equiFullBelow.contains(EXPECTED_ASYNC_FILTER) && equiFullBelow.contains("filter: 0<id"));
             Assert.assertFalse(equiFullBelow, equiFullBelow.contains("md5("));
 
             // Non-equi FULL JOIN: master is outer loop (DIRECT, scanned once), so keeps cheap sibling and drops md5
@@ -1267,7 +1269,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     + " WHERE id > 0 AND md5(s) IS NOT NULL";
             assertMatchesReference(outerWhereSubq);
             final String outerWhereBelow = planFrom(outerWhereSubq, "Hash Join Light");
-            Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains("Async JIT Filter") && outerWhereBelow.contains("filter: 0<id"));
+            Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains(EXPECTED_ASYNC_FILTER) && outerWhereBelow.contains("filter: 0<id"));
             Assert.assertFalse(outerWhereBelow, outerWhereBelow.contains("md5("));
 
             // CTE wrapping RIGHT JOIN
@@ -1898,7 +1900,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
                 final String below = planFrom(sql, "Hash Join Light");
                 Assert.assertTrue("Expected JIT scan filter on cheap sibling for: " + sql + '\n' + below,
-                        below.contains("Async JIT Filter") && below.contains("filter: 0<id"));
+                        below.contains(EXPECTED_ASYNC_FILTER) && below.contains("filter: 0<id"));
                 Assert.assertFalse("Expected expensive predicate pruned from scan for: " + sql + '\n' + below,
                         below.contains("ilike") || below.contains("like") || below.contains("json_extract")
                                 || below.contains("within_box") || below.contains("within_radius")
@@ -1942,7 +1944,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 Assert.assertTrue(below, guardLineEnd > 0);
                 final String belowConditional = below.substring(guardLineEnd);
                 Assert.assertTrue("Expected JIT filter on cheap c>=$0::int below Conditional Filter for: " + sql + '\n' + below,
-                        belowConditional.contains("Async JIT Filter") && belowConditional.contains("filter: c>=$0::int"));
+                        belowConditional.contains(EXPECTED_ASYNC_FILTER) && belowConditional.contains("filter: c>=$0::int"));
                 Assert.assertFalse("Expensive predicate leaked into Conditional Filter scan for: " + sql + '\n' + below,
                         belowConditional.contains("ilike") || belowConditional.contains("json_extract")
                                 || belowConditional.contains("within_box") || belowConditional.contains("within_radius")
@@ -1974,7 +1976,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                           : "within_box";
                 Assert.assertEquals("Expected single evaluation in outermost filter for: " + sql + '\n' + plan,
                         1, countOccurrences(plan, marker));
-                final String below = planFrom(sql, "Hash Join Light");
+                final String below = slicePlanFrom(plan, sql, "Hash Join Light");
                 Assert.assertTrue("Expected cheap 0<a.id chosen for intermediate filter: " + below, below.contains("filter: 0<a.id"));
                 Assert.assertFalse("Expected expensive predicate absent below Hash Join Light: " + below,
                         below.contains(marker) || below.contains("json_extract"));
@@ -2091,7 +2093,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     private static String planFrom(String sql, String marker) throws SqlException {
-        final String plan = explainPlan(sql);
+        return slicePlanFrom(explainPlan(sql), sql, marker);
+    }
+
+    private static String slicePlanFrom(String plan, String sql, String marker) {
         final int idx = plan.indexOf(marker);
         Assert.assertTrue("Marker '" + marker + "' not found in plan for: " + sql + '\n' + plan, idx >= 0);
         return plan.substring(idx);

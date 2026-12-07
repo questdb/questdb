@@ -65,6 +65,7 @@ import org.junit.Test;
  * or runtime constants (such as {@code col = $1}, {@code ts >= $1 AND ts <= $2}, {@code ts = now()}).
  */
 public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
+    private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
 
     @Test
     public void testBindReuseSwitchingAcrossShapesAndEmptyTables() throws Exception {
@@ -274,7 +275,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             }) {
                 final String below = planFrom(pair[1], pair[0]);
                 Assert.assertTrue(pair[1] + '\n' + below, below.contains("Conditional Filter"));
-                Assert.assertTrue(pair[1] + '\n' + below, below.contains("Async JIT Filter") && below.contains("filter: c>=$0::int"));
+                Assert.assertTrue(pair[1] + '\n' + below, below.contains(EXPECTED_ASYNC_FILTER) && below.contains("filter: c>=$0::int"));
                 // The scan filter line itself must only carry c>=$0::int (guard retains full conjunction)
                 Assert.assertFalse(pair[1] + '\n' + below, below.contains("filter: (c>=$0::int and "));
                 assertMatchesReferenceForBinds(pair[1],
@@ -317,7 +318,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         Assert.assertTrue("jit=" + jitMode + ", parallel=" + parallel + '\n' + below,
                                 below.contains("Conditional Filter"));
                         if (parallel) {
-                            Assert.assertTrue(below, below.contains(jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter"));
+                            Assert.assertTrue(below, below.contains(jitMode == SqlJitMode.JIT_MODE_ENABLED ? EXPECTED_ASYNC_FILTER : "Async Filter"));
                         } else {
                             Assert.assertFalse(below, below.contains("Async"));
                         }

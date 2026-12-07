@@ -412,10 +412,10 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                         ctx.getBindVariableService().clear();
                         ctx.getBindVariableService().setLong(0, 0L);
 
-                        final StringSink plan = new StringSink();
-                        TestUtils.printSql(engine, ctx, "EXPLAIN " + sql, plan);
-                        Assert.assertTrue("expected CoveringIndex in plan:\n" + plan,
-                                plan.toString().contains("CoveringIndex on: k"));
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .withContext(ctx)
+                                .assertsPlanContaining("CoveringIndex on: k");
 
                         try (RecordCursorFactory factory = engine.select(sql, ctx)) {
                             final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
@@ -533,10 +533,10 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                     ctx.getBindVariableService().clear();
                     ctx.getBindVariableService().setLong(0, 1000L);
 
-                    final StringSink plan = new StringSink();
-                    TestUtils.printSql(engine, ctx, "EXPLAIN " + sql, plan);
-                    Assert.assertTrue("expected CoveringIndex in plan:\n" + plan,
-                            plan.toString().contains("CoveringIndex on: k"));
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .withContext(ctx)
+                            .assertsPlanContaining("CoveringIndex on: k");
 
                     try (RecordCursorFactory factory = engine.select(sql, ctx)) {
                         final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
@@ -641,10 +641,10 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                     ctx.getBindVariableService().setInt(0, 1);
 
                     // Verify plan uses covering index under an async filter.
-                    final StringSink plan = new StringSink();
-                    TestUtils.printSql(engine, ctx, "EXPLAIN " + rightJoinSql, plan);
-                    Assert.assertTrue("expected CoveringIndex in plan:\n" + plan,
-                            plan.toString().contains("CoveringIndex on: sym"));
+                    assertQuery(rightJoinSql)
+                            .noLeakCheck()
+                            .withContext(ctx)
+                            .assertsPlanContaining("CoveringIndex on: sym");
 
                     // RIGHT JOIN ... LIMIT 5: all frames must be listed before row 1, and a live
                     // commit to the active partition after row 1 must not break remaining rows.
