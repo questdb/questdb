@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.table.WaitWalFunction;
 import io.questdb.std.ObjList;
 
 /**
@@ -124,11 +125,15 @@ public interface RuntimeConstFunction extends UnaryFunction {
     static boolean isFoldable(Function function) {
         // O(1) gates first; the two recursive predicates (isConstant/isRuntimeConstant walk the whole
         // arg subtree) run last, so a non-composite or non-foldable-type arg never pays for them.
+        // WaitWalFunction.WithSeqTxn implements UnaryFunction only so AST walkers reach seqTxnArg;
+        // init() already resolves seqTxn once and getBool() blocks on WAL apply, so folding it
+        // eagerly in init() saves no per-row work and stalls unreached branches or empty scans.
         return function != null
                 && function.extendedOps() == null
                 && !(function instanceof RuntimeConstFunction)
                 && isComposite(function)
                 && isFoldableType(function.getType())
+                && !(function instanceof WaitWalFunction)
                 && !function.isConstant()
                 && function.isRuntimeConstant();
     }

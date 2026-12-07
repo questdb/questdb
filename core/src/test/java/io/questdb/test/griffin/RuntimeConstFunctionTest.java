@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -59,6 +60,8 @@ import io.questdb.griffin.engine.functions.ShortFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.UuidFunction;
+import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
+import io.questdb.griffin.engine.functions.table.WaitWalTableSeqTxnFunctionFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -811,6 +814,38 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         }
         assertEquals(5, evalCounter.get());
         f.close();
+    }
+
+    @Test
+    public void testWaitWalWithSeqTxnIsNotFolded() throws SqlException {
+        functions.add(new AndFunctionFactory());
+        functions.add(new WaitWalTableSeqTxnFunctionFactory());
+
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(new TableColumnMetadata("b", ColumnType.BOOLEAN));
+
+        final FunctionParser parser = createFunctionParser();
+        bindVariableService.clear();
+        bindVariableService.setLong(0, 999_999L);
+
+        final String[] expressions = {
+                "b AND wait_wal_table('t', 999_999L)",
+                "b AND wait_wal_table('t', $1)",
+                "b AND wait_wal_table('t', null)"
+        };
+        for (String expr : expressions) {
+            final Function f = parseFunction(expr, metadata, parser);
+            try {
+                assertTrue(expr, f instanceof BinaryFunction);
+                final Function right = ((BinaryFunction) f).getRight();
+                assertFalse(expr + " must not wrap wait_wal_table in RuntimeConstFunction", right instanceof RuntimeConstFunction);
+                assertTrue(expr + " must keep UnaryFunction for AST walkers", right instanceof UnaryFunction);
+                assertTrue(expr + " must preserve isRuntimeConstant()", right.isRuntimeConstant());
+                assertFalse(expr + " must report isFoldable() == false", RuntimeConstFunction.isFoldable(right));
+            } finally {
+                f.close();
+            }
+        }
     }
 
     @Test

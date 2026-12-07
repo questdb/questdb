@@ -51,7 +51,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
-class WaitWalFunction extends BooleanFunction implements Function {
+public class WaitWalFunction extends BooleanFunction implements Function {
     protected final Function seqTxnArg;
     private final CharSequence tableName;
     private SqlExecutionContext executionContext;
@@ -59,7 +59,7 @@ class WaitWalFunction extends BooleanFunction implements Function {
     private SeqTxnTracker seqTxnTracker;
     private TableToken tableToken;
 
-    public WaitWalFunction(CharSequence tableName, @Nullable Function seqTxnArg) {
+    WaitWalFunction(CharSequence tableName, @Nullable Function seqTxnArg) {
         this.tableName = tableName;
         this.seqTxnArg = seqTxnArg;
     }
