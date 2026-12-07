@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.ColumnIndexerJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.IndexType;
@@ -44,6 +45,7 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.idx.BitmapIndexUtils;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.InsertMethod;
@@ -57,6 +59,7 @@ import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.MetadataService;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
 import io.questdb.cutlass.line.udp.DefaultLineUdpReceiverConfiguration;
 import io.questdb.cutlass.line.udp.LineUdpLexer;
 import io.questdb.cutlass.line.udp.LineUdpParserImpl;
@@ -73,6 +76,7 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.LongObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -102,6 +106,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static io.questdb.cairo.ErrorTag.*;
@@ -973,6 +978,183 @@ public class WalTableFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIndexOomOnInOrderApplySuspendsTableWithItsError() throws Exception {
+        // The server default: the writer indexes in-order rows of the last partition itself, without an O3 merge
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        final SymbolReadHookFacade ff = new SymbolReadHookFacade();
+        assertMemoryLeak(ff, () -> {
+            final long backoffMicros = (configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000;
+            long micros = 0;
+            for (String indexType : new String[]{"BITMAP", "POSTING"}) {
+                // With one index the writer thread indexes alone; with two it queues one for the indexer workers
+                for (int indexCount = 1; indexCount <= 2; indexCount++) {
+                    final String table = "idx_oom_" + indexType.toLowerCase() + '_' + indexCount;
+                    setCurrentMicros(micros);
+                    execute("CREATE TABLE " + table + " (a_sym SYMBOL INDEX TYPE " + indexType + ", b_sym SYMBOL"
+                            + (indexCount == 2 ? " INDEX TYPE " + indexType : "")
+                            + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + table + " VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'y', '2024-01-01T01:00')");
+                    drainWalQueue();
+                    execute("INSERT INTO " + table + " VALUES ('a', 'y', '2024-01-01T02:00'), ('c', 'x', '2024-01-01T03:00')");
+                    ff.onRead = fileName -> {
+                        throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory indexing symbols");
+                    };
+                    drainWalQueue();
+                    ff.onRead = null;
+                    assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("""
+                                    suspended\terrorTag\terrorMessage\tmemoryPressure
+                                    true\tOUT OF MEMORY\tout of memory indexing symbols\t2
+                                    """);
+
+                    micros += backoffMicros;
+                    setCurrentMicros(micros);
+                    execute("ALTER TABLE " + table + " RESUME WAL");
+                    drainWalQueue();
+                    assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\tmemoryPressure\nfalse\t1\n");
+                    assertQuery("SELECT ts FROM " + table + " WHERE a_sym = 'a'")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("Index forward scan on: a_sym")
+                            .returns("""
+                                    ts
+                                    2024-01-01T00:00:00.000000Z
+                                    2024-01-01T02:00:00.000000Z
+                                    """);
+                    if (indexCount == 2) {
+                        assertQuery("SELECT ts FROM " + table + " WHERE b_sym = 'y'")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .withPlanContaining("Index forward scan on: b_sym")
+                                .returns("""
+                                        ts
+                                        2024-01-01T01:00:00.000000Z
+                                        2024-01-01T02:00:00.000000Z
+                                        """);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIndexReadFailureOnInOrderApplySuspendsTableWithItsMessage() throws Exception {
+        // A failure other than a CairoException suspends the table with its message, no tag and no memory pressure
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEXING_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEX_THRESHOLD, 1);
+        final SymbolReadHookFacade ff = new SymbolReadHookFacade();
+        assertMemoryLeak(ff, () -> {
+            final ColumnIndexerJob indexerJob = new ColumnIndexerJob(engine.getMessageBus());
+            for (String indexType : new String[]{"BITMAP", "POSTING"}) {
+                for (int indexCount = 1; indexCount <= 2; indexCount++) {
+                    final String table = "idx_failure_" + indexType.toLowerCase() + '_' + indexCount;
+                    execute("CREATE TABLE " + table + " (a_sym SYMBOL INDEX TYPE " + indexType + ", b_sym SYMBOL"
+                            + (indexCount == 2 ? " INDEX TYPE " + indexType : "")
+                            + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + table + " VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'y', '2024-01-01T01:00')");
+                    drainWalQueue();
+                    execute("INSERT INTO " + table + " VALUES ('a', 'y', '2024-01-01T02:00'), ('c', 'x', '2024-01-01T03:00')");
+                    ff.onRead = fileName -> {
+                        throw new RuntimeException("symbol read failed");
+                    };
+                    drainWalQueue();
+                    ff.onRead = null;
+                    // The writer waited for the indexer it queued before WAL apply closed it
+                    Assert.assertEquals(0, runIndexerJob(indexerJob));
+                    assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("""
+                                    suspended\terrorTag\terrorMessage\tmemoryPressure
+                                    true\t\tjava.lang.RuntimeException: symbol read failed\t0
+                                    """);
+
+                    execute("ALTER TABLE " + table + " RESUME WAL");
+                    drainWalQueue();
+                    assertQuery("SELECT suspended FROM wal_tables() WHERE name = '" + table + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\nfalse\n");
+                    assertQuery("SELECT ts FROM " + table + " WHERE a_sym = 'a'")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("Index forward scan on: a_sym")
+                            .returns("""
+                                    ts
+                                    2024-01-01T00:00:00.000000Z
+                                    2024-01-01T02:00:00.000000Z
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIndexerWorkerFailureSuspendsTable() throws Exception {
+        // An indexer worker that fails fails the commit, which must not publish an index that misses its rows
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEXING_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEX_THRESHOLD, 1);
+        final SymbolReadHookFacade ff = new SymbolReadHookFacade();
+        assertMemoryLeak(ff, () -> {
+            final ColumnIndexerJob indexerJob = new ColumnIndexerJob(engine.getMessageBus());
+            for (String indexType : new String[]{"BITMAP", "POSTING"}) {
+                final String table = "idx_worker_failure_" + indexType.toLowerCase();
+                execute("CREATE TABLE " + table + " (a_sym SYMBOL INDEX TYPE " + indexType + ", b_sym SYMBOL INDEX TYPE "
+                        + indexType + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO " + table + " VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'y', '2024-01-01T01:00')");
+                drainWalQueue();
+                // Consumes the queue slots of the tasks that the writer took back
+                Assert.assertEquals(0, runIndexerJob(indexerJob));
+
+                execute("INSERT INTO " + table + " VALUES ('a', 'y', '2024-01-01T02:00'), ('c', 'x', '2024-01-01T03:00')");
+                // The writer queues a_sym and indexes b_sym itself. While it reads b_sym, a worker runs the a_sym
+                // task, and fails.
+                final int[] workerTaskCount = {0};
+                ff.onRead = fileName -> {
+                    if (fileName.equals("a_sym.d")) {
+                        throw new RuntimeException("a_sym read failed");
+                    }
+                    workerTaskCount[0] += runIndexerJob(indexerJob);
+                };
+                drainWalQueue();
+                ff.onRead = null;
+                Assert.assertEquals(1, workerTaskCount[0]);
+                assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                suspended\terrorTag\terrorMessage\tmemoryPressure
+                                true\t\tjava.lang.RuntimeException: a_sym read failed\t0
+                                """);
+
+                execute("ALTER TABLE " + table + " RESUME WAL");
+                drainWalQueue();
+                assertQuery("SELECT suspended FROM wal_tables() WHERE name = '" + table + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\nfalse\n");
+                assertQuery("SELECT ts, a_sym FROM " + table + " WHERE a_sym IN ('a', 'c')")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Index forward scan on: a_sym")
+                        .returns("""
+                                ts\ta_sym
+                                2024-01-01T00:00:00.000000Z\ta
+                                2024-01-01T02:00:00.000000Z\ta
+                                2024-01-01T03:00:00.000000Z\tc
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testInvalidNonStructureAlter() throws Exception {
         assertMemoryLeak(() -> {
             TableToken tableToken = createStandardWalTable(testName.getMethodName());
@@ -1298,6 +1480,378 @@ public class WalTableFailureTest extends AbstractCairoTest {
                     return alterOp;
                 }
         );
+    }
+
+    @Test
+    public void testOomInAlterAfterTxnBlockSuspendsTable() throws Exception {
+        AtomicBoolean failIndexOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                // The table directory holds the symbol table's sym.k too, which the writer opens
+                if (failIndexOpen.get() && Utf8s.endsWithAscii(name, Files.SEPARATOR + "sym.k")
+                        && Utf8s.containsAscii(name, Files.SEPARATOR + "2024-01-01")) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory creating index");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final long backoffMicros = (configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000;
+            long micros = 0;
+            // The ALTER that fails holds one transaction, whether the block before it applied in an earlier run or in
+            // the same one, so the apply that meets the error suspends the table instead of retrying it
+            for (boolean isSameRun : new boolean[]{false, true}) {
+                final String table = isSameRun ? "alter_oom_same_run" : "alter_oom_later_run";
+                setCurrentMicros(micros);
+                execute("CREATE TABLE " + table + " (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO " + table + " VALUES ('a', '2024-01-01T00:00')");
+                execute("INSERT INTO " + table + " VALUES ('b', '2024-01-01T01:00')");
+                if (!isSameRun) {
+                    drainWalQueue();
+                }
+                execute("ALTER TABLE " + table + " ALTER COLUMN sym ADD INDEX");
+                failIndexOpen.set(true);
+                try (ApplyWal2TableJob job = createWalApplyJob()) {
+                    Assert.assertTrue(job.run());
+                }
+                failIndexOpen.set(false);
+                assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                suspended\terrorTag\terrorMessage\tmemoryPressure
+                                true\tOUT OF MEMORY\tout of memory creating index\t2
+                                """);
+
+                micros += backoffMicros;
+                setCurrentMicros(micros);
+                execute("ALTER TABLE " + table + " RESUME WAL");
+                drainWalQueue();
+                assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\tmemoryPressure\nfalse\t1\n");
+                assertQuery("SELECT ts FROM " + table + " WHERE sym = 'b'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Index forward scan on: sym")
+                        .returns("ts\n2024-01-01T01:00:00.000000Z\n");
+            }
+        });
+    }
+
+    @Test
+    public void testOomInColumnTaskSuspendsTableWithItsError() throws Exception {
+        // The column task that appends in-order WAL rows to the last partition writes the column file through the
+        // facade under mixed IO, so the facade fails the task rather than the writer thread
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, "true");
+        final AtomicBoolean isColumnWriteFailing = new AtomicBoolean();
+        final LongHashSet partitionColumnFds = new LongHashSet();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (partitionColumnFds) {
+                    partitionColumnFds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long copyData(long srcFd, long destFd, long offsetSrc, long destOffset, long length) {
+                checkColumnWrite(destFd);
+                return super.copyData(srcFd, destFd, offsetSrc, destOffset, length);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.endsWithAscii(name, Files.SEPARATOR + "v.d") && Utf8s.containsAscii(name, Files.SEPARATOR + "2024-01-01")) {
+                    synchronized (partitionColumnFds) {
+                        partitionColumnFds.add(fd);
+                    }
+                }
+                return fd;
+            }
+
+            @Override
+            public long write(long fd, long address, long len, long offset) {
+                checkColumnWrite(fd);
+                return super.write(fd, address, len, offset);
+            }
+
+            private void checkColumnWrite(long fd) {
+                if (isColumnWriteFailing.get()) {
+                    synchronized (partitionColumnFds) {
+                        if (partitionColumnFds.contains(fd)) {
+                            throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory writing column");
+                        }
+                    }
+                }
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE column_task_oom (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO column_task_oom VALUES (1, '2024-01-01T00:00')");
+            drainWalQueue();
+            // One transaction into one partition leaves nothing to reduce, so the error suspends the table
+            execute("INSERT INTO column_task_oom VALUES (2, '2024-01-01T01:00'), (3, '2024-01-01T02:00')");
+            isColumnWriteFailing.set(true);
+            drainWalQueue();
+            isColumnWriteFailing.set(false);
+            // Before, the writer replaced the task's error with "commit failed, see logs for details"
+            assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = 'column_task_oom'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            suspended\terrorTag\terrorMessage\tmemoryPressure
+                            true\tOUT OF MEMORY\tout of memory writing column\t2
+                            """);
+
+            setCurrentMicros((configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000);
+            execute("ALTER TABLE column_task_oom RESUME WAL");
+            drainWalQueue();
+            assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = 'column_task_oom'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tmemoryPressure\nfalse\t1\n");
+            assertQuery("SELECT v, ts FROM column_task_oom")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T01:00:00.000000Z
+                            3\t2024-01-01T02:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testOomOpeningWriterSuspendsTable() throws Exception {
+        AtomicBoolean failWriterOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failWriterOpen.get() && Utf8s.endsWithAscii(name, SEPARATOR + TableUtils.TXN_FILE_NAME)) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening table writer");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE oom_open (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO oom_open VALUES (1, '2024-01-01T00:00')");
+            execute("INSERT INTO oom_open VALUES (2, '2024-01-01T01:00')");
+            execute("INSERT INTO oom_open VALUES (3, '2024-01-01T02:00')");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            execute("INSERT INTO oom_open VALUES (4, '2024-01-01T03:00')");
+            // The last apply ran a block of three transactions, but the apply that cannot open the writer has
+            // nothing in flight to reduce
+            failWriterOpen.set(true);
+            drainWalQueue();
+            failWriterOpen.set(false);
+            assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = 'oom_open'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            suspended\terrorTag\terrorMessage\tmemoryPressure
+                            true\tOUT OF MEMORY\tout of memory opening table writer\t2
+                            """);
+
+            setCurrentMicros((configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000);
+            execute("ALTER TABLE oom_open RESUME WAL");
+            drainWalQueue();
+            assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = 'oom_open'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tmemoryPressure\nfalse\t1\n");
+            assertQuery("SELECT v FROM oom_open")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n1\n2\n3\n4\n");
+        });
+    }
+
+    @Test
+    public void testOomReducesBlockWhenAnotherApplyStarts() throws Exception {
+        AtomicBoolean failNextOpen = new AtomicBoolean();
+        AtomicBoolean isOomThrown = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, "v.d") && failNextOpen.compareAndSet(true, false)) {
+                    isOomThrown.set(true);
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening column");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE oom_race (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY WEEK WAL");
+            execute("INSERT INTO oom_race VALUES (0, '2024-01-01'), (1, '2024-01-22')");
+            drainWalQueue();
+            execute("INSERT INTO oom_race SELECT x, timestamp_sequence('2024-01-08', 1) FROM long_sequence(259)");
+            execute("INSERT INTO oom_race SELECT x, timestamp_sequence('2024-01-08T00:01', 1) FROM long_sequence(259)");
+            final TableWriterPressureControlImpl pressureControl = engine.getTableSequencerAPI()
+                    .getTxnTracker(engine.verifyTableName("oom_race"))
+                    .getMemPressureControl();
+            // Once the failed apply returns the writer, another apply of the table can take it and start with
+            // nothing in flight. The block of two transactions that failed still has to be reduced.
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_WRITER && event == PoolListener.EV_RETURN && isOomThrown.compareAndSet(true, false)) {
+                    pressureControl.onApplyStart();
+                }
+            });
+            try (
+                    ApplyWal2TableJob apply = createWalApplyJob();
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(engine)
+            ) {
+                failNextOpen.set(true);
+                apply.run();
+                engine.setPoolListener(null);
+                Assert.assertFalse(failNextOpen.get());
+                Assert.assertFalse(isOomThrown.get());
+                assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = 'oom_race'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\tmemoryPressure\nfalse\t1\n");
+                check.run();
+                apply.drain(0);
+            } finally {
+                engine.setPoolListener(null);
+            }
+            assertQuery("SELECT count(), sum(v) FROM oom_race")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n520\t" + (1 + 2 * 259 * 260 / 2) + "\n");
+        });
+    }
+
+    @Test
+    public void testOomSuspendsTableAfterEveryBackoff() throws Exception {
+        AtomicBoolean failOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failOpen.get() && Utf8s.endsWithAscii(name, "v.d")) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening column");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("create table oom_backoff (v long, ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into oom_backoff values (0, '2024-01-01'), (1, '2024-01-22')");
+            drainWalQueue();
+            // One transaction into one partition leaves nothing to reduce, so each failure backs off
+            execute("insert into oom_backoff values (2, '2024-01-08')");
+            failOpen.set(true);
+            final long backoffMicros = (configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000;
+            // more failures than the five backoffs after which the table used to retry in a loop, unsuspended
+            for (int failure = 1; failure <= 7; failure++) {
+                drainWalQueue();
+                assertQuery("select suspended, errorTag, errorMessage, memoryPressure from wal_tables()")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                suspended\terrorTag\terrorMessage\tmemoryPressure
+                                true\tOUT OF MEMORY\tout of memory opening column\t2
+                                """);
+                setCurrentMicros(failure * backoffMicros);
+                execute("alter table oom_backoff resume wal");
+            }
+            failOpen.set(false);
+            drainWalQueue();
+            assertQuery("select suspended, memoryPressure from wal_tables()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tmemoryPressure\nfalse\t1\n");
+            assertQuery("select v from oom_backoff order by ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n0\n2\n1\n");
+        });
+    }
+
+    @Test
+    public void testPendingRowsAfterOomRetry() throws Exception {
+        AtomicBoolean failNextOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, "v.d") && failNextOpen.compareAndSet(true, false)) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening column");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("create table oom_retry (v long, ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into oom_retry values (0, '2024-01-01'), (1, '2024-01-22')");
+            drainWalQueue();
+            execute("insert into oom_retry select x, timestamp_sequence('2024-01-08', 1) from long_sequence(259)");
+            execute("insert into oom_retry select x, timestamp_sequence('2024-01-08T00:01', 1) from long_sequence(259)");
+
+            try (
+                    ApplyWal2TableJob apply = createWalApplyJob();
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(engine)
+            ) {
+                failNextOpen.set(true);
+                apply.run();
+                Assert.assertFalse(failNextOpen.get());
+                assertQuery("select suspended, memoryPressure from wal_tables() where name = 'oom_retry'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\tmemoryPressure\nfalse\t1\n");
+                check.run();
+                apply.drain(0);
+            }
+            assertQuery("select table_row_count, wal_pending_row_count from tables() where table_name = 'oom_retry'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("table_row_count\twal_pending_row_count\n520\t0\n");
+        });
+    }
+
+    @Test
+    public void testPostingIndexOomReportedInWalTables() throws Exception {
+        AtomicBoolean failIndexOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failIndexOpen.get() && Utf8s.endsWithAscii(name, "sym.pk")) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening posting index");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("create table events (sym symbol index type posting, ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into events values ('a', '2024-01-01'), ('c', '2024-01-15')");
+            drainWalQueue();
+            execute("insert into events values ('b', '2024-01-08')");
+            failIndexOpen.set(true);
+            drainWalQueue();
+            failIndexOpen.set(false);
+
+            assertQuery("select suspended, errorTag, errorMessage from wal_tables()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\terrorTag\terrorMessage\ntrue\tOUT OF MEMORY\tout of memory opening posting index\n");
+            setCurrentMicros((configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000);
+            execute("alter table events resume wal");
+            drainWalQueue();
+            assertQuery("select sym from events order by ts").noLeakCheck().expectSize().returns("sym\na\nb\nc\n");
+        });
     }
 
     @Test
@@ -2619,6 +3173,22 @@ public class WalTableFailureTest extends AbstractCairoTest {
         });
     }
 
+    // Runs the indexer job over every slot of the queue and returns how many indexing tasks it ran. Like an
+    // indexer worker, it counts and goes on past a task that fails.
+    private static int runIndexerJob(ColumnIndexerJob indexerJob) {
+        int taskCount = 0;
+        for (int i = 0, n = configuration.getColumnIndexerQueueCapacity(); i < n; i++) {
+            try {
+                if (indexerJob.run()) {
+                    taskCount++;
+                }
+            } catch (Throwable th) {
+                taskCount++;
+            }
+        }
+        return taskCount;
+    }
+
     // The lag transaction holds the table's lag limit of rows (maxUncommittedRows=50 times the lag
     // multiplier, 20) and the out-of-order row sorts below them, so one apply pass with a zero time quota
     // applies the lag transaction on its own, keeps its rows in WAL lag and saves the lag in _txn. The
@@ -2978,6 +3548,48 @@ public class WalTableFailureTest extends AbstractCairoTest {
             if (applyError.get() != null) {
                 throw new AssertionError("the parked apply failed", applyError.get());
             }
+        }
+    }
+
+    // Calls the hook a test sets, with the file name, such as a_sym.d, before every read of a symbol column of
+    // the 2024-01-01 partition, which is how the indexers read the rows of an in-order commit
+    private static class SymbolReadHookFacade extends TestFilesFacadeImpl {
+        private final LongObjHashMap<String> partitionSymbolFiles = new LongObjHashMap<>();
+        private volatile Consumer<String> onRead;
+
+        @Override
+        public boolean close(long fd) {
+            synchronized (partitionSymbolFiles) {
+                partitionSymbolFiles.remove(fd);
+            }
+            return super.close(fd);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            if (fd > -1 && Utf8s.endsWithAscii(name, "_sym.d") && Utf8s.containsAscii(name, Files.SEPARATOR + "2024-01-01")) {
+                final String path = Utf8s.stringFromUtf8Bytes(name);
+                synchronized (partitionSymbolFiles) {
+                    partitionSymbolFiles.put(fd, path.substring(path.lastIndexOf(Files.SEPARATOR) + 1));
+                }
+            }
+            return fd;
+        }
+
+        @Override
+        public long read(long fd, long buf, long len, long offset) {
+            final Consumer<String> onRead = this.onRead;
+            if (onRead != null) {
+                final String fileName;
+                synchronized (partitionSymbolFiles) {
+                    fileName = partitionSymbolFiles.get(fd);
+                }
+                if (fileName != null) {
+                    onRead.accept(fileName);
+                }
+            }
+            return super.read(fd, buf, len, offset);
         }
     }
 }

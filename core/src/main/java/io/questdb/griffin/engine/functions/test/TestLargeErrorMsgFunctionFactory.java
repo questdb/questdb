@@ -33,6 +33,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class TestLargeErrorMsgFunctionFactory implements FunctionFactory {
@@ -52,7 +53,9 @@ public class TestLargeErrorMsgFunctionFactory implements FunctionFactory {
     ) {
         Function arg = args.getQuick(0);
         int len = arg.getInt(null);
-        return new Func(Math.max(len, 1));
+        final Function result = new Func(Math.max(len, 1));
+        Misc.freeObjList(args);
+        return result;
     }
 
     private static class Func extends BooleanFunction {

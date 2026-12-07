@@ -79,6 +79,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 
 @RunWith(Parameterized.class)
@@ -170,8 +172,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createSystemTables();
             createDailyTable("stable", false);
+            assertDiskSize("stable");
             final TableDiskSizeCache cache = engine.getTableDiskSizeCache();
             final int pollerCount = 3;
+            final ReadWriteLock pollLock = new ReentrantReadWriteLock(true);
             final AtomicBoolean isStopped = new AtomicBoolean();
             final AtomicLong completedPolls = new AtomicLong();
             final AtomicReference<Throwable> error = new AtomicReference<>();
@@ -182,10 +186,17 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         : "SELECT diskSize FROM table_storage() WHERE tableName = 'churn" + t + "'";
                 final Thread poller = new Thread(() -> {
                     try (
-                            SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine);
+                            // non-stop polls would fill the log queue, and a failed DDL waits for a slot in errorW()
+                            SqlExecutionContext executionContext = new SqlExecutionContextImpl(engine, 1) {
+                                @Override
+                                public boolean shouldLogSql() {
+                                    return false;
+                                }
+                            }.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null);
                             RecordCursorFactory factory = engine.select(sql, executionContext)
                     ) {
                         while (!isStopped.get()) {
+                            pollLock.readLock().lock();
                             try (RecordCursor cursor = factory.getCursor(executionContext)) {
                                 while (cursor.hasNext()) {
                                     cursor.getRecord().getLong(0);
@@ -196,6 +207,8 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                                 if (!Chars.contains(e.getFlyweightMessage(), "table busy")) {
                                     throw e;
                                 }
+                            } finally {
+                                pollLock.readLock().unlock();
                             }
                         }
                     } catch (Throwable th) {
@@ -219,10 +232,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         drainWalQueue();
                     }
                     if (i % 3 == 0) {
-                        executeRetryingBusy("RENAME TABLE " + name + " TO " + name + "_renamed");
-                        executeRetryingBusy("DROP TABLE " + name + "_renamed");
+                        executeRetryingBusy("RENAME TABLE " + name + " TO " + name + "_renamed", pollLock);
+                        executeRetryingBusy("DROP TABLE " + name + "_renamed", pollLock);
                     } else {
-                        executeRetryingBusy("DROP TABLE " + name);
+                        executeRetryingBusy("DROP TABLE " + name, pollLock);
                     }
                 }
             } finally {
@@ -238,7 +251,8 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
             drainWalQueue();
             drainPurgeJob();
-            Assert.assertEquals(cache.getPartitionCount(token("stable")) > 0 ? 1 : 0, cache.getTableCount());
+            Assert.assertEquals(PARTITIONS.length, cache.getPartitionCount(token("stable")));
+            Assert.assertEquals(1, cache.getTableCount());
             execute("DROP TABLE stable");
             Assert.assertEquals(0, cache.getTableCount());
         });
@@ -817,17 +831,19 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     // non-WAL DDL fails to lock a table while a concurrent query holds its metadata
-    private static void executeRetryingBusy(String sql) throws SqlException {
-        for (int attempt = 0; ; attempt++) {
+    private static void executeRetryingBusy(String sql, ReadWriteLock pollLock) throws SqlException, InterruptedException {
+        try {
+            execute(sql);
+        } catch (CairoException e) {
+            if (!Chars.contains(e.getFlyweightMessage(), CairoEngine.REASON_BUSY_TABLE_READER_METADATA_POOL)) {
+                throw e;
+            }
+            // Continuous polls can overlap indefinitely. Let active cursors close before retrying.
+            Assert.assertTrue("polls did not finish before retrying " + sql, pollLock.writeLock().tryLock(1, TimeUnit.MINUTES));
             try {
                 execute(sql);
-                return;
-            } catch (CairoException e) {
-                final CharSequence message = e.getFlyweightMessage();
-                if (attempt > 100_000 || !(Chars.contains(message, "could not lock") || Chars.contains(message, "busy"))) {
-                    throw e;
-                }
-                Os.pause();
+            } finally {
+                pollLock.writeLock().unlock();
             }
         }
     }
