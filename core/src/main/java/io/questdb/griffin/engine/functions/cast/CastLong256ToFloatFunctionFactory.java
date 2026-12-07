@@ -34,6 +34,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Long256Util;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CastLong256ToFloatFunctionFactory implements FunctionFactory {
@@ -49,6 +50,7 @@ public class CastLong256ToFloatFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

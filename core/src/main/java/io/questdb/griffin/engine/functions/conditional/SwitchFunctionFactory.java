@@ -335,12 +335,13 @@ public class SwitchFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         checkConvertibleKey(constant.getType(), keyType, position);
-        final Function key = convertKey(lookupType, constant, position, configuration, sqlExecutionContext);
+        // before the conversion, which can close the constant that the = arm then compares with
         if (!isKeyType(keyType)) {
             throw SqlException.$(keyPosition, "type ")
                     .put(ColumnType.nameOf(keyType))
                     .put(" is not supported in 'switch' type of 'case' statement");
         }
+        final Function key = convertKey(lookupType, constant, position, configuration, sqlExecutionContext);
         if (key != null) {
             readKey(lookupType, key);
         }

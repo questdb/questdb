@@ -68,6 +68,7 @@ public class EqIntervalFunctionFactory implements FunctionFactory {
         // iv IS NULL does. Overload resolution binds NULL = iv to EqStrFunctionFactory.
         assert !ColumnType.isNull(a.getType()) : "NULL = INTERVAL binds EqStrFunctionFactory";
         if (ColumnType.isNull(b.getType())) {
+            Misc.free(b);
             return new NullCheckFunc(a);
         }
         if (a.getType() != b.getType()) {
