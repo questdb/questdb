@@ -42,7 +42,7 @@ public class LogRecordSinkAdapter implements Utf16Sink {
 
     @Override
     public Utf16Sink put(@Nullable CharSequence cs) {
-        line.$(cs);
+        line.$safe(cs);
         return this;
     }
 
@@ -101,7 +101,7 @@ public class LogRecordSinkAdapter implements Utf16Sink {
 
     @Override
     public Utf16Sink putQuoted(@NotNull CharSequence cs) {
-        line.$('\"').$(cs).I$();
+        line.$('"').$safe(cs).$('"');
         return this;
     }
 

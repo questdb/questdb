@@ -32,11 +32,18 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
+import io.questdb.log.LogLevel;
+import io.questdb.log.LogWriter;
+import io.questdb.log.LogWriterConfig;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.ComparisonFailure;
 import org.junit.Test;
@@ -229,6 +236,45 @@ public final class TestUtilsTest extends AbstractCairoTest {
         TestUtils.assertReverseLinesEqual(null, "123\n456\n789\n", "789\n456\n123\n");
         TestUtils.assertReverseLinesEqual(null, "1234\n56\n789\n", "789\n56\n1234\n");
         TestUtils.assertReverseLinesEqual(null, "1234\n", "1234\n");
+    }
+
+    @Test
+    public void testAssertSqlCursorsLogsNonAsciiText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE expected (s SYMBOL, v STRING)");
+            execute("INSERT INTO expected VALUES ('é水🚀', 'ʻ쌗')");
+            execute("CREATE TABLE actual (s SYMBOL, v STRING)");
+            execute("INSERT INTO actual VALUES ('x', 'ʻ쌗')");
+            final StringSink logged = new StringSink();
+            try (LogFactory factory = new LogFactory()) {
+                factory.add(new LogWriterConfig(LogLevel.ALL, (ring, sequence, level) -> new LogWriter() {
+                    @Override
+                    public void bindProperties(LogFactory factory) {
+                    }
+
+                    @Override
+                    public boolean run(@NotNull WorkerContext workerContext) {
+                        final long cursor = sequence.next();
+                        if (cursor > -1) {
+                            logged.put(ring.get(cursor).toString());
+                            sequence.done(cursor);
+                            return true;
+                        }
+                        return false;
+                    }
+                }));
+                factory.bind();
+                final Log log = factory.create("cursors");
+                final ComparisonFailure failure = Assert.assertThrows(
+                        ComparisonFailure.class,
+                        () -> TestUtils.assertSqlCursors(engine, sqlExecutionContext, "expected", "actual", log)
+                );
+                Assert.assertEquals(0, failure.getSuppressed().length);
+                factory.flushJobs();
+            }
+            TestUtils.assertContains(logged, "é水🚀\tʻ쌗");
+            TestUtils.assertContains(logged, "x\tʻ쌗");
+        });
     }
 
     @Test

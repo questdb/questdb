@@ -231,7 +231,7 @@ public class CursorPrinter {
             } catch (LogError e) {
                 // We're logging data we don't control, it could be invalid UTF-8.
                 // Let's not break the test when this happens.
-                sink.xDebugW().$("LogError: ").$(e.getMessage()).$();
+                sink.xDebugW().$("LogError: ").$safe(e.getMessage()).$();
             }
         }
 
@@ -244,7 +244,7 @@ public class CursorPrinter {
             } catch (LogError e) {
                 // We're logging data we don't control, it could be invalid UTF-8.
                 // Let's not break the test when this happens.
-                sink.xDebugW().$("LogError: ").$(e.getMessage()).$();
+                sink.xDebugW().$("LogError: ").$safe(e.getMessage()).$();
             }
         }
     }
