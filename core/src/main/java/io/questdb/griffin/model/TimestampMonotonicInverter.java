@@ -243,6 +243,18 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         invert(out);
     }
 
+    public void evaluate(LongList out, SqlExecutionContext executionContext) throws SqlException {
+        if (tickExpr != null) {
+            isLenient = IntervalUtils.isTickEvaluationLenient(executionContext);
+            tickIntervals.clear();
+            tickExpr.evaluate(tickIntervals, executionContext);
+            finishTickExpr(out);
+            return;
+        }
+        init(null, executionContext);
+        evaluate(out);
+    }
+
     @Override
     public int getType() {
         return ColumnType.UNDEFINED;
@@ -280,6 +292,10 @@ public class TimestampMonotonicInverter extends UntypedFunction {
     private void evaluateTickExpr(LongList out) {
         tickIntervals.clear();
         tickExpr.evaluate(tickIntervals);
+        finishTickExpr(out);
+    }
+
+    private void finishTickExpr(LongList out) {
         // the expression may resolve to no interval at all, and then the predicate matches no rows
         final int grade = invertTickIntervals(head, tickIntervals, io);
         if (grade == MonotonicTimestampFunction.EXACT) {

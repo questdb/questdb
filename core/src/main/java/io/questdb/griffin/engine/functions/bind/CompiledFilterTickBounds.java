@@ -29,7 +29,9 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.datetime.microtime.Micros;
 
 /**
@@ -43,7 +45,7 @@ import io.questdb.std.datetime.microtime.Micros;
  * Each bound has its own slot, backed by a {@link CompiledFilterTickBoundBindVariable}, and all
  * slots of an expression share one instance, which evaluates the expression once per "now".
  */
-public class CompiledFilterTickBounds {
+public class CompiledFilterTickBounds implements QuietCloseable {
     // The padding interval. A non-NULL key fails key <= Long.MIN_VALUE, which is NULL to the JIT,
     // and a NULL key fails NULL >= Long.MAX_VALUE.
     private static final long EMPTY_INTERVAL_HI = Long.MIN_VALUE;
@@ -76,6 +78,11 @@ public class CompiledFilterTickBounds {
         this.timestampType = timestampType;
         this.maxIntervalCount = maxIntervalCount;
         this.isDate = isDate;
+    }
+
+    @Override
+    public void close() {
+        Misc.free(compiledExpr);
     }
 
     /**
@@ -114,8 +121,7 @@ public class CompiledFilterTickBounds {
         // see IntervalUtils.isTickEvaluationLenient() and isTickRangeOrderChecked(), as it does
         // for the Java filter.
         bounds.clear();
-        compiledExpr.init(null, executionContext);
-        compiledExpr.evaluate(bounds);
+        compiledExpr.evaluate(bounds, executionContext);
         final int intervalCount = bounds.size() / 2;
         if (intervalCount > maxIntervalCount) {
             // getMaxIntervalCount() got the bound wrong. Dropping the extra intervals would drop rows.

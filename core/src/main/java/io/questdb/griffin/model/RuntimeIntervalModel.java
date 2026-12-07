@@ -277,8 +277,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                 case CompiledTickExpression compiled -> {
                     // Compiled tick expression with date variables ($now, $today, etc.)
                     // Re-evaluates the expression with the current "now" timestamp
-                    compiled.init(null, sqlExecutionContext);
-                    compiled.evaluate(outIntervals);
+                    compiled.evaluate(outIntervals, sqlExecutionContext);
                     if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
                         if (outIntervals.size() == divider) {
                             // Subtracting an empty range preserves the accumulated set.
@@ -289,8 +288,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     }
                 }
                 case TimestampMonotonicInverter inverter -> {
-                    inverter.init(null, sqlExecutionContext);
-                    inverter.evaluate(outIntervals);
+                    inverter.evaluate(outIntervals, sqlExecutionContext);
                 }
                 default -> {
                     long lo = IntervalUtils.decodeIntervalLo(intervals, i);

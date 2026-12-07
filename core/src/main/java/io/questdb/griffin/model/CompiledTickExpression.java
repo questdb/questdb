@@ -945,6 +945,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
+     * Initializes this expression from {@code executionContext}, appends its intervals to
+     * {@code outIntervals}, and resets the borrowed circuit breaker to {@code NOOP_CIRCUIT_BREAKER}
+     * before returning so cached query plans never retain a closed connection's breaker.
+     */
+    public void evaluate(LongList outIntervals, SqlExecutionContext executionContext) {
+        try {
+            init(null, executionContext);
+            evaluate(outIntervals);
+        } finally {
+            circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        }
+    }
+
+    /**
      * Evaluates the tick expression using the captured "now" timestamp and appends
      * the resulting [lo, hi] interval pairs to outIntervals. With IR this is pure long
      * arithmetic, without IR it parses the expression.

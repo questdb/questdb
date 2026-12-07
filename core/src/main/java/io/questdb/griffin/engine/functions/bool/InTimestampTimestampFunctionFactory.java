@@ -315,6 +315,12 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void close() {
+            Misc.free(compiledExpr);
+            UnaryFunction.super.close();
+        }
+
+        @Override
         public Function getArg() {
             return left;
         }
@@ -339,8 +345,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     }
                     compiledExpr = compiled;
                 }
-                compiledExpr.init(symbolTableSource, executionContext);
-                compiledExpr.evaluate(intervals);
+                compiledExpr.evaluate(intervals, executionContext);
             }
         }
 

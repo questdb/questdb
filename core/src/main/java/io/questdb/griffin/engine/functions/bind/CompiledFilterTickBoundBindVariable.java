@@ -46,6 +46,11 @@ public class CompiledFilterTickBoundBindVariable extends LongFunction {
     }
 
     @Override
+    public void close() {
+        bounds.close();
+    }
+
+    @Override
     public long getLong(Record rec) {
         return bounds.getBound(index);
     }

@@ -26,21 +26,41 @@ package io.questdb.test.griffin.engine.functions.bind;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.security.DenyAllSecurityContext;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterLeanSelector;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 
 public class CompiledFilterTickBoundsTest extends AbstractCairoTest {
     // 2024-01-05 is a Friday and 2024-01-06 a Saturday.
@@ -191,6 +211,149 @@ public class CompiledFilterTickBoundsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBoundsAndWrappersReleaseCircuitBreaker() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(FRI);
+            // Normal evaluation must release the closed circuit breaker immediately after init().
+            final CompiledFilterTickBounds normalBounds = newBounds("$today", ColumnType.TIMESTAMP, 1, false);
+            final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> normalQueue = new ReferenceQueue<>();
+            final WeakReference<NetworkSqlExecutionCircuitBreaker> normalRef = initBoundsWithFreshBreaker(normalBounds, normalQueue, null);
+            assertCollected("CompiledFilterTickBounds.init() retained closed circuit breaker", normalRef, normalQueue);
+            assertBounds(normalBounds, FRI_START, FRI_END);
+            Reference.reachabilityFence(normalBounds);
+
+            // Exceeding maxIntervalCount throws after evaluate(); init() must still release the breaker.
+            final CompiledFilterTickBounds overMaxBounds = newBounds("[$yesterday, $tomorrow]", ColumnType.TIMESTAMP, 1, false);
+            final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> overMaxQueue = new ReferenceQueue<>();
+            final WeakReference<NetworkSqlExecutionCircuitBreaker> overMaxRef = initBoundsWithFreshBreaker(
+                    overMaxBounds,
+                    overMaxQueue,
+                    "tick expression yields more intervals than the JIT filter checks"
+            );
+            assertCollected("CompiledFilterTickBounds.init() retained breaker after maxIntervalCount failure", overMaxRef, overMaxQueue);
+            Reference.reachabilityFence(overMaxBounds);
+
+            // Reversed range throws inside evaluate(); finally must still clear the breaker.
+            final CompiledFilterTickBounds reversedBounds = newBounds("[$tomorrow..$yesterday]", ColumnType.TIMESTAMP, 1, false);
+            final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> reversedQueue = new ReferenceQueue<>();
+            final WeakReference<NetworkSqlExecutionCircuitBreaker> reversedRef = initBoundsWithFreshBreaker(
+                    reversedBounds,
+                    reversedQueue,
+                    "Invalid date range: start is after end"
+            );
+            assertCollected("CompiledFilterTickBounds.init() retained breaker after evaluate() failure", reversedRef, reversedQueue);
+            Reference.reachabilityFence(reversedBounds);
+
+            // Wrapper close() forwarding: bind a breaker directly via compiledExpr.init() so close()
+            // itself is what releases it, and verify repeated close() on shared bounds is idempotent.
+            final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP);
+            final CompiledTickExpression expr = IntervalUtils.compileTickExpr(
+                    driver,
+                    configuration,
+                    "$todayT01:30@Europe/London",
+                    0,
+                    "$todayT01:30@Europe/London".length(),
+                    0
+            );
+            final CompiledFilterTickBounds sharedBounds = new CompiledFilterTickBounds(expr, ColumnType.TIMESTAMP, 2, false);
+            final CompiledFilterTickBoundBindVariable bv0 = new CompiledFilterTickBoundBindVariable(sharedBounds, 0);
+            final CompiledFilterTickBoundBindVariable bv1 = new CompiledFilterTickBoundBindVariable(sharedBounds, 1);
+            final ObjList<CompiledFilterTickBounds> leanBounds = new ObjList<>();
+            leanBounds.add(sharedBounds);
+            final IntList leanLimits = new IntList();
+            leanLimits.add(1);
+            final CompiledFilterLeanSelector selector = new CompiledFilterLeanSelector(leanBounds, leanLimits);
+
+            final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> bvQueue = new ReferenceQueue<>();
+            final WeakReference<NetworkSqlExecutionCircuitBreaker> bvRef = initExprWithFreshBreaker(expr, bvQueue);
+            bv0.close();
+            bv1.close();
+            assertCollected("CompiledFilterTickBoundBindVariable.close() must close owned CompiledTickExpression", bvRef, bvQueue);
+
+            final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> selectorQueue = new ReferenceQueue<>();
+            final WeakReference<NetworkSqlExecutionCircuitBreaker> selectorRef = initExprWithFreshBreaker(expr, selectorQueue);
+            selector.close();
+            selector.close();
+            assertCollected("CompiledFilterLeanSelector.close() must close owned CompiledFilterTickBounds", selectorRef, selectorQueue);
+            Reference.reachabilityFence(bv0);
+            Reference.reachabilityFence(bv1);
+            Reference.reachabilityFence(selector);
+        });
+    }
+
+    @Test
+    public void testCachedAsyncTickFiltersReleaseCircuitBreaker() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(FRI);
+            execute("CREATE TABLE t_tick_cb (ts TIMESTAMP, k TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_tick_cb VALUES
+                    ('2024-01-04T12:00:00.000000Z', '2024-01-04T12:00:00.000000Z', 1),
+                    ('2024-01-05T01:30:00.000000Z', '2024-01-05T01:30:00.000000Z', 20),
+                    ('2024-01-05T12:00:00.000000Z', '2024-01-05T12:00:00.000000Z', 2),
+                    ('2024-01-06T12:00:00.000000Z', '2024-01-06T12:00:00.000000Z', 3)
+                    """);
+
+            // Async Java filter (EqTimestampCompiledTickExprFunction)
+            assertCachedFilterReleasesBreaker(
+                    "SELECT * FROM t_tick_cb WHERE k IN '$today'",
+                    SqlJitMode.JIT_MODE_DISABLED,
+                    22L,
+                    3L
+            );
+            // Async JIT filter (CompiledFilterTickBounds + CompiledFilterTickBoundBindVariable + Java fallback)
+            assertCachedFilterReleasesBreaker(
+                    "SELECT * FROM t_tick_cb WHERE k IN '$today'",
+                    SqlJitMode.JIT_MODE_ENABLED,
+                    22L,
+                    3L
+            );
+            // Async JIT filter with lean selector (CompiledFilterLeanSelector)
+            assertCachedFilterReleasesBreaker(
+                    "SELECT * FROM t_tick_cb WHERE k IN '$todayT01:30@Europe/London'",
+                    SqlJitMode.JIT_MODE_ENABLED,
+                    20L,
+                    0L
+            );
+
+            // Init-time reversed-range throw must also release the breaker on a cached factory.
+            assertCachedFilterThrowReleasesBreaker(
+                    "SELECT * FROM t_tick_cb WHERE k IN '[$tomorrow..$yesterday]'",
+                    SqlJitMode.JIT_MODE_DISABLED,
+                    false,
+                    "Invalid date range: start is after end"
+            );
+            // Init-time cancellation must also release the breaker on a cached factory.
+            assertCachedFilterThrowReleasesBreaker(
+                    "SELECT * FROM t_tick_cb WHERE k IN '[$today..$today + 10000d]'",
+                    SqlJitMode.JIT_MODE_DISABLED,
+                    true,
+                    "cancelled"
+            );
+
+            // Worker-clone EqTimestampCompiledTickExprFunction with deferred compiledExpr == null
+            // must close cleanly without throwing.
+            final InTimestampTimestampFunctionFactory factory = new InTimestampTimestampFunctionFactory();
+            final ObjList<Function> args = new ObjList<>();
+            args.add(TimestampConstant.newInstance(FRI, ColumnType.TIMESTAMP));
+            args.add(StrConstant.newInstance("$today"));
+            final IntList positions = new IntList();
+            positions.add(0);
+            positions.add(10);
+            try (SqlExecutionContextImpl cloneCtx = new SqlExecutionContextImpl(engine, 1)) {
+                cloneCtx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+                cloneCtx.setCompilingWorkerClone(true);
+                final Function cloneFn = factory.newInstance(0, args, positions, configuration, cloneCtx);
+                try {
+                    cloneFn.close();
+                } finally {
+                    Misc.free(cloneFn);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNanosBounds() throws Exception {
         final CompiledFilterTickBounds bounds = newBounds("$now - 1h..$now", ColumnType.TIMESTAMP_NANO, 1, false);
         setCurrentMicros(FRI);
@@ -216,6 +379,20 @@ public class CompiledFilterTickBoundsTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertCollected(
+            String message,
+            WeakReference<NetworkSqlExecutionCircuitBreaker> ref,
+            ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue
+    ) throws InterruptedException {
+        for (int i = 0; i < 40 && ref.get() != null; i++) {
+            System.gc();
+            if (queue.remove(50) != null) {
+                break;
+            }
+        }
+        Assert.assertNull(message, ref.get());
+    }
+
     private static CompiledFilterTickBounds newBounds(
             String expression,
             int timestampType,
@@ -232,5 +409,194 @@ public class CompiledFilterTickBoundsTest extends AbstractCairoTest {
                 0
         );
         return new CompiledFilterTickBounds(compiledExpr, driver.getTimestampType(), maxIntervalCount, isDate);
+    }
+
+    private static long sumV(RecordCursorFactory factory, SqlExecutionContextImpl ctx) throws SqlException {
+        long sum = 0;
+        try (RecordCursor cursor = factory.getCursor(ctx)) {
+            final Record rec = cursor.getRecord();
+            while (cursor.hasNext()) {
+                sum += rec.getInt(2);
+            }
+        }
+        return sum;
+    }
+
+    private void assertCachedFilterReleasesBreaker(
+            String sql,
+            int jitMode,
+            long expectedFriSum,
+            long expectedSatSum
+    ) throws Exception {
+        try (RecordCursorFactory factory = compileCacheable(sql, jitMode)) {
+            final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue = new ReferenceQueue<>();
+            final WeakReference<NetworkSqlExecutionCircuitBreaker> cbRef = executeAndCloseCancelledBreaker(
+                    factory,
+                    jitMode,
+                    FRI,
+                    expectedFriSum,
+                    queue
+            );
+            assertCollected(sql + " (jit=" + jitMode + ") retained closed circuit breaker while cached", cbRef, queue);
+
+            // Reusing the cached factory at the same "now" and on the next day must return exact
+            // results with no stale-breaker misfires.
+            try (
+                    NetworkSqlExecutionCircuitBreaker cb2 = new NetworkSqlExecutionCircuitBreaker(
+                            engine,
+                            new DefaultSqlExecutionCircuitBreakerConfiguration()
+                    );
+                    SqlExecutionContextImpl ctx2 = new SqlExecutionContextImpl(engine, 1)
+            ) {
+                ctx2.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb2);
+                ctx2.setJitMode(jitMode);
+                setCurrentMicros(FRI);
+                ctx2.initNow();
+                Assert.assertEquals(expectedFriSum, sumV(factory, ctx2));
+
+                setCurrentMicros(SAT);
+                ctx2.initNow();
+                Assert.assertEquals(expectedSatSum, sumV(factory, ctx2));
+            }
+        }
+    }
+
+    private void assertCachedFilterThrowReleasesBreaker(
+            String sql,
+            int jitMode,
+            boolean cancelBefore,
+            String expectedMessageSubstring
+    ) throws Exception {
+        try (RecordCursorFactory factory = compileCacheable(sql, jitMode)) {
+            final ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue = new ReferenceQueue<>();
+            final WeakReference<NetworkSqlExecutionCircuitBreaker> cbRef = executeExpectThrowAndCloseBreaker(
+                    factory,
+                    jitMode,
+                    cancelBefore,
+                    expectedMessageSubstring,
+                    queue
+            );
+            assertCollected(sql + " retained closed circuit breaker after init() failure", cbRef, queue);
+            Reference.reachabilityFence(factory);
+        }
+    }
+
+    private RecordCursorFactory compileCacheable(String sql, int jitMode) throws SqlException {
+        try (
+                SqlExecutionContextImpl compileCtx = new SqlExecutionContextImpl(engine, 1);
+                SqlCompiler compiler = engine.getSqlCompiler()
+        ) {
+            compileCtx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+            compileCtx.setJitMode(jitMode);
+            setCurrentMicros(FRI);
+            compileCtx.initNow();
+            final CompiledQuery cq = compiler.compile(sql, compileCtx);
+            Assert.assertTrue(sql, cq.isCacheable());
+            return cq.getRecordCursorFactory();
+        }
+    }
+
+    private WeakReference<NetworkSqlExecutionCircuitBreaker> executeAndCloseCancelledBreaker(
+            RecordCursorFactory factory,
+            int jitMode,
+            long now,
+            long expectedSum,
+            ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue
+    ) throws SqlException {
+        final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(
+                engine,
+                new DefaultSqlExecutionCircuitBreakerConfiguration()
+        );
+        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
+            ctx.setJitMode(jitMode);
+            setCurrentMicros(now);
+            ctx.initNow();
+            Assert.assertEquals(expectedSum, sumV(factory, ctx));
+            cb.cancel();
+            cb.close();
+            ctx.with(DenyAllSecurityContext.INSTANCE, null, null, -1, null);
+        }
+        return new WeakReference<>(cb, queue);
+    }
+
+    private WeakReference<NetworkSqlExecutionCircuitBreaker> executeExpectThrowAndCloseBreaker(
+            RecordCursorFactory factory,
+            int jitMode,
+            boolean cancelBefore,
+            String expectedMessageSubstring,
+            ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue
+    ) throws SqlException {
+        final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(
+                engine,
+                new DefaultSqlExecutionCircuitBreakerConfiguration()
+        );
+        if (cancelBefore) {
+            cb.cancel();
+        }
+        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
+            ctx.setJitMode(jitMode);
+            setCurrentMicros(FRI);
+            ctx.initNow();
+            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                while (cursor.hasNext()) {
+                    Assert.fail("Expected CairoException");
+                }
+                Assert.fail("Expected CairoException");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), expectedMessageSubstring);
+            } finally {
+                cb.close();
+                ctx.with(DenyAllSecurityContext.INSTANCE, null, null, -1, null);
+            }
+        }
+        return new WeakReference<>(cb, queue);
+    }
+
+    private WeakReference<NetworkSqlExecutionCircuitBreaker> initBoundsWithFreshBreaker(
+            CompiledFilterTickBounds bounds,
+            ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue,
+            String expectedErrorSubstring
+    ) {
+        final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(
+                engine,
+                new DefaultSqlExecutionCircuitBreakerConfiguration()
+        );
+        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
+            ctx.initNow();
+            if (expectedErrorSubstring == null) {
+                bounds.init(ctx);
+            } else {
+                try {
+                    bounds.init(ctx);
+                    Assert.fail("Expected CairoException containing: " + expectedErrorSubstring);
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), expectedErrorSubstring);
+                }
+            }
+            cb.close();
+            ctx.with(DenyAllSecurityContext.INSTANCE, null, null, -1, null);
+        }
+        return new WeakReference<>(cb, queue);
+    }
+
+    private WeakReference<NetworkSqlExecutionCircuitBreaker> initExprWithFreshBreaker(
+            CompiledTickExpression expr,
+            ReferenceQueue<NetworkSqlExecutionCircuitBreaker> queue
+    ) {
+        final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(
+                engine,
+                new DefaultSqlExecutionCircuitBreakerConfiguration()
+        );
+        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
+            ctx.initNow();
+            expr.init(null, ctx);
+            cb.close();
+            ctx.with(DenyAllSecurityContext.INSTANCE, null, null, -1, null);
+        }
+        return new WeakReference<>(cb, queue);
     }
 }

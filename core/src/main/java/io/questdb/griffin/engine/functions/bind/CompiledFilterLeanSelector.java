@@ -30,6 +30,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 /**
@@ -52,6 +53,11 @@ public class CompiledFilterLeanSelector extends LongFunction {
         assert bounds.size() > 0 && bounds.size() == limits.size();
         this.bounds = new ObjList<>(bounds);
         this.limits = new IntList(limits);
+    }
+
+    @Override
+    public void close() {
+        Misc.freeObjListAndKeepObjects(bounds);
     }
 
     @Override
