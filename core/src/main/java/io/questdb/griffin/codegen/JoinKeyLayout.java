@@ -131,7 +131,8 @@ final class JoinKeyLayout implements Mutable {
             case ColumnType.SYMBOL -> JoinKey.Mapping.SYMBOL_TO_SYMBOL;
             case STRING -> JoinKey.Mapping.STRING_TO_SYMBOL;
             case VARCHAR, VARCHAR_SLICE -> JoinKey.Mapping.VARCHAR_TO_SYMBOL;
-            default -> throw new IllegalStateException("join key pairs a SYMBOL with a " + ColumnType.nameOf(masterType));
+            default ->
+                    throw new IllegalStateException("join key pairs a SYMBOL with a " + ColumnType.nameOf(masterType));
         };
     }
 

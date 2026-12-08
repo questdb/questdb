@@ -291,7 +291,8 @@ public class FunctionFactoryDescriptorTest {
             }
             final FunctionFactory.PatternMatch expected = switch (name) {
                 case "like", "ilike" -> FunctionFactory.PatternMatch.LIKE;
-                case "~" -> descriptor.getSigArgCount() == 2 ? FunctionFactory.PatternMatch.REGEX : FunctionFactory.PatternMatch.NONE;
+                case "~" ->
+                        descriptor.getSigArgCount() == 2 ? FunctionFactory.PatternMatch.REGEX : FunctionFactory.PatternMatch.NONE;
                 case "!~" -> FunctionFactory.PatternMatch.NOT_REGEX;
                 case "within" -> FunctionFactory.PatternMatch.GEOHASH_PREFIX;
                 default -> FunctionFactory.PatternMatch.NONE;

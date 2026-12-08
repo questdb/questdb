@@ -115,7 +115,8 @@ final class SampleByLowering implements OptimiserPass {
     private LogicalPlan lower(LogicalPlan plan) {
         return switch (plan) {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
-            case SortPlan sort when sort.isSampleByBucketOrder() && sampledGrouping(sort) instanceof SampleByPlan -> dropSort(sort);
+            case SortPlan sort when sort.isSampleByBucketOrder() && sampledGrouping(sort) instanceof SampleByPlan ->
+                    dropSort(sort);
             default -> plan;
         };
     }

@@ -655,7 +655,7 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                     + "groups between 1 preceding and current row) s from base", "function not implemented for given window parameters");
             // A RANGE frame over an input without a designated timestamp orders by no timestamp.
             assertRangeBoundRejected("select sym, avg(x) over (partition by sym order by x "
-                    + "range between 2 preceding and current row) a from (select sym, x from base)",
+                            + "range between 2 preceding and current row) a from (select sym, x from base)",
                     "live view RANGE window function must ORDER BY the designated timestamp ASC [function=avg()]");
         });
     }

@@ -708,7 +708,8 @@ public final class AggregateFactoryGenerator {
     RecordCursorFactory generateAggregate(GenerationFrame frame, AggregatePlan aggregate, SqlExecutionContext executionContext) throws SqlException {
         return switch (aggregate.getFactory()) {
             case POSTING_DISTINCT -> codeGenerator.generatePostingDistinct(frame, aggregate, executionContext);
-            case HORIZON -> generateHorizonJoin(frame, aggregate, (HorizonJoinPlan) aggregate.getChild(), executionContext);
+            case HORIZON ->
+                    generateHorizonJoin(frame, aggregate, (HorizonJoinPlan) aggregate.getChild(), executionContext);
             case COUNT -> generateCount(frame, aggregate, executionContext);
             case TIMESTAMP_ENDPOINT -> generateTimestampEndpoint(frame, aggregate, executionContext);
             case GROUP_BY -> switch (aggregate.getAlgorithm()) {

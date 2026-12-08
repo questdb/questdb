@@ -776,7 +776,8 @@ final class OperatorPlanning implements Mutable {
         return switch (strategy) {
             case SampleBySortStrategy.LIGHT_ENCODED, SampleBySortStrategy.FULL_ENCODED -> true;
             case SampleBySortStrategy.LIGHT_RECORDCHAIN, SampleBySortStrategy.FULL_RECORDCHAIN -> false;
-            default -> throw new IllegalStateException("unknown sample-by fill sort strategy: " + SampleBySortStrategy.toString(strategy));
+            default ->
+                    throw new IllegalStateException("unknown sample-by fill sort strategy: " + SampleBySortStrategy.toString(strategy));
         };
     }
 
