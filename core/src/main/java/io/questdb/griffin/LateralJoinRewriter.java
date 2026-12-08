@@ -120,6 +120,7 @@ class LateralJoinRewriter implements Mutable {
     private final ObjList<IQueryModel> carrierChain;
     private final CharacterStore characterStore;
     private final ObjList<ExpressionNode> correlatedPreds = new ObjList<>();
+    private final ObjHashSet<IQueryModel> correlatedSetOpWrappers = new ObjHashSet<>();
     // Union-find parent/size array for buildLayerEqualityClasses(): a non-negative entry holds
     // a parent id, and a negative entry holds the negated component size of a root.
     private final IntList equatedColumnParents = new IntList(EQUATED_COLUMNS_INITIAL_CAPACITY);
@@ -187,6 +188,7 @@ class LateralJoinRewriter implements Mutable {
     // the shared sub-queries of sharedModels that the FROM clauses hold themselves, see rehomeSharedSubqueries()
     private final ObjHashSet<QueryModel> rehomedSubqueries = new ObjHashSet<>();
     private final ObjList<ExpressionNode> residualConjuncts = new ObjList<>();
+    private final ObjHashSet<IQueryModel> scalarSetOpWrappers = new ObjHashSet<>();
     private final ObjHashSet<QueryModel> sharedModels = new ObjHashSet<>();
     private final LowerCaseCharSequenceIntHashMap siblingAliasIndexes = new LowerCaseCharSequenceIntHashMap();
     private final ArrayDeque<ExpressionNode> sqlNodeStack;
@@ -291,6 +293,7 @@ class LateralJoinRewriter implements Mutable {
         carrierChain.clear();
         carrierId = 0;
         correlatedPreds.clear();
+        correlatedSetOpWrappers.clear();
         clearEquatedColumns();
         innerJoinCorrelated.clear();
         innerJoinNonCorrelated.clear();
@@ -332,6 +335,7 @@ class LateralJoinRewriter implements Mutable {
         scalarCountGuard = null;
         scalarCountGuardBlocker = null;
         scalarCountGuardDisarmed = false;
+        scalarSetOpWrappers.clear();
         sharedModels.clear();
         siblingAliasIndexes.clear();
         tagAliasMap.clear();
@@ -343,6 +347,7 @@ class LateralJoinRewriter implements Mutable {
     }
 
     public void rewrite(IQueryModel model, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        correlatedSetOpWrappers.clear();
         mainOuterRefJoins.clear();
         if (outerColSuffix.size() > 0) {
             outerColSuffix.clear();
@@ -351,6 +356,7 @@ class LateralJoinRewriter implements Mutable {
         outerReductionModels.clear();
         outerRefCopyWrappers.clear();
         perSideOuterRefJoins.clear();
+        scalarSetOpWrappers.clear();
         tagSourceOuterRefJoins.clear();
         uncorrelatedSetOpWrappers.clear();
         if (!model.isOptimisable()) {
@@ -1482,6 +1488,31 @@ class LateralJoinRewriter implements Mutable {
         return scalarCountGuard == null ? lifted : createBinaryOp("and", scalarCountGuard, lifted);
     }
 
+    // Appends the outer-ref key columns of the current lateral depth onto a correlated set-op
+    // projection wrapper, reading each key from its generated column on decorrelatedInner.
+    private void appendSetOpProjectedKeys(
+            IQueryModel wrapper,
+            IQueryModel decorrelatedInner,
+            LowerCaseCharSequenceObjHashMap<CharSequence> outerToInnerAlias
+    ) throws SqlException {
+        final boolean isIncludeIntoWildcard = !wrapper.isOuterRefWildcardExcluded();
+        final ObjList<CharSequence> keys = outerToInnerAlias.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final CharSequence colAlias = outerToInnerAlias.get(keys.getQuick(i));
+            final ExpressionNode colNode = expressionNodePool.next().of(
+                    ExpressionNode.LITERAL, colAlias, 0, 0
+            );
+            final CharSequence subAlias = ensureGeneratedKeyColumn(decorrelatedInner, colNode, colAlias);
+            final QueryColumn col = queryColumnPool.next().of(
+                    colAlias,
+                    expressionNodePool.next().of(ExpressionNode.LITERAL, subAlias, 0, 0),
+                    isIncludeIntoWildcard
+            );
+            col.setGenerated(true);
+            wrapper.addBottomUpColumn(col);
+        }
+    }
+
     private boolean bodyProjectsOnlyScalarCount(IQueryModel model) {
         final ObjList<QueryColumn> columns = model.getBottomUpColumns();
         if (columns.size() != 1) {
@@ -1764,6 +1795,7 @@ class LateralJoinRewriter implements Mutable {
         ));
         if (isSetOpBranch) {
             addSetOpKeyColumns(wrapper, driverCopy.getAlias().token, outerToInnerAlias);
+            scalarSetOpWrappers.add(wrapper);
         } else {
             addCopyColumns(wrapper, driverCopy.getAlias().token, outerToInnerAlias);
             wrapper.setOuterRefWildcardExcluded(true);
@@ -3278,6 +3310,21 @@ class LateralJoinRewriter implements Mutable {
             return branch;
         }
 
+        if (correlatedSetOpWrappers.contains(branch)) {
+            final IQueryModel flatWrapper = branch.getNestedModel();
+            final IQueryModel inner = flatWrapper.getNestedModel();
+            assert inner != null && inner.isCorrelatedAtDepth(depth);
+            final IQueryModel innerHolder = queryModelPool.next();
+            innerHolder.setNestedModel(inner);
+            pushDownOuterRefs(null, inner, outerToInnerAlias, false, branchOuterRef, innerHolder, depth);
+            final IQueryModel decorrelatedInner = innerHolder.getNestedModel();
+            appendSetOpProjectedKeys(branch, decorrelatedInner, outerToInnerAlias);
+            excludeGeneratedColumnsFromWildcard(decorrelatedInner);
+            decorrelatedInner.setOuterRefWildcardExcluded(true);
+            flatWrapper.setNestedModel(decorrelatedInner);
+            return branch;
+        }
+
         final int scalarBodyKind = scalarAggregateBodyKind(branch, true);
         if (scalarBodyKind == SCALAR_BODY_NONE) {
             if (!isScalarBodyDroppedByLimit && isScalarAggregateBranch(branch, depth)) {
@@ -3289,7 +3336,12 @@ class LateralJoinRewriter implements Mutable {
             final IQueryModel branchHolder = queryModelPool.next();
             branchHolder.setNestedModel(branch);
             pushDownOuterRefs(null, branch, outerToInnerAlias, false, branchOuterRef, branchHolder, depth);
-            return branchHolder.getNestedModel();
+            final IQueryModel decorrelated = branchHolder.getNestedModel();
+            assert decorrelated.getBottomUpColumns().size() > 0;
+            if (!scalarSetOpWrappers.contains(decorrelated) && isWildcard(decorrelated.getBottomUpColumns())) {
+                return wrapCorrelatedSetOpBranch(decorrelated, outerToInnerAlias);
+            }
+            return decorrelated;
         }
 
         final ExpressionNode liftedScalarCountFilters =
@@ -8002,6 +8054,30 @@ class LateralJoinRewriter implements Mutable {
         truthLo = aLo;
         truthHi = Math.max(aHi, bHi);
         return true;
+    }
+
+    // Wraps a correlated set-operation branch whose top projection contains a wildcard so its
+    // user columns expand without inner generated keys and the current depth's outer-ref key
+    // columns appear strictly at the end in outerToInnerAlias.keys() order.
+    private IQueryModel wrapCorrelatedSetOpBranch(
+            IQueryModel decorrelated,
+            LowerCaseCharSequenceObjHashMap<CharSequence> outerToInnerAlias
+    ) throws SqlException {
+        final IQueryModel flatWrapper = queryModelPool.next();
+        flatWrapper.setNestedModel(decorrelated);
+        flatWrapper.setNestedModelIsSubQuery(true);
+
+        final IQueryModel wrapper = queryModelPool.next();
+        wrapper.setNestedModel(flatWrapper);
+        wrapper.setNestedModelIsSubQuery(true);
+        wrapper.addBottomUpColumn(queryColumnPool.next().of(
+                "*", expressionNodePool.next().of(ExpressionNode.LITERAL, "*", 0, decorrelated.getModelPosition())
+        ));
+        appendSetOpProjectedKeys(wrapper, decorrelated, outerToInnerAlias);
+        excludeGeneratedColumnsFromWildcard(decorrelated);
+        decorrelated.setOuterRefWildcardExcluded(true);
+        correlatedSetOpWrappers.add(wrapper);
+        return wrapper;
     }
 
     private ExpressionNode wrapRuntimeLimit(ExpressionNode limit) {

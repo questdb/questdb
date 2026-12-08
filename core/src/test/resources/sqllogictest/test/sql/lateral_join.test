@@ -2115,3 +2115,98 @@ ORDER BY 1, 2
 3 0
 4 0
 
+# ============================================================
+# Bare SELECT * over multi-table joins in LATERAL set operations
+# ============================================================
+
+statement ok
+CREATE TABLE lstar_o (ok INT)
+
+statement ok
+INSERT INTO lstar_o VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE lstar_t (tk INT, tval INT)
+
+statement ok
+INSERT INTO lstar_t VALUES (1, 10), (3, 30)
+
+statement ok
+CREATE TABLE lstar_u (uid INT, uval INT)
+
+statement ok
+INSERT INTO lstar_u VALUES (10, 100), (30, 300)
+
+statement ok
+CREATE TABLE lstar_t2 (tk INT, tval INT)
+
+statement ok
+INSERT INTO lstar_t2 VALUES (1, 100), (91, 910)
+
+statement ok
+CREATE TABLE lstar_u2 (uid INT, uval INT)
+
+statement ok
+INSERT INTO lstar_u2 VALUES (11, 110), (2, 20)
+
+# Correlated bare SELECT * join UNION ALL uncorrelated bare SELECT * join
+query IIIII nosort
+SELECT o.ok, s.*
+FROM lstar_o o
+CROSS JOIN LATERAL (
+    SELECT * FROM lstar_t t JOIN lstar_u u ON t.tval = u.uid WHERE t.tk = o.ok
+    UNION ALL
+    SELECT * FROM lstar_t2 t2 JOIN lstar_u2 u2 ON (t2.tk = 1 AND u2.uid = 11) OR (t2.tk = 91 AND u2.uid = 2)
+) s
+ORDER BY 1, 2, 3, 4, 5
+----
+1 1 10 10 100
+1 1 100 11 110
+1 91 910 2 20
+2 1 100 11 110
+2 91 910 2 20
+3 1 100 11 110
+3 3 30 30 300
+3 91 910 2 20
+
+# Reversed order (uncorrelated first, correlated bare SELECT * join second)
+query IIIII nosort
+SELECT o.ok, s.*
+FROM lstar_o o
+CROSS JOIN LATERAL (
+    SELECT * FROM lstar_t2 t2 JOIN lstar_u2 u2 ON (t2.tk = 1 AND u2.uid = 11) OR (t2.tk = 91 AND u2.uid = 2)
+    UNION ALL
+    SELECT * FROM lstar_t t JOIN lstar_u u ON t.tval = u.uid WHERE t.tk = o.ok
+) s
+ORDER BY 1, 2, 3, 4, 5
+----
+1 1 10 10 100
+1 1 100 11 110
+1 91 910 2 20
+2 1 100 11 110
+2 91 910 2 20
+3 1 100 11 110
+3 3 30 30 300
+3 91 910 2 20
+
+# SELECT DISTINCT * over multi-table joins in LATERAL set operation
+query IIIII nosort
+SELECT o.ok, s.*
+FROM lstar_o o
+CROSS JOIN LATERAL (
+    SELECT DISTINCT * FROM lstar_t t JOIN lstar_u u ON t.tval = u.uid WHERE t.tk = o.ok
+    UNION ALL
+    SELECT DISTINCT * FROM lstar_t2 t2 JOIN lstar_u2 u2 ON (t2.tk = 1 AND u2.uid = 11) OR (t2.tk = 91 AND u2.uid = 2)
+) s
+ORDER BY 1, 2, 3, 4, 5
+----
+1 1 10 10 100
+1 1 100 11 110
+1 91 910 2 20
+2 1 100 11 110
+2 91 910 2 20
+3 1 100 11 110
+3 3 30 30 300
+3 91 910 2 20
+
+
