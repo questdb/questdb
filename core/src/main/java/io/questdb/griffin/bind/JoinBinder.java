@@ -384,7 +384,11 @@ final class JoinBinder implements Mutable {
     }
 
     private void addLateralDependencies(JoinPlan join, int index, int outerColumnBase) {
-        final IntList outerColumnIds = ctx.scope().outerColumnIds;
+        final BindScope.OuterScope outer = ctx.scope().outerOrNull();
+        if (outer == null) {
+            return;
+        }
+        final IntList outerColumnIds = outer.columnIds;
         for (int i = outerColumnBase, n = outerColumnIds.size(); i < n; i++) {
             final int columnId = outerColumnIds.getQuick(i);
             for (int k = 0; k < index; k++) {
@@ -401,7 +405,7 @@ final class JoinBinder implements Mutable {
         for (int i = 0, n = input.inputCount(); i < n; i++) {
             addLateralDependencies(join, index, input.inputAt(i));
         }
-        final IntList outerColumnIds = ctx.scope().outerColumnIds;
+        final IntList outerColumnIds = ctx.scope().outer().columnIds;
         final int outerColumnBase = outerColumnIds.size();
         ctx.planReadIds.collectOuterIds(input, outerColumnIds);
         addLateralDependencies(join, index, outerColumnBase);
@@ -435,7 +439,7 @@ final class JoinBinder implements Mutable {
         final JoinPlan group = ctx.planNodes.joins.next().of(sources.getQuick(lo).getModelPosition());
         group.setExplicitTimestamp(false);
         final boolean hasGroupTemporalJoin = hasTemporalJoin(sources, lo, hi);
-        final int outerColumnBase = ctx.scope().outerColumnIds.size();
+        final int outerColumnBase = ctx.scope().outerColumnCount();
         bindJoinInputs(group, source, lo, hi, hasGroupTemporalJoin, join.getOutput(), executionContext);
         final ObjList<JoinInput> inputs = group.getInputs();
         boolean hasPrefixReference = false;
@@ -483,7 +487,7 @@ final class JoinBinder implements Mutable {
      */
     private void bindJoinConditions(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
                                     int latestConjunctBase, int dependencyBase, int modelBase, SqlExecutionContext executionContext) throws SqlException {
-        final BindScope scope = ctx.scope();
+        final BindScope.JoinScope joinScope = ctx.scope().join();
         final ObjList<JoinInput> inputs = join.getInputs();
         boolean hasBarriers = false;
         boolean hasTemporalStep = false;
@@ -495,7 +499,7 @@ final class JoinBinder implements Mutable {
         final int onKeyBase = onKeyEqualities.size();
         try {
             final ExpressionNode whereConstants = collectJoinGraph(join, graph, source, where, dependencyBase, modelBase, hasBarriers);
-            scope.joinDerivedEqualities.addAll(joinGraphBuilder.getSourceFilters());
+            joinScope.derivedEqualities.addAll(joinGraphBuilder.getSourceFilters());
             joinGraphBuilder.clear();
             JoinKeyRules.demoteUnkeyableJoinKeys(ctx, join, graph, onKeyEqualities, onKeyEqualityInputs, executionContext);
             if (hasTemporalStep) {
@@ -516,7 +520,7 @@ final class JoinBinder implements Mutable {
                 JoinKeyRules.validateJoinKeys(ctx, join, dependency);
                 validateTemporalKeys(step, dependency, timestampId);
                 if (step.getJoinType().isBarrier()) {
-                    bindJoinOnResidual(scope.joinOnNodes.getQuick(i), join, step, source, i, onKeyBase, executionContext);
+                    bindJoinOnResidual(joinScope.onNodes.getQuick(i), join, step, source, i, onKeyBase, executionContext);
                 }
                 bindJoinResiduals(join, graph, source, i, executionContext);
                 bindTolerance(join, step, joinModel(source, modelBase, i), timestampId);
@@ -529,7 +533,7 @@ final class JoinBinder implements Mutable {
             final int lastInput = inputs.size() - 1;
             bindWhereConjuncts(join, graph, source, conjuncts, latestConjunctBase, executionContext);
             bindJoinResiduals(join, graph, source, -1, executionContext);
-            final ObjList<JoinEquality> derivedEqualities = scope.joinDerivedEqualities;
+            final ObjList<JoinEquality> derivedEqualities = joinScope.derivedEqualities;
             for (int i = 0, n = derivedEqualities.size(); i < n; i++) {
                 final JoinEquality equality = derivedEqualities.getQuick(i);
                 final BoundExpression conjunct = JoinKeyRules.bindColumnEquality(ctx, join.getOutput(), equality.getLeftColumnId(),
@@ -551,10 +555,10 @@ final class JoinBinder implements Mutable {
             joinGraphBuilder.clear();
             onKeyEqualities.setPos(onKeyBase);
             onKeyEqualityInputs.setPos(onKeyBase);
-            scope.joinDerivedEqualities.clear();
-            scope.joinOnNodes.clear();
-            scope.joinResidualNodes.clear();
-            scope.joinResidualOrigins.clear();
+            joinScope.derivedEqualities.clear();
+            joinScope.onNodes.clear();
+            joinScope.residualNodes.clear();
+            joinScope.residualOrigins.clear();
             firstForwardJoinReference = null;
         }
     }
@@ -625,7 +629,7 @@ final class JoinBinder implements Mutable {
      */
     private void bindJoinConstants(JoinPlan join, JoinGraph graph, QueryModel source, ExpressionNode whereConstants,
                                    boolean hasBarriers, SqlExecutionContext executionContext) throws SqlException {
-        final ObjList<ExpressionNode> onConstants = ctx.scope().joinOnNodes;
+        final ObjList<ExpressionNode> onConstants = ctx.scope().join().onNodes;
         final int inputCount = join.getInputs().size();
         ExpressionNode constants = whereConstants;
         for (int i = 1; i < inputCount; i++) {
@@ -686,7 +690,7 @@ final class JoinBinder implements Mutable {
                 final boolean isDependent = QueryModel.isLateralJoin(occurrence.getJoinType());
                 final LogicalPlan input;
                 if (isDependent) {
-                    final int outerColumnBase = ctx.scope().outerColumnIds.size();
+                    final int outerColumnBase = ctx.scope().outerColumnCount();
                     input = lateralBinder.bindLateral(occurrence, join, index, prefix, executionContext);
                     addLateralDependencies(join, index, outerColumnBase);
                 } else {
@@ -750,9 +754,9 @@ final class JoinBinder implements Mutable {
      */
     private void bindJoinResiduals(JoinPlan join, JoinGraph graph, QueryModel source, int origin,
                                    SqlExecutionContext executionContext) throws SqlException {
-        final BindScope scope = ctx.scope();
-        final ObjList<ExpressionNode> residuals = scope.joinResidualNodes;
-        final IntList origins = scope.joinResidualOrigins;
+        final BindScope.JoinScope joinScope = ctx.scope().join();
+        final ObjList<ExpressionNode> residuals = joinScope.residualNodes;
+        final IntList origins = joinScope.residualOrigins;
         ExpressionNode conjunction = null;
         for (int i = 0, n = residuals.size(); i < n; i++) {
             if (origins.getQuick(i) == origin) {
@@ -986,13 +990,13 @@ final class JoinBinder implements Mutable {
      */
     private ExpressionNode collectJoinGraph(JoinPlan join, JoinGraph graph, QueryModel source, ExpressionNode where, int dependencyBase,
                                             int modelBase, boolean hasBarriers) throws SqlException {
-        final BindScope scope = ctx.scope();
+        final BindScope.JoinScope joinScope = ctx.scope().join();
         graph.clear();
         joinGraphBuilder.collect(join, graph);
-        scope.joinResidualNodes.clear();
-        scope.joinResidualOrigins.clear();
-        scope.joinOnNodes.clear();
-        scope.joinOnNodes.setPos(join.getInputs().size());
+        joinScope.residualNodes.clear();
+        joinScope.residualOrigins.clear();
+        joinScope.onNodes.clear();
+        joinScope.onNodes.setPos(join.getInputs().size());
         deferredJoinInputs.clear();
         firstForwardJoinReference = null;
         if (!isForwardLeftKeyFiltered) {
@@ -1051,7 +1055,7 @@ final class JoinBinder implements Mutable {
                 collectJoinDependencies(onCriteria, join, i, isDeferred || isForwardLeftJoin);
             }
             if (isBarrier) {
-                scope.joinOnNodes.setQuick(i, collectJoinConditions(onCriteria, join, i, true, hasNonEquiNullingJoin));
+                joinScope.onNodes.setQuick(i, collectJoinConditions(onCriteria, join, i, true, hasNonEquiNullingJoin));
                 if (isNonEquiNullingJoin) {
                     constrainNullingJoinPrefix(0, i);
                     joinGraphBuilder.addLateInput(i);
@@ -1080,7 +1084,7 @@ final class JoinBinder implements Mutable {
                 }
             } else {
                 splitJoinTerms(onCriteria, JoinTerms.CONSTANT, join, i);
-                scope.joinOnNodes.setQuick(i, selectedTerms);
+                joinScope.onNodes.setQuick(i, selectedTerms);
                 collectJoinConditions(rejectedTerms, join, i, hasBarriers, hasNonEquiNullingJoin);
             }
             final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
@@ -1233,7 +1237,7 @@ final class JoinBinder implements Mutable {
     }
 
     private boolean hasInnerOnConstants(JoinPlan join, int input) {
-        return ctx.scope().joinOnNodes.getQuick(input) != null && !join.getInputs().getQuick(input).getJoinType().isBarrier();
+        return ctx.scope().join().onNodes.getQuick(input) != null && !join.getInputs().getQuick(input).getJoinType().isBarrier();
     }
 
     private boolean hasOwnJoinKey(ExpressionNode expression, JoinPlan join, int input) {
@@ -1249,9 +1253,18 @@ final class JoinBinder implements Mutable {
     }
 
     private CharSequence hintAlias(QueryModel model) {
-        final BindScope scope = ctx.scope();
         final CharSequence name = model.getName();
-        return name != null ? name : scope.hintAliases.getQuick(scope.hintAliasModels.indexOf(model));
+        if (name != null) {
+            return name;
+        }
+        final BindScope scope = ctx.scope();
+        final BindScope.JoinScope join = scope.join();
+        if (scope.hintAliasRoot != null) {
+            final QueryModel root = scope.hintAliasRoot;
+            scope.hintAliasRoot = null;
+            collectHintAliases(root, join);
+        }
+        return join.hintAliases.getQuick(join.hintAliasModels.indexOf(model));
     }
 
     /**
@@ -1456,9 +1469,9 @@ final class JoinBinder implements Mutable {
         if (origin >= 0 && join.getInputs().getQuick(origin).getJoinType().isBarrier()) {
             return conjunct;
         }
-        final BindScope scope = ctx.scope();
-        scope.joinResidualNodes.add(conjunct);
-        scope.joinResidualOrigins.add(origin);
+        final BindScope.JoinScope joinScope = ctx.scope().join();
+        joinScope.residualNodes.add(conjunct);
+        joinScope.residualOrigins.add(origin);
         return null;
     }
 
@@ -1629,23 +1642,22 @@ final class JoinBinder implements Mutable {
     }
 
     // Hints can name aliases assigned to unnamed subqueries before join rewriting.
-    void collectHintAliases(QueryModel model) {
-        final BindScope scope = ctx.scope();
+    private void collectHintAliases(QueryModel model, BindScope.JoinScope join) {
         if (model == null) {
             return;
         }
-        if (model.getName() == null && scope.hintAliasModels.indexOf(model) < 0) {
-            scope.hintAliasModels.add(model);
+        if (model.getName() == null && join.hintAliasModels.indexOf(model) < 0) {
+            join.hintAliasModels.add(model);
             final CharacterStoreEntry alias = ctx.characterStore.newEntry();
-            alias.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put(scope.hintAliases.size());
-            scope.hintAliases.add(alias.toImmutable());
+            alias.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put(join.hintAliases.size());
+            join.hintAliases.add(alias.toImmutable());
         }
         final ObjList<QueryModel> sources = model.getJoinModels();
         for (int i = 1, n = sources.size(); i < n; i++) {
-            collectHintAliases(sources.getQuick(i));
+            collectHintAliases(sources.getQuick(i), join);
         }
-        collectHintAliases(model.getNestedModel());
-        collectHintAliases(model.getUnionModel());
+        collectHintAliases(model.getNestedModel(), join);
+        collectHintAliases(model.getUnionModel(), join);
     }
 
     CharSequence inputAlias(QueryModel occurrence) {

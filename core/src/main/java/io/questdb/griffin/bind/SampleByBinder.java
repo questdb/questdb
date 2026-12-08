@@ -473,12 +473,12 @@ final class SampleByBinder {
      * the fill and the range filter.
      */
     private void markTimestampSubqueries(QueryModel source, int timestampType) {
-        final BindScope scope = ctx.scope();
-        scope.timestampSubqueryType = timestampType;
+        final BindScope.SampleByScope sampleBy = ctx.scope().sampleBy();
+        sampleBy.timestampSubqueryType = timestampType;
         final ExpressionNode from = source.getSampleByFrom();
-        scope.timestampFromSubquery = from != null && from.type == ExpressionNode.QUERY ? from.queryModel : null;
+        sampleBy.timestampFromSubquery = from != null && from.type == ExpressionNode.QUERY ? from.queryModel : null;
         final ExpressionNode to = source.getSampleByTo();
-        scope.timestampToSubquery = to != null && to.type == ExpressionNode.QUERY ? to.queryModel : null;
+        sampleBy.timestampToSubquery = to != null && to.type == ExpressionNode.QUERY ? to.queryModel : null;
     }
 
     private ExpressionNode sampleByComparison(OutputSchema input, CharSequence operator, ExpressionNode bound) {
@@ -800,14 +800,14 @@ final class SampleByBinder {
     FillPlan bindFill(
             QueryModel source, GroupingPlan aggregate, ObjList<ExpressionNode> aggregateNodes, SqlExecutionContext executionContext
     ) throws SqlException {
-        final BindScope scope = ctx.scope();
+        final BindScope.SampleByScope sampleBy = ctx.scope().sampleBy();
         final ObjList<ExpressionNode> fill = source.getSampleByFill();
         final int fillCount = fill.size();
         validateFill(aggregate.getAggregates(), aggregateNodes, fill);
-        scope.fillBindings.clear();
+        sampleBy.fillBindings.clear();
         for (int i = 0; i < fillCount; i++) {
             final ExpressionNode expression = fill.getQuick(i);
-            scope.fillBindings.add(SqlKeywords.isPrevKeyword(expression.token) ? null : bindFillValue(expression, executionContext));
+            sampleBy.fillBindings.add(SqlKeywords.isPrevKeyword(expression.token) ? null : bindFillValue(expression, executionContext));
         }
         final ExpressionNode period = source.getSampleBy();
         final FillPlan plan = ctx.planNodes.fills.next().of(aggregate, period.position);
@@ -819,8 +819,8 @@ final class SampleByBinder {
         plan.setPeriod(aggregate.getStride(), aggregate.getPeriodUnit(), aggregate.getPeriodUnitPosition());
         final BoundExpression timezone = sampleByZone(source, aggregate);
         final boolean isSubDay = CommonUtils.isSubDayUnit(plan.getPeriodUnit());
-        final BoundExpression from = scope.sampleByFrom;
-        final BoundExpression to = scope.sampleByTo;
+        final BoundExpression from = sampleBy.from;
+        final BoundExpression to = sampleBy.to;
         if (isSubDay && timezone != null) {
             plan.setFrom(from == null ? null : bindSampleByUtc(from, timezone, timestampType, executionContext));
             plan.setTo(to == null ? null : bindSampleByUtc(to, timezone, timestampType, executionContext));
@@ -900,7 +900,7 @@ final class SampleByBinder {
             plan.getTargetColumnIds().add(targetId);
             plan.getModes().add(mode);
             plan.getValues().add(mode == FillMode.VALUE
-                    ? bindFillConstant(scope.fillBindings.getQuick(fillIndex), targetType, token, expression.position, executionContext) : null);
+                    ? bindFillConstant(sampleBy.fillBindings.getQuick(fillIndex), targetType, token, expression.position, executionContext) : null);
             plan.getSourceColumnIds().add(sourceId);
             plan.getTokens().add(token);
         }
@@ -1043,12 +1043,12 @@ final class SampleByBinder {
     BoundExpression bindSampleBy(
             QueryModel model, QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, SqlExecutionContext executionContext
     ) throws SqlException {
-        final BindScope scope = ctx.scope();
+        final BindScope.SampleByScope sampleByScope = ctx.scope().sampleBy();
         final OutputSchema input = sourcePlan.getOutput();
         boolean isCursorRequired = requiresSampleByCursorAlignment(source);
         // A grouping over the bucket buckets the timestamp a NULL-extending join designates none of; the cursor, which
         // reads the rows in the order of their buckets, buckets only a designated one.
-        scope.sampleByTimestampColumnId = isCursorRequired ? input.getTimestampColumnId() : bucketTimestampColumnId(sourcePlan);
+        sampleByScope.timestampColumnId = isCursorRequired ? input.getTimestampColumnId() : bucketTimestampColumnId(sourcePlan);
         validateSampleByQuery(model, source, input);
         if (source.hasGroupingSets() && isDescendingInput(sourcePlan)) {
             throw SqlException.$(groupingSetsSourcePosition(source), "base query does not provide designated TIMESTAMP column");
@@ -1057,8 +1057,8 @@ final class SampleByBinder {
         markTimestampSubqueries(source, timestampType);
         final BoundExpression from = bindSampleByBound(source.getSampleByFrom(), timestampType, FROM_BOUND_ERROR, executionContext);
         final BoundExpression to = bindSampleByBound(source.getSampleByTo(), timestampType, TO_BOUND_ERROR, executionContext);
-        scope.sampleByFrom = from;
-        scope.sampleByTo = to;
+        sampleByScope.from = from;
+        sampleByScope.to = to;
         sampleBy.setTimezone(bindSampleByParameter(source.getSampleByTimezoneName(), ColumnType.STRING, executionContext));
         validateRuntimeConstant(sampleBy.getTimezone(), ColumnType.STRING, TIMEZONE_ERROR);
         validateSampleByTimezone(sampleBy.getTimezone(), timestampType, executionContext);
@@ -1074,7 +1074,7 @@ final class SampleByBinder {
             isCursorRequired = true;
         }
         sampleBy.setOffset(bindSampleByOffset(sampleByOffset(source), executionContext));
-        sampleBy.setTimestampColumnId(scope.sampleByTimestampColumnId);
+        sampleBy.setTimestampColumnId(sampleByScope.timestampColumnId);
         final BoundExpression bucket = bindSampleByBucket(source, input, sampleBy, from, isCursorRequired, timestampType, executionContext);
         if (sampleBy instanceof SampleByPlan sample) {
             sample.setFrom(from);
@@ -1321,7 +1321,7 @@ final class SampleByBinder {
     }
 
     int sampleByTimestampIndex(OutputSchema input) {
-        return input.getColumnIndexById(ctx.scope().sampleByTimestampColumnId);
+        return input.getColumnIndexById(ctx.scope().sampleBy().timestampColumnId);
     }
 
     SqlException subsampleTimestampMissing(QueryModel source, LogicalPlan sourcePlan) {

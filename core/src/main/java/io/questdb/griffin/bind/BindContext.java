@@ -764,6 +764,10 @@ final class BindContext implements Mutable {
         return scopes.current();
     }
 
+    BindScopeStack scopes() {
+        return scopes;
+    }
+
     void stopTimestampIntrinsics(OutputSchema output) {
         final BindScope scope = scopes.current();
         if (scope.intrinsicTimestampColumnIds.size() == 0) {
@@ -813,7 +817,7 @@ final class BindContext implements Mutable {
     }
 
     OutputSchema windowBindingScope(OutputSchema input) {
-        return windowBindingScope(input, scopes.current().windowBindingSchema);
+        return windowBindingScope(input, scopes.current().window().bindingSchema);
     }
 
     /**

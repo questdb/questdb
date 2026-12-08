@@ -69,7 +69,7 @@ final class LateralBinder implements Mutable {
             final JoinInput input = join.getInputs().getQuick(i);
             scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
         }
-        final ObjList<OutputSchema> outerScopes = ctx.scope().outerScopes;
+        final ObjList<OutputSchema> outerScopes = ctx.scope().outer().scopes;
         outerScopes.add(scope);
         try {
             return binder.bindSource(occurrence, executionContext);

@@ -168,7 +168,7 @@ final class JoinKeyRules {
                     final int keyableSide = keyable == masterKey ? s : keyable.getOtherSource(s);
                     final int side = keyable == masterKey ? s : master;
                     final JoinEquality equality = ctx.planNodes.joinEqualities.next();
-                    scope.joinDerivedEqualities.add(keys.indexOf(keyable) < i
+                    scope.join().derivedEqualities.add(keys.indexOf(keyable) < i
                             ? equality.ofDerived(keyable, keyableSide, key, side)
                             : equality.ofDerived(key, side, keyable, keyableSide));
                 } else if (isSlaveFiltered) {

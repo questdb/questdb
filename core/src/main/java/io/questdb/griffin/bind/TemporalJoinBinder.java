@@ -54,6 +54,7 @@ import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
@@ -964,13 +965,15 @@ final class TemporalJoinBinder {
         output.addColumnsFrom(masterOutput, masterAlias);
         output.setTimestampIndex(masterOutput.getTimestampIndex());
 
-        bindScope.clearAggregateNodes();
+        final BindScope.AggregateScope aggregateScope = bindScope.aggregate();
+        aggregateScope.clearNodes();
         for (int i = 0, n = aggregateColumns == null ? 0 : aggregateColumns.size(); i < n; i++) {
             aggregateBinder.collectAggregateNodes(aggregateColumns.getQuick(i).getAst(), true, executionContext);
         }
-        bindScope.windowJoinAggregateSteps.clear();
-        for (int i = 0, n = bindScope.aggregateNodes.size(); i < n; i++) {
-            bindScope.windowJoinAggregateSteps.add(windowJoinStepOf(bindScope.aggregateNodes.getQuick(i), plan));
+        final IntList windowJoinAggregateSteps = bindScope.join().windowJoinAggregateSteps;
+        windowJoinAggregateSteps.clear();
+        for (int i = 0, n = aggregateScope.nodes.size(); i < n; i++) {
+            windowJoinAggregateSteps.add(windowJoinStepOf(aggregateScope.nodes.getQuick(i), plan));
         }
         bindScope.resetAliases(output);
         for (int s = 0, m = plan.getSteps().size(); s < m; s++) {
@@ -982,11 +985,11 @@ final class TemporalJoinBinder {
             if (filter != null) {
                 step.setFilter(filter);
             }
-            for (int i = 0, n = bindScope.aggregateNodes.size(); i < n; i++) {
-                if (bindScope.windowJoinAggregateSteps.getQuick(i) != s) {
+            for (int i = 0, n = aggregateScope.nodes.size(); i < n; i++) {
+                if (windowJoinAggregateSteps.getQuick(i) != s) {
                     continue;
                 }
-                final ExpressionNode node = bindScope.aggregateNodes.getQuick(i);
+                final ExpressionNode node = aggregateScope.nodes.getQuick(i);
                 if (isGroupingCall(node)) {
                     throw groupingCallOutsideGroupingSets(node);
                 }
@@ -1017,8 +1020,9 @@ final class TemporalJoinBinder {
         final OutputSchema output = plan.getOutput();
         binder.nameWholeQuotedColumns(model, output);
         final CharSequence masterAlias = plan.getSteps().getQuick(0).getMasterAlias();
-        final ObjList<ColumnExpression> aggregateColumns = scope.substitutionColumns;
-        final ObjList<ExpressionNode> aggregateSources = scope.substitutionNodes;
+        final BindScope.SubstitutionScope substitution = scope.substitution();
+        final ObjList<ColumnExpression> aggregateColumns = substitution.columns;
+        final ObjList<ExpressionNode> aggregateSources = substitution.nodes;
         aggregateColumns.clear();
         aggregateSources.clear();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
@@ -1097,10 +1101,11 @@ final class TemporalJoinBinder {
         }
         if (ctx.isAggregate(node)) {
             final int aggregate = aggregateBinder.findAggregate(node);
-            final WindowJoinStep step = plan.getSteps().getQuick(scope.windowJoinAggregateSteps.getQuick(aggregate));
+            final IntList windowJoinAggregateSteps = scope.join().windowJoinAggregateSteps;
+            final WindowJoinStep step = plan.getSteps().getQuick(windowJoinAggregateSteps.getQuick(aggregate));
             int ordinal = 0;
             for (int i = 0; i < aggregate; i++) {
-                if (scope.windowJoinAggregateSteps.getQuick(i) == scope.windowJoinAggregateSteps.getQuick(aggregate)) {
+                if (windowJoinAggregateSteps.getQuick(i) == windowJoinAggregateSteps.getQuick(aggregate)) {
                     ordinal++;
                 }
             }

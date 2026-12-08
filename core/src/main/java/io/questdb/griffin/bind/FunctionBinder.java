@@ -1180,11 +1180,13 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
         frame.preparation.isRebuildRequired = true;
         final CursorExpression cursor = nextCursor().of(subquery, node.position);
-        if ((node.queryModel == scope.timestampFromSubquery || node.queryModel == scope.timestampToSubquery)
-                && isTimestampConvertible(subquery.getRoot().getOutput(), scope.timestampSubqueryType)) {
-            push(nextCursor().ofTimestamp(cursor, scope.timestampSubqueryType,
+        final BindScope.SampleByScope sampleBy = scope.sampleByOrNull();
+        if (sampleBy != null
+                && (node.queryModel == sampleBy.timestampFromSubquery || node.queryModel == sampleBy.timestampToSubquery)
+                && isTimestampConvertible(subquery.getRoot().getOutput(), sampleBy.timestampSubqueryType)) {
+            push(nextCursor().ofTimestamp(cursor, sampleBy.timestampSubqueryType,
                     BoundExpression.RUNTIME_CONSTANT | cursor.getFunctionFlags() & BoundExpression.STABLE_WITHIN_EXECUTION), leafMark());
-            return new ScalarSubQueryTimestampFunction(new CursorFunction(subquery.getOutputMetadata()), node.position, scope.timestampSubqueryType);
+            return new ScalarSubQueryTimestampFunction(new CursorFunction(subquery.getOutputMetadata()), node.position, sampleBy.timestampSubqueryType);
         }
         push(cursor, leafMark());
         return new CursorFunction(subquery.getOutputMetadata());
@@ -1336,11 +1338,12 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         if (found == -1) {
             return null;
         }
-        final OutputSchema outer = ctx.scope().outerScopes.getQuick(Numbers.decodeHighInt(found));
+        final BindScope.OuterScope outerScope = ctx.scope().outer();
+        final OutputSchema outer = outerScope.scopes.getQuick(Numbers.decodeHighInt(found));
         final int index = Numbers.decodeLowInt(found);
         final int columnId = outer.getColumnId(index);
         final int type = outer.getColumnType(index);
-        ctx.scope().outerColumnIds.add(columnId);
+        outerScope.columnIds.add(columnId);
         frame.preparation.isRebuildRequired = true;
         push(
                 ctx.planNodes.outerColumns.next().of(columnId, type, node.position, outer.isSymbolTableStatic(index)),
@@ -1423,10 +1426,14 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     /**
      * The column the literal names in the innermost enclosing lateral scope that defines it, as
      * {@link Numbers#encodeLowHighInts} of its index in that scope and the scope's index in
-     * {@link BindScope#outerScopes}, or -1.
+     * {@link BindScope.OuterScope#scopes}, or -1.
      */
     private long findOuterColumn(ExpressionNode node) {
-        final ObjList<OutputSchema> outerScopes = ctx.scope().outerScopes;
+        final BindScope.OuterScope outer = ctx.scope().outerOrNull();
+        if (outer == null) {
+            return -1;
+        }
+        final ObjList<OutputSchema> outerScopes = outer.scopes;
         for (int i = outerScopes.size() - 1; i > -1; i--) {
             final int index = findColumn(node, outerScopes.getQuick(i), null);
             if (index > -1) {
@@ -2176,7 +2183,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     int outerScopeColumnId(ExpressionNode node) {
         final long found = findOuterColumn(node);
-        return found == -1 ? -1 : ctx.scope().outerScopes.getQuick(Numbers.decodeHighInt(found)).getColumnId(Numbers.decodeLowInt(found));
+        return found == -1 ? -1 : ctx.scope().outer().scopes.getQuick(Numbers.decodeHighInt(found)).getColumnId(Numbers.decodeLowInt(found));
     }
 
     BoundExpression toBooleanSubquery(BoundExpression expression) {

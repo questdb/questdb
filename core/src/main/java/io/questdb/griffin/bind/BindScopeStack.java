@@ -84,8 +84,118 @@ public final class BindScopeStack implements Mutable {
     }
 
     @TestOnly
+    public Mutable aggregateScopeForTesting(int depth) {
+        return scopes.getQuick(depth).aggregateOrNull();
+    }
+
+    @TestOnly
+    public Mutable cursorScopeForTesting(int depth) {
+        return scopes.getQuick(depth).cursorOrNull();
+    }
+
+    @TestOnly
+    public boolean hasAggregateScope(int depth) {
+        return scopes.getQuick(depth).hasAggregateScope();
+    }
+
+    @TestOnly
+    public boolean hasCursorScope(int depth) {
+        return scopes.getQuick(depth).hasCursorScope();
+    }
+
+    @TestOnly
+    public boolean hasJoinScope(int depth) {
+        return scopes.getQuick(depth).hasJoinScope();
+    }
+
+    @TestOnly
+    public boolean hasNonTimestampReferenceIds(int depth) {
+        return scopes.getQuick(depth).hasNonTimestampReferenceIds();
+    }
+
+    @TestOnly
+    public boolean hasOrderOutputIndexes(int depth) {
+        return scopes.getQuick(depth).hasOrderOutputIndexes();
+    }
+
+    @TestOnly
+    public boolean hasOuterScope(int depth) {
+        return scopes.getQuick(depth).hasOuterScope();
+    }
+
+    @TestOnly
+    public boolean hasPivotScope(int depth) {
+        return scopes.getQuick(depth).hasPivotScope();
+    }
+
+    @TestOnly
+    public boolean hasReferenceScope(int depth) {
+        return scopes.getQuick(depth).hasReferenceScope();
+    }
+
+    @TestOnly
+    public boolean hasSampleByScope(int depth) {
+        return scopes.getQuick(depth).hasSampleByScope();
+    }
+
+    @TestOnly
+    public boolean hasSelectAliasIndexes(int depth) {
+        return scopes.getQuick(depth).hasSelectAliasIndexes();
+    }
+
+    @TestOnly
+    public boolean hasSubstitutionScope(int depth) {
+        return scopes.getQuick(depth).hasSubstitutionScope();
+    }
+
+    @TestOnly
+    public boolean hasTranslatingAliases(int depth) {
+        return scopes.getQuick(depth).hasTranslatingAliases();
+    }
+
+    @TestOnly
+    public boolean hasTranslatingCopyIds(int depth) {
+        return scopes.getQuick(depth).hasTranslatingCopyIds();
+    }
+
+    @TestOnly
+    public boolean hasWindowScope(int depth) {
+        return scopes.getQuick(depth).hasWindowScope();
+    }
+
+    @TestOnly
+    public Mutable joinScopeForTesting(int depth) {
+        return scopes.getQuick(depth).joinOrNull();
+    }
+
+    @TestOnly
+    public Mutable outerScopeForTesting(int depth) {
+        return scopes.getQuick(depth).outerOrNull();
+    }
+
+    @TestOnly
+    public Mutable pivotScopeForTesting(int depth) {
+        return scopes.getQuick(depth).pivotOrNull();
+    }
+
+    @TestOnly
+    public Mutable sampleByScopeForTesting(int depth) {
+        return scopes.getQuick(depth).sampleByOrNull();
+    }
+
+    @TestOnly
     public int scopeCount() {
         return scopes.size();
+    }
+
+    @TestOnly
+    public Mutable substitutionScopeForTesting(int depth) {
+        return scopes.getQuick(depth).substitutionOrNull();
+    }
+
+    @TestOnly
+    public Mutable windowScopeForTesting(int depth) {
+        return scopes.getQuick(depth).windowOrNull();
     }
 
     private BindScope scopeAt(int depth) {

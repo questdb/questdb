@@ -96,6 +96,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.bind.BindContext.*;
 import static io.questdb.griffin.bind.OrderBinder.*;
@@ -189,7 +190,7 @@ public final class SqlBinder implements Mutable {
      */
     public LogicalPlan bind(QueryModel model, SqlParserCallback parserCallback, SqlExecutionContext executionContext) throws SqlException {
         this.parserCallback = parserCallback;
-        joinBinder.collectHintAliases(model);
+        ctx.scope().hintAliasRoot = model;
         final LogicalPlan plan = model.isUpdate() ? updateBinder.bind(model, executionContext) : bindQuery(model, executionContext);
         referencedColumns.mark(plan, ctx.functionBinder.getFoldedReferences());
         return plan;
@@ -239,6 +240,11 @@ public final class SqlBinder implements Mutable {
      */
     public ObjList<String> getNamedObjects() {
         return ctx.namedObjects;
+    }
+
+    @TestOnly
+    public BindScopeStack getScopesForTesting() {
+        return ctx.scopes();
     }
 
     /**
@@ -435,20 +441,20 @@ public final class SqlBinder implements Mutable {
     }
 
     private int addCursorNode(ExpressionNode node, CharSequence name) {
-        final BindScope scope = ctx.scope();
+        final BindScope.CursorScope cursor = ctx.scope().cursor();
         int index = -1;
-        for (int i = 0, n = scope.cursorSources.size(); i < n && index < 0; i++) {
-            if (ExpressionNode.compareNodesExact(scope.cursorSources.getQuick(i), node)) {
+        for (int i = 0, n = cursor.sources.size(); i < n && index < 0; i++) {
+            if (ExpressionNode.compareNodesExact(cursor.sources.getQuick(i), node)) {
                 index = i;
             }
         }
         if (index < 0) {
-            index = scope.cursorSources.size();
-            scope.cursorSources.add(node);
-            scope.cursorNames.add(name != null ? name : parsedColumnName(node.token));
+            index = cursor.sources.size();
+            cursor.sources.add(node);
+            cursor.names.add(name != null ? name : parsedColumnName(node.token));
         }
-        scope.cursorNodes.add(node);
-        scope.cursorSourceIndexes.add(index);
+        cursor.nodes.add(node);
+        cursor.sourceIndexes.add(index);
         return index;
     }
 
@@ -457,7 +463,7 @@ public final class SqlBinder implements Mutable {
      * occurrence of the call to the RECORD column that carries the joined row.
      */
     private LogicalPlan bindCursorColumns(LogicalPlan input, CharSequence inputAlias, int position, SqlExecutionContext executionContext) throws SqlException {
-        final BindScope scope = ctx.scope();
+        final BindScope.CursorScope cursor = ctx.scope().cursor();
         final JoinPlan join;
         if (input instanceof JoinPlan inputJoin) {
             join = inputJoin;
@@ -468,15 +474,15 @@ public final class SqlBinder implements Mutable {
             join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 1));
         }
         // a call resolves names over the columns of the input, and not over the RECORD columns of the calls before it
-        scope.cursorCallInput.copyFrom(join.getOutput());
-        for (int i = 0, n = scope.cursorSources.size(); i < n; i++) {
-            final CharSequence name = uniqueCursorName(scope.cursorNames.getQuick(i), join.getOutput());
-            scope.cursorNames.setQuick(i, name);
-            ctx.addTableNameFunctionObject(scope.cursorSources.getQuick(i));
+        cursor.callInput.copyFrom(join.getOutput());
+        for (int i = 0, n = cursor.sources.size(); i < n; i++) {
+            final CharSequence name = uniqueCursorName(cursor.names.getQuick(i), join.getOutput());
+            cursor.names.setQuick(i, name);
+            ctx.addTableNameFunctionObject(cursor.sources.getQuick(i));
             final FunctionSourcePlan record = ctx.functionSources.bindRecord(
-                    scope.cursorSources.getQuick(i),
+                    cursor.sources.getQuick(i),
                     name,
-                    scope.cursorCallInput,
+                    cursor.callInput,
                     ctx.functionBinder,
                     executionContext
             );
@@ -490,9 +496,9 @@ public final class SqlBinder implements Mutable {
             }
             join.getOutput().addColumnsFrom(record.getOutput(), alias);
         }
-        for (int i = 0, n = scope.cursorNodes.size(); i < n; i++) {
-            final int columnIndex = getColumnIndexQuiet(join.getOutput(), scope.cursorNames.getQuick(scope.cursorSourceIndexes.getQuick(i)));
-            scope.cursorColumns.add(ctx.planNodes.columns.next().of(join.getOutput().getColumnId(columnIndex), ColumnType.RECORD, scope.cursorNodes.getQuick(i).position));
+        for (int i = 0, n = cursor.nodes.size(); i < n; i++) {
+            final int columnIndex = getColumnIndexQuiet(join.getOutput(), cursor.names.getQuick(cursor.sourceIndexes.getQuick(i)));
+            cursor.columns.add(ctx.planNodes.columns.next().of(join.getOutput().getColumnId(columnIndex), ColumnType.RECORD, cursor.nodes.getQuick(i).position));
         }
         return join;
     }
@@ -621,7 +627,7 @@ public final class SqlBinder implements Mutable {
             return temporalJoinBinder.bindWindowJoinQuery(model, source, where, executionContext);
         }
         final boolean isHorizonJoin = joinIndex(source, QueryModel.JOIN_HORIZON) > 0;
-        final int outerColumnBase = bindScope.outerColumnIds.size();
+        final int outerColumnBase = bindScope.outerColumnCount();
         LogicalPlan sourcePlan;
         if (isHorizonJoin) {
             sourcePlan = temporalJoinBinder.bindHorizonJoin(model, source, where, null, executionContext);
@@ -685,7 +691,7 @@ public final class SqlBinder implements Mutable {
                 && !model.getColumns().getQuick(0).isWindowExpression()
                 && source.getSampleBy() == null
                 && !hasBlockGrouping(model, source)
-                && bindScope.outerColumnIds.size() == outerColumnBase
+                && bindScope.outerColumnCount() == outerColumnBase
                 && isRowCountColumn(model.getColumns().getQuick(0), executionContext)
                 && orderBinder.isRowCountOrder(model.getColumns().getQuick(0), source, executionContext)) {
             final LogicalPlan counted = orderBinder.bindRowCount(model, source, input, executionContext);
@@ -693,6 +699,7 @@ public final class SqlBinder implements Mutable {
         }
 
         clearCursorColumns();
+        final BindScope.WindowScope window = hasWindows ? bindScope.window() : null;
         if (ctx.hasAggregation(model, source)
                 || model.isDistinct() && !hasWindows && aggregateBinder.isDistinctRewritten(model, source)
                 && !windowBinder.hasProjectionReferences(model, sourcePlan.getOutput())) {
@@ -700,10 +707,9 @@ public final class SqlBinder implements Mutable {
                 input = bindCursorColumns(input, sourceAlias(source), model.getModelPosition(), executionContext);
             }
             final LogicalPlan aggregated = aggregateBinder.bindAggregation(model, source, input,
-                    hasWindows ? bindScope.windowSelectExpressions : null, hasWindows ? bindScope.windowOrderExpressions : source.getOrderBy(),
+                    window != null ? window.selectExpressions : null, window != null ? window.orderExpressions : source.getOrderBy(),
                     sampleByBucket, sampleBy, executionContext);
-            bindScope.timestampFromSubquery = null;
-            bindScope.timestampToSubquery = null;
+            bindScope.clearTimestampSubqueries();
             return source.getSubsample() == null ? aggregated : bindSubsampleOutput(model, source, sourcePlan, aggregated, executionContext);
         }
 
@@ -735,7 +741,7 @@ public final class SqlBinder implements Mutable {
         // Qualified sources can hold distinct columns of one name. A virtual projection names a
         // plain column after its translating alias, which an earlier function argument may take.
         final BindScope.TranslatingAliases translating = !hasWindows && referenceScope == null
-                && sourcePlan.getOutput().hasColumnQualifiers() && hasComputedColumn(model) ? bindScope.translatingAliases : null;
+                && sourcePlan.getOutput().hasColumnQualifiers() && hasComputedColumn(model) ? bindScope.translatingAliases() : null;
         if (translating != null) {
             translating.clear();
         }
@@ -745,9 +751,10 @@ public final class SqlBinder implements Mutable {
         final OutputSchema output = sourcePlan.getOutput();
         final OutputSchema bindingScope = hasWindows ? ctx.windowBindingScope(output) : output;
         final boolean hasComputedProjection = hasComputedColumn(model);
+        final BindScope.CursorScope cursorScope = bindScope.cursorOrNull();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final QueryColumn column = model.getColumns().getQuick(i);
-            final ExpressionNode expression = hasWindows ? bindScope.windowSelectExpressions.getQuick(i) : column.getAst();
+            final ExpressionNode expression = window != null ? window.selectExpressions.getQuick(i) : column.getAst();
             if (expression.isWildcard()) {
                 boolean hasMatch = false;
                 for (int k = 0, count = output.getColumnCount(); k < count; k++) {
@@ -765,12 +772,13 @@ public final class SqlBinder implements Mutable {
                 }
                 continue;
             }
-            if (!hasWindows && bindScope.outerScopes.size() > 0) {
+            if (!hasWindows && bindScope.hasOuterScopes()) {
                 validateOuterNames(expression, model.getColumns(), i, output, sourceAlias(source));
             }
-            final int cursorSource = i < bindScope.cursorProjectionSources.size() ? bindScope.cursorProjectionSources.getQuick(i) : -1;
-            final int aliasIndex = hasWindows && bindScope.windowAliasIds.getQuick(i) >= 0
-                    ? output.getColumnIndexById(bindScope.windowAliasIds.getQuick(i)) : -1;
+            final int cursorSource = cursorScope != null && i < cursorScope.projectionSources.size()
+                    ? cursorScope.projectionSources.getQuick(i) : -1;
+            final int aliasIndex = window != null && window.aliasIds.getQuick(i) >= 0
+                    ? output.getColumnIndexById(window.aliasIds.getQuick(i)) : -1;
             final int index = bindSelectColumn(project, output, bindingScope, source, column, expression, aliasIndex, cursorSource, referenceScope,
                     translating, null, ColumnType.UNDEFINED, executionContext);
             final int last = project.getExpressions().size() - 1;
@@ -782,7 +790,7 @@ public final class SqlBinder implements Mutable {
                     && !QualifiedNames.unqualifiedEquals(expression, output, output.getColumnName(index))) {
                 // Ordinary computed SELECTs preserve designation only under the source spelling.
                 // Horizon streams resolve timestamp identity independently of its spelling.
-                bindScope.nonTimestampReferenceIds.add(project.getOutput().getColumnId(last));
+                bindScope.addNonTimestampReferenceId(project.getOutput().getColumnId(last));
             }
             // a window query computes the column below its windows and projects it here by reference
             if (ColumnType.isCursor(project.getExpressions().getQuick(last).getDataType())) {
@@ -798,7 +806,7 @@ public final class SqlBinder implements Mutable {
             }
             final LogicalPlan sampled = isOrderBound && source.getOrderBy().size() > 0
                     ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source),
-                    hasWindows ? bindScope.windowOrderExpressions : null, executionContext)
+                    window != null ? window.orderExpressions : null, executionContext)
                     : sampleByBinder.bindSubsample(project, sourcePlan, source, executionContext);
             return orderBinder.bindLimit(sampled, model, isOrderBound, executionContext);
         }
@@ -810,7 +818,7 @@ public final class SqlBinder implements Mutable {
                 || sourcePlan instanceof SetOperationPlan && isSelectedOrder(project, source, sourcePlan.getOutput(), sourceAlias(source)))
                 || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source);
         return orderBinder.finishProjection(model, sourcePlan, project, source, sourceAlias(source),
-                hasWindows ? bindScope.windowOrderExpressions : null, isOrderBound, isOutputOrdered, true, executionContext);
+                window != null ? window.orderExpressions : null, isOrderBound, isOutputOrdered, true, executionContext);
     }
 
     private LogicalPlan bindQueryWithHints(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
@@ -1057,19 +1065,22 @@ public final class SqlBinder implements Mutable {
     private boolean collectCursorColumns(QueryModel model) {
         final BindScope scope = ctx.scope();
         final ObjList<QueryColumn> columns = model.getColumns();
-        scope.cursorProjectionSources.setAll(columns.size(), -1);
         for (int i = 0, n = columns.size(); i < n; i++) {
             final ExpressionNode ast = columns.getQuick(i).getAst();
             if (ctx.isCursorCall(ast)) {
-                final int count = scope.cursorSources.size();
+                final BindScope.CursorScope cursor = scope.cursor();
+                if (cursor.projectionSources.size() == 0) {
+                    cursor.projectionSources.setAll(columns.size(), -1);
+                }
+                final int count = cursor.sources.size();
                 if (addCursorNode(ast, columns.getQuick(i).getName()) == count) {
-                    scope.cursorProjectionSources.setQuick(i, count);
+                    cursor.projectionSources.setQuick(i, count);
                 }
             } else {
                 collectCursorNodes(ast);
             }
         }
-        return scope.cursorNodes.size() > 0;
+        return scope.hasCursorNodes();
     }
 
     private void collectCursorNodes(ExpressionNode node) {
@@ -1128,9 +1139,9 @@ public final class SqlBinder implements Mutable {
     }
 
     private boolean isCursorNameTaken(CharSequence name) {
-        final BindScope scope = ctx.scope();
-        for (int i = 0, n = scope.cursorNames.size(); i < n; i++) {
-            if (scope.cursorNames.getQuick(i) != name && Chars.equalsIgnoreCase(scope.cursorNames.getQuick(i), name)) {
+        final BindScope.CursorScope cursor = ctx.scope().cursor();
+        for (int i = 0, n = cursor.names.size(); i < n; i++) {
+            if (cursor.names.getQuick(i) != name && Chars.equalsIgnoreCase(cursor.names.getQuick(i), name)) {
                 return true;
             }
         }
@@ -1165,7 +1176,7 @@ public final class SqlBinder implements Mutable {
     }
 
     private OutputSchema projectionReferenceScope(OutputSchema source, CharSequence sourceAlias) {
-        final OutputSchema referenceScope = ctx.scope().referenceScope;
+        final OutputSchema referenceScope = ctx.scope().referenceScope();
         referenceScope.copyFrom(source);
         if (!source.hasColumnQualifiers() && sourceAlias != null) {
             for (int i = 0, n = source.getColumnCount(); i < n; i++) {
@@ -1593,16 +1604,17 @@ public final class SqlBinder implements Mutable {
         final int foundIndex = aliasIndex >= 0 ? aliasIndex
                 : expression.type == ExpressionNode.LITERAL ? FunctionBinder.findColumn(expression, bindingScope, alias) : -1;
         if (expression.type != ExpressionNode.LITERAL || foundIndex == -1 && ctx.functionBinder.isOuterScopeColumn(expression)) {
+            final BindScope.CursorScope cursor = bindScope.cursorOrNull();
             final CharSequence name = requestedName != null ? requestedName
-                    : cursorSource < 0 ? column.getName() : bindScope.cursorNames.getQuick(cursorSource);
+                    : cursorSource < 0 ? column.getName() : cursor.names.getQuick(cursorSource);
             if (getColumnIndexQuiet(project.getOutput(), name) >= 0) {
                 throw SqlException.duplicateColumn(column.getAliasPosition() > 0 ? column.getAliasPosition() : expression.position, name);
             }
             final OutputSchema scope = referenceScope != null ? referenceScope : bindingScope;
             final BoundExpression bound = updateTargetType != ColumnType.UNDEFINED
                     ? ctx.functionBinder.bindUpdateAssignment(expression, scope, alias, updateTargetType, executionContext)
-                    : bindScope.cursorNodes.size() > 0
-                      ? ctx.functionBinder.bindValue(expression, scope, alias, bindScope.cursorNodes, bindScope.cursorColumns, executionContext)
+                    : cursor != null && cursor.nodes.size() > 0
+                      ? ctx.functionBinder.bindValue(expression, scope, alias, cursor.nodes, cursor.columns, executionContext)
                       : ctx.functionBinder.bindValue(expression, scope, alias, executionContext);
             ctx.addProjection(project, bound, null, name, true);
             bindScope.projectionAliasIndexes.add(project.getExpressions().size() - 1);
@@ -1632,7 +1644,7 @@ public final class SqlBinder implements Mutable {
                 && bindScope.sourceProjectionIndexes.getQuick(index) < 0 && isReferenced(project, output.getColumnId(index));
         ctx.addProjection(project, output, index, name, expression.position, isSourceAliasReusable);
         if (isTranslatingCopy) {
-            bindScope.translatingCopyIds.add(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
+            bindScope.addTranslatingCopyId(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
         }
         exposeProjectionReference(referenceScope, project, column.getName(), output);
         return index;
@@ -1708,14 +1720,7 @@ public final class SqlBinder implements Mutable {
     }
 
     void clearCursorColumns() {
-        final BindScope scope = ctx.scope();
-        scope.cursorCallInput.clear();
-        scope.cursorColumns.clear();
-        scope.cursorNames.clear();
-        scope.cursorNodes.clear();
-        scope.cursorProjectionSources.clear();
-        scope.cursorSourceIndexes.clear();
-        scope.cursorSources.clear();
+        ctx.scope().clearCursor();
     }
 
     ExpressionNode copyWhereClause(QueryModel source) {

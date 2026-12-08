@@ -44,6 +44,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -101,10 +102,11 @@ final class OrderBinder implements Mutable {
             ObjList<ExpressionNode> orderExpressions, ProjectPlan subsampleOrdering, SqlExecutionContext executionContext
     ) throws SqlException {
         final BindScope scope = ctx.scope();
+        final IntList orderOutputIndexes = scope.orderOutputIndexes();
         final int visibleCount = project.getExpressions().size();
         final OutputSchema sourceScope = orderExpressions == null ? sourcePlan.getOutput() : ctx.windowBindingScope(sourcePlan.getOutput());
         ProjectPlan ordering = subsampleOrdering;
-        scope.orderOutputIndexes.clear();
+        orderOutputIndexes.clear();
         final SortPlan sort = ctx.planNodes.sorts.next().of(project, source.getOrderByPosition());
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode originalOrder = source.getOrderBy().getQuick(i);
@@ -123,11 +125,12 @@ final class OrderBinder implements Mutable {
                 OutputSchema nested = null;
                 CharSequence hiddenName = order.type == ExpressionNode.LITERAL ? unqualified(order, sourceScope) : order.token;
                 if (ordering != null) {
-                    scope.substitutionNodes.clear();
-                    scope.substitutionColumns.clear();
+                    final BindScope.SubstitutionScope substitution = scope.substitution();
+                    substitution.nodes.clear();
+                    substitution.columns.clear();
                     collectOrderSubstitutions(order, sourceScope, scopeAlias, project, visibleCount, source.getSubsample() != null, null, null);
                     expression = ctx.functionBinder.bind(order, project.getOutput(), null,
-                            scope.substitutionNodes, scope.substitutionColumns, executionContext);
+                            substitution.nodes, substitution.columns, executionContext);
                     if (expression instanceof ColumnExpression column) {
                         index = LogicalPlans.projectedColumnIndex(ordering, column.getColumnId());
                     }
@@ -148,7 +151,7 @@ final class OrderBinder implements Mutable {
                             : SqlUtil.createColumnAlias(ctx.characterStore, order.token, FunctionBinder.qualifierEnd(order, sourceScope), scope.aliases, scope.aliasSequences, true), false);
                 }
             }
-            scope.orderOutputIndexes.add(index);
+            orderOutputIndexes.add(index);
             addSortKey(sort, (ordering == null ? project : ordering).getOutput(), index, source.getOrderByDirection().getQuick(i), order.position);
         }
         if (subsampleOrdering != null) {
@@ -165,7 +168,7 @@ final class OrderBinder implements Mutable {
             boolean isTimestampSet = false;
             for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
                 if (project.getExpressions().getQuick(i) instanceof ColumnExpression column && column.getColumnId() == timestampId
-                        && !ctx.scope().nonTimestampReferenceIds.contains(project.getOutput().getColumnId(i))
+                        && !scope.isNonTimestampReference(project.getOutput().getColumnId(i))
                         && (!isTimestampSet || project.getOutput().getColumnId(i) == firstOrderId
                         || Chars.equalsIgnoreCase(project.getOutput().getColumnName(i), timestampName))) {
                     project.getOutput().setTimestampIndex(i);
@@ -565,7 +568,7 @@ final class OrderBinder implements Mutable {
             ExpressionNode expression, OutputSchema input, CharSequence scopeAlias, ProjectPlan project, int visibleCount,
             boolean isAliasPreferred, ObjList<ExpressionNode> selected, QueryModel source
     ) throws SqlException {
-        final BindScope scope = ctx.scope();
+        final BindScope.SubstitutionScope substitution = ctx.scope().substitution();
         if (expression == null) {
             return;
         }
@@ -573,8 +576,8 @@ final class OrderBinder implements Mutable {
             final int index = selectedOrderIndex(expression, selected, input, source, null);
             assert index >= 0;
             final OutputSchema output = project.getOutput();
-            scope.substitutionNodes.add(expression);
-            scope.substitutionColumns.add(ctx.planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), expression.position));
+            substitution.nodes.add(expression);
+            substitution.columns.add(ctx.planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), expression.position));
             return;
         }
         if (expression.type == ExpressionNode.LITERAL) {
@@ -590,8 +593,8 @@ final class OrderBinder implements Mutable {
                 }
             }
             final OutputSchema output = project.getOutput();
-            scope.substitutionNodes.add(expression);
-            scope.substitutionColumns.add(ctx.planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), expression.position));
+            substitution.nodes.add(expression);
+            substitution.columns.add(ctx.planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), expression.position));
             return;
         }
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
@@ -635,8 +638,8 @@ final class OrderBinder implements Mutable {
                     && output.getColumnType(i) == timestampType
                     && (column.isDirectReference() || i == orderedProjectionIndex)
                     && (preferredTimestampIndex < 0 || orderedProjectionIndex >= 0 || i == preferredTimestampIndex)
-                    && !ctx.scope().translatingCopyIds.contains(output.getColumnId(i))
-                    && !ctx.scope().nonTimestampReferenceIds.contains(output.getColumnId(i))) {
+                    && !ctx.scope().isTranslatingCopy(output.getColumnId(i))
+                    && !ctx.scope().isNonTimestampReference(output.getColumnId(i))) {
                 if (i == orderedProjectionIndex
                         || output.getTimestampIndex() < 0
                         || orderedProjectionIndex < 0 && (isLastReference
@@ -655,7 +658,7 @@ final class OrderBinder implements Mutable {
     int earlierOrderIndex(ExpressionNode order, ObjList<ExpressionNode> orders, int i) {
         for (int k = 0; k < i; k++) {
             if (ExpressionNode.compareNodesExact(order, orders.getQuick(k))) {
-                return ctx.scope().orderOutputIndexes.getQuick(k);
+                return ctx.scope().orderOutputIndexes().getQuick(k);
             }
         }
         return -1;

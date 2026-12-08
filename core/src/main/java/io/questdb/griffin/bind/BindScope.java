@@ -51,228 +51,283 @@ import io.questdb.std.ObjObjHashMap;
  * The binding state of one nesting depth: what the query binding at that depth holds while a sub-query of it binds
  * one depth deeper, namely the scope facts of its query blocks and the block lists its area binders fill and read
  * across expression binding. {@link BindScopeStack} keeps one per depth; the binder services read the current one.
- * Each list belongs to one area, such as aggregation or the join conditions, and the binder that fills it empties it
- * first.
+ * <p>
+ * Clause-specific state lives in lazy {@link Mutable} sub-scopes attached on first use and reused across future
+ * compilations via {@link #clear()}, keeping fresh scopes small and skipping untouched clauses on clear.
  */
 final class BindScope implements Mutable {
-    final IntIntHashMap aggregateColumnMappings = new IntIntHashMap();
-    final ObjList<ExpressionNode> aggregateNodes = new ObjList<>();
-    final ObjList<ExpressionNode> aggregateOrderExpressions = new ObjList<>();
-    final ObjObjHashMap<ExpressionNode, BoundExpression> aggregateProjectionExpressions = new ObjObjHashMap<>();
-    final IntList aggregateProjectionIndexes = new IntList();
-    final ObjList<ExpressionNode> aggregateSelectExpressions = new ObjList<>();
-    final ObjList<BoundExpression> aggregateSubstitutions = new ObjList<>();
     final LowerCaseCharSequenceIntHashMap aliasSequences = new LowerCaseCharSequenceIntHashMap();
     final LowerCaseCharSequenceHashSet aliases = new LowerCaseCharSequenceHashSet();
-    /**
-     * The columns of the input of a SELECT whose list holds cursor calls, over which those calls resolve names.
-     */
-    final OutputSchema cursorCallInput = new OutputSchema();
-    final ObjList<ColumnExpression> cursorColumns = new ObjList<>();
-    final ObjList<CharSequence> cursorNames = new ObjList<>();
-    final ObjList<ExpressionNode> cursorNodes = new ObjList<>();
-    final IntList cursorProjectionSources = new IntList();
-    final IntList cursorSourceIndexes = new IntList();
-    final ObjList<ExpressionNode> cursorSources = new ObjList<>();
-    final ObjList<BoundExpression> fillBindings = new ObjList<>();
-    // the plan key of each GROUP BY list position of a ROLLUP, CUBE or GROUPING SETS block, -1 for the SAMPLE BY bucket
-    final IntList groupingKeyIndexes = new IntList();
-    final ObjList<ExpressionNode> groupingNodes = new ObjList<>();
-    final ObjList<QueryModel> hintAliasModels = new ObjList<>();
-    final ObjList<CharSequence> hintAliases = new ObjList<>();
     final IntHashSet intrinsicTimestampColumnIds = new IntHashSet();
-    /**
-     * The equalities between two columns of one join input that the join graph derived, pending binding as filters.
-     */
-    final ObjList<JoinEquality> joinDerivedEqualities = new ObjList<>();
     final IntHashSet joinNativeTimestampIds = new IntHashSet();
-    /**
-     * Per join input, the ON clause terms pending binding: the residual of an outer ON clause; the constant terms of an
-     * inner one, which filter the input's own step when the join has an outer or temporal step, and the last step
-     * otherwise.
-     */
-    final ObjList<ExpressionNode> joinOnNodes = new ObjList<>();
-    final ObjList<ExpressionNode> joinResidualNodes = new ObjList<>();
-    final IntList joinResidualOrigins = new IntList();
-    final IntHashSet nonTimestampReferenceIds = new IntHashSet();
-    final IntList orderOutputIndexes = new IntList();
-    final IntList outerColumnIds = new IntList();
-    final ObjList<OutputSchema> outerScopes = new ObjList<>();
-    final ObjList<CharSequence> pivotForAliases = new ObjList<>();
-    final IntList pivotIndexes = new IntList();
-    final ObjList<CharSequence> pivotKeyAliases = new ObjList<>();
-    final IntList pivotKeyIndexes = new IntList();
     final IntList projectionAliasIndexes = new IntList();
-    final OutputSchema referenceScope = new OutputSchema();
-    final LowerCaseCharSequenceIntHashMap selectAliasIndexes = new LowerCaseCharSequenceIntHashMap();
     final IntList sourceProjectionIndexes = new IntList();
-    final ObjList<ColumnExpression> substitutionColumns = new ObjList<>();
-    final ObjList<ExpressionNode> substitutionNodes = new ObjList<>();
-    final TranslatingAliases translatingAliases = new TranslatingAliases();
-    final IntHashSet translatingCopyIds = new IntHashSet();
-    final ObjList<ExpressionNode> windowAliasCopies = new ObjList<>();
-    final IntList windowAliasCopyColumns = new IntList();
-    final IntList windowAliasIds = new IntList();
-    final IntList windowAliasReferenceColumns = new IntList();
-    final ObjList<ExpressionNode> windowAliasReferences = new ObjList<>();
-    final ObjList<ExpressionNode> windowAliasResolutions = new ObjList<>();
-    final OutputSchema windowBindingSchema = new OutputSchema();
-    final IntList windowColumnIds = new IntList();
-    final OutputSchema windowInputScope = new OutputSchema();
-    final IntList windowJoinAggregateSteps = new IntList();
-    final ObjList<PivotBinder.WindowJoinPivotAggregate> windowJoinPivotAggregates = new ObjList<>();
-    final ArrayColumnTypes windowKeyTypes = new ArrayColumnTypes();
-    final ObjList<WindowSpec> windowLevelSpecs = new ObjList<>();
-    final IntList windowLevels = new IntList();
-    final ObjList<CharSequence> windowNames = new ObjList<>();
-    /**
-     * The index in {@link #windowNodes} of the window node each window call occurrence binds as.
-     */
-    final ObjIntHashMap<ExpressionNode> windowNodeIndexes = new ObjIntHashMap<>();
-    final ObjList<ExpressionNode> windowNodes = new ObjList<>();
-    /**
-     * The window call, as written in the query, that each bound copy of a window call stands for.
-     */
-    final ObjObjHashMap<ExpressionNode, ExpressionNode> windowOccurrences = new ObjObjHashMap<>();
-    final ObjList<ExpressionNode> windowOrderExpressions = new ObjList<>();
-    final ObjList<ExpressionNode> windowSelectExpressions = new ObjList<>();
-    final ObjIntHashMap<ExpressionNode> windowSelectIndexes = new ObjIntHashMap<>();
-    private final IntList aggregateHashes = new IntList();
     LowerCaseCharSequenceObjHashMap<CharSequence> currentHints;
     boolean hasWithin;
-    boolean isImplicitAggregation;
+    QueryModel hintAliasRoot;
     boolean isInsideJoin;
     QueryModel namedWindowScope;
     // A horizon projection prefers exact source spelling, otherwise its first resolved timestamp.
     int preferredTimestampColumnId = -1;
-    // the FROM and TO bounds the SAMPLE BY of this level binds, which its fill reads
-    BoundExpression sampleByFrom;
-    int sampleByTimestampColumnId = -1;
-    BoundExpression sampleByTo;
-    QueryModel timestampFromSubquery;
-    int timestampSubqueryType;
-    QueryModel timestampToSubquery;
-    LogicalPlan windowInput;
-    LogicalPlan windowInputScopePlan;
+    private AggregateScope aggregate;
+    private CursorScope cursor;
+    private JoinScope join;
+    private IntHashSet nonTimestampReferenceIds;
+    private IntList orderOutputIndexes;
+    private OuterScope outer;
+    private PivotScope pivot;
+    private OutputSchema referenceScope;
+    private SampleByScope sampleBy;
+    private LowerCaseCharSequenceIntHashMap selectAliasIndexes;
+    private SubstitutionScope substitution;
+    private TranslatingAliases translatingAliases;
+    private IntHashSet translatingCopyIds;
+    private WindowScope window;
 
     @Override
     public void clear() {
-        clearAggregateNodes();
-        aggregateColumnMappings.clear();
-        aggregateOrderExpressions.clear();
-        aggregateProjectionExpressions.clear();
-        aggregateProjectionIndexes.clear();
-        aggregateSelectExpressions.clear();
-        aggregateSubstitutions.clear();
         aliasSequences.clear();
         aliases.clear();
-        cursorCallInput.clear();
-        cursorColumns.clear();
-        cursorNames.clear();
-        cursorNodes.clear();
-        cursorProjectionSources.clear();
-        cursorSourceIndexes.clear();
-        cursorSources.clear();
-        fillBindings.clear();
-        groupingKeyIndexes.clear();
-        groupingNodes.clear();
-        hintAliasModels.clear();
-        hintAliases.clear();
         intrinsicTimestampColumnIds.clear();
-        joinDerivedEqualities.clear();
         joinNativeTimestampIds.clear();
-        joinOnNodes.clear();
-        joinResidualNodes.clear();
-        joinResidualOrigins.clear();
-        orderOutputIndexes.clear();
-        outerColumnIds.clear();
-        outerScopes.clear();
-        pivotForAliases.clear();
-        pivotIndexes.clear();
-        pivotKeyAliases.clear();
-        pivotKeyIndexes.clear();
         projectionAliasIndexes.clear();
-        referenceScope.clear();
-        selectAliasIndexes.clear();
         sourceProjectionIndexes.clear();
-        substitutionColumns.clear();
-        substitutionNodes.clear();
-        translatingAliases.clear();
-        translatingCopyIds.clear();
-        nonTimestampReferenceIds.clear();
-        preferredTimestampColumnId = -1;
-        windowAliasCopies.clear();
-        windowAliasCopyColumns.clear();
-        windowAliasIds.clear();
-        windowAliasReferenceColumns.clear();
-        windowAliasReferences.clear();
-        windowAliasResolutions.clear();
-        windowBindingSchema.clear();
-        windowColumnIds.clear();
-        windowInputScope.clear();
-        windowJoinAggregateSteps.clear();
-        windowJoinPivotAggregates.clear();
-        windowKeyTypes.clear();
-        windowLevelSpecs.clear();
-        windowLevels.clear();
-        windowNames.clear();
-        windowNodeIndexes.clear();
-        windowNodes.clear();
-        if (windowOccurrences.size() > 0) {
-            windowOccurrences.clear();
+        if (aggregate != null) {
+            aggregate.clear();
         }
-        windowOrderExpressions.clear();
-        windowSelectExpressions.clear();
-        windowSelectIndexes.clear();
+        if (cursor != null) {
+            cursor.clear();
+        }
+        if (join != null) {
+            join.clear();
+        }
+        if (nonTimestampReferenceIds != null) {
+            nonTimestampReferenceIds.clear();
+        }
+        if (orderOutputIndexes != null) {
+            orderOutputIndexes.clear();
+        }
+        if (outer != null) {
+            outer.clear();
+        }
+        if (pivot != null) {
+            pivot.clear();
+        }
+        if (referenceScope != null) {
+            referenceScope.clear();
+        }
+        if (sampleBy != null) {
+            sampleBy.clear();
+        }
+        if (selectAliasIndexes != null && selectAliasIndexes.size() > 0) {
+            selectAliasIndexes.clear();
+        }
+        if (substitution != null) {
+            substitution.clear();
+        }
+        if (translatingAliases != null) {
+            translatingAliases.clear();
+        }
+        if (translatingCopyIds != null) {
+            translatingCopyIds.clear();
+        }
+        if (window != null) {
+            window.clear();
+        }
         currentHints = null;
         hasWithin = false;
-        isImplicitAggregation = false;
+        hintAliasRoot = null;
         isInsideJoin = false;
         namedWindowScope = null;
-        sampleByFrom = null;
-        sampleByTimestampColumnId = -1;
-        sampleByTo = null;
-        timestampFromSubquery = null;
-        timestampSubqueryType = 0;
-        timestampToSubquery = null;
-        windowInput = null;
-        windowInputScopePlan = null;
+        preferredTimestampColumnId = -1;
     }
 
-    /**
-     * Adds an aggregate of the block being bound, see {@link #findAggregateNode}.
-     */
-    void addAggregateNode(ExpressionNode node) {
-        aggregateNodes.add(node);
-        aggregateHashes.add(ExpressionNode.hashNodesExact(node));
-    }
-
-    void clearAggregateNodes() {
-        aggregateNodes.clear();
-        aggregateHashes.clear();
-    }
-
-    /**
-     * The index of the aggregate of the block that is {@code node} or computes the same value as an equal expression
-     * tree; -1 when there is none.
-     */
-    int findAggregateNode(ExpressionNode node) {
-        final int identity = aggregateNodes.indexOf(node);
-        if (identity >= 0) {
-            return identity;
+    void addNonTimestampReferenceId(int columnId) {
+        if (nonTimestampReferenceIds == null) {
+            nonTimestampReferenceIds = new IntHashSet();
         }
-        final int hash = ExpressionNode.hashNodesExact(node);
-        for (int i = 0, n = aggregateNodes.size(); i < n; i++) {
-            if (aggregateHashes.getQuick(i) == hash && ExpressionNode.compareNodesExact(node, aggregateNodes.getQuick(i))) {
-                return i;
-            }
-        }
-        return -1;
+        nonTimestampReferenceIds.add(columnId);
     }
 
-    void removeAggregateNode(int index) {
-        aggregateNodes.remove(index);
-        aggregateHashes.removeIndex(index);
+    void addTranslatingCopyId(int columnId) {
+        if (translatingCopyIds == null) {
+            translatingCopyIds = new IntHashSet();
+        }
+        translatingCopyIds.add(columnId);
+    }
+
+    AggregateScope aggregate() {
+        if (aggregate == null) {
+            aggregate = new AggregateScope();
+        }
+        return aggregate;
+    }
+
+    AggregateScope aggregateOrNull() {
+        return aggregate;
+    }
+
+    void clearCursor() {
+        if (cursor != null) {
+            cursor.clear();
+        }
+    }
+
+    void clearReferenceScope() {
+        if (referenceScope != null) {
+            referenceScope.clear();
+        }
+    }
+
+    void clearSelectAliasIndexes() {
+        if (selectAliasIndexes != null && selectAliasIndexes.size() > 0) {
+            selectAliasIndexes.clear();
+        }
+    }
+
+    void clearTimestampSubqueries() {
+        if (sampleBy != null) {
+            sampleBy.timestampFromSubquery = null;
+            sampleBy.timestampToSubquery = null;
+        }
+    }
+
+    CursorScope cursor() {
+        if (cursor == null) {
+            cursor = new CursorScope();
+        }
+        return cursor;
+    }
+
+    CursorScope cursorOrNull() {
+        return cursor;
+    }
+
+    boolean hasAggregateScope() {
+        return aggregate != null;
+    }
+
+    boolean hasCursorNodes() {
+        return cursor != null && cursor.nodes.size() > 0;
+    }
+
+    boolean hasCursorScope() {
+        return cursor != null;
+    }
+
+    boolean hasJoinScope() {
+        return join != null;
+    }
+
+    boolean hasNonTimestampReferenceIds() {
+        return nonTimestampReferenceIds != null;
+    }
+
+    boolean hasOrderOutputIndexes() {
+        return orderOutputIndexes != null;
+    }
+
+    boolean hasOuterScope() {
+        return outer != null;
+    }
+
+    boolean hasOuterScopes() {
+        return outer != null && outer.scopes.size() > 0;
+    }
+
+    boolean hasPivotScope() {
+        return pivot != null;
+    }
+
+    boolean hasReferenceScope() {
+        return referenceScope != null;
+    }
+
+    boolean hasReferenceScopeColumns() {
+        return referenceScope != null && referenceScope.getColumnCount() > 0;
+    }
+
+    boolean hasSampleByScope() {
+        return sampleBy != null;
+    }
+
+    boolean hasSelectAliasIndexes() {
+        return selectAliasIndexes != null;
+    }
+
+    boolean hasSubstitutionScope() {
+        return substitution != null;
+    }
+
+    boolean hasTranslatingAliases() {
+        return translatingAliases != null;
+    }
+
+    boolean hasTranslatingCopyIds() {
+        return translatingCopyIds != null;
+    }
+
+    boolean hasWindowScope() {
+        return window != null;
+    }
+
+    boolean isNonTimestampReference(int columnId) {
+        return nonTimestampReferenceIds != null && nonTimestampReferenceIds.contains(columnId);
+    }
+
+    boolean isTranslatingCopy(int columnId) {
+        return translatingCopyIds != null && translatingCopyIds.contains(columnId);
+    }
+
+    JoinScope join() {
+        if (join == null) {
+            join = new JoinScope();
+        }
+        return join;
+    }
+
+    JoinScope joinOrNull() {
+        return join;
+    }
+
+    IntList orderOutputIndexes() {
+        if (orderOutputIndexes == null) {
+            orderOutputIndexes = new IntList();
+        }
+        return orderOutputIndexes;
+    }
+
+    OuterScope outer() {
+        if (outer == null) {
+            outer = new OuterScope();
+        }
+        return outer;
+    }
+
+    int outerColumnCount() {
+        return outer != null ? outer.columnIds.size() : 0;
+    }
+
+    OuterScope outerOrNull() {
+        return outer;
+    }
+
+    PivotScope pivot() {
+        if (pivot == null) {
+            pivot = new PivotScope();
+        }
+        return pivot;
+    }
+
+    PivotScope pivotOrNull() {
+        return pivot;
+    }
+
+    OutputSchema referenceScope() {
+        if (referenceScope == null) {
+            referenceScope = new OutputSchema();
+        }
+        return referenceScope;
     }
 
     /**
@@ -290,6 +345,232 @@ final class BindScope implements Mutable {
         resetAliases();
         for (int i = 0, n = seed.getColumnCount(); i < n; i++) {
             aliases.add(seed.getColumnName(i));
+        }
+    }
+
+    SampleByScope sampleBy() {
+        if (sampleBy == null) {
+            sampleBy = new SampleByScope();
+        }
+        return sampleBy;
+    }
+
+    SampleByScope sampleByOrNull() {
+        return sampleBy;
+    }
+
+    LowerCaseCharSequenceIntHashMap selectAliasIndexes() {
+        if (selectAliasIndexes == null) {
+            selectAliasIndexes = new LowerCaseCharSequenceIntHashMap();
+        }
+        return selectAliasIndexes;
+    }
+
+    SubstitutionScope substitution() {
+        if (substitution == null) {
+            substitution = new SubstitutionScope();
+        }
+        return substitution;
+    }
+
+    SubstitutionScope substitutionOrNull() {
+        return substitution;
+    }
+
+    TranslatingAliases translatingAliases() {
+        if (translatingAliases == null) {
+            translatingAliases = new TranslatingAliases();
+        }
+        return translatingAliases;
+    }
+
+    WindowScope window() {
+        if (window == null) {
+            window = new WindowScope();
+        }
+        return window;
+    }
+
+    WindowScope windowOrNull() {
+        return window;
+    }
+
+    static final class AggregateScope implements Mutable {
+        final IntIntHashMap columnMappings = new IntIntHashMap();
+        // the plan key of each GROUP BY list position of a ROLLUP, CUBE or GROUPING SETS block, -1 for the SAMPLE BY bucket
+        final IntList groupingKeyIndexes = new IntList();
+        final ObjList<ExpressionNode> groupingNodes = new ObjList<>();
+        final ObjList<ExpressionNode> nodes = new ObjList<>();
+        final ObjList<ExpressionNode> orderExpressions = new ObjList<>();
+        final ObjObjHashMap<ExpressionNode, BoundExpression> projectionExpressions = new ObjObjHashMap<>();
+        final IntList projectionIndexes = new IntList();
+        final ObjList<ExpressionNode> selectExpressions = new ObjList<>();
+        final ObjList<BoundExpression> substitutions = new ObjList<>();
+        private final IntList hashes = new IntList();
+        boolean isImplicitAggregation;
+
+        @Override
+        public void clear() {
+            clearNodes();
+            columnMappings.clear();
+            groupingKeyIndexes.clear();
+            groupingNodes.clear();
+            orderExpressions.clear();
+            projectionExpressions.clear();
+            projectionIndexes.clear();
+            selectExpressions.clear();
+            substitutions.clear();
+            isImplicitAggregation = false;
+        }
+
+        /**
+         * Adds an aggregate of the block being bound, see {@link #findNode}.
+         */
+        void addNode(ExpressionNode node) {
+            nodes.add(node);
+            hashes.add(ExpressionNode.hashNodesExact(node));
+        }
+
+        void clearNodes() {
+            nodes.clear();
+            hashes.clear();
+        }
+
+        /**
+         * The index of the aggregate of the block that is {@code node} or computes the same value as an equal
+         * expression tree; -1 when there is none.
+         */
+        int findNode(ExpressionNode node) {
+            final int identity = nodes.indexOf(node);
+            if (identity >= 0) {
+                return identity;
+            }
+            final int hash = ExpressionNode.hashNodesExact(node);
+            for (int i = 0, n = nodes.size(); i < n; i++) {
+                if (hashes.getQuick(i) == hash && ExpressionNode.compareNodesExact(node, nodes.getQuick(i))) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        void removeNode(int index) {
+            nodes.remove(index);
+            hashes.removeIndex(index);
+        }
+    }
+
+    static final class CursorScope implements Mutable {
+        /**
+         * The columns of the input of a SELECT whose list holds cursor calls, over which those calls resolve names.
+         */
+        final OutputSchema callInput = new OutputSchema();
+        final ObjList<ColumnExpression> columns = new ObjList<>();
+        final ObjList<CharSequence> names = new ObjList<>();
+        final ObjList<ExpressionNode> nodes = new ObjList<>();
+        final IntList projectionSources = new IntList();
+        final IntList sourceIndexes = new IntList();
+        final ObjList<ExpressionNode> sources = new ObjList<>();
+
+        @Override
+        public void clear() {
+            callInput.clear();
+            columns.clear();
+            names.clear();
+            nodes.clear();
+            projectionSources.clear();
+            sourceIndexes.clear();
+            sources.clear();
+        }
+    }
+
+    static final class JoinScope implements Mutable {
+        /**
+         * The equalities between two columns of one join input that the join graph derived, pending binding as filters.
+         */
+        final ObjList<JoinEquality> derivedEqualities = new ObjList<>();
+        final ObjList<QueryModel> hintAliasModels = new ObjList<>();
+        final ObjList<CharSequence> hintAliases = new ObjList<>();
+        /**
+         * Per join input, the ON clause terms pending binding: the residual of an outer ON clause; the constant terms
+         * of an inner one, which filter the input's own step when the join has an outer or temporal step, and the last
+         * step otherwise.
+         */
+        final ObjList<ExpressionNode> onNodes = new ObjList<>();
+        final ObjList<ExpressionNode> residualNodes = new ObjList<>();
+        final IntList residualOrigins = new IntList();
+        final IntList windowJoinAggregateSteps = new IntList();
+
+        @Override
+        public void clear() {
+            derivedEqualities.clear();
+            hintAliasModels.clear();
+            hintAliases.clear();
+            onNodes.clear();
+            residualNodes.clear();
+            residualOrigins.clear();
+            windowJoinAggregateSteps.clear();
+        }
+    }
+
+    static final class OuterScope implements Mutable {
+        final IntList columnIds = new IntList();
+        final ObjList<OutputSchema> scopes = new ObjList<>();
+
+        @Override
+        public void clear() {
+            columnIds.clear();
+            scopes.clear();
+        }
+    }
+
+    static final class PivotScope implements Mutable {
+        final ObjList<CharSequence> forAliases = new ObjList<>();
+        final IntList indexes = new IntList();
+        final ObjList<CharSequence> keyAliases = new ObjList<>();
+        final IntList keyIndexes = new IntList();
+        final ObjList<PivotBinder.WindowJoinPivotAggregate> windowJoinAggregates = new ObjList<>();
+
+        @Override
+        public void clear() {
+            forAliases.clear();
+            indexes.clear();
+            keyAliases.clear();
+            keyIndexes.clear();
+            windowJoinAggregates.clear();
+        }
+    }
+
+    static final class SampleByScope implements Mutable {
+        final ObjList<BoundExpression> fillBindings = new ObjList<>();
+        // the FROM and TO bounds the SAMPLE BY of this level binds, which its fill reads
+        BoundExpression from;
+        int timestampColumnId = -1;
+        QueryModel timestampFromSubquery;
+        int timestampSubqueryType;
+        QueryModel timestampToSubquery;
+        BoundExpression to;
+
+        @Override
+        public void clear() {
+            fillBindings.clear();
+            from = null;
+            timestampColumnId = -1;
+            timestampFromSubquery = null;
+            timestampSubqueryType = 0;
+            timestampToSubquery = null;
+            to = null;
+        }
+    }
+
+    static final class SubstitutionScope implements Mutable {
+        final ObjList<ColumnExpression> columns = new ObjList<>();
+        final ObjList<ExpressionNode> nodes = new ObjList<>();
+
+        @Override
+        public void clear() {
+            columns.clear();
+            nodes.clear();
         }
     }
 
@@ -334,6 +615,63 @@ final class BindScope implements Mutable {
                 final int columnId = inputColumnIds.getQuick(i);
                 add(columnId, input.getColumnName(input.getColumnIndexById(columnId)), store);
             }
+        }
+    }
+
+    static final class WindowScope implements Mutable {
+        final ObjList<ExpressionNode> aliasCopies = new ObjList<>();
+        final IntList aliasCopyColumns = new IntList();
+        final IntList aliasIds = new IntList();
+        final IntList aliasReferenceColumns = new IntList();
+        final ObjList<ExpressionNode> aliasReferences = new ObjList<>();
+        final ObjList<ExpressionNode> aliasResolutions = new ObjList<>();
+        final OutputSchema bindingSchema = new OutputSchema();
+        final IntList columnIds = new IntList();
+        final OutputSchema inputScope = new OutputSchema();
+        final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+        final ObjList<WindowSpec> levelSpecs = new ObjList<>();
+        final IntList levels = new IntList();
+        final ObjList<CharSequence> names = new ObjList<>();
+        /**
+         * The index in {@link #nodes} of the window node each window call occurrence binds as.
+         */
+        final ObjIntHashMap<ExpressionNode> nodeIndexes = new ObjIntHashMap<>();
+        final ObjList<ExpressionNode> nodes = new ObjList<>();
+        /**
+         * The window call, as written in the query, that each bound copy of a window call stands for.
+         */
+        final ObjObjHashMap<ExpressionNode, ExpressionNode> occurrences = new ObjObjHashMap<>();
+        final ObjList<ExpressionNode> orderExpressions = new ObjList<>();
+        final ObjList<ExpressionNode> selectExpressions = new ObjList<>();
+        final ObjIntHashMap<ExpressionNode> selectIndexes = new ObjIntHashMap<>();
+        LogicalPlan input;
+        LogicalPlan inputScopePlan;
+
+        @Override
+        public void clear() {
+            aliasCopies.clear();
+            aliasCopyColumns.clear();
+            aliasIds.clear();
+            aliasReferenceColumns.clear();
+            aliasReferences.clear();
+            aliasResolutions.clear();
+            bindingSchema.clear();
+            columnIds.clear();
+            inputScope.clear();
+            keyTypes.clear();
+            levelSpecs.clear();
+            levels.clear();
+            names.clear();
+            nodeIndexes.clear();
+            nodes.clear();
+            if (occurrences.size() > 0) {
+                occurrences.clear();
+            }
+            orderExpressions.clear();
+            selectExpressions.clear();
+            selectIndexes.clear();
+            input = null;
+            inputScopePlan = null;
         }
     }
 }
