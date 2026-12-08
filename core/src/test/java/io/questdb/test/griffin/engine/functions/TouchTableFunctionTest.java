@@ -39,6 +39,7 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -390,6 +391,205 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
             TestUtils.printSql(engine, sqlExecutionContext, query, sink);
             TestUtils.assertContains(sink, "data_pages");
         });
+    }
+
+    @Test
+    public void testParallelGroupByAndLikeVarcharStress() throws Exception {
+        final WorkerPool pool = new WorkerPool(() -> 4);
+        TestUtils.execute(
+                pool,
+                (eng, compiler, ctx) -> {
+                    final int rows = 16_000;
+                    eng.execute(
+                            """
+                                    CREATE TABLE t (
+                                        id INT,
+                                        s STRING,
+                                        ts TIMESTAMP
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
+                            ctx
+                    );
+                    eng.execute(
+                            "INSERT INTO t "
+                                    + "SELECT x::int, 'a' || x, timestamp_sequence('2024-01-01T00:00:00.000000Z', 172_800_000L) "
+                                    + "FROM long_sequence(" + rows + ")",
+                            ctx
+                    );
+                    eng.execute(
+                            """
+                                    CREATE TABLE u (
+                                        id INT,
+                                        ts TIMESTAMP
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
+                            ctx
+                    );
+                    eng.execute(
+                            "INSERT INTO u SELECT x::int, timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) FROM long_sequence(10)",
+                            ctx
+                    );
+
+                    final String initialTouchU;
+                    try (RecordCursorFactory f = compiler.compile("SELECT touch(SELECT * FROM u)", ctx).getRecordCursorFactory();
+                         RecordCursor c = f.getCursor(ctx)) {
+                        Assert.assertTrue(c.hasNext());
+                        initialTouchU = c.getRecord().getStrA(0).toString();
+                    }
+                    final String initialTouchT;
+                    try (RecordCursorFactory f = compiler.compile("SELECT touch(SELECT * FROM t)", ctx).getRecordCursorFactory();
+                         RecordCursor c = f.getCursor(ctx)) {
+                        Assert.assertTrue(c.hasNext());
+                        initialTouchT = c.getRecord().getStrA(0).toString();
+                    }
+                    final int initialLenU = initialTouchU.length();
+                    TestUtils.assertContains(initialTouchU, "\"data_pages\":");
+                    TestUtils.assertContains(initialTouchT, "\"data_pages\":");
+
+                    // 1. Direct stateless ASCII Utf8Sequence contract via unwrapped VARCHAR coalesce.
+                    try (RecordCursorFactory f = compiler.compile("SELECT coalesce(touch(SELECT * FROM u), ''::VARCHAR)", ctx).getRecordCursorFactory();
+                         RecordCursor c = f.getCursor(ctx)) {
+                        Assert.assertTrue(c.hasNext());
+                        final Record rec = c.getRecord();
+                        final Utf8Sequence v = rec.getVarcharA(0);
+                        Assert.assertNotNull(v);
+                        Assert.assertTrue(v.isAscii());
+                        Assert.assertEquals(initialLenU, v.size());
+                        Assert.assertEquals(initialTouchU, v.toString());
+                        Assert.assertEquals(initialTouchU, v.asAsciiCharSequence().toString());
+                        Assert.assertEquals(initialTouchU, rec.getStrA(0).toString());
+                        Assert.assertFalse(c.hasNext());
+                    }
+
+                    // 2. Multi-partition parallel WHERE with unwrapped VARCHAR consumers (length_bytes, coalesce, CASE, LIKE).
+                    for (int i = 0; i < 3; i++) {
+                        assertQuery("SELECT count() FROM t WHERE length_bytes(touch(SELECT * FROM u)) = " + initialLenU)
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n" + rows + "\n");
+
+                        assertQuery("SELECT count() FROM t WHERE coalesce(touch(SELECT * FROM u), ''::VARCHAR) = coalesce(touch(SELECT * FROM u), ''::VARCHAR)")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n" + rows + "\n");
+
+                        assertQuery("SELECT count() FROM t WHERE CASE WHEN id >= 0 THEN touch(SELECT * FROM u) ELSE ''::VARCHAR END = '" + initialTouchU + "'")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n" + rows + "\n");
+
+                        assertQuery("SELECT count() FROM t WHERE coalesce(touch(SELECT * FROM u), ''::VARCHAR) LIKE '%data_pages%'")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n" + rows + "\n");
+
+                        assertQuery("SELECT count() FROM t WHERE coalesce(touch(SELECT * FROM u), ''::VARCHAR) LIKE '%nonexistent%'")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n0\n");
+                    }
+
+                    // 3. Parallel GROUP BY: INT key (length_bytes), sole VARCHAR key (UnorderedVarcharMap),
+                    // and multi-key (OrderedMap).
+                    final StringBuilder expectedOrdered = new StringBuilder("grp\tk\tcount\n");
+                    for (int g = 0; g < 8; g++) {
+                        expectedOrdered.append(g).append('\t').append(initialTouchT).append('\t').append(rows / 8).append('\n');
+                    }
+                    for (int i = 0; i < 3; i++) {
+                        assertQuery("SELECT length_bytes(touch(SELECT * FROM u)) AS len, count() FROM t ORDER BY len")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .expectSize()
+                                .withPlanContaining("Async Group By workers: 4")
+                                .returns("len\tcount\n" + initialLenU + "\t" + rows + "\n");
+
+                        assertQuery("SELECT coalesce(touch(SELECT * FROM t), ''::VARCHAR) AS k, count() FROM t")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .expectSize()
+                                .withPlanContaining("Async Group By workers: 4")
+                                .returns("k\tcount\n" + initialTouchT + "\t" + rows + "\n");
+
+                        assertQuery("SELECT id % 8 AS grp, coalesce(touch(SELECT * FROM t), ''::VARCHAR) AS k, count() FROM t ORDER BY grp")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .expectSize()
+                                .withPlanContaining("Async Group By workers: 4")
+                                .returns(expectedOrdered.toString());
+                    }
+
+                    // 4. Re-executing compiled parallel factories after adding partitions updates worker views via offerStateTo().
+                    final String lenSql = "SELECT count() FROM t WHERE length_bytes(touch(SELECT * FROM u)) = " + initialLenU;
+                    final String eqSql = "SELECT count() FROM t WHERE coalesce(touch(SELECT * FROM u), ''::VARCHAR) = '" + initialTouchU + "'";
+                    try (RecordCursorFactory lenFactory = compiler.compile(lenSql, ctx).getRecordCursorFactory();
+                         RecordCursorFactory eqFactory = compiler.compile(eqSql, ctx).getRecordCursorFactory()) {
+                        try (RecordCursor c = lenFactory.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            Assert.assertEquals(rows, c.getRecord().getLong(0));
+                            Assert.assertFalse(c.hasNext());
+                        }
+                        try (RecordCursor c = eqFactory.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            Assert.assertEquals(rows, c.getRecord().getLong(0));
+                            Assert.assertFalse(c.hasNext());
+                        }
+
+                        // Add 10 new daily partitions to u so data_pages crosses from 1 digit to 2 digits and JSON length grows.
+                        eng.execute(
+                                "INSERT INTO u SELECT (10 + x)::int, timestamp_sequence('2024-01-02T00:00:00.000000Z', 86_400_000_000L) FROM long_sequence(10)",
+                                ctx
+                        );
+                        final String updatedTouchU;
+                        try (RecordCursorFactory f = compiler.compile("SELECT touch(SELECT * FROM u)", ctx).getRecordCursorFactory();
+                             RecordCursor c = f.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            updatedTouchU = c.getRecord().getStrA(0).toString();
+                        }
+                        Assert.assertTrue(
+                                "expected touch() JSON length to grow after adding partitions: before=" + initialTouchU + ", after=" + updatedTouchU,
+                                updatedTouchU.length() > initialLenU
+                        );
+
+                        try (RecordCursor c = lenFactory.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            Assert.assertEquals(0L, c.getRecord().getLong(0));
+                            Assert.assertFalse(c.hasNext());
+                        }
+                        try (RecordCursor c = eqFactory.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            Assert.assertEquals(0L, c.getRecord().getLong(0));
+                            Assert.assertFalse(c.hasNext());
+                        }
+                        assertQuery("SELECT count() FROM t WHERE length_bytes(touch(SELECT * FROM u)) = " + updatedTouchU.length())
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n" + rows + "\n");
+                    }
+                },
+                configuration,
+                LOG
+        );
     }
 
     @Test

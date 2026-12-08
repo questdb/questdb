@@ -49,7 +49,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
-import io.questdb.std.str.Utf8StringSink;
+import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
@@ -85,7 +85,34 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         private final Function arg;
         private final StringSink result = new StringSink();
-        private final Utf8StringSink utf8Result = new Utf8StringSink();
+        // Exposes result as a stateless ASCII UTF-8 view so getVarcharA()/getVarcharB()
+        // never allocate a second sink or touch StrFunction's utf8SinkA/utf8SinkB.
+        private final Utf8Sequence utf8Result = new Utf8Sequence() {
+            @Override
+            public @NotNull CharSequence asAsciiCharSequence() {
+                return result;
+            }
+
+            @Override
+            public byte byteAt(int index) {
+                return (byte) result.charAt(index);
+            }
+
+            @Override
+            public boolean isAscii() {
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return result.length();
+            }
+
+            @Override
+            public @NotNull String toString() {
+                return result.toString();
+            }
+        };
         private boolean isStateInherited;
         private boolean isStateShared;
         private boolean isTouched;
@@ -145,7 +172,7 @@ public class TouchTableFunctionFactory implements FunctionFactory {
         @Override
         public int getVarcharSize(Record rec) {
             ensureTouched();
-            return utf8Result.size();
+            return result.length();
         }
 
         @Override
@@ -164,7 +191,7 @@ public class TouchTableFunctionFactory implements FunctionFactory {
             // Single-threaded queries evaluate touchTable() lazily on the first row read.
             // Parallel operators clone this function (borrowing arg's factory) and call
             // offerStateTo() on the owner thread before workers start, materializing the
-            // summary once and copying it into each worker's frozen sinks.
+            // summary once and copying it into each worker's frozen result sink.
             return false;
         }
 
@@ -179,8 +206,6 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                     ensureTouched();
                     thatF.result.clear();
                     thatF.result.put(result);
-                    thatF.utf8Result.clear();
-                    thatF.utf8Result.put(utf8Result);
                     thatF.isTouched = true;
                 } else {
                     thatF.isTouched = false;
@@ -263,8 +288,6 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                     .put(", \"index_values_pages\": ")
                     .put(indexValuePages)
                     .put('}');
-            utf8Result.clear();
-            utf8Result.put(result);
         }
     }
 }
