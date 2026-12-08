@@ -65,11 +65,12 @@ import io.questdb.std.Os;
  * <p>
  * The cursor passes every {@code next()} the execution's effective dispatch limit, the window of
  * the atom's tuple ring, which keeps frames in flight from sharing an entry; see
- * {@link HashJoinTupleRing}. Once {@code next()} handed it a frame, the cursor dispatches the frames
- * after it up to the same window, see {@link PageFrameSequence#dispatchAhead(int)}, so that the
- * workers join them while it reads the frame: {@code next()} alone publishes frames only when none
- * is ready to collect. The ring's window is dynamic: it starts at the frames whose tasks' tuples the
- * ring's budget holds, a tuple per probe row, or a task's cap of tuples once the builds lead the
+ * {@link HashJoinTupleRing}. The probe sequence runs in completion-tracked mode so a paused cursor
+ * never pins its reduce shard. Once {@code next()} hands it a frame and {@link #growRamp()} widens
+ * the window, or once {@link #continueFrame()} continues past the capped first window, the cursor
+ * calls {@link PageFrameSequence#dispatchAhead(int)} so workers join the newly opened slots while
+ * the owner reads or continues the current frame. The ring's window is dynamic: it starts at the
+ * frames whose tasks' tuples the ring's budget holds, a tuple per probe row, or a task's cap of tuples once the builds lead the
  * cursor to cut the frames for duplicate matches, see below; each frame the cursor has read tells the
  * ring how much memory its entry took, and the window follows the largest, so that frames whose
  * tuples are few, under a selective probe filter, keep more workers busy within the ring's budget.

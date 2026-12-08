@@ -591,7 +591,10 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                throw CairoException.nonCritical().put("injected failure at ").put(v);
+                // Throw a sequence-wide error so completion-tracked mode cancels earlier in-flight
+                // tasks immediately (non-critical per-frame errors intentionally do not cancel
+                // earlier frames so LIMIT over earlier frames stays deterministic).
+                throw CairoException.critical(0).put("injected failure at ").put(v);
             }
             if (v != value) {
                 if (current == owner && !isOwnerHeld) {

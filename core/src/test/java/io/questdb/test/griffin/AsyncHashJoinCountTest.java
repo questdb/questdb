@@ -214,14 +214,15 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
                 try {
                     assertCancelledAfterIndexPass(sql, 0, 1, firstFrameRows, join -> {
                         Assert.assertEquals(sql, isCopy, join.getStepperClass(0).isHidden());
-                        // The owner ran the count-only task of every frame before it collected the first
-                        // one, whose rows the count added before its check met the cancellation.
+                        // In completion-tracked mode, nextReduced() steals frame 0 and returns it
+                        // without gang-stealing frames 1..9; the check after frame 0 cancels, so
+                        // only frame 0's count-only task ran on the expected stepper.
                         Assert.assertEquals(sql, 10, join.getProbeFrameCount());
                         Assert.assertEquals(sql, 1, join.getCountOnlyFrameCount());
                         Assert.assertEquals(sql, 0, join.getCountedTupleFrameCount());
                         final AsyncHashJoinAtom atom = join.getAtom();
-                        Assert.assertEquals(sql, isCopy ? 0 : 10, atom.getStepperRunCount(AsyncHashJoinAtom.STEPPER_RUN_COUNT_TASK, false));
-                        Assert.assertEquals(sql, isCopy ? 10 : 0, atom.getStepperRunCount(AsyncHashJoinAtom.STEPPER_RUN_COUNT_TASK, true));
+                        Assert.assertEquals(sql, isCopy ? 0 : 1, atom.getStepperRunCount(AsyncHashJoinAtom.STEPPER_RUN_COUNT_TASK, false));
+                        Assert.assertEquals(sql, isCopy ? 1 : 0, atom.getStepperRunCount(AsyncHashJoinAtom.STEPPER_RUN_COUNT_TASK, true));
                     });
                 } finally {
                     restoreSteppers();

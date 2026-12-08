@@ -432,13 +432,19 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
      * publication, and stops early once the queue is full or another publisher takes the slot. In
      * those cases, the next call to next() dispatches, steals, reduces locally or cancels, as usual.
      * This method is not thread safe; only the query owner thread calls it, as it does next().
-     * Only a sequence with a collect subscriber calls it: a completion-tracked sequence dispatches
-     * ahead within next() on its own.
+     * <p>
+     * For a completion-tracked sequence, {@link #next(int, boolean)} already dispatches ahead up to
+     * its limit, and this method opportunistically publishes newly opened slots when the caller
+     * widens its dispatch limit after next() returns (for example, during ramp-up or frame
+     * continuation), without cancelling on dispatcher quiesce.
      *
      * @param dispatchLimit the maximum number of tasks in flight, including the one the owner holds
      */
     public void dispatchAhead(int dispatchLimit) {
-        assert !isCompletionTracked : "a completion-tracked sequence dispatches ahead within next()";
+        if (isCompletionTracked) {
+            dispatchAhead(dispatchLimit, false, false);
+            return;
+        }
         if (dispatchStartTaskIndex >= taskCount
                 || dispatchStartTaskIndex - (collectedTaskIndex + 1) >= dispatchLimit
                 || !isActive()) {
@@ -744,16 +750,21 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
      * it closes the cursor right away, otherwise {@link #reset()} closes it. Callers that need to
      * inspect a cursor before deciding its role use this overload; for example, a hash join opens
      * its inputs' cursors to compare their sizes and then picks the build side.
+     * <p>
+     * With a collect subscriber, the owner collects tasks in order from the shard's queue. Without
+     * one ({@code collectSubSeq == null}), the sequence is completion-tracked: its tasks reduce
+     * into its own result slots, and the owner never holds the queue.
      *
      * @param frameCursor   the open page frame cursor; the sequence takes ownership of it
      * @param metadata      the metadata of the factory that opened the cursor
-     * @param collectSubSeq the subscriber sequence through which the owner collects reduced frames
+     * @param collectSubSeq the subscriber sequence through which the owner collects reduced frames,
+     *                      or {@code null} for completion-tracked mode
      */
     public PageFrameSequence<T> of(
             PageFrameCursor frameCursor,
             RecordMetadata metadata,
             SqlExecutionContext executionContext,
-            SCSequence collectSubSeq
+            @Nullable SCSequence collectSubSeq
     ) throws SqlException {
         return of0(frameCursor, metadata, executionContext, collectSubSeq, executionContext.getMemoryTracker(), clock.getTicks());
     }
@@ -1322,23 +1333,26 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
 
     // Publishes tasks up to the limit without stealing, so that the workers keep reducing while the owner works
     // through the tasks it collected.
-    private void dispatchAhead(int dispatchLimit, boolean countOnly) {
+    private void dispatchAhead(int dispatchLimit, boolean countOnly, boolean isCancelOnRefusal) {
         if (!isActive() || isPublicationRefusedForTesting) {
+            return;
+        }
+        final int collectedTaskCount = collectedTaskIndex + 1;
+        final int limit = Math.min(dispatchLimit, resultTasks.size());
+        if (laneCount == 0 && (dispatchStartTaskIndex >= taskCount || dispatchStartTaskIndex - collectedTaskCount >= limit)) {
             return;
         }
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
         if (dispatcher != null && !dispatcher.tryAcquirePublication()) {
             // As in dispatch0(), a quiescing dispatcher stops a query that none of its fibers runs, rather than leave
             // the owner to reduce every frame.
-            if (!dispatcher.isCurrentFiberOwned()) {
+            if (isCancelOnRefusal && !dispatcher.isCurrentFiberOwned()) {
                 cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
             }
             return;
         }
         try {
             final MPSequence reducePubSeq = messageBus.getPageFrameReducePubSeq(shard);
-            final int collectedTaskCount = collectedTaskIndex + 1;
-            final int limit = Math.min(dispatchLimit, resultTasks.size());
             final int failedIndex = firstFailedTaskIndex.get();
             int lane = 0;
             while (true) {
@@ -1448,7 +1462,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             // Sampled before the checks below, so that progress signalled in between wakes the park.
             final long observedProgress = canPark ? getProgressVersion() : 0;
             // Keeps the workers busy while the caller reads this task's output.
-            dispatchAhead(dispatchLimit, countOnly);
+            dispatchAhead(dispatchLimit, countOnly, true);
             // Read before the state: a thread that fails or skips the task stops the sequence before it marks the task, so
             // once the mark shows the task ended, the check below sees such a stop and throws rather than return the task.
             final boolean isReduced = Unsafe.arrayGetVolatile(reducedTasks, taskIndex) != 0;

@@ -26,19 +26,24 @@ package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.pgwire.DefaultPGCircuitBreakerRegistry;
 import io.questdb.cutlass.pgwire.PGServer;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.griffin.ParallelHashJoinTestUtils;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -75,6 +80,110 @@ public class PGAsyncHashJoinTest extends BasePGTest {
     private static final StackWalker STACK_WALKER = StackWalker.getInstance();
     private static final String STAGE = HashJoinBuildStage.class.getName();
     private static final int WORKER_COUNT = 4;
+
+    @Test
+    public void testPausedPortalLeavesShardFree() throws Exception {
+        // A PGWire portal paused via Execute(maxRows = 5) on an AsyncHashJoin must not pin its
+        // reduce shard: concurrent ordered parallel queries on the same shard must publish every
+        // frame without falling back to local reduction.
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        assertMemoryLeak(() -> TestUtils.execute(null, (db, compiler, ignore) -> {
+            Assert.assertEquals(1, db.getMessageBus().getPageFrameReduceShardCount());
+            Assert.assertEquals(16, db.getMessageBus().getPageFrameReduceQueue(0).getCycle());
+            try (SqlExecutionContextImpl setupCtx = new SqlExecutionContextImpl(db, WORKER_COUNT)
+                    .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                db.execute("""
+                        CREATE TABLE f_pg AS (
+                            SELECT (x % 20)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(2_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, setupCtx);
+                db.execute("CREATE TABLE d_pg AS (SELECT (x % 20)::INT k, x * 10 w FROM long_sequence(40))", setupCtx);
+            }
+
+            final String portalSql = "SELECT f.ts, f.v, d.w FROM f_pg f LEFT JOIN d_pg d ON f.k = d.k";
+            final String streamSql = "SELECT ts, count() c, sum(v) s FROM f_pg SAMPLE BY 10s";
+            final String otherJoinSql = "SELECT f.ts, f.v, d.w FROM f_pg f JOIN d_pg d ON f.k = d.k";
+
+            final StringSink expectedPortal = new StringSink();
+            withServer(db, false, WorkerPoolMode.LEGACY, port -> {
+                try (
+                        Connection conn = getConnection(Mode.EXTENDED, port, false, 1);
+                        PreparedStatement stmt = conn.prepareStatement(portalSql);
+                        ResultSet rs = stmt.executeQuery()
+                ) {
+                    while (rs.next()) {
+                        expectedPortal.put(rs.getString(1)).put(',').put(rs.getString(2)).put(',').put(rs.getString(3)).put('\n');
+                    }
+                }
+            });
+
+            final String expectedStream;
+            final String expectedOtherJoin;
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(db, WORKER_COUNT)
+                    .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                ctx.setParallelGroupByEnabled(false);
+                ctx.setStreamGroupByEnabled(false);
+                try (RecordCursorFactory f = compiler.compile(streamSql, ctx).getRecordCursorFactory()) {
+                    expectedStream = ParallelHashJoinTestUtils.result(f, ctx);
+                }
+                expectedOtherJoin = ParallelHashJoinTestUtils.ordinary(otherJoinSql, ctx);
+            }
+
+            final StringSink actualPortal = new StringSink();
+            withServer(db, true, WorkerPoolMode.LEGACY, port -> {
+                try (Connection conn = getConnection(Mode.EXTENDED, port, false, 1)) {
+                    conn.setAutoCommit(false);
+                    try (PreparedStatement stmt = conn.prepareStatement(portalSql)) {
+                        stmt.setFetchSize(5);
+                        try (ResultSet rs = stmt.executeQuery()) {
+                            Assert.assertTrue(rs.next());
+                            // Record the first row and keep the PGWire portal suspended mid-stream.
+                            actualPortal.put(rs.getString(1)).put(',').put(rs.getString(2)).put(',').put(rs.getString(3)).put('\n');
+
+                            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(db, WORKER_COUNT)
+                                    .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                                ctx.setParallelHashJoinEnabled(true);
+                                ctx.setParallelGroupByEnabled(true);
+                                ctx.setStreamGroupByEnabled(true);
+                                try (
+                                        RecordCursorFactory streamFactory = compiler.compile(streamSql, ctx).getRecordCursorFactory();
+                                        RecordCursorFactory otherJoinFactory = compiler.compile(otherJoinSql, ctx).getRecordCursorFactory()
+                                ) {
+                                    AsyncStreamGroupByRecordCursorFactory stream = null;
+                                    for (RecordCursorFactory f = streamFactory; f != null; f = f.getBaseFactory()) {
+                                        if (f instanceof AsyncStreamGroupByRecordCursorFactory s) {
+                                            stream = s;
+                                            break;
+                                        }
+                                    }
+                                    Assert.assertNotNull(stream);
+                                    final AsyncHashJoinRecordCursorFactory otherJoin = ParallelHashJoinTestUtils.find(otherJoinFactory);
+                                    Assert.assertNotNull(otherJoin);
+
+                                    Assert.assertEquals(expectedStream, ParallelHashJoinTestUtils.result(streamFactory, ctx));
+                                    Assert.assertEquals(0, stream.getLocallyReducedFrameCount());
+
+                                    Assert.assertEquals(expectedOtherJoin, ParallelHashJoinTestUtils.result(otherJoinFactory, ctx));
+                                    Assert.assertEquals(0, otherJoin.getLocallyReducedFrameCount());
+                                }
+                            }
+
+                            // Resume and drain the rest of the portal.
+                            while (rs.next()) {
+                                actualPortal.put(rs.getString(1)).put(',').put(rs.getString(2)).put(',').put(rs.getString(3)).put('\n');
+                            }
+                        }
+                    }
+                    conn.commit();
+                }
+            });
+            TestUtils.assertEquals(expectedPortal, actualPortal);
+        }, configuration, LOG));
+    }
 
     @Test
     public void testExecuteRowLimitsBoundTheFirstWindow() throws Exception {
@@ -547,6 +656,10 @@ public class PGAsyncHashJoinTest extends BasePGTest {
      * query pool of their own when asked; without one the owner runs every task.
      */
     private void withServer(boolean isParallel, @Nullable WorkerPoolMode queryPoolMode, ServerCode code) throws Exception {
+        withServer(engine, isParallel, queryPoolMode, code);
+    }
+
+    private void withServer(CairoEngine db, boolean isParallel, @Nullable WorkerPoolMode queryPoolMode, ServerCode code) throws Exception {
         final Port0PGConfiguration configuration = new Port0PGConfiguration() {
             @Override
             public int getWorkerCount() {
@@ -558,18 +671,18 @@ public class PGAsyncHashJoinTest extends BasePGTest {
                 : new TestWorkerPool("query", WORKER_COUNT, Metrics.DISABLED, queryPoolMode);
         try {
             if (queryPool != null) {
-                WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
+                WorkerPoolUtils.setupQueryJobs(queryPool, db, true);
                 queryPool.start(LOG);
             }
             final TestWorkerPool networkPool = new TestWorkerPool(configuration);
             try (
                     PGServer server = createPGWireServer(
                             configuration,
-                            engine,
+                            db,
                             networkPool,
-                            new DefaultPGCircuitBreakerRegistry(configuration, engine.getConfiguration()),
+                            new DefaultPGCircuitBreakerRegistry(configuration, db.getConfiguration()),
                             () -> {
-                                final SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, WORKER_COUNT);
+                                final SqlExecutionContextImpl context = new SqlExecutionContextImpl(db, WORKER_COUNT);
                                 context.setParallelHashJoinEnabled(isParallel);
                                 return context;
                             }

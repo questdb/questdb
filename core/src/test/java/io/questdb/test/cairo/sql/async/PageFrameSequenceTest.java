@@ -267,6 +267,261 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompletionTrackedDispatchAheadOnFullQueueReturnsWithoutStealing() throws Exception {
+        // A completion-tracked sequence holding frame 0 over a 4-slot shard saturated with 4 foreign
+        // tasks: dispatchStartTaskIndex - collectedTaskCount (1 - 0) < limit (4), so dispatchAhead(4)
+        // reaches publishTask() == false and returns without incrementing dispatched frames or running
+        // a task on the owner. Draining the foreign tasks lets next() finish the remaining frames.
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4);
+        assertMemoryLeak(() -> TestUtils.execute(null, (db, compiler, context) -> {
+            Assert.assertEquals(1, db.getMessageBus().getPageFrameReduceShardCount());
+            Assert.assertEquals(4, db.getConfiguration().getPageFrameReduceQueueCapacity());
+            createAheadFramesTable(db, context);
+            final AtomicInteger ownerRuns = new AtomicInteger();
+            final AtomicInteger foreignRuns = new AtomicInteger();
+            try (
+                    RecordCursorFactory factory = compiler.compile("f", context).getRecordCursorFactory();
+                    RecordCursorFactory foreignFactory = compiler.compile("f", context).getRecordCursorFactory();
+                    PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(db, ownerRuns);
+                    PageFrameSequence<StatefulAtom> foreign = newAheadFrameSequence(db, foreignRuns);
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
+            ) {
+                sequence.of(factory, context, null, ORDER_ASC);
+                foreign.of(foreignFactory, context, null, ORDER_ASC);
+                try {
+                    sequence.prepareForDispatch();
+                    foreign.prepareForDispatch();
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getFrameCount());
+                    final long cursor = nextFrame(sequence, 1, record, 0);
+                    Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, ownerRuns.get());
+
+                    // Publish 4 foreign tasks to fill shard 0's 4-slot reduce queue.
+                    foreign.dispatchAhead(4);
+                    Assert.assertEquals(4, foreign.getDispatchedFrameCount());
+                    Assert.assertEquals(0, foreignRuns.get());
+
+                    // The window allows 3 more frames, but the queue is full: dispatchAhead(4)
+                    // publishes nothing and steals nothing.
+                    sequence.dispatchAhead(4);
+                    Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, ownerRuns.get());
+                    Assert.assertTrue(sequence.isActive());
+
+                    // Drain the foreign tasks to free the shard queue.
+                    for (int f = 0; f < 4; f++) {
+                        foreign.collect(nextFrame(foreign, 1, record, f), false);
+                    }
+                    foreign.cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
+                    foreign.await();
+                    foreign.reset();
+
+                    // Now finish the remaining frames of sequence.
+                    sequence.collect(cursor, false);
+                    for (int f = 1; f < AHEAD_FRAME_COUNT; f++) {
+                        sequence.collect(nextFrame(sequence, 4, record, f), false);
+                    }
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
+                    Assert.assertEquals(0, sequence.getLocalReduceCount());
+                } finally {
+                    foreign.await();
+                    foreign.reset();
+                    sequence.await();
+                    sequence.reset();
+                }
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testCompletionTrackedDispatchAheadSlotFailureLeavesShardUsable() throws Exception {
+        // Result-slot allocation fails on the second slot during public dispatchAhead(4) while the
+        // owner holds frame 0: the error propagates, dispatched count stays 1, and collect/await/reset
+        // release all resources and leave the shard queue usable for a subsequent execution.
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4);
+        assertMemoryLeak(() -> TestUtils.execute(null, (db, compiler, context) -> {
+            Assert.assertEquals(1, db.getMessageBus().getPageFrameReduceShardCount());
+            Assert.assertEquals(4, db.getConfiguration().getPageFrameReduceQueueCapacity());
+            createAheadFramesTable(db, context);
+            final AtomicInteger instanceCount = new AtomicInteger();
+            final AtomicInteger failingRuns = new AtomicInteger();
+            final AtomicInteger followingRuns = new AtomicInteger();
+            final CairoConfiguration dbConfig = db.getConfiguration();
+            try (
+                    RecordCursorFactory factory = compiler.compile("f", context).getRecordCursorFactory();
+                    PageFrameSequence<StatefulAtom> failing = new PageFrameSequence<>(
+                            db,
+                            dbConfig,
+                            db.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (workerId, _, task, _, _) -> {
+                                if (workerId == -1) {
+                                    failingRuns.incrementAndGet();
+                                }
+                                task.populateFrameMemory();
+                                task.setFilteredRowCount(task.getFrameRowCount());
+                            },
+                            () -> {
+                                if (instanceCount.incrementAndGet() == 2) {
+                                    throw CairoException.nonCritical().put("injected slot failure");
+                                }
+                                return new PageFrameReduceTask(dbConfig, MemoryTag.NATIVE_OFFLOAD);
+                            },
+                            1,
+                            PageFrameReduceTask.TYPE_HASH_JOIN
+                    );
+                    PageFrameSequence<StatefulAtom> following = newAheadFrameSequence(db, followingRuns);
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
+            ) {
+                failing.of(factory, context, null, ORDER_ASC);
+                long heldCursor = -1;
+                try {
+                    failing.prepareForDispatch();
+                    heldCursor = nextFrame(failing, 1, record, 0);
+                    Assert.assertEquals(1, failing.getDispatchedFrameCount());
+                    Assert.assertEquals(1, failingRuns.get());
+
+                    final CairoException error = Assert.assertThrows(CairoException.class, () -> failing.dispatchAhead(4));
+                    TestUtils.assertContains(error.getFlyweightMessage(), "injected slot failure");
+                    Assert.assertEquals(1, failing.getDispatchedFrameCount());
+                    Assert.assertEquals(1, failingRuns.get());
+                } finally {
+                    if (heldCursor > -1) {
+                        failing.collect(heldCursor, true);
+                    }
+                    failing.await();
+                    failing.reset();
+                }
+
+                // A fresh completion-tracked sequence uses the same shard cleanly.
+                following.of(factory, context, null, ORDER_ASC);
+                try {
+                    following.prepareForDispatch();
+                    for (int f = 0; f < AHEAD_FRAME_COUNT; f++) {
+                        following.collect(nextFrame(following, 4, record, f), false);
+                    }
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, following.getDispatchedFrameCount());
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, followingRuns.get());
+                    Assert.assertEquals(0, following.getLocalReduceCount());
+                } finally {
+                    following.await();
+                    following.reset();
+                }
+            }
+            Assert.assertEquals(0, db.getBusyReaderCount());
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testCompletionTrackedDispatchAheadWithLanesPublishesIntoFreeLanes() throws Exception {
+        // With laneCount > 0, completion-tracked dispatchAhead skips the laneCount == 0 fast-path
+        // and still dispatches tasks into free lanes (and stages tasks behind busy lanes).
+        assertMemoryLeak(() -> {
+            createAheadFramesTable(engine, sqlExecutionContext);
+            final AtomicInteger ownerRuns = new AtomicInteger();
+            try (
+                    RecordCursorFactory factory = select("f");
+                    PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (workerId, _, task, _, _) -> {
+                                if (workerId == -1) {
+                                    ownerRuns.incrementAndGet();
+                                }
+                                task.populateFrameMemory();
+                                task.setFilteredRowCount(task.getFrameRowCount());
+                            },
+                            () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                            2,
+                            PageFrameReduceTask.TYPE_GROUP_BY
+                    );
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
+            ) {
+                sequence.setLaneCount(2);
+                sequence.of(factory, sqlExecutionContext, null, ORDER_ASC);
+                try {
+                    sequence.prepareForDispatch();
+                    final long cursor = nextFrame(sequence, 1, record, 0);
+                    Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, ownerRuns.get());
+
+                    // Widening the limit to 2 publishes frame 1 on free lane 1 without running it.
+                    sequence.dispatchAhead(2);
+                    Assert.assertEquals(2, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, ownerRuns.get());
+
+                    sequence.collect(cursor, false);
+                    for (int f = 1; f < AHEAD_FRAME_COUNT; f++) {
+                        final long frameCursor = nextFrame(sequence, 2, record, f);
+                        sequence.dispatchAhead(2);
+                        Assert.assertEquals(Math.min(AHEAD_FRAME_COUNT, f + 2), sequence.getDispatchedFrameCount());
+                        sequence.collect(frameCursor, false);
+                    }
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
+                    Assert.assertEquals(0, sequence.getLocalReduceCount());
+                } finally {
+                    sequence.await();
+                    sequence.reset();
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testCompletionTrackedDispatchAheadWithPublicationRefusedPublishesNothing() throws Exception {
+        assertMemoryLeak(() -> {
+            createAheadFramesTable(engine, sqlExecutionContext);
+            final AtomicInteger ownerRuns = new AtomicInteger();
+            try (
+                    RecordCursorFactory factory = select("f");
+                    PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(engine, ownerRuns);
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
+            ) {
+                sequence.of(factory, sqlExecutionContext, null, ORDER_ASC);
+                try {
+                    sequence.prepareForDispatch();
+                    final long cursor = nextFrame(sequence, 1, record, 0);
+                    Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, ownerRuns.get());
+
+                    sequence.setPublicationRefusedForTesting(true);
+                    sequence.dispatchAhead(16);
+                    Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, ownerRuns.get());
+                    Assert.assertTrue(sequence.isActive());
+
+                    sequence.setPublicationRefusedForTesting(false);
+                    sequence.dispatchAhead(5);
+                    Assert.assertEquals(5, sequence.getDispatchedFrameCount());
+                    Assert.assertEquals(1, ownerRuns.get());
+
+                    sequence.collect(cursor, false);
+                    for (int f = 1; f < AHEAD_FRAME_COUNT; f++) {
+                        sequence.collect(nextFrame(sequence, 5, record, f), false);
+                    }
+                    Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
+                } finally {
+                    sequence.setPublicationRefusedForTesting(false);
+                    sequence.await();
+                    sequence.reset();
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testDispatchAheadOnFullQueueReturnsWithoutStealing() throws Exception {
         // A reduce queue of two slots and no worker: the first next() publishes frames 0 and 1, which
         // fill the queue, and steals frame 0, whose slot stays taken while the owner holds it.
@@ -315,30 +570,33 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
                     PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(engine, ownerRuns);
                     PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
             ) {
-                sequence.of(factory, sqlExecutionContext, new SCSequence(), ORDER_ASC);
-                try {
-                    sequence.prepareForDispatch();
-                    final long cursor = nextFrame(sequence, 1, record, 0);
-                    Assert.assertEquals(1, sequence.getDispatchedFrameCount());
-                    sequence.cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
-                    sequence.dispatchAhead(16);
-                    Assert.assertEquals(1, sequence.getDispatchedFrameCount());
-                    Assert.assertEquals(1, ownerRuns.get());
-                    sequence.collect(cursor, false);
-                } finally {
-                    sequence.await();
-                    sequence.reset();
-                }
-                // The sequence binds to the next execution, which reads every frame.
-                sequence.of(factory, sqlExecutionContext, new SCSequence(), ORDER_ASC);
-                try {
-                    sequence.prepareForDispatch();
-                    for (int f = 0; f < AHEAD_FRAME_COUNT; f++) {
-                        sequence.collect(nextFrame(sequence, 16, record, f), false);
+                for (boolean isCompletionTracked : new boolean[]{false, true}) {
+                    ownerRuns.set(0);
+                    sequence.of(factory, sqlExecutionContext, isCompletionTracked ? null : new SCSequence(), ORDER_ASC);
+                    try {
+                        sequence.prepareForDispatch();
+                        final long cursor = nextFrame(sequence, 1, record, 0);
+                        Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                        sequence.cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
+                        sequence.dispatchAhead(16);
+                        Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                        Assert.assertEquals(1, ownerRuns.get());
+                        sequence.collect(cursor, false);
+                    } finally {
+                        sequence.await();
+                        sequence.reset();
                     }
-                } finally {
-                    sequence.await();
-                    sequence.reset();
+                    // The sequence binds to the next execution, which reads every frame.
+                    sequence.of(factory, sqlExecutionContext, isCompletionTracked ? null : new SCSequence(), ORDER_ASC);
+                    try {
+                        sequence.prepareForDispatch();
+                        for (int f = 0; f < AHEAD_FRAME_COUNT; f++) {
+                            sequence.collect(nextFrame(sequence, 16, record, f), false);
+                        }
+                    } finally {
+                        sequence.await();
+                        sequence.reset();
+                    }
                 }
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
@@ -356,36 +614,39 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
                     PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(engine, ownerRuns);
                     PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
             ) {
-                sequence.of(factory, sqlExecutionContext, new SCSequence(), ORDER_ASC);
-                try {
-                    sequence.prepareForDispatch();
-                    final long cursor = nextFrame(sequence, 3, record, 0);
-                    Assert.assertEquals(3, sequence.getDispatchedFrameCount());
-                    final int runs = ownerRuns.get();
-                    // Frame 0, which the owner holds, and frames 1 and 2 are in flight: a limit of three
-                    // frames, or fewer, publishes nothing.
-                    sequence.dispatchAhead(3);
-                    sequence.dispatchAhead(1);
-                    Assert.assertEquals(3, sequence.getDispatchedFrameCount());
-                    // A wider limit publishes the frames after them, up to it, and runs none of them.
-                    sequence.dispatchAhead(5);
-                    Assert.assertEquals(5, sequence.getDispatchedFrameCount());
-                    Assert.assertEquals(runs, ownerRuns.get());
-                    sequence.collect(cursor, false);
-                    // Every frame after it keeps five frames in flight, until no frame is left to
-                    // publish.
-                    for (int f = 1; f < AHEAD_FRAME_COUNT; f++) {
-                        final long frameCursor = nextFrame(sequence, 5, record, f);
+                for (boolean isCompletionTracked : new boolean[]{false, true}) {
+                    ownerRuns.set(0);
+                    sequence.of(factory, sqlExecutionContext, isCompletionTracked ? null : new SCSequence(), ORDER_ASC);
+                    try {
+                        sequence.prepareForDispatch();
+                        final long cursor = nextFrame(sequence, 3, record, 0);
+                        Assert.assertEquals(3, sequence.getDispatchedFrameCount());
+                        final int runs = ownerRuns.get();
+                        // Frame 0, which the owner holds, and frames 1 and 2 are in flight: a limit of three
+                        // frames, or fewer, publishes nothing.
+                        sequence.dispatchAhead(3);
+                        sequence.dispatchAhead(1);
+                        Assert.assertEquals(3, sequence.getDispatchedFrameCount());
+                        // A wider limit publishes the frames after them, up to it, and runs none of them.
                         sequence.dispatchAhead(5);
-                        Assert.assertEquals(Math.min(AHEAD_FRAME_COUNT, f + 5), sequence.getDispatchedFrameCount());
-                        sequence.collect(frameCursor, false);
+                        Assert.assertEquals(5, sequence.getDispatchedFrameCount());
+                        Assert.assertEquals(runs, ownerRuns.get());
+                        sequence.collect(cursor, false);
+                        // Every frame after it keeps five frames in flight, until no frame is left to
+                        // publish.
+                        for (int f = 1; f < AHEAD_FRAME_COUNT; f++) {
+                            final long frameCursor = nextFrame(sequence, 5, record, f);
+                            sequence.dispatchAhead(5);
+                            Assert.assertEquals(Math.min(AHEAD_FRAME_COUNT, f + 5), sequence.getDispatchedFrameCount());
+                            sequence.collect(frameCursor, false);
+                        }
+                        sequence.dispatchAhead(16);
+                        Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getDispatchedFrameCount());
+                        Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
+                    } finally {
+                        sequence.await();
+                        sequence.reset();
                     }
-                    sequence.dispatchAhead(16);
-                    Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getDispatchedFrameCount());
-                    Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
-                } finally {
-                    sequence.await();
-                    sequence.reset();
                 }
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
@@ -417,46 +678,48 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
                 Unsafe.putLong(state + Long.BYTES, 1);
                 Unsafe.putLong(summaries + (long) PartitionFrameState.SUMMARY_FLAGS * Long.BYTES, PartitionFrameState.WINDOW_HAS_DELTA);
                 Assert.assertTrue(PartitionFrameState.requiresMaterialization(state, 0));
-                for (boolean isFramePerTask : new boolean[]{false, true}) {
-                    final AtomicInteger ownerRuns = new AtomicInteger();
-                    try (PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(engine, ownerRuns, isFramePerTask)) {
-                        final PageFrameCursor frameCursor = new WindowRunPageFrameCursor(
-                                factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC),
-                                state
-                        );
-                        sequence.of(frameCursor, factory.getMetadata(), sqlExecutionContext, new SCSequence());
-                        try {
-                            sequence.prepareForDispatch();
-                            final int framesPerTask = isFramePerTask ? 1 : 5;
-                            Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getFrameCount());
-                            Assert.assertEquals(AHEAD_FRAME_COUNT / framesPerTask, sequence.getTaskCount());
-                            Assert.assertEquals(framesPerTask, sequence.getTaskFrameCount(1));
-                            Assert.assertEquals(framesPerTask, sequence.getTaskFirstFrame(1));
-                            Assert.assertEquals(0, sequence.getDispatchedFrameCount());
-                            // A limit of one task hands out the frames of the first one.
-                            final long firstCursor = nextFrame(sequence, 1, record, 0);
-                            Assert.assertEquals(framesPerTask, sequence.getDispatchedFrameCount());
-                            sequence.dispatchAhead(1);
-                            Assert.assertEquals(framesPerTask, sequence.getDispatchedFrameCount());
-                            // A limit of two tasks hands out the frames of the next one too.
-                            sequence.dispatchAhead(2);
-                            Assert.assertEquals(2 * framesPerTask, sequence.getDispatchedFrameCount());
-                            sequence.collect(firstCursor, false);
-                            for (int f = 1; f < AHEAD_FRAME_COUNT; f++) {
-                                final long frameCursorId = nextFrame(sequence, 2, record, f);
+                for (boolean isCompletionTracked : new boolean[]{false, true}) {
+                    for (boolean isFramePerTask : new boolean[]{false, true}) {
+                        final AtomicInteger ownerRuns = new AtomicInteger();
+                        try (PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(engine, ownerRuns, isFramePerTask)) {
+                            final PageFrameCursor frameCursor = new WindowRunPageFrameCursor(
+                                    factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC),
+                                    state
+                            );
+                            sequence.of(frameCursor, factory.getMetadata(), sqlExecutionContext, isCompletionTracked ? null : new SCSequence());
+                            try {
+                                sequence.prepareForDispatch();
+                                final int framesPerTask = isFramePerTask ? 1 : 5;
+                                Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getFrameCount());
+                                Assert.assertEquals(AHEAD_FRAME_COUNT / framesPerTask, sequence.getTaskCount());
+                                Assert.assertEquals(framesPerTask, sequence.getTaskFrameCount(1));
+                                Assert.assertEquals(framesPerTask, sequence.getTaskFirstFrame(1));
+                                Assert.assertEquals(0, sequence.getDispatchedFrameCount());
+                                // A limit of one task hands out the frames of the first one.
+                                final long firstCursor = nextFrame(sequence, 1, record, 0);
+                                Assert.assertEquals(framesPerTask, sequence.getDispatchedFrameCount());
+                                sequence.dispatchAhead(1);
+                                Assert.assertEquals(framesPerTask, sequence.getDispatchedFrameCount());
+                                // A limit of two tasks hands out the frames of the next one too.
                                 sequence.dispatchAhead(2);
-                                // The frames of the task that holds frame f, and of the one after it.
-                                Assert.assertEquals(
-                                        Math.min(AHEAD_FRAME_COUNT, (f / framesPerTask + 2) * framesPerTask),
-                                        sequence.getDispatchedFrameCount()
-                                );
-                                sequence.collect(frameCursorId, false);
+                                Assert.assertEquals(2 * framesPerTask, sequence.getDispatchedFrameCount());
+                                sequence.collect(firstCursor, false);
+                                for (int f = 1; f < AHEAD_FRAME_COUNT; f++) {
+                                    final long frameCursorId = nextFrame(sequence, 2, record, f);
+                                    sequence.dispatchAhead(2);
+                                    // The frames of the task that holds frame f, and of the one after it.
+                                    Assert.assertEquals(
+                                            Math.min(AHEAD_FRAME_COUNT, (f / framesPerTask + 2) * framesPerTask),
+                                            sequence.getDispatchedFrameCount()
+                                    );
+                                    sequence.collect(frameCursorId, false);
+                                }
+                                Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getDispatchedFrameCount());
+                                Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
+                            } finally {
+                                sequence.await();
+                                sequence.reset();
                             }
-                            Assert.assertEquals(AHEAD_FRAME_COUNT, sequence.getDispatchedFrameCount());
-                            Assert.assertEquals(AHEAD_FRAME_COUNT, ownerRuns.get());
-                        } finally {
-                            sequence.await();
-                            sequence.reset();
                         }
                     }
                 }

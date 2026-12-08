@@ -49,6 +49,7 @@ import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8s;
@@ -64,9 +65,11 @@ import org.junit.Test;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 
@@ -375,6 +378,111 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonCriticalLaterFrameErrorDoesNotFailLimit() throws Exception {
+        // Each probe row matches 2 build rows, so frame 0 (16 probe rows -> 32 joined rows) alone
+        // satisfies LIMIT 20. Because firstWindow sizes by probe rows (16 < 20), frames 0 and 1
+        // dispatch together. A worker fails frame 1 with a non-critical error before the owner
+        // finishes frame 0: completion-tracked mode must NOT cancel frame 0, so LIMIT 20 returns
+        // exact rows matching the serial plan, while reading without LIMIT throws the exact error,
+        // releases everything, and allows factory reuse.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 8);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        for (WorkerPoolMode mode : WorkerPoolMode.values()) {
+            assertMemoryLeak(() -> executeOnWorkers(mode, 2, null, configuration, LOG, (db, context) -> {
+                context.setParallelHashJoinEnabled(true);
+                context.changePageFrameSizes(16, 16);
+                final String t = "t_lim_" + mode.name().toLowerCase();
+                final String d = "d_lim_" + mode.name().toLowerCase();
+                db.execute("CREATE TABLE " + t + " AS (SELECT (x % 8)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts"
+                        + " FROM long_sequence(128)) TIMESTAMP(ts) PARTITION BY DAY", context);
+                // Two build rows per key (0..7) so each probe row fans out to 2 rows.
+                db.execute("CREATE TABLE " + d + " AS (SELECT (x % 8)::INT k, x w FROM long_sequence(16))", context);
+
+                final String baseSql = "SELECT t.v, d.w FROM " + t + " t LEFT JOIN " + d
+                        + " d ON t.k = d.k AND (test_latched_counter() OR t.v < 0)";
+                final String limitSql = "SELECT * FROM (" + baseSql + ") LIMIT 20";
+
+                // Compute serial oracle with the callback returning true for frame 0 and throwing on frame 1+.
+                final AtomicBoolean isFailureArmed = new AtomicBoolean(true);
+                final CountDownLatch frame1Failed = new CountDownLatch(1);
+                final AtomicReference<AsyncHashJoinRecordCursorFactory> joinRef = new AtomicReference<>();
+                final Thread owner = Thread.currentThread();
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        if (!isFailureArmed.get()) {
+                            return true;
+                        }
+                        final long v = rec.getLong(0);
+                        if (v > 16) {
+                            frame1Failed.countDown();
+                            throw CairoException.nonCritical().put("injected non-critical error at v=").put(v);
+                        }
+                        if (v == 16 && Thread.currentThread() == owner && joinRef.get() != null) {
+                            try {
+                                Assert.assertTrue("worker did not fail frame 1", frame1Failed.await(30, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                            // Wait until the worker's reduce job finished recording the failure of frame 1.
+                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                            while (joinRef.get().getReducedFrameCount() < 1) {
+                                Assert.assertTrue("frame 1 failure was not finalized", System.nanoTime() < deadline);
+                                Os.pause();
+                            }
+                        }
+                        return true;
+                    }
+                });
+                try {
+                    final String expectedLimit = ordinary(limitSql, context);
+                    isFailureArmed.set(false);
+                    final String expectedFull = ordinary(baseSql, context);
+                    isFailureArmed.set(true);
+
+                    // 1) LIMIT 20 succeeds despite worker failing frame 1 before owner finishes frame 0.
+                    try (RecordCursorFactory limitFactory = db.select(limitSql, context)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(limitFactory);
+                        Assert.assertNotNull(join);
+                        joinRef.set(join);
+                        try {
+                            Assert.assertEquals(expectedLimit, result(limitFactory, context));
+                            Assert.assertEquals(0, frame1Failed.getCount());
+                            assertReleased(join, db);
+                        } finally {
+                            joinRef.set(null);
+                        }
+                    }
+
+                    // 2) Without LIMIT, the same non-critical error on frame 1 propagates cleanly,
+                    // releases all resources, and the factory can be reused once cleared.
+                    try (RecordCursorFactory fullFactory = db.select(baseSql, context)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(fullFactory);
+                        Assert.assertNotNull(join);
+                        try (RecordCursor cursor = fullFactory.getCursor(context)) {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected non-critical error from frame 1");
+                        } catch (CairoException e) {
+                            Assert.assertFalse(e.isCritical());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "injected non-critical error at v=17");
+                        }
+                        assertReleased(join, db);
+
+                        isFailureArmed.set(false);
+                        Assert.assertEquals(expectedFull, result(fullFactory, context));
+                        assertReleased(join, db);
+                    }
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+            }));
+        }
+    }
+
+    @Test
     public void testCloseDropsFramesThatNoWorkerStarted() throws Exception {
         // A window of 32 frames of 16 rows; two workers each hold a frame past the first one inside
         // the probe filter, so the frames behind them wait in the queue, until the consumer, which
@@ -386,10 +494,10 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
         // would go to its probe filter.
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 32);
         setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 64);
-        // The owner steals no frame from the queue: one that it stole while a worker was still on
-        // the first frame would run past the probe filter's hold, and the owner would steal the
-        // rest of the window, one frame per pass, until the first frame is done, which leaves the
-        // other worker no frame to hold.
+        // Completion-tracked nextReduced() calls onBeforeDirectSteal() rather than shouldSteal().
+        // Gate direct steals on a latch until both workers hold frames > 0 so the owner does not
+        // drain the rest of the queue before the workers take their frames.
+        final AtomicReference<CountDownLatch> workersHeldRef = new AtomicReference<>();
         factoryProvider = new DefaultFactoryProvider() {
             @Override
             public @NotNull WorkStealingStrategy getWorkStealingStrategy(
@@ -397,7 +505,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                     int workerCount,
                     @NotNull StatefulAtom atom
             ) {
-                return NeverStealingStrategy.INSTANCE;
+                return new GatedStealingStrategy(workersHeldRef);
             }
         };
         try {
@@ -418,6 +526,8 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                     final AtomicBoolean isClosing = new AtomicBoolean();
                     final AtomicInteger startsAfterClose = new AtomicInteger();
                     final AtomicInteger heldWorkers = new AtomicInteger();
+                    final CountDownLatch workersHeld = new CountDownLatch(2);
+                    workersHeldRef.set(workersHeld);
                     TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                         @Override
                         public boolean onGet(Record rec, int count) {
@@ -429,6 +539,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                                 // The worker holds its frame until the consumer's close() cancelled the
                                 // frames and waits for those in flight.
                                 heldWorkers.incrementAndGet();
+                                workersHeld.countDown();
                                 while (!isClosing.get()) {
                                     if (isAwaitingFrames(owner)) {
                                         isClosing.set(true);
@@ -448,11 +559,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(64, join.getProbeFrameCount());
                             // Both workers hold a frame, with the rest of the window queued behind them.
-                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-                            while (heldWorkers.get() < 2) {
-                                Assert.assertTrue("the workers took no frame", System.nanoTime() < deadline);
-                                Thread.onSpinWait();
-                            }
+                            Assert.assertTrue("the workers took no frame", workersHeld.await(60, TimeUnit.SECONDS));
                         }
                         // The workers held their frames, and only the frame that a worker took before
                         // the cancellation, after the first one, started once the consumer closed.
@@ -460,9 +567,11 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                         Assert.assertTrue("frames started after close: " + startsAfterClose.get(), startsAfterClose.get() <= 1);
                         Assert.assertTrue("frames started: " + startedFrames.size(), startedFrames.size() < 32);
                         assertReleased(join, db);
+                        workersHeldRef.set(null);
                         TestLatchedCounterFunctionFactory.reset(null);
                         Assert.assertEquals(ordinary(sql, context), result(factory, context));
                     } finally {
+                        workersHeldRef.set(null);
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
                 }));
@@ -1353,13 +1462,30 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
         }
     }
 
-    // Leaves every frame to the workers: the owner waits for its frames rather than reduce any.
-    private static final class NeverStealingStrategy implements WorkStealingStrategy {
-        private static final NeverStealingStrategy INSTANCE = new NeverStealingStrategy();
+    // Gates direct steals in completion-tracked nextReduced() on the given latch while armed.
+    private static final class GatedStealingStrategy implements WorkStealingStrategy {
+        private final AtomicReference<CountDownLatch> latchRef;
+
+        private GatedStealingStrategy(AtomicReference<CountDownLatch> latchRef) {
+            this.latchRef = latchRef;
+        }
 
         @Override
         public WorkStealingStrategy of(AtomicInteger startedCounter) {
             return this;
+        }
+
+        @Override
+        public void onBeforeDirectSteal() {
+            final CountDownLatch latch = latchRef.get();
+            if (latch != null) {
+                try {
+                    Assert.assertTrue("workers did not hold frames before direct steal", latch.await(60, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
         }
 
         @Override

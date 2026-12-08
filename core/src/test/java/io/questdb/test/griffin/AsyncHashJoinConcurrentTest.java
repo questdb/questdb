@@ -26,19 +26,25 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -120,6 +126,131 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFourPausedHashJoinsLeaveFourShardsFreeOnFiberWorkers() throws Exception {
+        assertFourPausedHashJoinsLeaveFourShardsFree(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testFourPausedHashJoinsLeaveFourShardsFreeOnThreadWorkers() throws Exception {
+        assertFourPausedHashJoinsLeaveFourShardsFree(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
+    public void testNestedCrossJoinOfHashJoinsLeavesShardFreeOnFiberWorkers() throws Exception {
+        assertNestedCrossJoinOfHashJoinsLeavesShardFree(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testNestedCrossJoinOfHashJoinsLeavesShardFreeOnThreadWorkers() throws Exception {
+        assertNestedCrossJoinOfHashJoinsLeavesShardFree(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
+    public void testPausedHashJoinExecutionModesLeaveShardFree() throws Exception {
+        // 0 workers gives exact local-reduce counts across execution modes: JIT on/off, native and
+        // Parquet probes, ASC/DESC, swapped/unswapped, single/multi-stage star joins, capped-frame
+        // continuation pending vs mid-stream ramped window, empty probe/build, and single-frame probe.
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        AsyncHashJoinRecordCursorFactory.setFirstTaskRowsForTesting(5);
+        try {
+            assertMemoryLeak(() -> TestUtils.execute(null, (db, compiler, ignore) -> {
+                Assert.assertEquals(1, db.getMessageBus().getPageFrameReduceShardCount());
+                Assert.assertEquals(16, db.getMessageBus().getPageFrameReduceQueue(0).getCycle());
+                try (SqlExecutionContextImpl context = newContext(db)) {
+                    context.setParallelGroupByEnabled(true);
+                    context.setStreamGroupByEnabled(true);
+                    db.execute("""
+                            CREATE TABLE p_tab AS (
+                                SELECT (x % 20)::INT k, (x % 10)::INT k2, x v,
+                                    timestamp_sequence('2024-01-01', 432_000_000) ts
+                                FROM long_sequence(2_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """, context);
+                    db.execute("ALTER TABLE p_tab CONVERT PARTITION TO PARQUET LIST '2024-01-01'", context);
+                    db.execute("CREATE TABLE b1 AS (SELECT (x % 20)::INT k, x w FROM long_sequence(100))", context);
+                    db.execute("CREATE TABLE b2 AS (SELECT (x % 10)::INT k2, x z FROM long_sequence(50))", context);
+                    db.execute("CREATE TABLE empty_tab (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                    db.execute("CREATE TABLE one_frame AS (SELECT (x % 5)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY", context);
+
+                    final String probeSql = "SELECT ts, count() c, sum(v) s FROM p_tab SAMPLE BY 1h";
+                    context.changePageFrameSizes(10, 10);
+                    context.setStreamGroupByEnabled(false);
+                    final String expectedProbe;
+                    try (RecordCursorFactory f = compiler.compile(probeSql, context).getRecordCursorFactory()) {
+                        expectedProbe = result(f, context);
+                    }
+                    context.setStreamGroupByEnabled(true);
+
+                    final String[] holderQueries = {
+                            // Native + Parquet probe, INNER, ASC (first frame capped at 5 rows -> continuation pending)
+                            "SELECT p.ts, p.v, b1.w FROM p_tab p JOIN b1 ON p.k = b1.k",
+                            // LEFT, DESC
+                            "SELECT p.ts, p.v, b1.w FROM p_tab p LEFT JOIN b1 ON p.k = b1.k ORDER BY p.ts DESC",
+                            // Swapped orientation (small left b1 joined with larger right p_tab)
+                            "SELECT b1.w, p.v FROM b1 JOIN p_tab p ON b1.k = p.k",
+                            // Multi-stage star join
+                            "SELECT p.ts, p.v, b1.w, b2.z FROM p_tab p JOIN b1 ON p.k = b1.k JOIN b2 ON p.k2 = b2.k2",
+                            // Filtered probe (JIT on/off)
+                            "SELECT p.ts, p.v, b1.w FROM p_tab p JOIN b1 ON p.k = b1.k WHERE p.v > 0",
+                            // Single-frame probe
+                            "SELECT o.ts, o.v, b1.w FROM one_frame o JOIN b1 ON o.k = b1.k",
+                            // Empty probe
+                            "SELECT e.ts, e.v, b1.w FROM empty_tab e JOIN b1 ON e.k = b1.k",
+                            // Empty INNER build
+                            "SELECT p.ts, p.v, e.v FROM p_tab p JOIN empty_tab e ON p.k = e.k",
+                    };
+
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        context.setJitMode(jitMode);
+                        for (String holderSql : holderQueries) {
+                            final String expectedHolder = ordinary(holderSql, context);
+                            for (int pauseRows : new int[]{1, 25}) {
+                                try (
+                                        RecordCursorFactory holderFactory = compiler.compile(holderSql, context).getRecordCursorFactory();
+                                        RecordCursorFactory probeFactory = compiler.compile(probeSql, context).getRecordCursorFactory()
+                                ) {
+                                    final AsyncHashJoinRecordCursorFactory holderJoin = find(holderFactory);
+                                    Assert.assertNotNull(holderSql, holderJoin);
+                                    final AsyncStreamGroupByRecordCursorFactory stream = findStreamGroupBy(probeFactory);
+                                    try (RecordCursor holderCursor = holderFactory.getCursor(context)) {
+                                        int read = 0;
+                                        while (read < pauseRows && holderCursor.hasNext()) {
+                                            read++;
+                                        }
+                                        // Run 200-frame SAMPLE BY on the same shard while holderCursor is paused.
+                                        Assert.assertEquals(expectedProbe, result(probeFactory, context));
+                                        Assert.assertEquals(
+                                                holderSql + " (jit=" + jitMode + ", pauseRows=" + pauseRows + ")",
+                                                0,
+                                                stream.getLocallyReducedFrameCount()
+                                        );
+                                    }
+                                    Assert.assertEquals(0, holderJoin.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                                    Assert.assertEquals(expectedHolder, result(holderFactory, context));
+                                }
+                            }
+                        }
+                    }
+                    Assert.assertEquals(0, db.getBusyReaderCount());
+                }
+            }, configuration, LOG));
+        } finally {
+            AsyncHashJoinRecordCursorFactory.setFirstTaskRowsForTesting(AsyncHashJoinRecordCursorFactory.FIRST_TASK_ROWS);
+        }
+    }
+
+    @Test
+    public void testPausedHashJoinLeavesShardFreeForConcurrentQueriesOnFiberWorkers() throws Exception {
+        assertPausedHashJoinLeavesShardFreeForConcurrentQueries(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testPausedHashJoinLeavesShardFreeForConcurrentQueriesOnThreadWorkers() throws Exception {
+        assertPausedHashJoinLeavesShardFreeForConcurrentQueries(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
     public void testWalkingJoinsShareOneShardOnFiberWorkers() throws Exception {
         assertWalkingJoinsShareOneShard(WorkerPoolMode.FIBER_HOST);
     }
@@ -127,6 +258,15 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
     @Test
     public void testWalkingJoinsShareOneShardOnThreadWorkers() throws Exception {
         assertWalkingJoinsShareOneShard(WorkerPoolMode.LEGACY);
+    }
+
+    private static AsyncStreamGroupByRecordCursorFactory findStreamGroupBy(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncStreamGroupByRecordCursorFactory stream) {
+                return stream;
+            }
+        }
+        throw new AssertionError("expected AsyncStreamGroupByRecordCursorFactory in factory tree");
     }
 
     private static boolean isOnStack(String className, String methodName) {
@@ -360,6 +500,340 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
                 }
             }
         }));
+    }
+
+    private void assertFourPausedHashJoinsLeaveFourShardsFree(WorkerPoolMode mode) throws Exception {
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 4);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(WORKER_COUNT, mode), (db, compiler, ignore) -> {
+            Assert.assertEquals(4, db.getMessageBus().getPageFrameReduceShardCount());
+            Assert.assertEquals(16, db.getMessageBus().getPageFrameReduceQueue(0).getCycle());
+            try (SqlExecutionContextImpl setupCtx = newContext(db)) {
+                setupCtx.setParallelGroupByEnabled(true);
+                setupCtx.setStreamGroupByEnabled(true);
+                db.execute("""
+                        CREATE TABLE t4 AS (
+                            SELECT (x % 50)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(2_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, setupCtx);
+                db.execute("CREATE TABLE d4 AS (SELECT (x % 50)::INT k, x w FROM long_sequence(100))", setupCtx);
+            }
+            final String holderSql = "SELECT t4.ts, t4.v, d4.w FROM t4 LEFT JOIN d4 ON t4.k = d4.k";
+            final String streamSql = "SELECT ts, count() c, sum(v) s FROM t4 SAMPLE BY 10s";
+            final String filterSql = "SELECT ts, v FROM t4 WHERE v % 3 = 0";
+            final String joinSql = "SELECT t4.ts, t4.v, d4.w FROM t4 JOIN d4 ON t4.k = d4.k";
+
+            final String expectedHolder;
+            final String expectedStream;
+            final String expectedFilter;
+            final String expectedJoin;
+            try (SqlExecutionContextImpl ctx = newContext(db)) {
+                ctx.changePageFrameSizes(10, 10);
+                ctx.setStreamGroupByEnabled(false);
+                expectedHolder = ordinary(holderSql, ctx);
+                try (RecordCursorFactory f = compiler.compile(streamSql, ctx).getRecordCursorFactory()) {
+                    expectedStream = result(f, ctx);
+                }
+                expectedFilter = ordinary(filterSql, ctx);
+                expectedJoin = ordinary(joinSql, ctx);
+            }
+
+            final int holderCount = 4;
+            final long[] shardSeeds = new long[holderCount];
+            final Rnd probeRnd = new Rnd();
+            for (int targetShard = 0; targetShard < holderCount; targetShard++) {
+                long seed = 1;
+                while (true) {
+                    probeRnd.reset(seed, 17);
+                    if (probeRnd.nextInt(holderCount) == targetShard) {
+                        shardSeeds[targetShard] = seed;
+                        break;
+                    }
+                    seed++;
+                }
+            }
+            final CountDownLatch holdersPaused = new CountDownLatch(holderCount);
+            final CountDownLatch concurrentDone = new CountDownLatch(1);
+            final ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
+            final ObjList<Thread> holderThreads = new ObjList<>();
+            for (int i = 0; i < holderCount; i++) {
+                final long shardSeed = shardSeeds[i];
+                final Thread thread = new Thread(() -> {
+                    try (SqlExecutionContextImpl ctx = newContext(db)) {
+                        ctx.changePageFrameSizes(10, 10);
+                        // Assign each paused holder to its own distinct shard (0, 1, 2, 3).
+                        ctx.getAsyncRandom().reset(shardSeed, 17);
+                        try (RecordCursorFactory factory = db.select(holderSql, ctx)) {
+                            final AsyncHashJoinRecordCursorFactory join = find(factory);
+                            Assert.assertNotNull(join);
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                // Read past first window to hold mid-stream.
+                                for (int r = 0; r < 15; r++) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                }
+                                holdersPaused.countDown();
+                                Assert.assertTrue("concurrent queries timed out", concurrentDone.await(60, TimeUnit.SECONDS));
+                                // Drain the rest of the cursor cleanly.
+                                while (cursor.hasNext()) {
+                                    cursor.getRecord().getLong(1);
+                                }
+                            }
+                            Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                            Assert.assertEquals(expectedHolder, result(factory, ctx));
+                        }
+                    } catch (Throwable th) {
+                        errors.add(th);
+                        holdersPaused.countDown();
+                    }
+                });
+                holderThreads.add(thread);
+                thread.start();
+            }
+
+            Assert.assertTrue("holders did not pause", holdersPaused.await(60, TimeUnit.SECONDS));
+            try {
+                final int runnerCount = 4;
+                final CyclicBarrier start = new CyclicBarrier(runnerCount);
+                final ObjList<Thread> runners = new ObjList<>();
+                for (int i = 0; i < runnerCount; i++) {
+                    final int idx = i;
+                    final long runnerSeed = shardSeeds[i];
+                    final Thread runner = new Thread(() -> {
+                        try (SqlExecutionContextImpl ctx = newContext(db)) {
+                            ctx.changePageFrameSizes(10, 10);
+                            ctx.setParallelGroupByEnabled(true);
+                            ctx.setStreamGroupByEnabled(true);
+                            start.await(30, TimeUnit.SECONDS);
+                            // Each runner drives SAMPLE BY, WHERE, and JOIN onto shard idx, where
+                            // paused holder idx sits, without racing another runner on that shard.
+                            for (int iter = 0; iter < 3; iter++) {
+                                ctx.getAsyncRandom().reset(runnerSeed, 17);
+                                try (RecordCursorFactory f = db.select(streamSql, ctx)) {
+                                    final AsyncStreamGroupByRecordCursorFactory s = findStreamGroupBy(f);
+                                    Assert.assertEquals(expectedStream, result(f, ctx));
+                                    Assert.assertEquals(
+                                            "runner " + idx + " iter " + iter,
+                                            0,
+                                            s.getLocallyReducedFrameCount()
+                                    );
+                                }
+                                ctx.getAsyncRandom().reset(runnerSeed, 17);
+                                try (RecordCursorFactory f = db.select(filterSql, ctx)) {
+                                    Assert.assertEquals(expectedFilter, result(f, ctx));
+                                }
+                                ctx.getAsyncRandom().reset(runnerSeed, 17);
+                                try (RecordCursorFactory f = db.select(joinSql, ctx)) {
+                                    final AsyncHashJoinRecordCursorFactory j = find(f);
+                                    Assert.assertNotNull(j);
+                                    Assert.assertEquals(expectedJoin, result(f, ctx));
+                                    Assert.assertEquals(
+                                            "runner " + idx + " iter " + iter,
+                                            0,
+                                            j.getLocallyReducedFrameCount()
+                                    );
+                                }
+                            }
+                        } catch (Throwable th) {
+                            errors.add(th);
+                        }
+                    });
+                    runners.add(runner);
+                    runner.start();
+                }
+                for (int i = 0; i < runnerCount; i++) {
+                    runners.getQuick(i).join();
+                }
+            } finally {
+                concurrentDone.countDown();
+            }
+            for (int i = 0; i < holderCount; i++) {
+                holderThreads.getQuick(i).join();
+            }
+            for (Throwable th : errors) {
+                LOG.error().$("four-shard paused join test failed: ").$(th).$();
+            }
+            Assert.assertTrue(errors.isEmpty() ? "" : errors.peek().toString(), errors.isEmpty());
+            Assert.assertEquals(0, db.getBusyReaderCount());
+        }, configuration, LOG));
+    }
+
+    private void assertNestedCrossJoinOfHashJoinsLeavesShardFree(WorkerPoolMode mode) throws Exception {
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(WORKER_COUNT, mode), (db, compiler, ignore) -> {
+            Assert.assertEquals(1, db.getMessageBus().getPageFrameReduceShardCount());
+            Assert.assertEquals(16, db.getMessageBus().getPageFrameReduceQueue(0).getCycle());
+            try (SqlExecutionContextImpl context = newContext(db)) {
+                db.execute("""
+                        CREATE TABLE a AS (
+                            SELECT (x % 5)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(50)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, context);
+                db.execute("CREATE TABLE b AS (SELECT (x % 5)::INT k, x w FROM long_sequence(5))", context);
+                db.execute("""
+                        CREATE TABLE c AS (
+                            SELECT (x % 5)::INT k, x u, timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(400)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, context);
+                context.changePageFrameSizes(10, 10);
+                // Outer AsyncHashJoin stays mid-stream (holding frame 0 of 5) while the inner
+                // AsyncHashJoin scans 40 frames over the 16-slot shard.
+                final String baseSql = """
+                        SELECT l.v, l.w, r.u, r.w rw
+                        FROM (SELECT a.v, b.w FROM a JOIN b ON a.k = b.k) l
+                        CROSS JOIN (SELECT c.u, b.w FROM c JOIN b ON c.k = b.k) r
+                        """;
+                final String midStreamSql = "SELECT * FROM (" + baseSql + ") LIMIT 400";
+                final String expectedMid = ordinary(midStreamSql, context);
+                try (RecordCursorFactory factory = db.select(midStreamSql, context)) {
+                    final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
+                    Assert.assertEquals(2, joins.size());
+                    Assert.assertEquals(expectedMid, result(factory, context));
+                    for (int i = 0; i < joins.size(); i++) {
+                        Assert.assertEquals("nested mid-stream join " + i, 0, joins.getQuick(i).getLocallyReducedFrameCount());
+                        Assert.assertEquals(0, joins.getQuick(i).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    }
+                }
+                final String expectedFull = ordinary(baseSql, context);
+                try (RecordCursorFactory factory = db.select(baseSql, context)) {
+                    final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
+                    Assert.assertEquals(2, joins.size());
+                    Assert.assertEquals(expectedFull, result(factory, context));
+                    for (int i = 0; i < joins.size(); i++) {
+                        Assert.assertEquals("nested full join " + i, 0, joins.getQuick(i).getLocallyReducedFrameCount());
+                        Assert.assertEquals(0, joins.getQuick(i).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    }
+                }
+                Assert.assertEquals(0, db.getBusyReaderCount());
+            }
+        }, configuration, LOG));
+    }
+
+    private void assertPausedHashJoinLeavesShardFreeForConcurrentQueries(WorkerPoolMode mode) throws Exception {
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(WORKER_COUNT, mode), (db, compiler, ignore) -> {
+            Assert.assertEquals(1, db.getMessageBus().getPageFrameReduceShardCount());
+            Assert.assertEquals(16, db.getMessageBus().getPageFrameReduceQueue(0).getCycle());
+            try (SqlExecutionContextImpl context = newContext(db)) {
+                context.setParallelGroupByEnabled(true);
+                context.setStreamGroupByEnabled(true);
+                context.setParallelWindowJoinEnabled(true);
+                context.setParallelHorizonJoinEnabled(true);
+                db.execute("""
+                        CREATE TABLE t_shard AS (
+                            SELECT (x % 20)::INT k, x v,
+                                CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END::SYMBOL sym,
+                                timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(2_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, context);
+                db.execute("""
+                        CREATE TABLE d_shard AS (
+                            SELECT (x % 20)::INT k, x price,
+                                CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END::SYMBOL sym,
+                                timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(100)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, context);
+                context.changePageFrameSizes(10, 10);
+
+                final String holderSql = "SELECT t.ts, t.v, d.price FROM t_shard t LEFT JOIN d_shard d ON t.k = d.k";
+                final String streamSql = "SELECT ts, count() c, sum(v) s FROM t_shard SAMPLE BY 10s";
+                final String filterSql = "SELECT ts, v FROM t_shard WHERE v % 2 = 0";
+                final String windowSql = "SELECT t.ts, sum(d.price) s FROM t_shard t WINDOW JOIN d_shard d ON (t.sym = d.sym) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING";
+                final String horizonSql = "SELECT t.ts, h.offset, d.price FROM t_shard t HORIZON JOIN d_shard d ON (t.sym = d.sym) LIST (0s) AS h";
+                final String otherJoinSql = "SELECT t.ts, t.v, d.price FROM t_shard t JOIN d_shard d ON t.k = d.k";
+
+                context.setStreamGroupByEnabled(false);
+                final String expectedStream;
+                try (RecordCursorFactory f = compiler.compile(streamSql, context).getRecordCursorFactory()) {
+                    expectedStream = result(f, context);
+                }
+                context.setStreamGroupByEnabled(true);
+                final String expectedHolder = ordinary(holderSql, context);
+                final String expectedFilter = ordinary(filterSql, context);
+                final String expectedWindow = ordinary(windowSql, context);
+                final String expectedHorizon = ordinary(horizonSql, context);
+                final String expectedOtherJoin = ordinary(otherJoinSql, context);
+
+                try (
+                        RecordCursorFactory holderFactory = db.select(holderSql, context);
+                        RecordCursorFactory streamFactory = db.select(streamSql, context);
+                        RecordCursorFactory filterFactory = db.select(filterSql, context);
+                        RecordCursorFactory windowFactory = db.select(windowSql, context);
+                        RecordCursorFactory horizonFactory = db.select(horizonSql, context);
+                        RecordCursorFactory otherJoinFactory = db.select(otherJoinSql, context)
+                ) {
+                    final AsyncHashJoinRecordCursorFactory holderJoin = find(holderFactory);
+                    Assert.assertNotNull(holderJoin);
+                    final AsyncStreamGroupByRecordCursorFactory stream = findStreamGroupBy(streamFactory);
+                    TestUtils.assertFactoryInTree(filterFactory, AsyncFilteredRecordCursorFactory.class);
+                    TestUtils.assertFactoryInTree(windowFactory, AsyncWindowJoinFastRecordCursorFactory.class);
+                    TestUtils.assertFactoryInTree(horizonFactory, AsyncHorizonJoinProjectionRecordCursorFactory.class);
+                    final AsyncHashJoinRecordCursorFactory otherJoin = find(otherJoinFactory);
+                    Assert.assertNotNull(otherJoin);
+
+                    try (RecordCursor holderCursor = holderFactory.getCursor(context)) {
+                        // Pause the AsyncHashJoin mid-stream on shard 0.
+                        Assert.assertTrue(holderCursor.hasNext());
+                        final long pubBefore = db.getMessageBus().getPageFrameReducePubSeq(0).current();
+
+                        // 1) AsyncStreamGroupBy (200 frames over 16-slot shard)
+                        Assert.assertEquals(expectedStream, result(streamFactory, context));
+                        Assert.assertEquals(0, stream.getLocallyReducedFrameCount());
+
+                        // 2) AsyncFiltered (200 frames)
+                        final long pubBeforeFilter = db.getMessageBus().getPageFrameReducePubSeq(0).current();
+                        Assert.assertEquals(expectedFilter, result(filterFactory, context));
+                        Assert.assertTrue(
+                                "AsyncFiltered must publish frames to shard",
+                                db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBeforeFilter >= 200
+                        );
+
+                        // 3) AsyncWindowJoinFast (200 frames)
+                        final long pubBeforeWindow = db.getMessageBus().getPageFrameReducePubSeq(0).current();
+                        Assert.assertEquals(expectedWindow, result(windowFactory, context));
+                        Assert.assertTrue(
+                                "AsyncWindowJoinFast must publish frames to shard",
+                                db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBeforeWindow >= 200
+                        );
+
+                        // 4) AsyncHorizonJoinProjection (200 frames)
+                        final long pubBeforeHorizon = db.getMessageBus().getPageFrameReducePubSeq(0).current();
+                        Assert.assertEquals(expectedHorizon, result(horizonFactory, context));
+                        Assert.assertTrue(
+                                "AsyncHorizonJoinProjection must publish frames to shard",
+                                db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBeforeHorizon >= 200
+                        );
+
+                        // 5) Another AsyncHashJoin (200 frames)
+                        Assert.assertEquals(expectedOtherJoin, result(otherJoinFactory, context));
+                        Assert.assertEquals(0, otherJoin.getLocallyReducedFrameCount());
+
+                        Assert.assertTrue(db.getMessageBus().getPageFrameReducePubSeq(0).current() - pubBefore >= 1_000);
+
+                        // Drain the paused cursor and verify remaining rows complete cleanly.
+                        long drained = 1;
+                        while (holderCursor.hasNext()) {
+                            drained++;
+                        }
+                        Assert.assertTrue(drained > 1);
+                    }
+                    Assert.assertEquals(0, holderJoin.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(0, otherJoin.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(expectedHolder, result(holderFactory, context));
+                }
+                Assert.assertEquals(0, db.getBusyReaderCount());
+            }
+        }, configuration, LOG));
     }
 
     // Walking joins on three threads at once, whose frames all go out through the one shard's reduce

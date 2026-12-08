@@ -56,6 +56,7 @@ import io.questdb.griffin.engine.groupby.StreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByAtom;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
@@ -1074,6 +1075,22 @@ public class StreamGroupByTest extends AbstractCairoTest {
     @Test
     public void testPartlyReadFilterLeavesShardFree() throws Exception {
         assertPartlyReadLeavesShardFree("SELECT * FROM t WHERE x > 0", null);
+    }
+
+    @Test
+    public void testPartlyReadInnerHashJoinLeavesShardFree() throws Exception {
+        assertPartlyReadLeavesShardFree(
+                "SELECT t.ts, t.x, p.price FROM t JOIN p ON t.x = p.price",
+                AsyncHashJoinRecordCursorFactory.class
+        );
+    }
+
+    @Test
+    public void testPartlyReadLeftHashJoinLeavesShardFree() throws Exception {
+        assertPartlyReadLeavesShardFree(
+                "SELECT t.ts, t.x, p.price FROM t LEFT JOIN p ON t.x = p.price",
+                AsyncHashJoinRecordCursorFactory.class
+        );
     }
 
     @Test
@@ -4624,6 +4641,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
             context.setStreamGroupByEnabled(false);
             final String expected = compileAndRead(compiler, context, sql);
             context.setStreamGroupByEnabled(true);
+            context.setParallelHashJoinEnabled(true);
             context.setParallelHorizonJoinEnabled(true);
             context.setParallelWindowJoinEnabled(true);
             try (

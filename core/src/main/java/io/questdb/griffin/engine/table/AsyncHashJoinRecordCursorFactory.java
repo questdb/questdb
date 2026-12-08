@@ -44,7 +44,6 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.mp.SCSequence;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -120,7 +119,6 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     private static volatile long firstTaskRowsForTesting = FIRST_TASK_ROWS;
     @TestOnly
     private static volatile long lastFirstWindowRowsForTesting = -1;
-    private final SCSequence collectSubSeq = new SCSequence();
     private final int workerCount;
     private UnorderedPageFrameSequence<HashJoinBuildRoundAtom> buildRounds;
     private AsyncHashJoinRecordCursor cursor;
@@ -284,7 +282,7 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
             final HashJoinInput probeInput = isSwapped ? rightInput : leftInput;
             final PageFrameCursor probeCursor = atom.ofOrientation(isSwapped);
             // The sequence owns the probe scan from here on, whether this returns or throws.
-            frameSequence.of(probeCursor, probeInput.getMetadata(), executionContext, collectSubSeq);
+            frameSequence.of(probeCursor, probeInput.getMetadata(), executionContext, null);
             cursor.of(frameSequence, buildRounds, circuitBreaker, limitRows);
             return cursor;
         } catch (Throwable th) {
@@ -300,6 +298,15 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     @TestOnly
     public int getDispatchedFrameCount() {
         return frameSequence.getDispatchedFrameCount();
+    }
+
+    /**
+     * The probe frames that the owner reduced locally because the reduce shard had no room for
+     * them, since the last execution's cursor opened or went back to the top.
+     */
+    @TestOnly
+    public int getLocallyReducedFrameCount() {
+        return frameSequence.getLocalReduceCount();
     }
 
     /**
