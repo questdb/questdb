@@ -5436,6 +5436,47 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCursorFunctionRejectedInAggregation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_sb (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_sb VALUES ('2024-01-01T00:00:00.000000Z', 1), ('2024-01-01T01:00:00.000000Z', 2)");
+
+            assertQuery("SELECT x, count(), tables() FROM long_sequence(2) GROUP BY x")
+                    .noLeakCheck()
+                    .fails(19, "cursor function cannot be used as a column [column=tables]");
+            assertQuery("SELECT x, count(), long_sequence(2) FROM long_sequence(2) GROUP BY x")
+                    .noLeakCheck()
+                    .fails(19, "cursor function cannot be used as a column [column=long_sequence]");
+            assertQuery("SELECT x, count(), generate_series(1, 2) FROM long_sequence(2) GROUP BY x")
+                    .noLeakCheck()
+                    .fails(19, "cursor function cannot be used as a column [column=generate_series]");
+            assertQuery("SELECT count(), tables() FROM long_sequence(2)")
+                    .noLeakCheck()
+                    .fails(16, "cursor function cannot be used as a column [column=tables]");
+            assertQuery("SELECT DISTINCT x, tables() FROM long_sequence(2)")
+                    .noLeakCheck()
+                    .fails(19, "cursor function cannot be used as a column [column=tables]");
+            assertQuery("SELECT DISTINCT x, long_sequence(2) FROM long_sequence(2)")
+                    .noLeakCheck()
+                    .fails(19, "cursor function cannot be used as a column [column=long_sequence]");
+            assertQuery("SELECT ts, count(), tables() FROM t_sb SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .fails(20, "cursor function cannot be used as a column [column=tables]");
+            assertQuery("SELECT x, count(), pg_class() FROM long_sequence(2) GROUP BY x")
+                    .noLeakCheck()
+                    .fails(19, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT (pg_catalog.pg_class()).oid AS k, count() FROM long_sequence(2) GROUP BY k ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tcount
+                            1\t2
+                            1259\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testWindowSpecNonSwitchCaseRewrite() throws Exception {
         // a CASE whose WHEN is not `col = const` cannot fold to a switch, so rewriteCase
         // takes its in-place else-branch; the window-spec rewrite must apply it exactly once

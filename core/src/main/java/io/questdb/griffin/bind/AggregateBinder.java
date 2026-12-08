@@ -1646,6 +1646,10 @@ final class AggregateBinder implements Mutable {
                     expression.type == ExpressionNode.LITERAL));
             return true;
         }
+        final BindScope.CursorScope cursor = scope.cursorOrNull();
+        if (cursor != null && cursor.nodes.indexOf(expression) >= 0) {
+            throw SqlException.$(expression.position, "column must appear in GROUP BY clause or aggregate function");
+        }
         if (expression.type == ExpressionNode.LITERAL) {
             if (!ctx.functionBinder.isOuterColumn(expression, groupingScope(ctx, aggregate), sourceAlias(source))) {
                 throw SqlException.$(expression.position, "column must appear in GROUP BY clause or aggregate function");
@@ -1972,6 +1976,9 @@ final class AggregateBinder implements Mutable {
                 }
             } else {
                 BoundExpression bound = bindAggregateOutput(expression, source, aggregate, executionContext);
+                if (ColumnType.isCursor(bound.getDataType())) {
+                    throw SqlException.$(column.getAst().position, "cursor function cannot be used as a column [column=").put(column.getName()).put(']');
+                }
                 final int index = bound instanceof ColumnExpression ref ? aggregate.getOutput().getColumnIndexById(ref.getColumnId()) : -1;
                 if (index >= 0 && i < groupBy.size() && nonAggregateCount == groupBy.size() && sampleBy == null && !((ColumnExpression) bound).isDirectReference()
                         && Chars.equalsIgnoreCase(expression.token, column.getName())

@@ -35,7 +35,9 @@ public class RndLong256NFunctionFactoryTest extends AbstractCairoTest {
                 SELECT count_distinct(a) a, count_distinct(b) b
                 FROM (SELECT rnd_long256(1) a, rnd_long256(3) b FROM long_sequence(1_000))
                 """)
-                .returnsOnce("""
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
                         a\tb
                         1\t3
                         """);

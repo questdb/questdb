@@ -234,7 +234,8 @@ public class CreateViewOperationImpl implements CreateViewOperation {
         createTableOperation.validateAndUpdateMetadataFromSelect(
                 selectMetadata,
                 scanDirection,
-                TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH
+                TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH,
+                true
         );
     }
 }

@@ -27,7 +27,10 @@ package io.questdb.test.griffin.engine.join;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
@@ -7272,6 +7275,317 @@ public class LateralCorrelationTest extends AbstractCairoTest {
 
     private static String withOuterValues(String body, int k, int k2) {
         return body.replace("o.k2", Integer.toString(k2)).replace("o.k", Integer.toString(k));
+    }
+
+    @Test
+    public void testGuardedSymbolInLeftLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                    (1, 1, 'outer_a', '2024-01-01T00:00:01.000000Z'),
+                    (2, 2, 'outer_b', '2024-01-01T00:00:02.000000Z'),
+                    (3, 3, 'outer_c', '2024-01-01T00:00:03.000000Z'),
+                    (4, 4, NULL, '2024-01-01T00:00:04.000000Z')
+                    """);
+            execute("CREATE TABLE i (k INT, s SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO i VALUES
+                    (1, 'alpha', 10, '2024-01-01T00:00:01.000000Z'),
+                    (1, 'beta', 20, '2024-01-01T00:00:02.000000Z'),
+                    (1, 'alpha', 30, '2024-01-01T00:00:03.000000Z'),
+                    (2, 'beta', 40, '2024-01-01T00:00:04.000000Z')
+                    """);
+            execute("CREATE TABLE j (s SYMBOL, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO j VALUES
+                    ('alpha', 100, '2024-01-01T00:00:01.000000Z'),
+                    ('beta', 200, '2024-01-01T00:00:02.000000Z'),
+                    ('outer_a', 300, '2024-01-01T00:00:01.000000Z')
+                    """);
+            execute("CREATE TABLE r (id INT, tag INT)");
+            execute("INSERT INTO r VALUES (1, 10), (5, 50)");
+
+            final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            try {
+                for (boolean paranoia : new boolean[]{false, true}) {
+                    ParanoiaState.PLAN_PARANOIA_MODE = paranoia;
+
+                    // 1. Scalar aggregate first/last/mode + outer SYMBOL + ON predicate + LIMIT 1
+                    final String baseSql = """
+                            SELECT o.id, lat.g
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            """;
+                    final String baseOracle = """
+                            SELECT o.id, lat.g
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s::VARCHAR) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            """;
+
+                    // Bare SELECT: verify getSymbolTable() and newSymbolTable() work on guarded SYMBOL
+                    try (RecordCursorFactory factory = select(baseSql)) {
+                        Assert.assertEquals(ColumnType.SYMBOL, factory.getMetadata().getColumnType(1));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final SymbolTable st = cursor.getSymbolTable(1);
+                            Assert.assertNotNull(st);
+                            final SymbolTable cloned = cursor.newSymbolTable(1);
+                            Assert.assertNotNull(cloned);
+                            final Record rec = cursor.getRecord();
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                final int symKey = rec.getInt(1);
+                                final CharSequence symVal = rec.getSymA(1);
+                                if (symVal == null) {
+                                    Assert.assertEquals(SymbolTable.VALUE_IS_NULL, symKey);
+                                } else {
+                                    Assert.assertEquals(symVal.toString(), st.valueOf(symKey).toString());
+                                    Assert.assertEquals(symVal.toString(), cloned.valueOf(symKey).toString());
+                                }
+                                rows++;
+                            }
+                            Assert.assertEquals(4, rows);
+                        }
+                    }
+
+                    // ORDER BY guarded SYMBOL
+                    assertSqlCursors(
+                            baseOracle + " ORDER BY lat.g, o.id",
+                            "SELECT id, g::VARCHAR g FROM (" + baseSql + " ORDER BY lat.g, o.id)"
+                    );
+                    assertQuery(baseSql + " ORDER BY lat.g, o.id")
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tg
+                                    3\t
+                                    4\t
+                                    1\talpha
+                                    2\tbeta
+                                    """);
+
+                    // GROUP BY guarded SYMBOL
+                    assertQuery("""
+                            SELECT lat.g, count() n
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            GROUP BY lat.g
+                            ORDER BY lat.g
+                            """)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    g\tn
+                                    \t2
+                                    alpha\t1
+                                    beta\t1
+                                    """);
+
+                    // DISTINCT guarded SYMBOL
+                    assertQuery("""
+                            SELECT DISTINCT lat.g
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT last(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            ORDER BY lat.g
+                            """)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    g
+                                    
+                                    alpha
+                                    beta
+                                    """);
+
+                    // mode(i.s) + JOIN on guarded SYMBOL
+                    assertQuery("""
+                            SELECT o.id, lat.g, j.w
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT mode(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            JOIN j ON j.s = lat.g
+                            ORDER BY o.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tg\tw
+                                    1\talpha\t100
+                                    2\tbeta\t200
+                                    """);
+
+                    // Keyed WINDOW JOIN over guarded SYMBOL
+                    assertQuery("""
+                            SELECT m.id, m.g, sum(j.w) sw
+                            FROM (
+                                SELECT o.id, o.ts, lat.g
+                                FROM o
+                                LEFT JOIN LATERAL (
+                                    SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                                ) lat ON lat.c > 0
+                            ) m
+                            WINDOW JOIN j ON m.g = j.s
+                            RANGE BETWEEN 10 SECONDS PRECEDING AND 10 SECONDS FOLLOWING
+                            ORDER BY m.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tg\tsw
+                                    1\talpha\t100
+                                    2\tbeta\t200
+                                    3\t\tnull
+                                    4\t\tnull
+                                    """);
+
+                    // WHERE lat.g = 'alpha', WHERE lat.g IS NOT NULL (unselected!), SELECT lat.g = 'alpha', IN
+                    assertQuery("""
+                            SELECT o.id, lat.g
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            WHERE lat.g = 'alpha'
+                            ORDER BY o.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tg
+                                    1\talpha
+                                    """);
+
+                    assertQuery("""
+                            SELECT o.id
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            WHERE lat.g IS NOT NULL
+                            ORDER BY o.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id
+                                    1
+                                    2
+                                    """);
+
+                    assertQuery("""
+                            SELECT o.id, lat.g = 'alpha' is_a
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            ORDER BY o.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tis_a
+                                    1\ttrue
+                                    2\tfalse
+                                    3\tfalse
+                                    4\tfalse
+                                    """);
+
+                    assertQuery("""
+                            SELECT o.id, lat.g
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            WHERE lat.g IN ('alpha', 'beta')
+                            ORDER BY o.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tg
+                                    1\talpha
+                                    2\tbeta
+                                    """);
+
+                    // LIMIT 1 with outer SYMBOL + lifted ::SYMBOL + later RIGHT JOIN / FULL JOIN
+                    assertQuery("""
+                            SELECT o.id, lat.g, lat.lifted, r.tag
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT o.s g, ('p_' || o.id)::SYMBOL lifted
+                                FROM i
+                                WHERE i.k = o.k
+                                ORDER BY i.v DESC
+                                LIMIT 1
+                            ) lat ON true
+                            RIGHT JOIN r ON r.id = o.id
+                            ORDER BY r.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tg\tlifted\ttag
+                                    1\touter_a\tp_1\t10
+                                    null\t\t\t50
+                                    """);
+
+                    assertQuery("""
+                            SELECT o.id, lat.g, r.tag
+                            FROM o
+                            LEFT JOIN LATERAL (
+                                SELECT first(i.s) g, count() c FROM i WHERE i.k = o.k
+                            ) lat ON lat.c > 0
+                            FULL JOIN r ON r.id = o.id
+                            ORDER BY o.id, r.id
+                            """)
+                            .noLeakCheck()
+                            .returns("""
+                                    id\tg\ttag
+                                    null\t\t50
+                                    1\talpha\t10
+                                    2\tbeta\tnull
+                                    3\t\tnull
+                                    4\t\tnull
+                                    """);
+
+                    // FULL JOIN inside lateral referencing outer SYMBOL (OuterJoinCarriers.split)
+                    final String fullCarrierSql = """
+                            SELECT o.id, lat.ov, count() n
+                            FROM o
+                            CROSS JOIN LATERAL (
+                                SELECT o.s ov
+                                FROM i FULL JOIN j ON i.s = j.s AND j.s = o.s
+                            ) lat
+                            GROUP BY o.id, lat.ov
+                            ORDER BY o.id
+                            """;
+                    final String fullCarrierOracle = """
+                            SELECT o.id, lat.ov, count() n
+                            FROM o
+                            CROSS JOIN LATERAL (
+                                SELECT o.s::VARCHAR ov
+                                FROM i FULL JOIN j ON i.s = j.s AND j.s = o.s::VARCHAR
+                            ) lat
+                            GROUP BY o.id, lat.ov
+                            ORDER BY o.id
+                            """;
+                    assertSqlCursors(fullCarrierOracle, "SELECT id, ov::VARCHAR ov, n FROM (" + fullCarrierSql + ")");
+                    assertQuery(fullCarrierSql)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    id\tov\tn
+                                    1\touter_a\t7
+                                    2\touter_b\t7
+                                    3\touter_c\t7
+                                    4\t\t7
+                                    """);
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
+            }
+        });
     }
 
     private void assertCarrierWidths(SqlCompilerImpl compiler, String sql, String rows, int fullCount, boolean hasWrapper, boolean hasOutputs, boolean isFullFat) throws Exception {

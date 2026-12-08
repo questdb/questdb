@@ -442,6 +442,61 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
         createPartitionedTableAtomicAsSelectWithOrderBy("");
     }
 
+    @Test
+    public void testNonPersistedColumnsRejectedInCreateTableViewAndMatView() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_mv (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_mv VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            assertQuery("CREATE TABLE bad_t AS (SELECT x, count(), tables() FROM long_sequence(2) GROUP BY x)")
+                    .noLeakCheck()
+                    .fails(42, "cursor function cannot be used as a column [column=tables]");
+            Assert.assertNull(engine.getTableTokenIfExists("bad_t"));
+
+            assertQuery("CREATE TABLE bad_rec AS (SELECT x, pg_catalog.pg_class() r FROM long_sequence(2))")
+                    .noLeakCheck()
+                    .fails(0, "cannot create RECORD-type column [column=r]");
+            Assert.assertNull(engine.getTableTokenIfExists("bad_rec"));
+
+            assertQuery("CREATE TABLE bad_iv AS (SELECT x, interval('2024-01-01', '2024-01-02') iv FROM long_sequence(2))")
+                    .noLeakCheck()
+                    .fails(0, "cannot create INTERVAL-type column [column=iv]");
+            Assert.assertNull(engine.getTableTokenIfExists("bad_iv"));
+
+            assertQuery("CREATE VIEW bad_v AS (SELECT x, count(), tables() FROM long_sequence(2) GROUP BY x)")
+                    .noLeakCheck()
+                    .fails(41, "cursor function cannot be used as a column [column=tables]");
+            Assert.assertNull(engine.getTableTokenIfExists("bad_v"));
+
+            assertQuery("CREATE VIEW bad_v_rec AS (SELECT x, pg_catalog.pg_class() r FROM long_sequence(2))")
+                    .noLeakCheck()
+                    .fails(0, "cannot create RECORD-type column [column=r]");
+            Assert.assertNull(engine.getTableTokenIfExists("bad_v_rec"));
+
+            assertQuery("CREATE MATERIALIZED VIEW bad_mv AS (SELECT ts, count(), tables() FROM base_mv SAMPLE BY 1h) PARTITION BY DAY")
+                    .noLeakCheck()
+                    .fails(56, "cursor function cannot be used as a column [column=tables]");
+            Assert.assertNull(engine.getTableTokenIfExists("bad_mv"));
+
+            assertQuery("CREATE MATERIALIZED VIEW bad_mv_iv AS (SELECT ts, count(), interval('2024-01-01', '2024-01-02') iv FROM base_mv SAMPLE BY 1h) PARTITION BY DAY")
+                    .noLeakCheck()
+                    .fails(0, "cannot create INTERVAL-type column [column=iv]");
+            Assert.assertNull(engine.getTableTokenIfExists("bad_mv_iv"));
+
+            execute("CREATE VIEW v_null AS (SELECT NULL n, x FROM long_sequence(2))");
+            Assert.assertNotNull(engine.getTableTokenIfExists("v_null"));
+            assertQuery("SELECT * FROM v_null ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            n\tx
+                            null\t1
+                            null\t2
+                            """);
+        });
+    }
+
     private void createPartitionedTableAsSelectWithOrderBy(String orderByClause) throws Exception {
         assertMemoryLeak(() -> {
             createSrcTable();

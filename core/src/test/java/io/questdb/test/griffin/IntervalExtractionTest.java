@@ -1079,6 +1079,137 @@ public class IntervalExtractionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testInSubMicrosecondTimestampBesideTickInterval() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_in_sub (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_in_sub VALUES
+                    (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T12:00:00.000000Z', '2024-01-01T12:00:00.000000Z'),
+                    (3, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                    (4, '2024-01-02T12:00:00.000000Z', '2024-01-02T12:00:00.000000Z'),
+                    (5, '2024-01-03T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z')
+                    """);
+
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass == 1) {
+                    execute("ALTER TABLE t_in_sub CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
+                }
+
+                // Sub-microsecond constant beside a single tick interval must not truncate to 2024-01-01T00:00:00.000000Z
+                final String subIn = "SELECT id FROM t_in_sub WHERE ts IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d') ORDER BY id";
+                final String subInOracle = "SELECT id FROM t_in_sub WHERE ts2 IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d') ORDER BY id";
+                assertSqlCursors(subInOracle, subIn);
+                assertQuery(subIn)
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                3
+                                4
+                                """);
+
+                final String subNotIn = "SELECT id FROM t_in_sub WHERE ts NOT IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d') ORDER BY id";
+                final String subNotInOracle = "SELECT id FROM t_in_sub WHERE ts2 NOT IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d') ORDER BY id";
+                assertSqlCursors(subNotInOracle, subNotIn);
+                assertQuery(subNotIn)
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                1
+                                2
+                                5
+                                """);
+
+                // Exact microsecond nanosecond-spelled constant beside a single tick interval must still match id=1
+                final String exactIn = "SELECT id FROM t_in_sub WHERE ts IN ('2024-01-01T00:00:00.000000000Z', '2024-01-02;1d') ORDER BY id";
+                final String exactInOracle = "SELECT id FROM t_in_sub WHERE ts2 IN ('2024-01-01T00:00:00.000000000Z', '2024-01-02;1d') ORDER BY id";
+                assertSqlCursors(exactInOracle, exactIn);
+                assertQuery(exactIn)
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                1
+                                3
+                                4
+                                """);
+
+                final String exactNotIn = "SELECT id FROM t_in_sub WHERE ts NOT IN ('2024-01-01T00:00:00.000000000Z', '2024-01-02;1d') ORDER BY id";
+                final String exactNotInOracle = "SELECT id FROM t_in_sub WHERE ts2 NOT IN ('2024-01-01T00:00:00.000000000Z', '2024-01-02;1d') ORDER BY id";
+                assertSqlCursors(exactNotInOracle, exactNotIn);
+                assertQuery(exactNotIn)
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                2
+                                5
+                                """);
+            }
+
+            // Mixed TIMESTAMP / TIMESTAMP_NS UNION ALL with sub-microsecond IN and NOT IN
+            execute("CREATE TABLE t_in_ns (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_in_ns VALUES
+                    (10, '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z'),
+                    (11, '2024-01-01T00:00:00.000000100Z', '2024-01-01T00:00:00.000000100Z'),
+                    (12, '2024-01-02T00:00:00.000000000Z', '2024-01-02T00:00:00.000000000Z')
+                    """);
+            final String unionIn = """
+                    SELECT id FROM (
+                        SELECT id, ts FROM t_in_sub
+                        UNION ALL
+                        SELECT id, ts FROM t_in_ns
+                    ) WHERE ts IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d')
+                    ORDER BY id
+                    """;
+            final String unionInOracle = """
+                    SELECT id FROM (
+                        SELECT id, ts2 FROM t_in_sub
+                        UNION ALL
+                        SELECT id, ts2 FROM t_in_ns
+                    ) WHERE ts2 IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d')
+                    ORDER BY id
+                    """;
+            assertSqlCursors(unionInOracle, unionIn);
+            assertQuery(unionIn)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            3
+                            4
+                            11
+                            12
+                            """);
+
+            final String unionNotIn = """
+                    SELECT id FROM (
+                        SELECT id, ts FROM t_in_sub
+                        UNION ALL
+                        SELECT id, ts FROM t_in_ns
+                    ) WHERE ts NOT IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d')
+                    ORDER BY id
+                    """;
+            final String unionNotInOracle = """
+                    SELECT id FROM (
+                        SELECT id, ts2 FROM t_in_sub
+                        UNION ALL
+                        SELECT id, ts2 FROM t_in_ns
+                    ) WHERE ts2 NOT IN ('2024-01-01T00:00:00.0000001Z', '2024-01-02;1d')
+                    ORDER BY id
+                    """;
+            assertSqlCursors(unionNotInOracle, unionNotIn);
+            assertQuery(unionNotIn)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            2
+                            5
+                            10
+                            """);
+        });
+    }
+
     private static String epoch(long value, boolean isNanos) {
         final long unit = isNanos ? 1_000_000_000L : 1_000_000L;
         final long seconds = value / unit;

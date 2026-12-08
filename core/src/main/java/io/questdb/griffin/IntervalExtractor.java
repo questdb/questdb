@@ -633,6 +633,12 @@ public final class IntervalExtractor implements Mutable {
                         isIntrinsicFalse |= intervals.isEmptySet();
                         return null;
                     }
+                    if (!isExactTimestampElement(constant)) {
+                        if (!negated) {
+                            intersectEmpty();
+                        }
+                        return null;
+                    }
                     final long value = timestampValue(constant);
                     if (negated) {
                         intervals.subtractInterval(value, value);
@@ -674,10 +680,15 @@ public final class IntervalExtractor implements Mutable {
             }
         }
         points.clear();
+        boolean hasMatchable = false;
         for (int i = count - 1; i > 0; i--) {
             final ConstantExpression constant = (ConstantExpression) predicate.argumentAt(i);
             final LongList elementIntervals = elementIntervals(constant);
             final boolean isInterval = elementIntervals != null;
+            if (!isInterval && !isExactTimestampElement(constant)) {
+                continue;
+            }
+            hasMatchable = true;
             if (negated) {
                 if (isInterval) {
                     intervals.subtractIntervals(elementIntervals);
@@ -693,7 +704,13 @@ public final class IntervalExtractor implements Mutable {
                 points.add(timestampValue(constant));
             }
         }
-        intervals.unionPoints(points);
+        if (!negated) {
+            if (!hasMatchable) {
+                intersectEmpty();
+            } else {
+                intervals.unionPoints(points);
+            }
+        }
         isIntrinsicFalse |= intervals.isEmptySet();
         return null;
     }
@@ -1036,6 +1053,17 @@ public final class IntervalExtractor implements Mutable {
         return (expression instanceof ConstantExpression || (expression.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0)
                 && (type == ColumnType.TIMESTAMP || type == ColumnType.INT || type == ColumnType.LONG
                 || type == ColumnType.SHORT || type == ColumnType.BYTE || type == ColumnType.NULL);
+    }
+
+    private boolean isExactTimestampElement(ConstantExpression constant) {
+        final int type = constant.getDataType();
+        if (!ColumnType.isTimestamp(type) || type == timestampType || constant.getLongValue() == Numbers.LONG_NULL) {
+            return true;
+        }
+        final long value = constant.getLongValue();
+        return ColumnType.isTimestampNano(timestampType)
+                ? value >= Long.MIN_VALUE / Micros.MICRO_NANOS && value <= Long.MAX_VALUE / Micros.MICRO_NANOS
+                : value % Micros.MICRO_NANOS == 0;
     }
 
     private boolean isTimestampPoint(ColumnExpression column, BoundExpression bound, int timestampColumnId, int timestampType) {

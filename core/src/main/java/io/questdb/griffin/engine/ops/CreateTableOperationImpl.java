@@ -719,6 +719,15 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             int scanDirection,
             int maxColumnNameLength
     ) throws SqlException {
+        validateAndUpdateMetadataFromSelect(metadata, scanDirection, maxColumnNameLength, false);
+    }
+
+    void validateAndUpdateMetadataFromSelect(
+            RecordMetadata metadata,
+            int scanDirection,
+            int maxColumnNameLength,
+            boolean isView
+    ) throws SqlException {
         // This method must only be called in case of "create-as-select".
         // Here we remap data keyed on column names (from cast maps) to
         // data keyed on column index. We assume that "columnBits" are free to use
@@ -816,16 +825,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                 parquetEncodingConfig = augMeta.getParquetEncodingConfig();
             } else {
                 columnType = metadata.getColumnType(i);
-                if (ColumnType.isNull(columnType) && tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT) {
-                    // A Parquet export writes a bare NULL as a STRING column of NULLs, as its other
-                    // modes do, see HybridColumnMaterializer. The row copier leaves the column out,
-                    // and the writer fills it with NULL.
-                    columnType = ColumnType.STRING;
-                } else if (ColumnType.isNull(columnType)) {
-                    throw SqlException
-                            .$(0, "cannot create NULL-type column, please use type cast, e.g. ")
-                            .put(columnName).put("::").put("type");
-                }
                 symbolCapacity = this.defaultSymbolCapacity;
                 symbolCacheFlag = true;
                 indexType = IndexType.NONE;
@@ -839,11 +838,33 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                         : 0;
             }
 
+            if (ColumnType.isNull(columnType)) {
+                if (tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT) {
+                    // A Parquet export writes a bare NULL as a STRING column of NULLs, as its other
+                    // modes do, see HybridColumnMaterializer. The row copier leaves the column out,
+                    // and the writer fills it with NULL.
+                    columnType = ColumnType.STRING;
+                } else if (!isView) {
+                    throw SqlException
+                            .$(0, "cannot create NULL-type column, please use type cast, e.g. ")
+                            .put(columnName).put("::").put("type");
+                }
+            }
+
             if (ColumnType.isUndefinedArray(columnType)) {
                 final int nDims = Math.max(ColumnType.decodeWeakArrayDimensionality(columnType), 1);
                 throw SqlException
                         .$(0, "cannot create untyped array column, please use type cast, e.g. ")
                         .put(columnName).put("::").put(ColumnType.nameOf(ColumnType.encodeArrayType(ColumnType.DOUBLE, nDims)));
+            }
+
+            if (isView ? ColumnType.sizeOf(columnType) < 0 : !ColumnType.isPersisted(ColumnType.tagOf(columnType))) {
+                throw SqlException
+                        .$(0, "cannot create ")
+                        .put(ColumnType.nameOf(columnType))
+                        .put("-type column [column=")
+                        .put(columnName)
+                        .put(']');
             }
 
             if (!ColumnType.isSymbol(columnType) && IndexType.isIndexed(indexType)) {

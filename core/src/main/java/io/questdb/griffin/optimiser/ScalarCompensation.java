@@ -399,7 +399,11 @@ final class ScalarCompensation implements Mutable {
     }
 
     private BoundExpression guarded(BoundExpression condition, BoundExpression value, OutputSchema input, int position) throws SqlException {
-        return ctx.caseWhen(condition, value, planNodes.constants.next().ofNull(position), input, position);
+        final BoundExpression result = ctx.caseWhen(condition, value, planNodes.constants.next().ofNull(position), input, position);
+        if (ColumnType.isSymbol(value.getDataType()) && !ColumnType.isSymbol(result.getDataType())) {
+            return context.bindCall("cast", position, result, planNodes.types.next().of(ColumnType.SYMBOL, position), input);
+        }
+        return result;
     }
 
     private boolean isWrappedScalarColumn(BoundExpression expression, LogicalPlan input) {
