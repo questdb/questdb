@@ -53,13 +53,13 @@ final class PostingSidecarSource implements QuietCloseable {
         try {
             GenericRecordMetadata metadata = new GenericRecordMetadata();
             for (int i = 0; i < indices.size(); i++) {
-                // A removed cover has index -1 and no sidecar to read; the reader skips it without metadata.
-                // Two removed covers would otherwise clash on the same column name.
-                if (indices.getQuick(i) < 0) {
+                int writerIndex = indices.getQuick(i);
+                // A removed cover (-1) keeps its slot, but the reader never maps it to a column.
+                if (writerIndex < 0) {
                     continue;
                 }
-                metadata.add(new TableColumnMetadata("c" + indices.getQuick(i), types.getQuick(i),
-                        IndexType.NONE, 0, false, null, indices.getQuick(i), false));
+                metadata.add(new TableColumnMetadata("c" + writerIndex, types.getQuick(i),
+                        IndexType.NONE, 0, false, null, writerIndex, false));
             }
             reader = new PostingIndexFwdReader(configuration, path, name, columnTxn, 0, 0, metadata, versions, 0);
         } catch (Throwable th) {
