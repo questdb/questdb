@@ -281,26 +281,66 @@ pub fn append_key_from(
     aux: Option<&[u8]>,
     row: usize,
 ) -> CoreResult<()> {
+    let appended = append_key_from_bounded(out, ty, data, aux, row, usize::MAX)?;
+    debug_assert!(appended);
+    Ok(())
+}
+
+/// As [`append_key_from`], returning `Ok(false)` without modifying `out` when appending the key
+/// would push `out.len()` past `max_len`.
+pub fn append_key_from_bounded(
+    out: &mut Vec<u8>,
+    ty: ColumnType,
+    data: &[u8],
+    aux: Option<&[u8]>,
+    row: usize,
+    max_len: usize,
+) -> CoreResult<bool> {
     if let Some(width) = ty.tag().fixed_size() {
         let bytes = range(data, row.checked_mul(width), width)?;
+        if out.len().saturating_add(bytes.len()) > max_len {
+            return Ok(false);
+        }
         append_fixed(out, ty, bytes);
-        return Ok(());
+        return Ok(true);
     }
     let (length, bytes) = read_variable(ty, data, aux, row)?;
+    if out.len().saturating_add(8).saturating_add(bytes.len()) > max_len {
+        return Ok(false);
+    }
     append_variable(out, length, bytes);
-    Ok(())
+    Ok(true)
 }
 
 /// Appends the key bytes of a NULL, as a column top reads.
 pub fn append_null_key(out: &mut Vec<u8>, ty: ColumnType) -> CoreResult<()> {
+    let appended = append_null_key_bounded(out, ty, usize::MAX)?;
+    debug_assert!(appended);
+    Ok(())
+}
+
+/// As [`append_null_key`], returning `Ok(false)` without modifying `out` when appending the NULL
+/// key would push `out.len()` past `max_len`.
+pub fn append_null_key_bounded(
+    out: &mut Vec<u8>,
+    ty: ColumnType,
+    max_len: usize,
+) -> CoreResult<bool> {
     match ty.tag() {
         ColumnTypeTag::String | ColumnTypeTag::Binary | ColumnTypeTag::Varchar => {
+            if out.len().saturating_add(8) > max_len {
+                return Ok(false);
+            }
             append_variable(out, -1, &[]);
-            Ok(())
+            Ok(true)
         }
         _ => {
-            append_fixed(out, ty, null_fixed_bytes(ty)?);
-            Ok(())
+            let bytes = null_fixed_bytes(ty)?;
+            if out.len().saturating_add(bytes.len()) > max_len {
+                return Ok(false);
+            }
+            append_fixed(out, ty, bytes);
+            Ok(true)
         }
     }
 }

@@ -26,9 +26,9 @@
 
 use crate::parquet::error::ParquetResult;
 use crate::parquet_metadata::convert::RowGroupDedupSort;
-use crate::parquet_metadata::types::DEDUP_SORT_VERSION_UNSET;
+use crate::parquet_metadata::types::{DEDUP_SORT_VERSION_UNSET, MAX_DEDUP_SORT_KEY_BYTES};
 use crate::parquet_write::schema::{Column, Partition};
-use qdb_core::dedup_key::{append_key_from, append_null_key, DedupKeyColumn};
+use qdb_core::dedup_key::{append_key_from_bounded, append_null_key_bounded, DedupKeyColumn};
 use std::cmp::Ordering;
 
 #[cfg(test)]
@@ -290,7 +290,8 @@ fn resolve_keys(
 }
 
 /// The dedup key of row `row` of `partition`, from its columns with ids `key_ids`, in that order.
-/// `None` when a key column is not in the partition.
+/// `None` when a key column is not in the partition or the encoded key exceeds
+/// [`MAX_DEDUP_SORT_KEY_BYTES`].
 pub fn partition_row_key(
     partition: &Partition,
     key_ids: &[i32],
@@ -301,7 +302,8 @@ pub fn partition_row_key(
 }
 
 /// Appends the dedup key of row `row` of `partition` to `key`, see [`partition_row_key`]. False
-/// when a key column is not in the partition.
+/// when a key column is not in the partition or the encoded key would exceed
+/// [`MAX_DEDUP_SORT_KEY_BYTES`].
 fn append_partition_row_key(
     key: &mut Vec<u8>,
     partition: &Partition,
@@ -312,14 +314,20 @@ fn append_partition_row_key(
         let Some(column) = partition.columns.iter().find(|column| column.id == id) else {
             return Ok(false);
         };
-        append_column_key(key, column, row)?;
+        if !append_column_key(key, column, row)? {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
 
-fn append_column_key(key: &mut Vec<u8>, column: &Column, row: usize) -> ParquetResult<()> {
+fn append_column_key(key: &mut Vec<u8>, column: &Column, row: usize) -> ParquetResult<bool> {
     if row < column.column_top {
-        append_null_key(key, column.data_type)?;
+        Ok(append_null_key_bounded(
+            key,
+            column.data_type,
+            MAX_DEDUP_SORT_KEY_BYTES,
+        )?)
     } else {
         let aux = column
             .data_type
@@ -327,15 +335,15 @@ fn append_column_key(key: &mut Vec<u8>, column: &Column, row: usize) -> ParquetR
             .fixed_size()
             .is_none()
             .then_some(column.secondary_data);
-        append_key_from(
+        Ok(append_key_from_bounded(
             key,
             column.data_type,
             column.primary_data,
             aux,
             row - column.column_top,
-        )?;
+            MAX_DEDUP_SORT_KEY_BYTES,
+        )?)
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -343,6 +351,7 @@ mod tests {
     use super::*;
     use crate::parquet_write::schema::ParquetEncodingConfig;
     use qdb_core::col_type::{ColumnType, ColumnTypeTag};
+    use qdb_core::dedup_key::{append_key_from, append_null_key};
 
     fn column(id: i32, tag: ColumnTypeTag, top: usize, data: &'static [u8]) -> Column {
         Column {
@@ -1480,5 +1489,37 @@ mod tests {
             let actual = is_dedup_key_ordered(&segments, &key_ids).unwrap();
             assert_eq!(actual, expected, "seed={seed:#x}, case={case}");
         }
+    }
+
+    #[test]
+    fn row_group_dedup_sort_caps_oversized_varchar_key() {
+        // Variable key encoding adds an 8-byte length prefix.
+        let at_limit = vec![b'a'; MAX_DEDUP_SORT_KEY_BYTES - 8];
+        let over_limit = vec![b'b'; MAX_DEDUP_SORT_KEY_BYTES - 7];
+
+        let p_ok = Partition {
+            table: "t".to_owned(),
+            columns: vec![
+                timestamps(le_bytes([1, 2])),
+                varchar_col(1, 0, &[Some(&at_limit), Some(&at_limit)]),
+            ],
+        };
+        let ok = row_group_dedup_sort(5, &p_ok, &[1], 0, 2).unwrap();
+        assert_eq!(ok.version, 5);
+        assert!(ok.keys.is_some());
+        let (first, last) = ok.keys.unwrap();
+        assert_eq!(first.len(), MAX_DEDUP_SORT_KEY_BYTES);
+        assert_eq!(last.len(), MAX_DEDUP_SORT_KEY_BYTES);
+
+        let p_over = Partition {
+            table: "t".to_owned(),
+            columns: vec![
+                timestamps(le_bytes([1, 2])),
+                varchar_col(1, 0, &[Some(b"small"), Some(&over_limit)]),
+            ],
+        };
+        let omitted = row_group_dedup_sort(5, &p_over, &[1], 0, 2).unwrap();
+        assert_eq!(omitted.version, 5);
+        assert_eq!(omitted.keys, None);
     }
 }

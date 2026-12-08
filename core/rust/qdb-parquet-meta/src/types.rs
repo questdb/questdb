@@ -84,6 +84,12 @@ pub const DEDUP_SORT_VERSION_UNSET: i64 = -1;
 /// forcing a multi-gigabyte allocation.
 pub const MAX_SCRATCHPAD_SIZE: usize = 1 << 20;
 
+/// Maximum encoded byte length of a single row-group boundary dedup key (first
+/// or last) stored in `_pm`. Longer keys are omitted so `_pm` stays bounded on
+/// large VARCHAR/STRING/BINARY dedup keys; only tied-timestamp boundaries next
+/// to such a row group fall back to sorting.
+pub const MAX_DEDUP_SORT_KEY_BYTES: usize = 4096;
+
 /// Apply-time `seqTxn` stamped into the `_pm` footer's SEQ_TXN section.
 /// `-1` is the unset sentinel. Serde deserialization accepts only this sentinel
 /// or a non-negative sequence number.
@@ -262,10 +268,16 @@ impl FooterFeatureFlags {
     /// length])*]`.
     pub const SCRATCHPAD_BIT: u64 = 1 << 1;
 
-    /// Per-row-group dedup sort versions: `[i64; row_group_count]`. Entry `i` is the table's
-    /// dedup version (`_meta` offset 64) whose keys sort the rows of row group `i` within
-    /// each designated timestamp, in column id order with WAL apply's physical comparisons.
-    /// [`DEDUP_SORT_VERSION_UNSET`] makes no claim. Absent means every entry is unset.
+    /// Per-row-group dedup sort section:
+    /// `[u32 key_offset_shifted; row_group_count][i64 version; row_group_count]`
+    /// (fixed `12 * row_group_count` bytes). Entry `i`'s `version` is the table's
+    /// dedup version (`_meta` offset 64) whose keys sort the rows of row group `i`
+    /// within each designated timestamp, in column id order with WAL apply's
+    /// physical comparisons (`DEDUP_SORT_VERSION_UNSET` makes no claim).
+    /// Non-zero `key_offset_shifted` shifts left by `BLOCK_ALIGNMENT_SHIFT` to an
+    /// 8-byte-aligned `[u32 first_len][u32 last_len][first][last]` entry written
+    /// once in row group `i`'s out-of-line region; `0` means no keys are stored.
+    /// Absent means every entry is unset.
     pub const DEDUP_SORT_VERSION_BIT: u64 = 1 << 3;
 
     /// Required: row group `i` occupies `num_rows[i]` index rows from `index_row_lo[i]`.

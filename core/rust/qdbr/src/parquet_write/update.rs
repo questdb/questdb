@@ -7204,7 +7204,6 @@ mod tests {
         Ok((0..reader.row_group_count() as usize)
             .map(|i| {
                 reader
-                    .footer()
                     .row_group_dedup_sort_keys(i)
                     .unwrap()
                     .map(|(first, last)| (first.to_vec(), last.to_vec()))
