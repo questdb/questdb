@@ -223,6 +223,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         final GenerationFrame frame = generationFrames.getQuick(generationDepth++);
         usedFrameCount = Math.max(usedFrameCount, generationDepth);
+        final boolean isAlreadyFrozen = root.isPhysicalFrozen();
+        if (!isAlreadyFrozen) {
+            root.freezePhysicalProperties();
+        }
         try {
             frame.clear();
             projectionGenerator.setReferenceCounts(frame, root.getOutput(), 1);
@@ -232,6 +236,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(frame, th);
             throw th;
         } finally {
+            if (!isAlreadyFrozen) {
+                root.unfreezePhysicalProperties();
+            }
             generationDepth--;
         }
     }
