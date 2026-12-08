@@ -325,6 +325,62 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMidScanBaseTxnAdvanceReusesUpdatedSlotOnThirdRow() throws Exception {
+        // Protects in-place update of baseMaxTsEntries at slot/slot+1 after a mid-scan txn advance:
+        // row 2 updates the existing slot, and row 3 in the same cursor pass must read back the
+        // updated (txn, maxTs) without borrowing a third reader.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T16:30:00.000000Z"));
+            try {
+                execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T12:00:00.000000Z')");
+                drainWalQueue();
+                execute("CREATE MATERIALIZED VIEW view_m1 REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
+                execute("CREATE MATERIALIZED VIEW view_m2 REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
+                execute("CREATE MATERIALIZED VIEW view_m3 REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
+                execute("ALTER MATERIALIZED VIEW view_m1 SET REFRESH LIMIT 1 HOUR");
+                execute("ALTER MATERIALIZED VIEW view_m2 SET REFRESH LIMIT 1 HOUR");
+                execute("ALTER MATERIALIZED VIEW view_m3 SET REFRESH LIMIT 1 HOUR");
+                drainWalAndMatViewQueues();
+
+                final ReaderBorrowCounter borrows = new ReaderBorrowCounter();
+                final PoolListener previousListener = engine.getPoolListener();
+                engine.setPoolListener(borrows);
+                try (
+                        RecordCursorFactory factory = select("SELECT view_name, backfill_max_ts FROM materialized_views()");
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final Record record = cursor.getRecord();
+                    // Row 1 caches (txn1, 12:00) -> backfill_max_ts = 11:00.
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T11:00:00.000000Z"), record.getTimestamp(1));
+                    Assert.assertEquals(1, borrows.borrowsFor("base_price"));
+
+                    // Advance base_price txn mid-scan before reading rows 2 and 3.
+                    execute("INSERT INTO base_price VALUES ('a', 2.0, '2024-09-10T14:00:00.000000Z')");
+                    drainWalQueue();
+
+                    // Row 2 re-borrows and updates the existing slot in place with (txn2, 14:00).
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T13:00:00.000000Z"), record.getTimestamp(1));
+                    Assert.assertEquals(2, borrows.borrowsFor("base_price"));
+
+                    // Row 3 in the same cursor pass hits the updated slot without another borrow.
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T13:00:00.000000Z"), record.getTimestamp(1));
+                    Assert.assertEquals(2, borrows.borrowsFor("base_price"));
+
+                    Assert.assertFalse(cursor.hasNext());
+                } finally {
+                    engine.setPoolListener(previousListener);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testMonthsRefreshLimitCachesBaseReaderAndComputesBoundary() throws Exception {
         // Negative refreshLimitHoursOrMonths encodes months (-1 = 1 MONTH).
         // Guards against mistaking refreshLimitHoursOrMonths != 0 for > 0.
@@ -754,6 +810,30 @@ public class MatViewsFunctionBackfillCacheTest extends AbstractCairoTest {
                 assertTwoViewSamplerCount(
                         "base_us", "SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET '00:15'", "2024-09-10T13:15:00.000000Z",
                         "base_us", "SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET '00:15'", "2024-09-10T13:15:00.000000Z",
+                        1
+                );
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testSamplerCacheHitWithNonNullNamedTimeZoneRules() throws Exception {
+        // Protects storing cachedSamplerTzRules when non-null: two views sharing a named
+        // timezone ('America/New_York', UTC-4 in September) reuse the cached sampler.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T15:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE base_us (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_us VALUES ('a', 1.0, '2024-09-10T14:45:00.000000Z')");
+                drainWalQueue();
+
+                // Anchor min(14:45, 15:00) = 14:45 -> -1h = 13:45 UTC = 09:45 EDT ->
+                // 1d floor in America/New_York = 2024-09-10T00:00 EDT = 2024-09-10T04:00:00.000000Z.
+                assertTwoViewSamplerCount(
+                        "base_us", "SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'", "2024-09-10T04:00:00.000000Z",
+                        "base_us", "SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'", "2024-09-10T04:00:00.000000Z",
                         1
                 );
             } finally {
