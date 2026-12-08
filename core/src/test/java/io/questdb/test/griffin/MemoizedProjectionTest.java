@@ -36,6 +36,11 @@ import org.junit.Test;
  * The optimiser memoizes a projected column that the query references more than once. Tests
  * disable memoization by default, hence {@link #allowFunctionMemoization()}. Joins over such a
  * projection are in {@code TemporalJoinOverProjectionTest}.
+ * <p>
+ * Each test asserts the operator in its plan besides the memoized column. The same query returns
+ * the right rows on another route, such as the encoded sort or the window cursor that
+ * {@code cairo.sql.window.cached.light.enabled=false} selects, even with memoizers that mix the
+ * two records up, so a test that takes such a route passes without checking anything.
  */
 public class MemoizedProjectionTest extends AbstractCairoTest {
 
@@ -89,7 +94,7 @@ public class MemoizedProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT 100 - x a, a + 1 b FROM tab ORDER BY a LIMIT 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("memoize(100-x)")
+                    .withPlanContaining("Sort light lo: 3", "memoize(100-x)")
                     .returns("""
                             a\tb
                             88\t89
@@ -100,7 +105,7 @@ public class MemoizedProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT concat('k', (100 - x)::string) s, s || 'x' s1 FROM tab ORDER BY s LIMIT 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("memoize(concat(")
+                    .withPlanContaining("Sort light lo: 3", "memoize(concat(")
                     .returns("""
                             s\ts1
                             k88\tk88x
@@ -125,7 +130,7 @@ public class MemoizedProjectionTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("memoize(x%4)")
+                    .withPlanContaining("CachedWindowLight", "memoize(x%4)")
                     .returns("""
                             a\ta1\tr\tdr
                             1\t2\t3\t2
@@ -146,7 +151,7 @@ public class MemoizedProjectionTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("memoize(concat(")
+                    .withPlanContaining("CachedWindowLight", "memoize(concat(")
                     .returns("""
                             s\ts1\tr\tdr
                             k1\tk1x\t3\t2
@@ -168,7 +173,7 @@ public class MemoizedProjectionTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("memoize(x%4)")
+                    .withPlanContaining("CachedWindowLight", "memoize(x%4)")
                     .returns("""
                             p\ta\ta1\tr\tdr
                             1\t1\t2\t1\t1

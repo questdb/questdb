@@ -4319,6 +4319,48 @@ public class CopyExportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyQueryMemoizedRenamedColumnValues() throws Exception {
+        // A column that the projection renames and then references by its new name is memoized as
+        // well: y1 and w1 read y and w through memoizers although y and w are plain table columns.
+        assertMemoryLeak(() -> {
+            allowFunctionMemoization();
+            execute("CREATE TABLE memo_renamed_src (x LONG, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // a NULL between values: a memoizer must tell a NULL from a value it has yet to compute
+            execute("""
+                    INSERT INTO memo_renamed_src VALUES
+                    (1, 'v1', '2024-01-01T00:00:00.000000Z'),
+                    (2, 'v2', '2024-01-01T01:00:00.000000Z'),
+                    (NULL, NULL, '2024-01-01T02:00:00.000000Z'),
+                    (4, 'v4', '2024-01-01T03:00:00.000000Z'),
+                    (5, 'v5', '2024-01-01T04:00:00.000000Z')
+                    """);
+
+            // selecting x and v under their own names as well keeps the renames in the projection
+            final String query = """
+                    SELECT x, x y, y + 1 y1, v, v w, upper(w) w1, ts
+                    FROM memo_renamed_src
+                    """;
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlanContaining("memoize(x)", "memoize(v)");
+            assertExportMode(query, ParquetExportMode.PAGE_FRAME_BACKED);
+            copyToParquet("COPY (" + query + ") TO 'memo_renamed' WITH FORMAT PARQUET");
+            assertQuery("SELECT * FROM read_parquet('" + parquetPath("memo_renamed") + "')")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\ty\ty1\tv\tw\tw1\tts
+                            1\t1\t2\tv1\tv1\tV1\t2024-01-01T00:00:00.000000Z
+                            2\t2\t3\tv2\tv2\tV2\t2024-01-01T01:00:00.000000Z
+                            null\tnull\tnull\t\t\t\t2024-01-01T02:00:00.000000Z
+                            4\t4\t5\tv4\tv4\tV4\t2024-01-01T03:00:00.000000Z
+                            5\t5\t6\tv5\tv5\tV5\t2024-01-01T04:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testCopyQueryNestedProjectionPreservesDictionaryEncoding() throws Exception {
         // Nested virtual projections: the outer factory's base is another VRCF, not the
         // underlying reader. The per-column parquet encoding must ride through both levels
