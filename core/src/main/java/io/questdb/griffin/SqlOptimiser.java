@@ -162,6 +162,10 @@ public class SqlOptimiser implements Mutable {
     private static final byte FORWARD_REF_UNCHECKED = 0;
     private static final int JOIN_KEY_ENCODING_REJECTED = -2;
     private static final int JOIN_KEY_ENCODING_UNKNOWN = -1;
+    // Tri-state entries of nullRejectionJoinStates, see isMasterNullingJoinNullRejected()
+    private static final byte JOIN_NULL_REJECTION_NOT_REJECTED = 1;
+    private static final byte JOIN_NULL_REJECTION_REJECTED = 2;
+    private static final byte JOIN_NULL_REJECTION_UNCHECKED = 0;
     // Retained capacity of the per-level join-model column-name index, see JoinModelNameIndex
     private static final int JOIN_MODEL_NAME_INDEX_CAPACITY = 128;
     // Minimum unqualified model probes before lazily building JoinModelNameIndex
@@ -235,6 +239,9 @@ public class SqlOptimiser implements Mutable {
     private static final int NULL_REJECTION_NOT_REJECTING = 1;
     private static final int NULL_REJECTION_REJECTING_CHEAP = 2;
     private static final int NULL_REJECTION_REJECTING_EXPENSIVE = 3;
+    // Retained capacity threshold above which clear() shrinks null-rejection scratch lists
+    private static final int NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY = 256;
+    private static final int NULL_REJECTION_BITS_MAX_RETAINED_CAPACITY = NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY >>> 6;
     // Capacity of nullRejectionStateByNode, see clearNullRejectionStateByNode()
     private static final int NULL_REJECTION_STATE_MAP_CAPACITY = 16;
     private static final int NULL_REJECTION_UNCHECKED = 0;
@@ -443,13 +450,26 @@ public class SqlOptimiser implements Mutable {
     // and the NULL_REJECTION_* state of each.
     private final IntList nullRejectionCandidateModels = new IntList();
     private final IntList nullRejectionCandidateStates = new IntList();
-    // WHERE and INNER ON conjuncts of the level that may reject the NULL row of a model, collected by
-    // collectNullRejectionConjuncts(): the conjunct, the model, the position after which the conjunct
-    // filters, and the NULL_REJECTION_* state of the conjunct for that model.
-    private final IntList nullRejectionConjunctModels = new IntList();
+    // Unchecked WHERE and INNER ON conjuncts of the level that may reject the NULL row of a model.
+    // collectNullRejectionConjuncts() records each conjunct and the position after which it filters;
+    // CHEAP rejectors fold directly into nullRejectionMaxPosByModel without populating these lists.
     private final ObjList<ExpressionNode> nullRejectionConjunctNodes = new ObjList<>();
     private final IntList nullRejectionConjunctPositions = new IntList();
-    private final IntList nullRejectionConjunctStates = new IntList();
+    // Per-level null-rejection index that ensureNullRejectionIndexBuilt() populates lazily:
+    // - nullRejectionJoinStates[i]: tri-state (UNCHECKED / NOT_REJECTED / REJECTED) for master-nulling join i
+    // - nullRejectionMaxPosByModel[m]: maximum position of an already-known-rejecting conjunct on model m, or -1
+    // - nullRejectionNextCheck[i]: DSU skip pointer to the next master-nulling join >= i not yet confirmed REJECTED (or n)
+    // - nullRejectionPrefixMaxBit[1..n]: 1-indexed max-Fenwick tree over nullRejectionMaxPosByModel (only when unchecked conjuncts exist)
+    // - nullRejectionUncheckedHeads/Tails[m] + Next[u] + ModelBits: per-model FIFO lists of UNCHECKED conjuncts
+    //   in monotonically non-increasing position order, plus bitset of models with a non-empty unchecked list
+    private final ByteList nullRejectionJoinStates = new ByteList();
+    private final IntList nullRejectionMaxPosByModel = new IntList();
+    private final IntList nullRejectionNextCheck = new IntList();
+    private final IntList nullRejectionPrefixMaxBit = new IntList();
+    private final IntList nullRejectionUncheckedHeads = new IntList();
+    private final LongList nullRejectionUncheckedModelBits = new LongList(NULL_REJECTION_BITS_MAX_RETAINED_CAPACITY);
+    private final IntList nullRejectionUncheckedNext = new IntList();
+    private final IntList nullRejectionUncheckedTails = new IntList();
     // Per-level master-nulling-join anchors filled by precomputeNullingJoinAnchors for O(1) lookups.
     // By exec position: model index of the last master-nulling join strictly after it, or -1.
     private final IntList nullingAnchorByExecPos = new IntList();
@@ -622,6 +642,9 @@ public class SqlOptimiser implements Mutable {
     // see the reorder, so analyseEquals defers single-table WHERE predicates to the exec-order-aware
     // assignFilters instead of pushing them down eagerly. Filled by precomputeHasNonEquiNullingJoin.
     private boolean hasNonEquiNullingJoin;
+    // True when collectNullRejectionConjuncts() recorded at least one CHEAP or UNCHECKED candidate
+    // with filter position > modelIndex on the current join level.
+    private boolean hasNullRejectionCandidate;
     // True when moveWhereInsideSubQueries has pushed down at least one and_offset wrapper, so
     // rebuildStrandedAndOffsets may find one in a post-join filter.
     private boolean hasOptimiserAndOffsets;
@@ -631,6 +654,10 @@ public class SqlOptimiser implements Mutable {
     // True while emitKeptWholeProjection() collects the join models the columns of a projection reach, which
     // addTopDownColumn() then records rather than gives a column.
     private boolean isKeptWholeDryRun;
+    // True once ensureNullRejectionIndexBuilt() built nullRejectionPrefixMaxBit for the current join level.
+    private boolean isNullRejectionBitBuilt;
+    // True once ensureNullRejectionIndexBuilt() built nullRejectionJoinStates and nullRejectionNextCheck.
+    private boolean isNullRejectionIndexBuilt;
     // True when the execution-order anchors are valid (ordered join models are a full permutation).
     private boolean isNullingExecOrderValid;
     // True once optimiseOrderBy() has dropped the ORDER BY of a model outside the sub-queries of expressions, see
@@ -693,6 +720,11 @@ public class SqlOptimiser implements Mutable {
     private long keyMoveEdgeReads;
     // Operand type recorded by evaluateOnNullRecord() when rejectCharOperand is true (nullOnNullRowType()).
     private int lastNullProbeOperandType = ColumnType.UNDEFINED;
+    // Highest join model index (> 0) that blocks promoting an outer key on an earlier non-LEFT join
+    // (any join type outside INNER/CROSS/LEFT/RIGHT/FULL), or -1. precomputeNullingJoinAnchors() computes this.
+    private int lastOuterKeyBlockerIndex = -1;
+    // Highest join model index (> 0) with JOIN_SPLICE, or -1. precomputeNullingJoinAnchors() computes this.
+    private int lastSpliceJoinIndex = -1;
     // Cached result of the most recent column-free expression parsed by checkStableColumnFreeExpression(),
     // reused by isSafeInequalityOther() in addScanFilterCopyCandidate() to avoid reparsing the RHS.
     private ExpressionNode lastStableConstNode;
@@ -718,6 +750,9 @@ public class SqlOptimiser implements Mutable {
     // The number of NULL checks, function parses, that collectNullRejectedJoins() and isNullRejectedAfter()
     // have run over the life of the optimiser. clear() keeps it, so tests read the delta around a compile.
     private long nullRejectionChecks;
+    // The number of null-rejection conjunct / index scan steps performed over the life of the optimiser.
+    // clear() keeps it, so tests read the delta around a compile.
+    private long nullRejectionConjunctScans;
     // The execution context of the level whose join conditions optimiseJoins processes, for the NULL
     // checks of isNullRejectedAfter().
     private SqlExecutionContext nullRejectionContext;
@@ -948,14 +983,10 @@ public class SqlOptimiser implements Mutable {
         clearNullProbeColumns();
         clearNullProbeMetadata();
         clearProbeWalkScratch();
-        nullRejectedKeyedOuterJoins.clear();
-        nullRejectionCandidateModels.clear();
-        nullRejectionCandidateStates.clear();
-        nullRejectionConjunctModels.clear();
-        nullRejectionConjunctNodes.clear();
-        nullRejectionConjunctPositions.clear();
-        nullRejectionConjunctStates.clear();
+        clearNullRejectionScratch();
         clearNullRejectionStateByNode();
+        lastOuterKeyBlockerIndex = -1;
+        lastSpliceJoinIndex = -1;
         expressionNodePool.clear();
         characterStore.clear();
         tablesSoFar.clear();
@@ -1138,6 +1169,24 @@ public class SqlOptimiser implements Mutable {
     }
 
     @TestOnly
+    public long getNullRejectionConjunctScansForTesting() {
+        return nullRejectionConjunctScans;
+    }
+
+    @TestOnly
+    public int getNullRejectionScratchCapacityForTesting() {
+        return nullRejectionConjunctPositions.capacity()
+                + nullRejectionJoinStates.capacity()
+                + nullRejectionMaxPosByModel.capacity()
+                + nullRejectionNextCheck.capacity()
+                + nullRejectionPrefixMaxBit.capacity()
+                + nullRejectionUncheckedHeads.capacity()
+                + nullRejectionUncheckedModelBits.capacity()
+                + nullRejectionUncheckedNext.capacity()
+                + nullRejectionUncheckedTails.capacity();
+    }
+
+    @TestOnly
     public long getOrderingEdgeApplicationsForTesting() {
         return orderingEdgeApplications;
     }
@@ -1189,6 +1238,7 @@ public class SqlOptimiser implements Mutable {
                 + parentJoinModelsColumnTypes.getReferenceCount() + tableNullRowColumnTypes.getReferenceCount()
                 + countNonNull(probeConstNodes) + probeWalkNodes.size()
                 + nullProbeColumnIndexes.size()
+                + nullRejectionConjunctNodes.size()
                 + lateralJoinRewriter.getEquatedColumnReferenceCountForTesting()
                 + (lastStableConstNode != null ? 1 : 0);
     }
@@ -4653,28 +4703,11 @@ public class SqlOptimiser implements Mutable {
         return model;
     }
 
-    private static boolean hasSafeDownstreamJoinsForOuterKey(ObjList<IQueryModel> joinModels, int slaveIndex) {
+    private boolean hasSafeDownstreamJoinsForOuterKey(ObjList<IQueryModel> joinModels, int slaveIndex) {
         final int slaveJoinType = joinModels.getQuick(slaveIndex).getJoinType();
-        for (int i = slaveIndex + 1, n = joinModels.size(); i < n; i++) {
-            final int joinType = joinModels.getQuick(i).getJoinType();
-            // runs before homogenizeCrossJoins(), the only code that sets these types
-            assert joinType != IQueryModel.JOIN_CROSS_LEFT && joinType != IQueryModel.JOIN_CROSS_RIGHT
-                    && joinType != IQueryModel.JOIN_CROSS_FULL;
-            switch (joinType) {
-                case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS, IQueryModel.JOIN_LEFT_OUTER,
-                     IQueryModel.JOIN_RIGHT_OUTER, IQueryModel.JOIN_FULL_OUTER -> {
-                }
-                case IQueryModel.JOIN_SPLICE -> {
-                    return false;
-                }
-                default -> {
-                    if (slaveJoinType != IQueryModel.JOIN_LEFT_OUTER) {
-                        return false;
-                    }
-                }
-            }
-        }
-        return true;
+        return slaveJoinType == IQueryModel.JOIN_LEFT_OUTER
+                ? slaveIndex >= lastSpliceJoinIndex
+                : slaveIndex >= lastOuterKeyBlockerIndex;
     }
 
     private static boolean isKeylessOuterJoinCandidate(IQueryModel model) {
@@ -4692,12 +4725,18 @@ public class SqlOptimiser implements Mutable {
     }
 
     private boolean areInterveningMasterNullingJoinsRejected(IQueryModel parent, int slaveIndex, int originIndex) {
-        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
-        for (int i = slaveIndex + 1; i < originIndex; i++) {
-            if (isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())
-                    && !isNullRejectedAfter(parent, 0, i - 1, i)) {
+        if (originIndex <= slaveIndex + 1 || nullingAnchorByModelPos.getQuick(slaveIndex) < 0) {
+            return true;
+        }
+        ensureNullRejectionIndexBuilt(parent);
+        int i = findNextNullRejectionCheck(slaveIndex + 1);
+        while (i < originIndex) {
+            if (!isMasterNullingJoinNullRejected(parent, i)) {
                 return false;
             }
+            final int next = findNextNullRejectionCheck(i + 1);
+            nullRejectionNextCheck.setQuick(i, next);
+            i = next;
         }
         return true;
     }
@@ -4827,6 +4866,11 @@ public class SqlOptimiser implements Mutable {
                 }
             }
 
+            if (hasForwardRefCache && forwardRefOuterJoins.getQuick(slaveIdx) == FORWARD_REF_TRUE) {
+                parsedWhere.setQuick(kept++, node);
+                continue;
+            }
+
             int tempExprIdx = -1;
             for (int t = 0, tn = tempExprs.size(); t < tn; t++) {
                 if (tempExprs.getQuick(t) == node) {
@@ -4856,6 +4900,11 @@ public class SqlOptimiser implements Mutable {
             for (int r = 0, rn = onRefs.size(); r < rn; r++) {
                 if (onRefs.get(r) > slaveIdx) {
                     hasForwardRef = true;
+                    if (!hasForwardRefCache) {
+                        forwardRefOuterJoins.setAll(n, FORWARD_REF_UNCHECKED);
+                        hasForwardRefCache = true;
+                    }
+                    forwardRefOuterJoins.setQuick(slaveIdx, FORWARD_REF_TRUE);
                     break;
                 }
             }
@@ -5344,6 +5393,41 @@ public class SqlOptimiser implements Mutable {
             nullProbeMetadata = new GenericRecordMetadata();
         } else {
             nullProbeMetadata.clear();
+        }
+    }
+
+    private static void clearOrShrinkNullRejectionBuffer(IntList list) {
+        if (list.capacity() > NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY) {
+            list.restoreInitialCapacity();
+        } else {
+            list.clear();
+        }
+    }
+
+    private void clearNullRejectionScratch() {
+        hasNullRejectionCandidate = false;
+        isNullRejectionIndexBuilt = false;
+        isNullRejectionBitBuilt = false;
+        nullRejectedKeyedOuterJoins.clear();
+        nullRejectionCandidateModels.clear();
+        nullRejectionCandidateStates.clear();
+        nullRejectionConjunctNodes.clear();
+        clearOrShrinkNullRejectionBuffer(nullRejectionConjunctPositions);
+        clearOrShrinkNullRejectionBuffer(nullRejectionMaxPosByModel);
+        clearOrShrinkNullRejectionBuffer(nullRejectionNextCheck);
+        clearOrShrinkNullRejectionBuffer(nullRejectionPrefixMaxBit);
+        clearOrShrinkNullRejectionBuffer(nullRejectionUncheckedHeads);
+        clearOrShrinkNullRejectionBuffer(nullRejectionUncheckedNext);
+        clearOrShrinkNullRejectionBuffer(nullRejectionUncheckedTails);
+        if (nullRejectionJoinStates.capacity() > NULL_REJECTION_SCRATCH_MAX_RETAINED_CAPACITY) {
+            nullRejectionJoinStates.restoreInitialCapacity();
+        } else {
+            nullRejectionJoinStates.clear();
+        }
+        if (nullRejectionUncheckedModelBits.capacity() > NULL_REJECTION_BITS_MAX_RETAINED_CAPACITY) {
+            nullRejectionUncheckedModelBits.restoreInitialCapacity();
+        } else {
+            nullRejectionUncheckedModelBits.clear();
         }
     }
 
@@ -5877,23 +5961,24 @@ public class SqlOptimiser implements Mutable {
     }
 
     // Collects the WHERE and INNER ON conjuncts of the level that may reject the NULL row of a model, see
-    // collectNullRejectionCandidates(), for isNullExtensionRejected(). It reads only the shape of each
-    // conjunct, so the NULL check runs only for the conjuncts that an implied key asks about. The positions
-    // record where each conjunct filters: after the INNER join that it belongs to, or after every join for
-    // WHERE. Only an INNER or CROSS join after an outer join can imply a key that addFilterOrEmitJoin turns
-    // into a filter, so a level without one collects nothing.
+    // collectNullRejectionCandidates(), for isNullExtensionRejected() and attachImpliedOuterJoinKeys().
+    // CHEAP rejectors fold directly into nullRejectionMaxPosByModel; UNCHECKED conjuncts link into per-model
+    // FIFO lists in monotonically non-increasing filter-position order so lazy probing visits each at most once.
     private void collectNullRejectionConjuncts(IQueryModel parent, ExpressionNode where, SqlExecutionContext sqlExecutionContext) {
         nullRejectionConjunctNodes.clear();
-        nullRejectionConjunctModels.clear();
         nullRejectionConjunctPositions.clear();
-        nullRejectionConjunctStates.clear();
+        nullRejectionUncheckedNext.clear();
+        hasNullRejectionCandidate = false;
+        isNullRejectionIndexBuilt = false;
+        isNullRejectionBitBuilt = false;
         clearNullRejectionStateByNode();
         nullRejectedKeyedOuterJoins.clear();
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
         boolean hasOuterJoin = false;
         boolean hasInnerJoinAfterOuterJoin = false;
         boolean hasNullingJoinAfterOuterJoin = false;
-        for (int i = 1, n = joinModels.size(); i < n && !hasInnerJoinAfterOuterJoin; i++) {
+        for (int i = 1; i < n && !hasInnerJoinAfterOuterJoin; i++) {
             final int joinType = joinModels.getQuick(i).getJoinType();
             hasInnerJoinAfterOuterJoin = hasOuterJoin && (joinType == IQueryModel.JOIN_INNER || joinType == IQueryModel.JOIN_CROSS);
             hasNullingJoinAfterOuterJoin |= hasOuterJoin && isMasterNullingJoinType(joinType);
@@ -5904,11 +5989,11 @@ public class SqlOptimiser implements Mutable {
         if (!hasInnerJoinAfterOuterJoin && !(hasNullingJoinAfterOuterJoin && where != null)) {
             return;
         }
-        collectNullRejectionConjuncts(parent, where, Integer.MAX_VALUE, sqlExecutionContext);
-        for (int i = 1, n = joinModels.size(); i < n; i++) {
+        collectNullRejectionConjuncts(parent, where, Integer.MAX_VALUE, n, sqlExecutionContext);
+        for (int i = n - 1; i >= 1; i--) {
             final IQueryModel joinModel = joinModels.getQuick(i);
             if (joinModel.getJoinType() == IQueryModel.JOIN_INNER) {
-                collectNullRejectionConjuncts(parent, joinModel.getJoinCriteria(), i, sqlExecutionContext);
+                collectNullRejectionConjuncts(parent, joinModel.getJoinCriteria(), i, n, sqlExecutionContext);
             }
         }
     }
@@ -5951,6 +6036,7 @@ public class SqlOptimiser implements Mutable {
             IQueryModel parent,
             ExpressionNode filter,
             int position,
+            int joinCount,
             SqlExecutionContext sqlExecutionContext
     ) {
         if (filter == null) {
@@ -5971,10 +6057,40 @@ public class SqlOptimiser implements Mutable {
             }
             collectNullRejectionCandidates(parent, node, sqlExecutionContext);
             for (int i = 0, n = nullRejectionCandidateModels.size(); i < n; i++) {
-                nullRejectionConjunctNodes.add(node);
-                nullRejectionConjunctModels.add(nullRejectionCandidateModels.getQuick(i));
-                nullRejectionConjunctPositions.add(position);
-                nullRejectionConjunctStates.add(nullRejectionCandidateStates.getQuick(i));
+                final int modelIndex = nullRejectionCandidateModels.getQuick(i);
+                if (position <= modelIndex) {
+                    continue;
+                }
+                if (!hasNullRejectionCandidate) {
+                    nullRejectionMaxPosByModel.setAll(joinCount, -1);
+                    hasNullRejectionCandidate = true;
+                }
+                final int state = nullRejectionCandidateStates.getQuick(i);
+                if (state >= NULL_REJECTION_REJECTING_CHEAP) {
+                    if (position > nullRejectionMaxPosByModel.getQuick(modelIndex)) {
+                        nullRejectionMaxPosByModel.setQuick(modelIndex, position);
+                    }
+                } else if (nullRejectionMaxPosByModel.getQuick(modelIndex) < position) {
+                    if (nullRejectionConjunctNodes.size() == 0) {
+                        nullRejectionUncheckedHeads.setAll(joinCount, -1);
+                        nullRejectionUncheckedTails.setAll(joinCount, -1);
+                        nullRejectionUncheckedModelBits.setAll((joinCount + 63) >>> 6, 0L);
+                    }
+                    final int idx = nullRejectionConjunctNodes.size();
+                    nullRejectionConjunctNodes.add(node);
+                    nullRejectionConjunctPositions.add(position);
+                    nullRejectionUncheckedNext.add(-1);
+                    final int tail = nullRejectionUncheckedTails.getQuick(modelIndex);
+                    if (tail < 0) {
+                        nullRejectionUncheckedHeads.setQuick(modelIndex, idx);
+                        final int word = modelIndex >>> 6;
+                        nullRejectionUncheckedModelBits.setQuick(word, nullRejectionUncheckedModelBits.getQuick(word) | (1L << modelIndex));
+                    } else {
+                        assert position <= nullRejectionConjunctPositions.getQuick(tail);
+                        nullRejectionUncheckedNext.setQuick(tail, idx);
+                    }
+                    nullRejectionUncheckedTails.setQuick(modelIndex, idx);
+                }
             }
         }
     }
@@ -11373,7 +11489,7 @@ public class SqlOptimiser implements Mutable {
     // of it, see constrainTimeSeriesJoinsAhead(), but not ahead of a keyed one, after which it has no
     // designated timestamp. A LEFT join keeps the designated timestamp of its master, keyed or not.
     private boolean isNullExtensionRejected(IQueryModel parent, int slaveIndex, int contextSlaveIndex) {
-        if (nullRejectionConjunctNodes.size() == 0) {
+        if (!hasNullRejectionCandidate) {
             return false;
         }
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
@@ -11386,18 +11502,18 @@ public class SqlOptimiser implements Mutable {
                 // the key drops rows ahead of the master-nulling joins that the loop below checks
             }
             case IQueryModel.JOIN_LEFT_OUTER -> {
-                if (!isNullRejectedAfter(parent, slaveIndex, slaveIndex, slaveIndex)) {
+                if (!isModelNullRejectedAfter(parent, slaveIndex)) {
                     return false;
                 }
             }
             case IQueryModel.JOIN_RIGHT_OUTER -> {
-                if (!isNullRejectedAfter(parent, 0, slaveIndex - 1, slaveIndex)) {
+                if (!isMasterNullingJoinNullRejected(parent, slaveIndex)) {
                     return false;
                 }
             }
             case IQueryModel.JOIN_FULL_OUTER -> {
-                if (!isNullRejectedAfter(parent, slaveIndex, slaveIndex, slaveIndex)
-                        || !isNullRejectedAfter(parent, 0, slaveIndex - 1, slaveIndex)) {
+                if (!isModelNullRejectedAfter(parent, slaveIndex)
+                        || !isMasterNullingJoinNullRejected(parent, slaveIndex)) {
                     return false;
                 }
             }
@@ -11477,48 +11593,222 @@ public class SqlOptimiser implements Mutable {
                 : -1;
     }
 
-    // Returns true when a conjunct from collectNullRejectionConjuncts() filters after the join at position
-    // and rejects the NULL row of a model from loIndex to hiIndex, see isNullRejectingColumnPredicate(). The
-    // conjuncts already known to reject go first, so the NULL check, a function parse, runs only when none of
-    // them qualifies, and once per conjunct, on the first call that asks about it.
-    private boolean isNullRejectedAfter(IQueryModel parent, int loIndex, int hiIndex, int position) {
-        for (int i = 0, n = nullRejectionConjunctNodes.size(); i < n; i++) {
-            if (nullRejectionConjunctStates.getQuick(i) >= NULL_REJECTION_REJECTING_CHEAP && isNullRejectionConjunctAfter(i, loIndex, hiIndex, position)) {
-                return true;
+    private void clearUncheckedModelBit(int modelIndex) {
+        final int word = modelIndex >>> 6;
+        nullRejectionUncheckedModelBits.setQuick(word, nullRejectionUncheckedModelBits.getQuick(word) & ~(1L << modelIndex));
+    }
+
+    // Lazily builds nullRejectionJoinStates, nullRejectionNextCheck, and (when UNCHECKED conjuncts exist)
+    // the 1-indexed max-Fenwick tree nullRejectionPrefixMaxBit in O(n) without running any function parse.
+    private void ensureNullRejectionIndexBuilt(IQueryModel parent) {
+        if (isNullRejectionIndexBuilt) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final int n = joinModels.size();
+        nullRejectionNextCheck.setPos(n + 1);
+        nullRejectionNextCheck.setQuick(n, n);
+        if (!hasNullRejectionCandidate) {
+            nullRejectionJoinStates.setAll(n, JOIN_NULL_REJECTION_NOT_REJECTED);
+            for (int i = n - 1; i >= 0; i--) {
+                nullRejectionConjunctScans++;
+                if (i > 0 && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())) {
+                    nullRejectionNextCheck.setQuick(i, i);
+                } else {
+                    nullRejectionNextCheck.setQuick(i, nullRejectionNextCheck.getQuick(i + 1));
+                }
+            }
+            isNullRejectionIndexBuilt = true;
+            return;
+        }
+
+        final boolean hasUnchecked = nullRejectionConjunctNodes.size() > 0;
+        nullRejectionJoinStates.setAll(n, JOIN_NULL_REJECTION_UNCHECKED);
+        int runningMax = -1;
+        for (int i = 0; i < n; i++) {
+            nullRejectionConjunctScans++;
+            if (i > 0 && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())) {
+                if (runningMax > i) {
+                    nullRejectionJoinStates.setQuick(i, JOIN_NULL_REJECTION_REJECTED);
+                } else if (!hasUnchecked) {
+                    nullRejectionJoinStates.setQuick(i, JOIN_NULL_REJECTION_NOT_REJECTED);
+                }
+            }
+            final int maxPos = nullRejectionMaxPosByModel.getQuick(i);
+            if (maxPos > runningMax) {
+                runningMax = maxPos;
             }
         }
-        for (int i = 0, n = nullRejectionConjunctNodes.size(); i < n; i++) {
-            if (nullRejectionConjunctStates.getQuick(i) == NULL_REJECTION_UNCHECKED && isNullRejectionConjunctAfter(i, loIndex, hiIndex, position)) {
-                nullRejectionChecks++;
-                lastNullProbeExpensive = false;
-                final ExpressionNode conjunctNode = nullRejectionConjunctNodes.getQuick(i);
-                final boolean isRejecting = isNullRejectingColumnPredicate(
-                        parent.getJoinModels().getQuick(nullRejectionConjunctModels.getQuick(i)),
-                        conjunctNode,
-                        nullRejectionContext
-                );
-                final int state = !isRejecting
-                        ? NULL_REJECTION_NOT_REJECTING
-                        : (!lastNullProbeExpensive
-                           ? NULL_REJECTION_REJECTING_CHEAP
-                           : NULL_REJECTION_REJECTING_EXPENSIVE);
-                nullRejectionConjunctStates.setQuick(i, state);
-                if (nullRejectionConjunctPositions.getQuick(i) == Integer.MAX_VALUE) {
-                    nullRejectionStateByNode.put(conjunctNode, state);
-                }
-                if (isRejecting) {
-                    return true;
+
+        for (int i = n - 1; i >= 0; i--) {
+            nullRejectionConjunctScans++;
+            if (i > 0
+                    && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())
+                    && nullRejectionJoinStates.getQuick(i) != JOIN_NULL_REJECTION_REJECTED) {
+                nullRejectionNextCheck.setQuick(i, i);
+            } else {
+                nullRejectionNextCheck.setQuick(i, nullRejectionNextCheck.getQuick(i + 1));
+            }
+        }
+
+        if (hasUnchecked) {
+            nullRejectionPrefixMaxBit.setPos(n + 1);
+            nullRejectionPrefixMaxBit.setQuick(0, -1);
+            for (int m = 0; m < n; m++) {
+                nullRejectionPrefixMaxBit.setQuick(m + 1, nullRejectionMaxPosByModel.getQuick(m));
+            }
+            for (int i = 1; i <= n; i++) {
+                nullRejectionConjunctScans++;
+                final int p = i + (i & -i);
+                if (p <= n) {
+                    final int cur = nullRejectionPrefixMaxBit.getQuick(i);
+                    if (cur > nullRejectionPrefixMaxBit.getQuick(p)) {
+                        nullRejectionPrefixMaxBit.setQuick(p, cur);
+                    }
                 }
             }
+            isNullRejectionBitBuilt = true;
+        }
+        isNullRejectionIndexBuilt = true;
+    }
+
+    private int findNextNullRejectionCheck(int index) {
+        int root = index;
+        while (true) {
+            nullRejectionConjunctScans++;
+            final int next = nullRejectionNextCheck.getQuick(root);
+            if (next == root) {
+                break;
+            }
+            root = next;
+        }
+        while (index != root) {
+            final int next = nullRejectionNextCheck.getQuick(index);
+            nullRejectionNextCheck.setQuick(index, root);
+            index = next;
+        }
+        return root;
+    }
+
+    private int getNullRejectionPrefixMaxPos(int hiIndex) {
+        assert isNullRejectionBitBuilt;
+        int max = -1;
+        for (int idx = hiIndex + 1; idx > 0; idx -= idx & -idx) {
+            nullRejectionConjunctScans++;
+            final int v = nullRejectionPrefixMaxBit.getQuick(idx);
+            if (v > max) {
+                max = v;
+            }
+        }
+        return max;
+    }
+
+    // Returns true when a conjunct from collectNullRejectionConjuncts() filters after master-nulling join
+    // joinIndex and rejects the NULL row of a model in 0 .. joinIndex - 1. Memoizes the per-join outcome so
+    // each joinIndex runs at most once, probing UNCHECKED conjuncts lazily only when no known rejector covers it.
+    private boolean isMasterNullingJoinNullRejected(IQueryModel parent, int joinIndex) {
+        assert isMasterNullingJoinType(parent.getJoinModels().getQuick(joinIndex).getJoinType());
+        ensureNullRejectionIndexBuilt(parent);
+        final byte cached = nullRejectionJoinStates.getQuick(joinIndex);
+        if (cached != JOIN_NULL_REJECTION_UNCHECKED) {
+            return cached == JOIN_NULL_REJECTION_REJECTED;
+        }
+        if (getNullRejectionPrefixMaxPos(joinIndex - 1) > joinIndex) {
+            nullRejectionJoinStates.setQuick(joinIndex, JOIN_NULL_REJECTION_REJECTED);
+            return true;
+        }
+        final int hiWord = (joinIndex - 1) >>> 6;
+        // bits 0 .. ((joinIndex - 1) & 63)
+        final long hiWordMask = -1L >>> -joinIndex;
+        for (int w = 0; w <= hiWord; w++) {
+            long word = nullRejectionUncheckedModelBits.getQuick(w);
+            if (w == hiWord) {
+                word &= hiWordMask;
+            }
+            while (word != 0L) {
+                final int modelIndex = (w << 6) + Long.numberOfTrailingZeros(word);
+                nullRejectionConjunctScans++;
+                if (probeUncheckedNullRejectionForModel(parent, modelIndex, joinIndex)) {
+                    nullRejectionJoinStates.setQuick(joinIndex, JOIN_NULL_REJECTION_REJECTED);
+                    return true;
+                }
+                word &= word - 1;
+            }
+        }
+        nullRejectionJoinStates.setQuick(joinIndex, JOIN_NULL_REJECTION_NOT_REJECTED);
+        return false;
+    }
+
+    // Returns true when a conjunct from collectNullRejectionConjuncts() filters after modelIndex and rejects
+    // the NULL row of modelIndex itself (for LEFT and FULL OUTER slave sides).
+    private boolean isModelNullRejectedAfter(IQueryModel parent, int modelIndex) {
+        if (nullRejectionMaxPosByModel.getQuick(modelIndex) > modelIndex) {
+            return true;
+        }
+        if (nullRejectionConjunctNodes.size() == 0) {
+            return false;
+        }
+        return probeUncheckedNullRejectionForModel(parent, modelIndex, modelIndex);
+    }
+
+    // Pops and probes UNCHECKED conjuncts on modelIndex with filter position > position until one rejects
+    // or the monotonically non-increasing list drops to <= position.
+    private boolean probeUncheckedNullRejectionForModel(IQueryModel parent, int modelIndex, int position) {
+        final int n = parent.getJoinModels().size();
+        final IQueryModel tableModel = parent.getJoinModels().getQuick(modelIndex);
+        int cur = nullRejectionUncheckedHeads.getQuick(modelIndex);
+        while (cur >= 0) {
+            final int conjunctPos = nullRejectionConjunctPositions.getQuick(cur);
+            if (conjunctPos <= position) {
+                break;
+            }
+            nullRejectionConjunctScans++;
+            final int next = nullRejectionUncheckedNext.getQuick(cur);
+            nullRejectionUncheckedHeads.setQuick(modelIndex, next);
+            if (next < 0) {
+                clearUncheckedModelBit(modelIndex);
+            }
+
+            nullRejectionChecks++;
+            lastNullProbeExpensive = false;
+            final ExpressionNode conjunctNode = nullRejectionConjunctNodes.getQuick(cur);
+            final boolean isRejecting = isNullRejectingColumnPredicate(
+                    tableModel,
+                    conjunctNode,
+                    nullRejectionContext
+            );
+            final int state = !isRejecting
+                    ? NULL_REJECTION_NOT_REJECTING
+                    : (!lastNullProbeExpensive
+                       ? NULL_REJECTION_REJECTING_CHEAP
+                       : NULL_REJECTION_REJECTING_EXPENSIVE);
+            if (conjunctPos == Integer.MAX_VALUE) {
+                nullRejectionStateByNode.put(conjunctNode, state);
+            }
+            if (isRejecting) {
+                updateNullRejectionMaxPos(modelIndex, conjunctPos, n);
+                if (conjunctPos == Integer.MAX_VALUE) {
+                    nullRejectionUncheckedHeads.setQuick(modelIndex, -1);
+                    clearUncheckedModelBit(modelIndex);
+                }
+                return true;
+            }
+            cur = next;
         }
         return false;
     }
 
-    // Returns true when the conjunct at index i of collectNullRejectionConjuncts() filters after the join at
-    // position and may reject the NULL row of a model from loIndex to hiIndex
-    private boolean isNullRejectionConjunctAfter(int i, int loIndex, int hiIndex, int position) {
-        final int modelIndex = nullRejectionConjunctModels.getQuick(i);
-        return modelIndex >= loIndex && modelIndex <= hiIndex && nullRejectionConjunctPositions.getQuick(i) > position;
+    private void updateNullRejectionMaxPos(int modelIndex, int position, int n) {
+        assert position > nullRejectionMaxPosByModel.getQuick(modelIndex);
+        nullRejectionMaxPosByModel.setQuick(modelIndex, position);
+        if (isNullRejectionBitBuilt) {
+            for (int idx = modelIndex + 1; idx <= n; idx += idx & -idx) {
+                nullRejectionConjunctScans++;
+                if (position > nullRejectionPrefixMaxBit.getQuick(idx)) {
+                    nullRejectionPrefixMaxBit.setQuick(idx, position);
+                }
+            }
+        }
     }
 
     // Returns true when the node is a column of the table whose type has NULL
@@ -13926,6 +14216,7 @@ public class SqlOptimiser implements Mutable {
                     attachImpliedOuterJoinKeys(model);
                 } finally {
                     nullRejectionContext = null;
+                    nullRejectionConjunctNodes.clear();
                 }
                 createImpliedDependencies(model);
                 homogenizeCrossJoins(model);
@@ -14240,10 +14531,25 @@ public class SqlOptimiser implements Mutable {
         final int n = joinModels.size();
         nullingAnchorByModelPos.setAll(n, -1);
         int outermostNulling = -1;
+        lastSpliceJoinIndex = -1;
+        lastOuterKeyBlockerIndex = -1;
         for (int i = n - 1; i >= 0; i--) {
             nullingAnchorByModelPos.setQuick(i, outermostNulling);
-            if (outermostNulling < 0 && isMasterNullingJoinType(joinModels.getQuick(i).getJoinType())) {
+            final int joinType = joinModels.getQuick(i).getJoinType();
+            if (outermostNulling < 0 && isMasterNullingJoinType(joinType)) {
                 outermostNulling = i;
+            }
+            if (i > 0) {
+                switch (joinType) {
+                    case IQueryModel.JOIN_INNER, IQueryModel.JOIN_CROSS, IQueryModel.JOIN_LEFT_OUTER,
+                         IQueryModel.JOIN_RIGHT_OUTER, IQueryModel.JOIN_FULL_OUTER -> {
+                    }
+                    case IQueryModel.JOIN_SPLICE -> {
+                        lastSpliceJoinIndex = Math.max(lastSpliceJoinIndex, i);
+                        lastOuterKeyBlockerIndex = Math.max(lastOuterKeyBlockerIndex, i);
+                    }
+                    default -> lastOuterKeyBlockerIndex = Math.max(lastOuterKeyBlockerIndex, i);
+                }
             }
         }
 

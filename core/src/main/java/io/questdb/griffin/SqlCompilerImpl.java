@@ -978,6 +978,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public long getNullRejectionConjunctScansForTesting() {
+        return optimiser.getNullRejectionConjunctScansForTesting();
+    }
+
+    @TestOnly
+    public int getNullRejectionScratchCapacityForTesting() {
+        return optimiser.getNullRejectionScratchCapacityForTesting();
+    }
+
+    @TestOnly
     public long getOrderingEdgeApplicationsForTesting() {
         return optimiser.getOrderingEdgeApplicationsForTesting();
     }
