@@ -16075,10 +16075,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 commitMicros,
                 configuration.isTtlWallClockEnabled()
         ));
+        // The live floor is a partition floor, so a commit whose newest row lies below it wrote no partition of the
+        // live range. Return before resolving that row's floor: on a backfill, it would replace the newest partition's
+        // floor in the one-entry cache, which prepareActivePartitionFloorCommit() then works out again.
+        if (maxTimestampSinceLastCommit < liveFloor) {
+            return;
+        }
         final long commitFloor = getCachedLogicalPartitionFloor(maxTimestampSinceLastCommit);
         // A frozen live range took none of this commit's rows, so the commit is not activity there.
         // Restamping it would restart the IDLE window of partitions that did not change.
-        if (commitFloor >= liveFloor && !isFloorRangeReadOnly(liveFloor, commitFloor)) {
+        if (!isFloorRangeReadOnly(liveFloor, commitFloor)) {
             txWriter.setActivePartitionLastCommitMicros(commitMicros);
         }
     }
