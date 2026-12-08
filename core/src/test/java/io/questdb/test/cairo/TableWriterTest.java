@@ -131,6 +131,54 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampCountsLiveRowsParkedInWalLag() throws Exception {
+        // The WAL apply parks a transaction's rows in LAG when a later transaction lands below them, and commits them
+        // with that later transaction. Live-partition rows parked that way are activity of the commit that makes them
+        // visible, also when that commit's own rows only backfill an older partition. Merge-append is off, the
+        // production default, as a merge-append table parks no LAG. Each apply block takes one transaction: a block
+        // holding both would stamp the live write through the block's own rows, without the LAG.
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long applyMicros = liveDay + 13 * Micros.HOUR_MICROS;
+                setCurrentMicros(applyMicros);
+                // A row of the live partition: the next transaction lands below it, so its apply leaves it in LAG.
+                execute("INSERT INTO t VALUES (3, '2024-01-02T05:00:00.000000Z')");
+                // A backfill of the older partition: its apply commits the LAG with it, in the same drain.
+                execute("INSERT INTO t VALUES (4, '2024-01-01T05:00:00.000000Z')");
+                // A writer whose last WAL commit is older than the commit latency commits at once instead of parking
+                // LAG. A reopened writer counts from its open, as one applying a steady stream does.
+                engine.releaseAllWriters();
+                drainWalQueue();
+                assertActivityStamp(token, applyMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                4\t2024-01-01T05:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                3\t2024-01-02T05:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testActivityStampCountsRowAfterAbandonedRow() throws Exception {
         // A row left pending, neither appended nor cancelled, is cancelled by the next newRow(). ILP over UDP leaves
         // one when a value fails to convert. The row after it must still count as activity in the live partition.
@@ -1106,20 +1154,21 @@ public class TableWriterTest extends AbstractCairoTest {
     @Test
     public void testAppendInRangeOfParquetLastPartition() throws Exception {
         // Dropping the newest partition leaves a parquet last partition, which has no native append
-        // columns. In-order rows inside its range must go through O3, the row after an O3 commit included.
+        // columns. In-order rows inside its range must go through O3, the row after an O3 commit included,
+        // and so must a row at the last microsecond of the range: the range's upper bound is inclusive.
         assertMemoryLeak(() -> {
             final TableToken token = createParquetLastPartitionTable();
             try (TableWriter writer = getWriter(token)) {
                 appendRow(writer, "2024-01-01T05:00:00.000000Z", 3);
                 writer.commit();
-                appendRow(writer, "2024-01-01T06:00:00.000000Z", 4);
+                appendRow(writer, "2024-01-01T23:59:59.999999Z", 4);
                 writer.commit();
             }
             assertParquetLastPartitionRows("""
                     x\tts
                     1\t2024-01-01T01:00:00.000000Z
                     3\t2024-01-01T05:00:00.000000Z
-                    4\t2024-01-01T06:00:00.000000Z
+                    4\t2024-01-01T23:59:59.999999Z
                     """);
         });
     }
