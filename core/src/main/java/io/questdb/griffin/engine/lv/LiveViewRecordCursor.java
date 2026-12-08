@@ -561,7 +561,7 @@ public class LiveViewRecordCursor implements RecordCursor {
                         // identity. LiveViewPageFrameCursor's isSeamShape carries the same
                         // precondition.
                         if (routingMode == ROUTING_SEAM) {
-                            final long diskSize = diskCursor.size();
+                            final long diskSize = diskCursor.isSizeCheap() ? diskCursor.size() : -1;
                             assert diskSize < 0 || leadStart <= diskSize
                                     : "leadStart " + leadStart + " exceeds disk size " + diskSize;
                             if (diskSize < 0 || leadStart > diskSize) {
@@ -615,6 +615,11 @@ public class LiveViewRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return diskCursor == null || diskCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         if (isRoutingEligible()) {
             final long diskSize = diskCursor.size();
@@ -650,6 +655,21 @@ public class LiveViewRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long sizeEstimate() {
+        if (diskCursor == null) {
+            return -1;
+        }
+        if (isRoutingEligible()) {
+            final long diskEst = routingMode == ROUTING_SEAM ? diskRoutedRows : diskCursor.sizeEstimate();
+            if (diskEst < 0) {
+                return -1;
+            }
+            return diskEst + LiveViewIntervalBands.countRows(slotBands);
+        }
+        return diskCursor.sizeEstimate();
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
         if (!isRoutingEligible()) {
             // Disk-only: the read is a pure pass-through of the disk cursor, so
@@ -669,7 +689,7 @@ public class LiveViewRecordCursor implements RecordCursor {
         // falls back to the safe row-by-row default, as does a disk cursor that cannot
         // report its size - an INTERVAL-filtered scan, which always reports -1, plus any
         // future shape that cannot size itself.
-        final long diskSize = diskCursor.size();
+        final long diskSize = diskCursor.isSizeCheap() ? diskCursor.size() : -1;
         if (hasStartedIteration || diskSize < 0) {
             RecordCursor.super.skipRows(rowCount, maxRowsAfterSkip);
             return;

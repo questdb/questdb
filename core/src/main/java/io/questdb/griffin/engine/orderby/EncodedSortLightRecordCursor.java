@@ -219,8 +219,18 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
     }
 
     @Override
@@ -239,12 +249,15 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
             keyHeap.close();
         }
         // Pre-allocate if size is known
-        long estimatedSize = baseCursor.size();
+        long estimatedSize = baseCursor.sizeEstimate();
         long maxEntries = SortKeyEncoder.maxEntries(keyCapBytes, valueCapBytes, keyType);
         long maxEntryMemBytes = maxEntries * entrySize;
         if (estimatedSize > 0) {
             if (estimatedSize > maxEntries) {
-                SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
+                if (baseCursor.isSizeCheap()) {
+                    SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
+                }
+                estimatedSize = maxEntries;
             }
             entryMem.setCapacity(estimatedSize * longsPerEntry);
         }

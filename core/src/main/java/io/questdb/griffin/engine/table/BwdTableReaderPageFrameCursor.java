@@ -288,6 +288,11 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public long sizeEstimate() {
+        return partitionFrameCursor.sizeEstimate();
+    }
+
+    @Override
     public boolean supportsSizeCalculation() {
         return partitionFrameCursor.supportsSizeCalculation();
     }

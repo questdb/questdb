@@ -418,7 +418,7 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
         this.tierColumns.clear();
         this.tierColumns.addAll(tierColumns);
         this.slotRowCount = slot.rowCount();
-        final long diskSize = base.size();
+        final long diskSize = base.hasCustomFrames() ? -1 : base.size();
         final long rawLeadStart = slotRowCount - slot.leadRowCount();
         // The overlap band is a suffix of the disk scan, so it cannot run negative. Assert to
         // fail loudly, and clamp as well. The assert is what the Docker, shell-script and AMI
@@ -557,6 +557,15 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
         // LiveViewRecordCursor.size() reports, so a routed read sizes the same through
         // either path and either mode.
         return diskRoutedRows + LiveViewIntervalBands.countRows(slotBands);
+    }
+
+    @Override
+    public long sizeEstimate() {
+        if (diskRoutedRows >= 0) {
+            return diskRoutedRows + LiveViewIntervalBands.countRows(slotBands);
+        }
+        final long est = base.sizeEstimate();
+        return est < 0 ? -1 : est + LiveViewIntervalBands.countRows(slotBands);
     }
 
     @Override

@@ -828,8 +828,18 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
         }
 
         @Override
@@ -1192,8 +1202,18 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
         }
 
         @Override

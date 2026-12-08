@@ -99,6 +99,11 @@ public abstract class AbstractFullPartitionFrameCursor implements PartitionFrame
     }
 
     @Override
+    public long sizeEstimate() {
+        return reader.size();
+    }
+
+    @Override
     public void toPartition(int targetPartitionIndex) {
         this.partitionIndex = targetPartitionIndex;
         this.partitionScanHi = targetPartitionIndex + 1;

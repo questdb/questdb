@@ -740,6 +740,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
         public boolean supportsSizeCalculation() {
             return baseCursor.supportsSizeCalculation();
         }

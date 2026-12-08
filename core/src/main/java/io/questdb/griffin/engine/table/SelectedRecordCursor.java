@@ -148,6 +148,11 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long sizeEstimate() {
+        return baseCursor.sizeEstimate();
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
         baseCursor.skipRows(rowCount, maxRowsAfterSkip);
     }

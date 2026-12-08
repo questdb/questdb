@@ -525,8 +525,18 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
         }
 
         @Override

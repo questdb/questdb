@@ -396,6 +396,16 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     long size();
 
     /**
+     * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
+     * partitions or binding Delta Runs, or -1 if unavailable. Suitable for planning heuristics
+     * and buffer pre-sizing, but never for exact row counts or LIMIT clamping (may over- or
+     * under-count on cold Delta tables).
+     */
+    default long sizeEstimate() {
+        return isSizeCheap() ? size() : -1;
+    }
+
+    /**
      * Attempts to efficiently skip the specified number of rows from the current cursor position.
      * <p>
      * This method tries to position the cursor at a location that is the specified number

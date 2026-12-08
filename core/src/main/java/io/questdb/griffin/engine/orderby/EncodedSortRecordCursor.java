@@ -193,8 +193,18 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
     }
 
     @Override
@@ -207,11 +217,14 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
         // Consult the breaker before consuming the base, so an empty base scan still observes cancellation.
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         final boolean isVariable = keyType.isVariable();
-        long estimatedSize = baseCursor.size();
+        long estimatedSize = baseCursor.sizeEstimate();
         long maxEntries = maxEntryMemBytes / entrySize;
         if (estimatedSize > 0) {
             if (estimatedSize > maxEntries) {
-                throwLimitOverflow();
+                if (baseCursor.isSizeCheap()) {
+                    throwLimitOverflow();
+                }
+                estimatedSize = maxEntries;
             }
             entryMem.setCapacity(estimatedSize * longsPerEntry);
         }

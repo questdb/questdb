@@ -719,6 +719,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
         public boolean supportsSizeCalculation() {
             return baseCursor.supportsSizeCalculation();
         }
@@ -859,6 +864,16 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         public long size() {
             try {
                 return base.size();
+            } catch (Throwable th) {
+                close0(th);
+                throw th;
+            }
+        }
+
+        @Override
+        public long sizeEstimate() {
+            try {
+                return base.sizeEstimate();
             } catch (Throwable th) {
                 close0(th);
                 throw th;

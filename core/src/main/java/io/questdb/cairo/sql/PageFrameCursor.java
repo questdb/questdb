@@ -251,6 +251,15 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     long size();
 
     /**
+     * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
+     * partitions or binding Delta Runs, or -1 if unavailable. May over- or under-count on
+     * cold Delta tables; callers that need an exact count must use {@link #size()}.
+     */
+    default long sizeEstimate() {
+        return size();
+    }
+
+    /**
      * @return true if cursor supports fast size calculation,
      * i.e. {@link #calculateSize(RecordCursor.Counter)} is properly implemented.
      */

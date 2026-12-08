@@ -246,8 +246,18 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return delegate == null || delegate.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return delegate.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return delegate != null ? delegate.sizeEstimate() : -1;
         }
 
         @Override

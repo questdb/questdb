@@ -315,6 +315,11 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return isMasterFiltered || frameSequence == null || !frameSequence.hasCustomFrames();
+    }
+
+    @Override
     public long size() {
         if (isMasterFiltered) {
             return -1;
@@ -328,6 +333,15 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
             rowCount += frameSequence.getFrameRowCount(i);
         }
         return rowCount * offsetCount;
+    }
+
+    @Override
+    public long sizeEstimate() {
+        if (isMasterFiltered || frameSequence == null) {
+            return -1;
+        }
+        final long masterSize = frameSequence.sizeEstimate();
+        return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
     }
 
     @Override

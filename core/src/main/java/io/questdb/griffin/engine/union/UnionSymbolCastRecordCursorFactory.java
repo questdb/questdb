@@ -681,6 +681,11 @@ public class UnionSymbolCastRecordCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
             baseCursor.skipRows(rowCount, maxRowsAfterSkip);
         }

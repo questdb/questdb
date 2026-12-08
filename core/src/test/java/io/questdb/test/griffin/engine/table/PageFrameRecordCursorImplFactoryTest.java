@@ -2424,6 +2424,49 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSizeEstimateUsesMetadataWithoutCallingSizeOrInexactCheck() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            final int[] sizeCalls = {0};
+            final int[] hasInexactCalls = {0};
+            final SyntheticInexactFrameCursor deltaCursor = new SyntheticInexactFrameCursor(false, true) {
+                @Override
+                public boolean hasInexactFrames() {
+                    hasInexactCalls[0]++;
+                    return true;
+                }
+
+                @Override
+                public long size() {
+                    sizeCalls[0]++;
+                    return -1;
+                }
+
+                @Override
+                public long sizeEstimate() {
+                    return 1234;
+                }
+            };
+            try (PageFrameRecordCursorImpl entityCursor = new PageFrameRecordCursorImpl(
+                    configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                entityCursor.of(deltaCursor, sqlExecutionContext);
+                Assert.assertFalse(entityCursor.isSizeCheap());
+                Assert.assertEquals(1234, entityCursor.sizeEstimate());
+                Assert.assertEquals("sizeEstimate() must not call size()", 0, sizeCalls[0]);
+                Assert.assertEquals("sizeEstimate() must not call hasInexactFrames()", 0, hasInexactCalls[0]);
+            }
+            try (PageFrameRecordCursorImpl nonEntityCursor = new PageFrameRecordCursorImpl(
+                    configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), false, null)) {
+                nonEntityCursor.of(deltaCursor, sqlExecutionContext);
+                Assert.assertEquals(-1, nonEntityCursor.sizeEstimate());
+                Assert.assertEquals(0, sizeCalls[0]);
+                Assert.assertEquals(0, hasInexactCalls[0]);
+            }
+        });
+    }
+
+    @Test
     public void testInexactKeysOnlyCountRowsAndBackwardZeroReadSkip() throws Exception {
         assertMemoryLeak(() -> {
             final int frameRows = 100;

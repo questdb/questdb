@@ -519,6 +519,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return taskType;
     }
 
+    public boolean hasCustomFrames() {
+        return frameCursor != null && frameCursor.hasCustomFrames();
+    }
+
     /**
      * Whether {@link #getFrameRowCount(int)} is the frame's exact decoded row count; see
      * {@link PageFrame#isExactRowCount()}.
@@ -819,6 +823,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     @TestOnly
     public void setPublicationRefusedForTesting(boolean isRefused) {
         this.isPublicationRefusedForTesting = isRefused;
+    }
+
+    public long sizeEstimate() {
+        return frameCursor != null ? frameCursor.sizeEstimate() : -1;
     }
 
     /**

@@ -420,8 +420,18 @@ public class RecordTreeChain implements Closeable, Mutable, Reopenable {
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return baseCursor == null || baseCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor != null ? baseCursor.sizeEstimate() : -1;
         }
 
         @Override

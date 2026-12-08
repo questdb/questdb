@@ -190,6 +190,12 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return (masterCursor == null || masterCursor.isSizeCheap())
+                    && (slaveCursor == null || slaveCursor.isSizeCheap());
+        }
+
+        @Override
         public long preComputedStateSize() {
             return 0;
         }
@@ -199,6 +205,17 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             long sizeA = masterCursor.size();
             long sizeB = slaveCursor.size();
             if (sizeA == -1 || sizeB == -1) {
+                return -1;
+            }
+            final long result = sizeA * sizeB;
+            return result < sizeA && sizeB > 0 ? Long.MAX_VALUE : result;
+        }
+
+        @Override
+        public long sizeEstimate() {
+            long sizeA = masterCursor != null ? masterCursor.sizeEstimate() : -1;
+            long sizeB = slaveCursor != null ? slaveCursor.sizeEstimate() : -1;
+            if (sizeA < 0 || sizeB < 0) {
                 return -1;
             }
             final long result = sizeA * sizeB;

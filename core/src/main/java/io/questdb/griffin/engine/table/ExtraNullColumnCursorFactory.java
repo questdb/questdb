@@ -560,6 +560,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
         public boolean supportsSizeCalculation() {
             return baseCursor.supportsSizeCalculation();
         }
