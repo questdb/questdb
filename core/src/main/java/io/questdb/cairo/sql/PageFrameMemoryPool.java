@@ -43,8 +43,6 @@ import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.IntLongHashMap;
 import io.questdb.std.IntObjHashMap;
-import io.questdb.std.LongGroupSort;
-import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -102,6 +100,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private static final byte RECORD_A_MASK = 1;
     private static final byte RECORD_B_MASK = 1 << 1;
     private static final int SHELL_POOL_CAP = 256;
+    // Cap for retaining the shared off-heap tie-group sort buffer between frames (256K longs = 2 MiB, 131K tied rows).
+    // Buffers above this size shrink back to the cap on frame switch; all memory frees on pool release/close.
+    private static final long SORTED_TIE_GROUP_RETAIN_LONGS = 256 * 1024;
     // Tie groups of an inexact frame up to this size are always searched row by row.
     private static final int TIE_GROUP_SCAN_ROWS = 16;
     // O(1) frameIndex lookup. LRU order is tracked separately via the
@@ -146,6 +147,13 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // Per-column source type tag for fixed-to-var type-cast columns.
     // Indexed by query column index; -1 means no type cast.
     private final IntList sourceColumnTypes;
+    // Shared off-heap buffer of (sourceRowRef, frame row) pairs for the active frame's tie group
+    // [sortedTieGroupLo, sortedTieGroupHi), sorted in unsigned order. An inexact frame keeps a replacing
+    // row in the slot of the row it replaced, so a tie group is not ordered by its refs: a second lookup
+    // in a row into one large tie group sorts it, and later lookups in it binary search. Charged to the
+    // query's MemoryTracker, reused across frames (shrunk to SORTED_TIE_GROUP_RETAIN_LONGS when leaving
+    // a frame after an oversized group), and freed on releaseDecodedFrameBuffers / clear / close.
+    private final DirectLongList sortedTieGroup = new DirectLongList(0, MemoryTag.NATIVE_INDEX_READER, true);
     private ParquetDecoder activeDecoder;
     private PageFrameAddressCache addressCache;
     // Bumped whenever buffers bound records may alias are closed or reused; a mismatch
@@ -204,6 +212,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     @Nullable
     private IntHashSet projection;
     private DirectLongList recordAtRows;
+    private int sortedTieGroupHi = -1;
+    private int sortedTieGroupLo = -1;
+    private DecodedFrameBuffers sortedTieGroupOwner;
 
     public PageFrameMemoryPool(CairoConfiguration configuration, long maxCacheBytes) {
         try {
@@ -243,6 +254,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         recordAtRows = Misc.free(recordAtRows);
         recordAtSlices.clear();
         releaseCoveringBuffers();
+        sortedTieGroup.setMemoryTracker(null);
         memoryTracker = null;
         projection = null;
     }
@@ -262,6 +274,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         releaseCoveringBuffers();
         Misc.freeObjListAndClear(freeDecodedFrameBufferShells);
         addressCache = null;
+        sortedTieGroup.setMemoryTracker(null);
         memoryTracker = null;
         projection = null;
     }
@@ -1112,6 +1125,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
      * release decoded frames between dispatch rounds.
      */
     public void releaseDecodedFrameBuffers() {
+        freeSortedTieGroup();
         DecodedFrameBuffers b = lruHead;
         // byFrameIndex stays in lockstep with the LRU list, so an empty list means
         // an empty map: skip its O(capacity) clear on the common all-native scan.
@@ -1178,6 +1192,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         activeDecoder = null;
         countRowGroupBuffers = Misc.free(countRowGroupBuffers);
         addressCache = null;
+        sortedTieGroup.setMemoryTracker(null);
         memoryTracker = null;
         projection = null;
         hasFullProjectionMap = false;
@@ -1209,6 +1224,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         if (this.memoryTracker != memoryTracker) {
             this.memoryTracker = memoryTracker;
             releasePartitionFrameWindow();
+            freeSortedTieGroup();
+            sortedTieGroup.setMemoryTracker(memoryTracker);
             if (countRowGroupBuffers != null) {
                 countRowGroupBuffers.close();
                 countRowGroupBuffers.setMemoryTracker(memoryTracker);
@@ -2186,11 +2203,36 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // buffer out to every query column that shares the parquet column.
     }
 
+    private void freeSortedTieGroup() {
+        sortedTieGroup.close();
+        sortedTieGroupOwner = null;
+        sortedTieGroupLo = -1;
+        sortedTieGroupHi = -1;
+    }
+
+    private void releaseSortedTieGroupForFrame(DecodedFrameBuffers owner) {
+        if (sortedTieGroupOwner == owner) {
+            sortedTieGroupOwner = null;
+            sortedTieGroupLo = -1;
+            sortedTieGroupHi = -1;
+            if (sortedTieGroup.getCapacity() > SORTED_TIE_GROUP_RETAIN_LONGS) {
+                sortedTieGroup.clear();
+                sortedTieGroup.setCapacity(SORTED_TIE_GROUP_RETAIN_LONGS);
+            }
+        }
+    }
+
     private void setBound(byte usageBit, DecodedFrameBuffers b) {
         switch (usageBit) {
             case RECORD_A_MASK -> boundForRecordA = b;
             case RECORD_B_MASK -> boundForRecordB = b;
-            case FRAME_MEMORY_MASK -> boundForFrameMemory = b;
+            case FRAME_MEMORY_MASK -> {
+                if (boundForFrameMemory != null && boundForFrameMemory != b) {
+                    boundForFrameMemory.scannedTieGroupLo = -1;
+                    releaseSortedTieGroupForFrame(boundForFrameMemory);
+                }
+                boundForFrameMemory = b;
+            }
             default -> {
                 assert false : "unknown usage bit";
             }
@@ -2759,12 +2801,6 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // First row of the large tie group the last lookup of an inexact frame scanned row by row, or -1.
         private int scannedTieGroupLo = -1;
         private int slotCount;
-        // (sourceRowRef, frame row) pairs of the tie group [sortedTieGroupLo, sortedTieGroupHi), sorted. An inexact
-        // frame keeps a replacing row in the slot of the row it replaced, so a tie group is not ordered by its refs:
-        // a second lookup in a row into one large tie group sorts it, and later lookups in it binary search.
-        private LongList sortedTieGroup;
-        private int sortedTieGroupHi = -1;
-        private int sortedTieGroupLo = -1;
         private long sourceBaseRowHi = -1;
         private long sourceBaseRowLo = Long.MAX_VALUE;
         private boolean sourceBaseRowsPrepared;
@@ -2851,9 +2887,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             sourceRowTimestampsAddress = 0;
             sourceRowsKnown = false;
             scannedTieGroupLo = -1;
-            sortedTieGroup = null;
-            sortedTieGroupHi = -1;
-            sortedTieGroupLo = -1;
+            releaseSortedTieGroupForFrame(this);
             // releaseDecodedFrameBuffers() parks closed shells without unlinking first; drop the
             // LRU links so a pooled shell cannot retain its former neighbours.
             prev = null;
@@ -3065,7 +3099,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 // Dedup on read keeps a replacing row where the row it replaced was, so the tie
                 // group of a frame that resolved duplicates need not follow source row refs.
                 if (lo - timestampLo > TIE_GROUP_SCAN_ROWS) {
-                    if (sortedTieGroupLo == timestampLo) {
+                    if (sortedTieGroupOwner == this && sortedTieGroupLo == timestampLo) {
                         return findInSortedTieGroup(sourceRowRef, timestampLo);
                     }
                     // A second lookup into one large tie group, as a multi-key index scan makes, sorts it.
@@ -3103,7 +3137,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
         @Override
         public int findNext(long timestamp, long sourceRowRef, int after) {
-            if (after >= sortedTieGroupLo && after < sortedTieGroupHi
+            if (sortedTieGroupOwner == this
+                    && after >= sortedTieGroupLo && after < sortedTieGroupHi
                     && Unsafe.getLong(sourceRowTimestampsAddress + (long) sortedTieGroupLo * Long.BYTES) == timestamp) {
                 return findInSortedTieGroup(sourceRowRef, after + 1);
             }
@@ -3321,8 +3356,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             sourceRowTimestampsAddress = 0;
             sourceRowsKnown = false;
             scannedTieGroupLo = -1;
-            sortedTieGroupHi = -1;
-            sortedTieGroupLo = -1;
+            releaseSortedTieGroupForFrame(this);
         }
 
         // Resolves the frame's dense row count after a custom decode of [rowLo, rowHi).
@@ -3374,20 +3408,28 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
         // The first frame row at or after rowLo that sourceRowRef supplies in the sorted tie group, or -1.
         private int findInSortedTieGroup(long sourceRowRef, int rowLo) {
+            final long addr = sortedTieGroup.getAddress();
+            final int count = (int) (sortedTieGroup.size() >>> 1);
             int lo = 0;
-            int hi = sortedTieGroup.size() >>> 1;
+            int hi = count;
             while (lo < hi) {
                 final int mid = (lo + hi) >>> 1;
-                final long midSourceRowRef = sortedTieGroup.getQuick(2 * mid);
-                if (midSourceRowRef < sourceRowRef || (midSourceRowRef == sourceRowRef && sortedTieGroup.getQuick(2 * mid + 1) < rowLo)) {
+                final long entryAddr = addr + ((long) mid << 4);
+                final long midSourceRowRef = Unsafe.getLong(entryAddr);
+                final int cmp = Long.compareUnsigned(midSourceRowRef, sourceRowRef);
+                if (cmp < 0 || (cmp == 0 && Unsafe.getLong(entryAddr + Long.BYTES) < rowLo)) {
                     lo = mid + 1;
                 } else {
                     hi = mid;
                 }
             }
-            return lo < sortedTieGroup.size() >>> 1 && sortedTieGroup.getQuick(2 * lo) == sourceRowRef
-                    ? (int) sortedTieGroup.getQuick(2 * lo + 1)
-                    : -1;
+            if (lo < count) {
+                final long entryAddr = addr + ((long) lo << 4);
+                if (Unsafe.getLong(entryAddr) == sourceRowRef) {
+                    return (int) Unsafe.getLong(entryAddr + Long.BYTES);
+                }
+            }
+            return -1;
         }
 
         private boolean hasSourceRows() {
@@ -3553,14 +3595,29 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
 
         private void sortTieGroup(int groupLo, int groupHi) {
-            if (sortedTieGroup == null) {
-                sortedTieGroup = new LongList(2 * (groupHi - groupLo));
+            final long groupLen = groupHi - groupLo;
+            final long requiredLongs = 2L * groupLen;
+            sortedTieGroupOwner = null;
+            sortedTieGroupLo = -1;
+            sortedTieGroupHi = -1;
+            final long cap = sortedTieGroup.getCapacity();
+            if (cap < requiredLongs) {
+                final long nextCap = requiredLongs <= SORTED_TIE_GROUP_RETAIN_LONGS
+                        ? Math.min(SORTED_TIE_GROUP_RETAIN_LONGS, Math.max(cap << 1, requiredLongs))
+                        : (cap > SORTED_TIE_GROUP_RETAIN_LONGS ? Math.max(cap << 1, requiredLongs) : requiredLongs);
+                sortedTieGroup.close();
+                sortedTieGroup.setCapacity(nextCap);
             }
-            sortedTieGroup.clear();
+            final long addr = sortedTieGroup.getAddress();
+            long dst = addr;
             for (int row = groupLo; row < groupHi; row++) {
-                sortedTieGroup.add(Unsafe.getLong(sourceRowRefsAddress + (long) row * Long.BYTES), row);
+                Unsafe.putLong(dst, Unsafe.getLong(sourceRowRefsAddress + (long) row * Long.BYTES));
+                Unsafe.putLong(dst + Long.BYTES, row);
+                dst += 2L * Long.BYTES;
             }
-            LongGroupSort.quickSort(2, sortedTieGroup, 0, groupHi - groupLo);
+            sortedTieGroup.setPos(requiredLongs);
+            Vect.sortEncodedEntries(addr, groupLen, 1, Long.MAX_VALUE, 0, 0);
+            sortedTieGroupOwner = this;
             sortedTieGroupLo = groupLo;
             sortedTieGroupHi = groupHi;
         }

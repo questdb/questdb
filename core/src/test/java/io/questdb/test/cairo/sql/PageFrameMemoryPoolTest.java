@@ -1320,6 +1320,204 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testSortedTieGroupOffHeapShrinkAndFree() throws Exception {
+        assertMemoryLeak(() -> {
+            final int mediumGroupSize = 200;
+            final int smallGroupSize = 20;
+            final int hugeGroupSize = 150_000; // 300,000 longs = 2.4 MB > 2 MiB retain cap
+            final long retainBytes = 256L * 1024 * Long.BYTES;
+            final int frame0Rows = mediumGroupSize + smallGroupSize;
+            final int rows = hugeGroupSize;
+            final long frame0State = allocCustomFrameState(frame0Rows, PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT);
+            final long frame1State = allocCustomFrameState(rows, PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT);
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long frame0RefsBuf = Unsafe.malloc((long) frame0Rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long frame0TsBuf = Unsafe.malloc((long) frame0Rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long frame1RefsBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long frame1TsBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            try {
+                // Frame 0, group 1 (rows 0..199, ts=1000): unsorted positive (base) and negative (delta, bit 63 set) refs,
+                // plus duplicate ref on rows 5 and 150 to exercise findNext.
+                for (int i = 0; i < mediumGroupSize; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 100L + i);
+                    Unsafe.getUnsafe().putLong(frame0TsBuf + (long) i * Long.BYTES, 1000L);
+                    final long ref = (i & 1) == 0
+                            ? (mediumGroupSize - i)
+                            : (Long.MIN_VALUE + (mediumGroupSize - i));
+                    Unsafe.getUnsafe().putLong(frame0RefsBuf + (long) i * Long.BYTES, ref);
+                }
+                final long dupRef = Long.MIN_VALUE + 42L;
+                Unsafe.getUnsafe().putLong(frame0RefsBuf + 5L * Long.BYTES, dupRef);
+                Unsafe.getUnsafe().putLong(frame0RefsBuf + 150L * Long.BYTES, dupRef);
+                Unsafe.getUnsafe().putLong(frame0RefsBuf + 199L * Long.BYTES, -1L);
+                Unsafe.getUnsafe().putLong(frame0RefsBuf + 0L, 0L);
+
+                // Frame 0, group 2 (rows 200..219, ts=2000): smaller >16 group (pdqsort path).
+                for (int i = 0; i < smallGroupSize; i++) {
+                    final int row = mediumGroupSize + i;
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) row * Long.BYTES, 200L + i);
+                    Unsafe.getUnsafe().putLong(frame0TsBuf + (long) row * Long.BYTES, 2000L);
+                    final long ref = (i & 1) == 0 ? (smallGroupSize - i) : (-100L - i);
+                    Unsafe.getUnsafe().putLong(frame0RefsBuf + (long) row * Long.BYTES, ref);
+                }
+
+                // Frame 1 (rows 0..hugeGroupSize-1, ts=3000): oversized tie group exceeding the 2 MiB retain cap.
+                for (int i = 0; i < hugeGroupSize; i++) {
+                    Unsafe.getUnsafe().putLong(frame1TsBuf + (long) i * Long.BYTES, 3000L);
+                    final long ref = (i & 1) == 0 ? (hugeGroupSize - i) : (Long.MIN_VALUE + (hugeGroupSize - i));
+                    Unsafe.getUnsafe().putLong(frame1RefsBuf + (long) i * Long.BYTES, ref);
+                }
+
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+
+                decoder.survivorsPerFrame = new int[]{frame0Rows, hugeGroupSize, frame0Rows};
+                final long tagBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(16 * 1024 * 1024L);
+                     PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig, Long.MAX_VALUE)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            new SyntheticCustomFrame(frame0State, 0, frame0Rows, 0, baseBuf, (long) frame0Rows * Long.BYTES),
+                            new SyntheticCustomFrame(frame1State, 0, hugeGroupSize, 0, baseBuf, (long) hugeGroupSize * Long.BYTES),
+                            new SyntheticCustomFrame(frame0State, 0, frame0Rows, 0, baseBuf, (long) frame0Rows * Long.BYTES)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    addressCache.add(1, cursor.next());
+                    addressCache.add(2, cursor.next());
+                    pool.of(addressCache);
+                    pool.setMemoryTracker(tracker);
+
+                    decoder.activeFrame = 0;
+                    decoder.sourceRefsAddr = frame0RefsBuf;
+                    decoder.sourceTsAddr = frame0TsBuf;
+                    final PageFrameMemory mem0 = pool.navigateTo(0);
+                    final IndexReader.SourceRowResolver resolver0 = mem0.getSourceRowResolver();
+                    final long usedBeforeSort = tracker.getUsed();
+                    Assert.assertEquals(tagBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                    // First lookup scans linearly without allocating sortedTieGroup.
+                    Assert.assertEquals(0, resolver0.find(1000L, 0L));
+                    Assert.assertEquals(usedBeforeSort, tracker.getUsed());
+                    Assert.assertEquals(tagBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                    // Second lookup into the same group allocates exact 16 * mediumGroupSize bytes off-heap.
+                    final long mediumBytes = 2L * mediumGroupSize * Long.BYTES;
+                    Assert.assertEquals(199, resolver0.find(1000L, -1L));
+                    Assert.assertEquals(usedBeforeSort + mediumBytes, tracker.getUsed());
+                    Assert.assertEquals(tagBaseline + mediumBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                    // Binary search handles min/max unsigned, missing, and duplicate refs via findNext.
+                    Assert.assertEquals(0, resolver0.find(1000L, 0L));
+                    Assert.assertEquals(5, resolver0.find(1000L, dupRef));
+                    Assert.assertEquals(150, resolver0.findNext(1000L, dupRef, 5));
+                    Assert.assertEquals(-1, resolver0.findNext(1000L, dupRef, 150));
+                    Assert.assertEquals(-1, resolver0.find(1000L, 999_999L));
+
+                    // Switching to a smaller tie group inside the same frame reuses the buffer with no realloc.
+                    final long reallocsBeforeSmall = Unsafe.getReallocCount();
+                    final long freesBeforeSmall = Unsafe.getFreeCount();
+                    Assert.assertEquals(mediumGroupSize, resolver0.find(2000L, smallGroupSize));
+                    Assert.assertEquals(mediumGroupSize + 1, resolver0.find(2000L, -101L));
+                    Assert.assertEquals(reallocsBeforeSmall, Unsafe.getReallocCount());
+                    Assert.assertEquals(freesBeforeSmall, Unsafe.getFreeCount());
+                    Assert.assertEquals(usedBeforeSort + mediumBytes, tracker.getUsed());
+                    Assert.assertEquals(mediumGroupSize + 19, resolver0.find(2000L, -119L));
+                    Assert.assertEquals(-1, resolver0.find(2000L, 999_999L));
+
+                    // Navigating to another frame with a group under the retain cap reuses the same shared buffer with no realloc.
+                    decoder.activeFrame = 2;
+                    decoder.sourceRefsAddr = frame0RefsBuf;
+                    decoder.sourceTsAddr = frame0TsBuf;
+                    final IndexReader.SourceRowResolver resolver2 = pool.navigateTo(2).getSourceRowResolver();
+                    Assert.assertEquals(tagBaseline + mediumBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+                    final long reallocsBeforeFrame2 = Unsafe.getReallocCount();
+                    final long freesBeforeFrame2 = Unsafe.getFreeCount();
+                    Assert.assertEquals(mediumGroupSize, resolver2.find(2000L, smallGroupSize));
+                    Assert.assertEquals(mediumGroupSize + 1, resolver2.find(2000L, -101L));
+                    Assert.assertEquals(reallocsBeforeFrame2, Unsafe.getReallocCount());
+                    Assert.assertEquals(freesBeforeFrame2, Unsafe.getFreeCount());
+                    Assert.assertEquals(tagBaseline + mediumBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                    // An oversized tie group grows above the 2 MiB cap, then shrinks back to the cap on frame switch.
+                    decoder.activeFrame = 1;
+                    decoder.sourceRefsAddr = frame1RefsBuf;
+                    decoder.sourceTsAddr = frame1TsBuf;
+                    final IndexReader.SourceRowResolver resolver1 = pool.navigateTo(1).getSourceRowResolver();
+                    final long hugeBytes = 2L * hugeGroupSize * Long.BYTES;
+                    Assert.assertEquals(0, resolver1.find(3000L, hugeGroupSize));
+                    Assert.assertEquals(1, resolver1.find(3000L, Long.MIN_VALUE + (hugeGroupSize - 1)));
+                    Assert.assertEquals(tagBaseline + hugeBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+                    Assert.assertEquals(hugeGroupSize - 1, resolver1.find(3000L, Long.MIN_VALUE + 1));
+
+                    // Switching back to frame 0 shrinks the shared buffer to the 2 MiB retain cap.
+                    decoder.activeFrame = 0;
+                    final IndexReader.SourceRowResolver resolver0Again = pool.navigateTo(0).getSourceRowResolver();
+                    Assert.assertEquals(tagBaseline + retainBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                    // Subsequent small tie group reuses the retained 2 MiB buffer without reallocating.
+                    final long reallocsAfterShrink = Unsafe.getReallocCount();
+                    Assert.assertEquals(mediumGroupSize, resolver0Again.find(2000L, smallGroupSize));
+                    Assert.assertEquals(mediumGroupSize + 1, resolver0Again.find(2000L, -101L));
+                    Assert.assertEquals(reallocsAfterShrink, Unsafe.getReallocCount());
+                    Assert.assertEquals(tagBaseline + retainBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                    // releaseDecodedFrameBuffers() frees the shared buffer completely.
+                    pool.releaseDecodedFrameBuffers();
+                    Assert.assertEquals(tagBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+                }
+                Assert.assertEquals(tagBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                // Tight MemoryTracker rejects sortTieGroup allocation without leaking or corrupting state.
+                try (LimitedMemoryTracker tightTracker = new LimitedMemoryTracker(16 * 1024 * 1024L);
+                     PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig, Long.MAX_VALUE)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            new SyntheticCustomFrame(frame0State, 0, frame0Rows, 0, baseBuf, (long) frame0Rows * Long.BYTES)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    pool.of(addressCache);
+                    pool.setMemoryTracker(tightTracker);
+
+                    decoder.activeFrame = 0;
+                    decoder.sourceRefsAddr = frame0RefsBuf;
+                    decoder.sourceTsAddr = frame0TsBuf;
+                    final IndexReader.SourceRowResolver resolver = pool.navigateTo(0).getSourceRowResolver();
+                    tightTracker.setLimit(tightTracker.getUsed() + 1024L);
+
+                    Assert.assertEquals(0, resolver.find(1000L, 0L));
+                    try {
+                        resolver.find(1000L, -1L);
+                        Assert.fail("expected memory limit exception");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                    }
+                    Assert.assertEquals(tagBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+                }
+                Assert.assertEquals(tagBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+            } finally {
+                decoder.freeData();
+                Unsafe.free(frame1TsBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(frame1RefsBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(frame0TsBuf, (long) frame0Rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(frame0RefsBuf, (long) frame0Rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(frame1State, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(frame0State, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
     // Reads every row of every frame through the record path, which binds the record to each frame,
     // and checks every column: a column outside the projection reads as NULL on a Parquet frame.
     private static void assertFrames(
