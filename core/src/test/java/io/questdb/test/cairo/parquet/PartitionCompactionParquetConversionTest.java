@@ -597,6 +597,16 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
             engine.releaseAllReaders();
             assertFolders("ls", 1, false);
             assertLicensedDayConverted(token);
+            // The swap counts the rows of the day's first folder as the last partition's now. No later write or
+            // writer reopen recomputes the table's row count before this read, which an unfiltered count() takes.
+            assertQuery("SELECT count() FROM ls")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            4200
+                            """);
 
             // Deterministic, so the oracle takes the same rows.
             final String rows = "SELECT x::INT + 90_000, CASE WHEN x % 2 = 0 THEN 'k1' ELSE 'k2' END, x + 2_000_000," +
