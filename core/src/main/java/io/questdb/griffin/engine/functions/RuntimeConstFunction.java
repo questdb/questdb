@@ -55,6 +55,9 @@ import io.questdb.griffin.plan.logical.BoundExpression;
  * <p>
  * Every subclass is read-only after init(), so it inherits the argument's thread-safety
  * ({@link UnaryFunction#isThreadSafe()}) and a single instance serves every parallel worker.
+ * The CHAR subclass is the exception: {@link CharFunction} converts a read as STRING or
+ * VARCHAR through per-instance sinks and reports itself not thread-safe, so the engine
+ * clones it per worker.
  * <p>
  * Transparent in plans ({@link #toPlan(PlanSink)} delegates to the argument).
  */

@@ -497,17 +497,15 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final CharSequenceObjHashMap<Function> map = new CharSequenceObjHashMap<>();
         final ObjList<Function> argsToPoke = new ObjList<>();
         Function nullFunc = null;
-        int nullValueIndex = -1;
         for (int i = 1; i < n; i += 2) {
             final Function fun = args.getQuick(i);
             final CharSequence key = SwitchFunctionFactory.getString(fun, null);
             if (key == null) {
-                if (nullValueIndex >= 0) {
-                    args.setQuick(nullValueIndex, null);
-                    Misc.free(nullFunc);
+                // a second NULL key could never match, as a repeated non-NULL key could not
+                if (nullFunc != null) {
+                    throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
                 }
-                nullValueIndex = i + 1;
-                nullFunc = args.getQuick(nullValueIndex);
+                nullFunc = args.getQuick(i + 1);
             } else {
                 final int index = map.keyIndex(key);
                 if (index < 0) {
@@ -889,17 +887,15 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final ObjList<Function> keyBranches = new ObjList<>();
         final ObjList<Function> argsToPoke = new ObjList<>();
         Function nullFunc = null;
-        int nullValueIndex = -1;
         for (int i = 1; i < n; i += 2) {
             final Function fun = args.getQuick(i);
             final CharSequence key = getString(fun, null);
             if (key == null) {
-                if (nullValueIndex >= 0) {
-                    args.setQuick(nullValueIndex, null);
-                    Misc.free(nullFunc);
+                // a second NULL key could never match, as a repeated non-NULL key could not
+                if (nullFunc != null) {
+                    throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
                 }
-                nullValueIndex = i + 1;
-                nullFunc = args.getQuick(nullValueIndex);
+                nullFunc = args.getQuick(i + 1);
             } else {
                 for (int j = 0, m = strKeys.size(); j < m; j++) {
                     if (Chars.equals(strKeys.getQuick(j), key)) {

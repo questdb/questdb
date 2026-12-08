@@ -316,6 +316,20 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         return perWorkerGroupByFunctions.getQuick(slotId);
     }
 
+    /**
+     * Returns the function through which the thread that holds the given slot reads top-K values:
+     * the slot's own copy of the given owner function when it exists, the owner function otherwise.
+     */
+    public Function getLongTopKFunction(int slotId, Function ownerFunction) {
+        if (slotId != -1 && perWorkerGroupByFunctions != null) {
+            final int index = ownerGroupByFunctions.indexOf(ownerFunction);
+            if (index > -1) {
+                return perWorkerGroupByFunctions.getQuick(slotId).getQuick(index);
+            }
+        }
+        return ownerFunction;
+    }
+
     public DirectLongLongSortedList getLongTopKList(int slotId, int order, int limit) {
         if (slotId == -1) {
             if (ownerLongTopKList == null || ownerLongTopKList.getOrder() != order) {
@@ -447,6 +461,15 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             groupByFunctions.getQuick(i).resetStats();
         }
+    }
+
+    /**
+     * Returns true if several threads can read top-K values of the given owner function at the same
+     * time: the function is thread-safe, or each worker slot holds its own copy of it.
+     */
+    public boolean supportsParallelLongTopK(Function ownerFunction) {
+        return ownerFunction.isThreadSafe()
+                || (perWorkerGroupByFunctions != null && ownerGroupByFunctions.indexOf(ownerFunction) > -1);
     }
 
     @Override

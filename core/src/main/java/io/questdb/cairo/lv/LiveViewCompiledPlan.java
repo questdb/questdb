@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
+import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -231,6 +232,35 @@ public final class LiveViewCompiledPlan {
                 pageFrameFactory,
                 baseMetadataSnapshot
         );
+    }
+
+    /**
+     * Releases the cursor-scoped state of the functions the refresh chain initializes: the
+     * filter, both projections, the window factory's functions and the checkpoint key
+     * projector's key functions. Each scan initializes them again when it binds its cursors,
+     * through {@link FilteringRecordCursor#of}, {@link #wrapWindowInput},
+     * {@link WindowRecordCursorFactory#getIncrementalCursor}, {@link #wrapWindowOutput} and
+     * {@link LiveViewCheckpointKeyProjector#initKeyFunctions}, so the refresh job calls this
+     * once at the end of each turn. A window function's cursorClosed() releases only its
+     * argument functions, which {@link WindowFunction#initPartitionBy} initializes again,
+     * and leaves the state it accumulated across turns alone.
+     */
+    public void cursorClosed() {
+        final Function filter = getFilter();
+        if (filter != null) {
+            filter.cursorClosed();
+        }
+        if (inputProjectionCursor != null) {
+            inputProjectionCursor.cursorClosed();
+        }
+        Function.cursorClosed(windowFactory.getFunctions());
+        if (outputProjectionCursor != null) {
+            outputProjectionCursor.cursorClosed();
+        }
+        final LiveViewCheckpointKeyProjector keyProjector = windowFactory.getCheckpointKeyProjector();
+        if (keyProjector != null) {
+            keyProjector.cursorClosed();
+        }
     }
 
     /**

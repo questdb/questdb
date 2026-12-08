@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.engine.functions.constants;
 
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.CharFunction;
@@ -32,11 +34,13 @@ import io.questdb.std.str.Utf8String;
 
 public class CharConstant extends CharFunction implements ConstantFunction {
     public static final CharConstant ZERO = new CharConstant((char) 0);
+    private final String strValue;
     private final Utf8String utf8Value;
     private final char value;
 
     public CharConstant(char value) {
         this.value = value;
+        this.strValue = value != 0 ? String.valueOf(value) : null;
         this.utf8Value = value != 0 ? new Utf8String(value) : null;
     }
 
@@ -50,6 +54,16 @@ public class CharConstant extends CharFunction implements ConstantFunction {
     }
 
     @Override
+    public CharSequence getStrA(Record rec) {
+        return strValue;
+    }
+
+    @Override
+    public CharSequence getStrB(Record rec) {
+        return strValue;
+    }
+
+    @Override
     public Utf8Sequence getVarcharA(Record rec) {
         return utf8Value;
     }
@@ -57,6 +71,28 @@ public class CharConstant extends CharFunction implements ConstantFunction {
     @Override
     public Utf8Sequence getVarcharB(Record rec) {
         return utf8Value;
+    }
+
+    @Override
+    public int getVarcharSize(Record rec) {
+        return utf8Value != null ? utf8Value.size() : TableUtils.NULL_LEN;
+    }
+
+    @Override
+    public boolean isEquivalentTo(Function obj) {
+        if (this == obj) {
+            return true;
+        }
+        if (obj instanceof CharConstant that) {
+            return this.value == that.value;
+        }
+        return false;
+    }
+
+    // A constant serves every getter from immutable state.
+    @Override
+    public boolean isThreadSafe() {
+        return true;
     }
 
     @Override

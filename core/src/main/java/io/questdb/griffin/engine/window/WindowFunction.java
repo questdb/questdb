@@ -671,6 +671,11 @@ public interface WindowFunction extends Function {
      * <p>
      * Despite the name, this is not partition-by-only: implementations must rebind every
      * such expression they own, and overrides must call super.
+     * <p>
+     * The refresh job calls {@link #cursorClosed()} on the window functions at the end of
+     * every turn, and every turn after the first initializes them through this method
+     * alone. So it must initialize every function that {@code cursorClosed()} releases,
+     * and {@code cursorClosed()} must leave the accumulated state alone.
      */
     default void initPartitionBy(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
     }

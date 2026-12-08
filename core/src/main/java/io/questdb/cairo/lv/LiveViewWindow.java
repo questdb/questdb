@@ -810,6 +810,15 @@ public class LiveViewWindow implements QuietCloseable {
     }
 
     /**
+     * Releases the cursor-scoped state {@link #init} built in the anchor expression. The
+     * refresh job calls it when its turn ends, and the next scan initializes the expression
+     * again through {@link AnchorDispatchingCursor}.
+     */
+    public void cursorClosed() {
+        anchorExpression.cursorClosed();
+    }
+
+    /**
      * Hands this window's incremental-seal bookkeeping to {@code state} and leaves the
      * window owing a complete freeze, so a converging repair can wipe and replay through
      * it without the bookkeeping being lost with the state it describes.

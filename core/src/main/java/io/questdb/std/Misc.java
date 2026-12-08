@@ -165,6 +165,22 @@ public final class Misc {
         return primary;
     }
 
+    /**
+     * Like {@link #foldCleanupFailure(Throwable, Throwable)}, but promotes a later {@link Error}
+     * over an earlier non-{@link Error} {@link Throwable} (attaching the earlier failure as
+     * suppressed).
+     */
+    public static @NotNull Throwable foldCleanupFailurePreferringError(
+            @Nullable Throwable primary,
+            @NotNull Throwable failure
+    ) {
+        if (failure instanceof Error && primary != null && !(primary instanceof Error)) {
+            failure.addSuppressed(primary);
+            return failure;
+        }
+        return foldCleanupFailure(primary, failure);
+    }
+
     public static <T extends Closeable> T free(T object) {
         if (object != null) {
             try {
