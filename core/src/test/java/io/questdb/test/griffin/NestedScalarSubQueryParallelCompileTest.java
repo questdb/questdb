@@ -29,11 +29,9 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.BatchCallback;
@@ -56,9 +54,12 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -121,27 +122,17 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     """;
             // Innermost max(id) <= 30 is 30 -> middle max(id) < 30 is 29 -> outer id < 29 => id in 1..28.
             // sym = 'k' || (x % 3), so sym ~ 'k[01]' matches x % 3 in {0, 1}.
-            long expectedCount = 0;
-            long expectedSum = 0;
+            final StringBuilder expectedAdaptive = new StringBuilder("id\tsym\n");
             for (int x = 1; x <= 28; x++) {
                 if (x % 3 == 0 || x % 3 == 1) {
-                    expectedCount++;
-                    expectedSum += x;
+                    expectedAdaptive.append(x).append("\tk").append(x % 3).append('\n');
                 }
             }
             try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                 TestUtils.assertContains(planToString(factory, ctx), "AdaptiveSymbolPattern");
-                long actualCount = 0;
-                long actualSum = 0;
-                try (RecordCursor cursor = factory.getCursor(ctx)) {
-                    final Record rec = cursor.getRecord();
-                    while (cursor.hasNext()) {
-                        actualCount++;
-                        actualSum += rec.getInt(0);
-                    }
-                }
-                Assert.assertEquals(expectedCount, actualCount);
-                Assert.assertEquals(expectedSum, actualSum);
+                assertFactory(factory)
+                        .withContext(ctx)
+                        .returns(expectedAdaptive.toString());
             }
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ad0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ad1"));
@@ -151,16 +142,16 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
 
             // AdaptiveSymbolPattern with non-thread-safe residual and no scalar sub-query (borrowed == null branch)
             final String noSubQuerySql = "SELECT id, sym FROM tcov WHERE sym ~ 'k[01]' AND s ~ 'a'";
-            try (RecordCursorFactory factory = compiler.compile(noSubQuerySql, ctx).getRecordCursorFactory()) {
-                TestUtils.assertContains(planToString(factory, ctx), "AdaptiveSymbolPattern");
-                long count = 0;
-                try (RecordCursor cursor = factory.getCursor(ctx)) {
-                    while (cursor.hasNext()) {
-                        count++;
-                    }
+            final StringBuilder expectedNoSub = new StringBuilder("id\tsym\n");
+            for (int x = 1; x <= 100; x++) {
+                if (x % 3 == 0 || x % 3 == 1) {
+                    expectedNoSub.append(x).append("\tk").append(x % 3).append('\n');
                 }
-                Assert.assertEquals(67, count);
             }
+            assertParallelQuery(engine, compiler, ctx, noSubQuerySql)
+                    .returns(expectedNoSub.toString());
+            assertParallelQuery(engine, compiler, ctx, noSubQuerySql)
+                    .assertsPlanContaining("AdaptiveSymbolPattern");
         });
     }
 
@@ -186,7 +177,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             final long[] numericExpected = {19, 30, 1, 49, 20, 31, 19, 19, 50, 50};
             for (int i = 0; i < numericCases.length; i++) {
                 TestCloseCounterFunctionFactory.reset();
-                assertSingleLong(compiler, ctx, numericCases[i], numericExpected[i]);
+                assertParallelQuery(engine, compiler, ctx, numericCases[i])
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + numericExpected[i] + "\n");
                 Assert.assertEquals("tag=" + numericTags[i], 1, TestCloseCounterFunctionFactory.created(numericTags[i]));
                 Assert.assertEquals("tag=" + numericTags[i], 1, TestCloseCounterFunctionFactory.closeCalls(numericTags[i]));
                 Assert.assertEquals("tag=" + numericTags[i], 0, TestCloseCounterFunctionFactory.multiClosed());
@@ -218,7 +212,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             final long[] tsExpected = {9, 40, 1, 9, 40, 1, 9, 40, 1, 9, 40, 1};
             for (int i = 0; i < tsCases.length; i++) {
                 TestCloseCounterFunctionFactory.reset();
-                assertSingleLong(compiler, ctx, tsCases[i], tsExpected[i]);
+                assertParallelQuery(engine, compiler, ctx, tsCases[i])
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + tsExpected[i] + "\n");
                 Assert.assertEquals("tag=" + tsTags[i], 1, TestCloseCounterFunctionFactory.created(tsTags[i]));
                 Assert.assertEquals("tag=" + tsTags[i], 1, TestCloseCounterFunctionFactory.closeCalls(tsTags[i]));
                 Assert.assertEquals("tag=" + tsTags[i], 0, TestCloseCounterFunctionFactory.multiClosed());
@@ -248,7 +245,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             };
             for (int i = 0; i < betweenCases.length; i++) {
                 TestCloseCounterFunctionFactory.reset();
-                assertSingleLong(compiler, ctx, betweenCases[i], betweenExpected[i]);
+                assertParallelQuery(engine, compiler, ctx, betweenCases[i])
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + betweenExpected[i] + "\n");
                 for (String tag : betweenTags[i]) {
                     Assert.assertEquals("tag=" + tag, 1, TestCloseCounterFunctionFactory.created(tag));
                     Assert.assertEquals("tag=" + tag, 1, TestCloseCounterFunctionFactory.closeCalls(tag));
@@ -259,7 +259,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             // 4. BooleanSubQueryFunction paired with regex (both state-shared and compiled once)
             TestCloseCounterFunctionFactory.reset();
             final String boolSubQuerySql = "SELECT count() FROM t WHERE s ~ 'a' AND (SELECT max(id) = 50 FROM t WHERE test_close_counter('bool_sq') = 'bool_sq')";
-            assertSingleLong(compiler, ctx, boolSubQuerySql, 50);
+            assertParallelQuery(engine, compiler, ctx, boolSubQuerySql).noRandomAccess().expectSize().returns("count\n50\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("bool_sq"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("bool_sq"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -267,20 +267,23 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             // 5. InSymbolCursorFunctionFactory: static symbol (SymbolInCursorFunc) and dynamic symbol (StrInCursorFunc)
             TestCloseCounterFunctionFactory.reset();
             final String staticSymInSql = "SELECT count() FROM t WHERE s ~ 'a' AND sym IN (SELECT sym FROM t WHERE test_close_counter('sym_in') = 'sym_in' AND id <= 2)";
-            assertSingleLong(compiler, ctx, staticSymInSql, 50);
+            assertParallelQuery(engine, compiler, ctx, staticSymInSql).noRandomAccess().expectSize().returns("count\n50\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("sym_in"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("sym_in"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
 
             TestCloseCounterFunctionFactory.reset();
             final String dynSymInSql = "SELECT count() FROM t WHERE s ~ 'a' AND s::symbol IN (SELECT s FROM t WHERE test_close_counter('str_in') = 'str_in' AND id <= 5)";
-            assertSingleLong(compiler, ctx, dynSymInSql, 5);
+            assertParallelQuery(engine, compiler, ctx, dynSymInSql).noRandomAccess().expectSize().returns("count\n5\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("str_in"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("str_in"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
 
             // Table function CursorFunction (queryModel == null) is not borrowed (isShareableWithWorkers() == false)
-            assertSingleLong(compiler, ctx, "SELECT count() FROM t WHERE s ~ 'a' AND id <= long_sequence(1)", 1);
+            assertParallelQuery(engine, compiler, ctx, "SELECT count() FROM t WHERE s ~ 'a' AND id <= long_sequence(1)")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n1\n");
         });
     }
 
@@ -306,7 +309,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                             )
                       )
                     """;
-            assertSingleLong(compiler, ctx, boolOnlySql, 40);
+            assertParallelQuery(engine, compiler, ctx, boolOnlySql).noRandomAccess().expectSize().returns("count\n40\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("b_ts0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("b_ts1"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("b_ts0"));
@@ -318,36 +321,28 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             final String initialTouch = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM t)");
             TestCloseCounterFunctionFactory.reset();
             final String touchOnlySql = "SELECT count() FROM t WHERE id > 0 AND touch(SELECT * FROM t WHERE ts >= '2024-01-01T00:00:00.000000Z') = '" + initialTouch + "'";
-            try (RecordCursorFactory factory = compiler.compile(touchOnlySql, ctx).getRecordCursorFactory()) {
-                assertSingleLongFromFactory(factory, ctx, 40);
-                // Re-execute after adding a new partition: touch() re-runs and sees updated page count.
-                engine.execute(
-                        "INSERT INTO t VALUES (41, 41L, 41.0, 'a41', 'k1', '{\"a\":41}', 1.0, '2024-01-03T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z')",
-                        ctx
-                );
-                final String updatedTouch = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM t)");
-                Assert.assertNotEquals(initialTouch, updatedTouch);
-                assertSingleLongFromFactory(factory, ctx, 0);
-            }
+            // Re-execute after adding a new partition: touch() re-runs and sees updated page count.
+            assertParallelQuery(engine, ctx, touchOnlySql)
+                    .noRandomAccess()
+                    .expectSize()
+                    .mutateWith("INSERT INTO t VALUES (41, 41L, 41.0, 'a41', 'k1', '{\"a\":41}', 1.0, '2024-01-03T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z')")
+                    .returns("count\n40\n", "count\n0\n");
+            final String updatedTouch = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM t)");
+            Assert.assertNotEquals(initialTouch, updatedTouch);
 
             // Exercise TouchTableFunc.getStrB() via equality between two touch() calls and unshared toPlan().
-            try (RecordCursorFactory factory = compiler.compile("SELECT touch(SELECT * FROM t) = touch(SELECT * FROM t)", ctx).getRecordCursorFactory()) {
-                final String plan = planToString(factory, ctx);
-                TestUtils.assertContains(plan, "touch(");
-                Assert.assertFalse("unshared touch() should not print [state-shared]", plan.contains("[state-shared]"));
-                try (RecordCursor cursor = factory.getCursor(ctx)) {
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertTrue(cursor.getRecord().getBool(0));
-                    Assert.assertFalse(cursor.hasNext());
-                }
-            }
+            assertParallelQuery(engine, ctx, "SELECT touch(SELECT * FROM t) = touch(SELECT * FROM t)")
+                    .expectSize()
+                    .withPlanContaining("touch(")
+                    .withPlanNotContaining("[state-shared]")
+                    .returns("column\ntrue\n");
 
             // TouchTableFunc paired with regex: worker clones borrow the subquery factory and share touch() state.
             final String currentTouch = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM t WHERE ts IN '2024-01-01')");
             TestCloseCounterFunctionFactory.reset();
             final String touchWithRegexSql = "SELECT count() FROM t WHERE s ~ 'a' AND touch(SELECT * FROM t WHERE ts < (SELECT max(ts) FROM t WHERE test_close_counter('touch_sq') = 'touch_sq' AND ts IN '2024-01-01')) = '" + currentTouch + "'";
             try (RecordCursorFactory factory = compiler.compile(touchWithRegexSql, ctx).getRecordCursorFactory()) {
-                assertSingleLongFromFactory(factory, ctx, 41);
+                assertFactory(factory).withContext(ctx).noRandomAccess().expectSize().returns("count\n41\n");
                 TestUtils.assertContains(planToString(factory, ctx), "[state-shared]");
             }
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("touch_sq"));
@@ -375,7 +370,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                 breaker.unsetTimer();
             }
             // Compiler stays usable after cancellation.
-            assertSingleLong(compiler, ctx, "SELECT count() FROM t", 10);
+            assertParallelQuery(engine, compiler, ctx, "SELECT count() FROM t").noRandomAccess().expectSize().returns("count\n10\n");
         });
     }
 
@@ -407,7 +402,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                               '$.a'
                           )::int <= 5
                     """;
-            assertSingleLong(compiler, ctx, jsonSql, 5);
+            assertParallelQuery(engine, compiler, ctx, jsonSql).noRandomAccess().expectSize().returns("count\n5\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("json_sq"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("json_sq"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -420,7 +415,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     WHERE s ~ 'a'
                       AND geo_distance_meters(0.0, 0.0, CASE WHEN id <= (SELECT max(id) FROM t WHERE test_close_counter('geo_c') = 'geo_c' AND id <= 10) THEN 0.0 ELSE 1.0 END, 0.0) = 0.0
                     """;
-            assertSingleLong(compiler, ctx, geoConstSql, 10);
+            assertParallelQuery(engine, compiler, ctx, geoConstSql).noRandomAccess().expectSize().returns("count\n10\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("geo_c"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("geo_c"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -432,7 +427,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     WHERE s ~ 'a'
                       AND geo_distance_meters(lat, 0.0, CASE WHEN id <= (SELECT max(id) FROM t WHERE test_close_counter('geo_g') = 'geo_g' AND id <= 10) THEN lat ELSE lat + 1.0 END, 0.0) = 0.0
                     """;
-            assertSingleLong(compiler, ctx, geoGenSql, 10);
+            assertParallelQuery(engine, compiler, ctx, geoGenSql).noRandomAccess().expectSize().returns("count\n10\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("geo_g"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("geo_g"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -445,7 +440,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     WHERE s ~ 'a'
                       AND NOT cancel_query(CASE WHEN id <= (SELECT max(id) FROM t WHERE test_close_counter('cancel_sq') = 'cancel_sq' AND id <= 10) THEN -1L ELSE -1L END)
                     """;
-            assertSingleLong(compiler, ctx, cancelSql, 20);
+            assertParallelQuery(engine, compiler, ctx, cancelSql).noRandomAccess().expectSize().returns("count\n20\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("cancel_sq"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("cancel_sq"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -458,7 +453,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     WHERE s ~ 'a'
                       AND wait_wal_table('wal_t', CASE WHEN NOT (SELECT max(id) <= 0 FROM t WHERE test_close_counter('wal_sq') = 'wal_sq') THEN 0L ELSE 0L END)
                     """;
-            assertSingleLong(compiler, ctx, waitWalSql, 20);
+            assertParallelQuery(engine, compiler, ctx, waitWalSql).noRandomAccess().expectSize().returns("count\n20\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("wal_sq"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("wal_sq"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -473,7 +468,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                         CASE WHEN NOT (SELECT max(id) <= 0 FROM t WHERE test_close_counter('ts_seq_u') = 'ts_seq_u') THEN 1L ELSE 1L END
                     )
                     """;
-            assertSingleLong(compiler, ctx, tsSeqConstStartSql, 20);
+            assertParallelQuery(engine, compiler, ctx, tsSeqConstStartSql).noRandomAccess().expectSize().returns("count\n20\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ts_seq_u"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("ts_seq_u"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -487,7 +482,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                         CASE WHEN NOT (SELECT max(id) <= 0 FROM t WHERE test_close_counter('ts_seq_b2') = 'ts_seq_b2') THEN 1L ELSE 1L END
                     )
                     """;
-            assertSingleLong(compiler, ctx, tsSeqVarStartSql, 20);
+            assertParallelQuery(engine, compiler, ctx, tsSeqVarStartSql).noRandomAccess().expectSize().returns("count\n20\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ts_seq_b1"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("ts_seq_b1"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ts_seq_b2"));
@@ -496,14 +491,16 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
 
             // 6. Verify isConstant(), isEquivalentTo(), and toPlan() overrides on the updated composite functions:
             // JsonExtractFunction with constant json+path must NOT constant-fold before init() runs.
-            assertSingleLong(compiler, ctx, "SELECT json_extract('{\"a\":7}'::varchar, '$.a')::int", 7);
+            assertParallelQuery(engine, compiler, ctx, "SELECT json_extract('{\"a\":7}'::varchar, '$.a')::int")
+                    .expectSize()
+                    .returns("json_extract\n7\n");
             // JsonExtractFunction.toPlan() keeps json_extract() format.
-            try (RecordCursorFactory factory = compiler.compile("SELECT json_extract(j, '$.a')::int FROM t", ctx).getRecordCursorFactory()) {
-                TestUtils.assertContains(planToString(factory, ctx), "json_extract()");
-            }
+            assertParallelQuery(engine, compiler, ctx, "SELECT json_extract(j, '$.a')::int FROM t")
+                    .assertsPlanContaining("json_extract()");
             // JsonExtractFunction.isEquivalentTo(): same args & type, different targetType (int vs long),
             // different path, different json, and non-JsonExtractFunction sibling in GROUP BY CSE.
-            assertSingleRow(
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
                     """
@@ -515,16 +512,20 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                                 sum(json_extract('{"a":2}'::varchar, '$.a')::int),
                                 sum(id)
                             FROM t
-                            """,
-                    "210\t1\t210\tnull\t40\t210"
-            );
+                            """
+            )
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("sum\tmin\tsum1\tsum2\tsum3\tsum4\n210\t1\t210\tnull\t40\t210\n");
             // CancelQueryFunctionFactory and WaitWalFunction.WithSeqTxn: isConstant() == false & isEquivalentTo().
-            assertQueryResults(
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT cancel_query(999999999L), cancel_query(999999999L), wait_wal_table('wal_t', 0L), wait_wal_table('wal_t', 0L), count() FROM t",
-                    "false\tfalse\ttrue\ttrue\t20\n"
-            );
+                    "SELECT cancel_query(999999999L), cancel_query(999999999L), wait_wal_table('wal_t', 0L), wait_wal_table('wal_t', 0L), count() FROM t"
+            )
+                    .expectSize()
+                    .returns("cancel_query\tcancel_query1\twait_wal_table\twait_wal_table1\tcount\nfalse\tfalse\ttrue\ttrue\t20\n");
 
             // Direct equivalence checks via public constructors and FunctionParser (no reflection).
             final VarcharConstant jsonA = new VarcharConstant("{\"a\":1}");
@@ -636,7 +637,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                 }
                 compilerImpl.setMaxSubQueryCompilesForTesting(4_096);
                 // Compiler stays clean and functional after budget error.
-                assertSingleLong(compilerImpl, ctx, "SELECT count() FROM t", 20);
+                assertParallelQuery(engine, compilerImpl, ctx, "SELECT count() FROM t")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n20\n");
             }
         });
     }
@@ -653,7 +657,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     FROM t
                     WHERE s ~ 'a' AND id <= @m AND id >= @m
                     """;
-            assertSingleLong(compiler, ctx, declareFilterSql, 1);
+            assertParallelQuery(engine, compiler, ctx, declareFilterSql).noRandomAccess().expectSize().returns("count\n1\n");
             // Two owner occurrences compile once each, and neither is recompiled for workers.
             Assert.assertEquals(2, TestCloseCounterFunctionFactory.created("decl_f"));
             Assert.assertEquals(2, TestCloseCounterFunctionFactory.closeCalls("decl_f"));
@@ -667,7 +671,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                         sum(CASE WHEN s ~ 'a' AND id < @m THEN id ELSE 0 END)
                     FROM t
                     """;
-            assertSingleRow(compiler, ctx, declareAggSql, "55\t45");
+            assertParallelQuery(engine, compiler, ctx, declareAggSql).noRandomAccess().expectSize().returns("sum\tsum1\n55\t45\n");
             // Two owner occurrences compile once each, and neither is recompiled for workers.
             Assert.assertEquals(2, TestCloseCounterFunctionFactory.created("decl_a"));
             Assert.assertEquals(2, TestCloseCounterFunctionFactory.closeCalls("decl_a"));
@@ -686,7 +690,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             final String sql = buildNestedGroupByQuery(depth, true);
             // Each level computes max(id) with id < inner_max, starting from inner <= 30:
             // level 0 (innermost): 30, level 1: 29, ..., level 12: 30 - 12 = 18.
-            assertSingleLong(compiler, ctx, sql, 30 - depth);
+            assertParallelQuery(engine, compiler, ctx, sql).noRandomAccess().expectSize().returns("max\n" + (30 - depth) + "\n");
             for (int i = 0; i <= depth; i++) {
                 Assert.assertEquals("depth " + i + " compiled more than once", 1, TestCloseCounterFunctionFactory.created("d" + i));
                 Assert.assertEquals("depth " + i + " close count mismatch", 1, TestCloseCounterFunctionFactory.closeCalls("d" + i));
@@ -738,19 +742,20 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
 
             // Verify exact results for parallel operators whose dead restoreWhereClause calls were removed:
             // AsyncGroupByNotKeyed, AsyncGroupBy with HAVING, AsyncGroupingSets, and AsyncTopK over stolen filter.
-            assertSingleLong(
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max", 8, 5) + ")",
-                    1
-            );
-            assertSingleLong(
+                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max", 8, 5) + ")"
+            ).noRandomAccess().expectSize().returns("count\n1\n");
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max_nts", 8, 5) + ")",
-                    1
-            );
-            assertSingleRow(
+                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max_nts", 8, 5) + ")"
+            ).noRandomAccess().expectSize().returns("count\n1\n");
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
                     """
@@ -762,10 +767,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                                 GROUP BY sym
                             )
                             WHERE c >= 10
-                            """,
-                    "2\t20"
-            );
-            assertSingleRow(
+                            """
+            ).noRandomAccess().expectSize().returns("count\tmax\n2\t20\n");
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
                     """
@@ -776,10 +781,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                                 WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
                                 GROUP BY GROUPING SETS ((sym), ())
                             )
-                            """,
-                    "3\t40"
-            );
-            assertSingleLong(
+                            """
+            ).noRandomAccess().expectSize().returns("count\tsum\n3\t40\n");
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
                     """
@@ -788,9 +793,8 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                             WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
                             ORDER BY id DESC
                             LIMIT 1
-                            """,
-                    20
-            );
+                            """
+            ).expectSize().returns("id\n20\n");
         });
     }
 
@@ -851,7 +855,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
 
             // Table and compiler still work normally.
             TestThrowingFilterFunctionFactory.reset(-1);
-            assertSingleLong(compiler, ctx, "SELECT sum(id) FROM t WHERE id > 0", 465);
+            assertParallelQuery(engine, compiler, ctx, "SELECT sum(id) FROM t WHERE id > 0").noRandomAccess().expectSize().returns("sum\n465\n");
         });
     }
 
@@ -860,24 +864,24 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
         withParallelPool((engine, compiler, ctx) -> {
             createStandardTables(engine, ctx, 20);
             // InSymbolCursorFunctionFactory drops the cursor when its zero column is NULL; it must close it.
-            assertSingleLong(
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM t WHERE s ~ 'a' AND sym IN (SELECT null FROM t WHERE alloc(64) = 42)",
-                    0
-            );
-            assertSingleLong(
+                    "SELECT count() FROM t WHERE s ~ 'a' AND sym IN (SELECT null FROM t WHERE alloc(64) = 42)"
+            ).noRandomAccess().expectSize().returns("count\n0\n");
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM t WHERE s ~ 'a' AND s::symbol IN (SELECT null FROM t WHERE alloc(64) = 42)",
-                    0
-            );
-            assertSingleLong(
+                    "SELECT count() FROM t WHERE s ~ 'a' AND s::symbol IN (SELECT null FROM t WHERE alloc(64) = 42)"
+            ).noRandomAccess().expectSize().returns("count\n0\n");
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM t WHERE s ~ 'a' AND null::symbol IN (SELECT null FROM t WHERE alloc(64) = 42)",
-                    20
-            );
+                    "SELECT count() FROM t WHERE s ~ 'a' AND null::symbol IN (SELECT null FROM t WHERE alloc(64) = 42)"
+            ).noRandomAccess().expectSize().returns("count\n20\n");
         });
     }
 
@@ -924,18 +928,8 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                       )
                     ORDER BY id
                     """;
-            final StringSink sink = new StringSink();
-            try (RecordCursorFactory factory = compiler.compile(plainFilterSql, ctx).getRecordCursorFactory();
-                 RecordCursor cursor = factory.getCursor(ctx)) {
-                final Record rec = cursor.getRecord();
-                while (cursor.hasNext()) {
-                    if (sink.length() > 0) {
-                        sink.put(',');
-                    }
-                    sink.put(rec.getInt(0));
-                }
-            }
-            Assert.assertEquals("1,2,3,4,5,6,7,8,9,10,11,12", sink.toString());
+            assertParallelQuery(engine, compiler, ctx, plainFilterSql)
+                    .returns("id\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("pf0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("pf1"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("pf2"));
@@ -956,7 +950,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                       )
                     ORDER BY sym
                     """;
-            assertQueryResults(compiler, ctx, keyedGroupBySql, "k0\t5\nk1\t5\n");
+            assertParallelQuery(engine, compiler, ctx, keyedGroupBySql).expectSize().returns("sym\tcount\nk0\t5\nk1\t5\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("kg0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("kg1"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -977,7 +971,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     ORDER BY id DESC
                     LIMIT 3
                     """;
-            assertQueryResults(compiler, ctx, topKSql, "20\n19\n18\n");
+            assertParallelQuery(engine, compiler, ctx, topKSql).expectSize().returns("id\n20\n19\n18\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("tk0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("tk1"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -997,7 +991,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                       )
                     SAMPLE BY 1d
                     """;
-            assertQueryResults(compiler, ctx, sampleBySql, "2024-01-01T00:00:00.000000Z\t10\n");
+            assertParallelQuery(engine, compiler, ctx, sampleBySql)
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("ts\tcount\n2024-01-01T00:00:00.000000Z\t10\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("sb0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("sb1"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -1016,7 +1013,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                         ) THEN id ELSE 0 END)
                     FROM t
                     """;
-            assertSingleRow(compiler, ctx, projNotKeyedSql, "40\t15");
+            assertParallelQuery(engine, compiler, ctx, projNotKeyedSql).noRandomAccess().expectSize().returns("count\tsum\n40\t15\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("pn0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("pn1"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -1029,7 +1026,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                       AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 5)
                     ORDER BY bucket DESC
                     """;
-            assertQueryResults(compiler, ctx, descStreamGroupBySql, "2024-01-01T00:00:00.000000Z\t15\n");
+            assertParallelQuery(engine, compiler, ctx, descStreamGroupBySql)
+                    .timestampDesc("bucket")
+                    .noRandomAccess()
+                    .returns("bucket\tsum\n2024-01-01T00:00:00.000000Z\t15\n");
 
             // 5c. Wide MultiArg filter (> 16 non-trivial children) to expand and reset functionWalkStack capacity
             final StringBuilder wideCoalesceSql = new StringBuilder("SELECT count() FROM t WHERE s ~ 'a' AND coalesce(");
@@ -1037,7 +1037,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                 wideCoalesceSql.append("nullif(id, ").append(i).append("), ");
             }
             wideCoalesceSql.append("id) <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 10)");
-            assertSingleLong(compiler, ctx, wideCoalesceSql.toString(), 10);
+            assertParallelQuery(engine, compiler, ctx, wideCoalesceSql).noRandomAccess().expectSize().returns("count\n10\n");
 
             TestCloseCounterFunctionFactory.reset();
             final String projKeyedSql = """
@@ -1051,7 +1051,7 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     FROM t
                     ORDER BY grp
                     """;
-            assertQueryResults(compiler, ctx, projKeyedSql, "hi\t0\nlo\t55\n");
+            assertParallelQuery(engine, compiler, ctx, projKeyedSql).expectSize().returns("grp\tsum\nhi\t0\nlo\t55\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("pk0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("pk1"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
@@ -1071,7 +1071,9 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     WINDOW JOIN t b ON a.sym = b.sym
                     RANGE BETWEEN 0 SECONDS PRECEDING AND length(lower(a.s)) SECONDS FOLLOWING
                     """;
-            assertQueryResults(compiler, ctx, windowJoinSql, "2\n2\n2\n2\n2\n0\n0\n0\n0\n0\n");
+            assertParallelQuery(engine, compiler, ctx, windowJoinSql)
+                    .noRandomAccess()
+                    .returns("sum\n2\n2\n2\n2\n2\n0\n0\n0\n0\n0\n");
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("wj0"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("wj1"));
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("wj0"));
@@ -1081,7 +1083,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             // 7. Parquet partition conversion
             engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", ctx);
             TestCloseCounterFunctionFactory.reset();
-            assertSingleLong(compiler, ctx, buildNestedGroupByQuery(4, true), 26);
+            assertParallelQuery(engine, compiler, ctx, buildNestedGroupByQuery(4, true))
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("max\n26\n");
             for (int i = 0; i <= 4; i++) {
                 Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("d" + i));
                 Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("d" + i));
@@ -1105,14 +1110,11 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                             AND id < (SELECT max(id) FROM t WHERE s ~ 'a')
                       )
                     """;
-            try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
-                assertSingleLongFromFactory(factory, ctx, 9);
-                engine.execute(
-                        "INSERT INTO t VALUES (11, 11L, 11.0, 'a11', 'k1', '{\"a\":11}', 1.0, '2024-01-01T00:01:00.000000Z', '2024-01-01T00:01:00.000000Z')",
-                        ctx
-                );
-                assertSingleLongFromFactory(factory, ctx, 10);
-            }
+            assertParallelQuery(engine, ctx, sql)
+                    .noRandomAccess()
+                    .expectSize()
+                    .mutateWith("INSERT INTO t VALUES (11, 11L, 11.0, 'a11', 'k1', '{\"a\":11}', 1.0, '2024-01-01T00:01:00.000000Z', '2024-01-01T00:01:00.000000Z')")
+                    .returns("count\n9\n", "count\n10\n");
 
             // 2. Re-execute same compiled factory with changing bind variables
             final String bindSql = """
@@ -1123,38 +1125,38 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                           SELECT max(id) FROM t WHERE s ~ 'a' AND id <= $1
                       )
                     """;
-            ctx.getBindVariableService().clear();
-            ctx.getBindVariableService().setInt(0, 4);
-            try (RecordCursorFactory factory = compiler.compile(bindSql, ctx).getRecordCursorFactory()) {
-                assertSingleLongFromFactory(factory, ctx, 4);
-                ctx.getBindVariableService().setInt(0, 8);
-                assertSingleLongFromFactory(factory, ctx, 8);
-            }
+            final ObjList<BindVarTuple> bindCases = new ObjList<>(2);
+            bindCases.add(BindVarTuple.ok("4", "count\n4\n", s -> s.setInt(0, 4)));
+            bindCases.add(BindVarTuple.ok("8", "count\n8\n", s -> s.setInt(0, 8)));
+            assertParallelQuery(engine, ctx, bindSql)
+                    .noRandomAccess()
+                    .expectSize()
+                    .assertBinds(bindCases);
 
             // 3. Empty table, single-row table, and all-NULL column
             engine.execute("CREATE TABLE empty_t (id INT, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
-            assertSingleLong(
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM empty_t WHERE s ~ 'a' AND id < (SELECT max(id) FROM empty_t WHERE s ~ 'a')",
-                    0
-            );
+                    "SELECT count() FROM empty_t WHERE s ~ 'a' AND id < (SELECT max(id) FROM empty_t WHERE s ~ 'a')"
+            ).noRandomAccess().expectSize().returns("count\n0\n");
             engine.execute("CREATE TABLE one_t (id INT, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
             engine.execute("INSERT INTO one_t VALUES (7, 'a7', '2024-01-01T00:00:00.000000Z')", ctx);
-            assertSingleLong(
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM one_t WHERE s ~ 'a' AND id = (SELECT max(id) FROM one_t WHERE s ~ 'a')",
-                    1
-            );
+                    "SELECT count() FROM one_t WHERE s ~ 'a' AND id = (SELECT max(id) FROM one_t WHERE s ~ 'a')"
+            ).noRandomAccess().expectSize().returns("count\n1\n");
             engine.execute("CREATE TABLE null_t (id INT, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
             engine.execute("INSERT INTO null_t VALUES (null, 'a1', '2024-01-01T00:00:00.000000Z')", ctx);
-            assertSingleLong(
+            assertParallelQuery(
+                    engine,
                     compiler,
                     ctx,
-                    "SELECT count() FROM null_t WHERE s ~ 'a' AND id < (SELECT max(id) FROM null_t WHERE s ~ 'a')",
-                    0
-            );
+                    "SELECT count() FROM null_t WHERE s ~ 'a' AND id < (SELECT max(id) FROM null_t WHERE s ~ 'a')"
+            ).noRandomAccess().expectSize().returns("count\n0\n");
         });
     }
 
@@ -1263,7 +1265,11 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                 Assert.assertNotNull(compiler.generateViewExecutionModel("SELECT 1", sqlExecutionContext, deps));
 
                 // Compiler remains fully usable after failure resets.
-                assertSingleLong(compiler, sqlExecutionContext, "SELECT 42", 42);
+                assertQuery("SELECT 42")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("42\n42\n");
             }
         });
     }
@@ -1281,7 +1287,10 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "sub-query compilation limit exceeded [limit=3]");
                 }
                 // Depth 3 fits right at the limit (3 nested subqueries); table has 20 rows so 20 - 3 = 17.
-                assertSingleLong(compilerImpl, ctx, buildNestedGroupByQuery(3, false), 17);
+                assertParallelQuery(engine, compilerImpl, ctx, buildNestedGroupByQuery(3, false))
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("max\n17\n");
             }
         });
     }
@@ -1310,74 +1319,11 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                 for (int i = 0; i < depth; i++) {
                     sql.append(")) THEN id ELSE 0 END) FROM t");
                 }
-                assertSingleLong(compiler, ctx, sql.toString(), 55);
+                assertParallelQuery(engine, compiler, ctx, sql).noRandomAccess().expectSize().returns("sum\n55\n");
                 // Follow-up compile runs compileUsingModel() -> codeGenerator.clear() and trims workerBorrowMaps.
-                assertSingleLong(compiler, ctx, "SELECT id FROM t WHERE id = 1", 1);
+                assertParallelQuery(engine, compiler, ctx, "SELECT id FROM t WHERE id = 1").returns("id\n1\n");
             });
         });
-    }
-
-    private static void assertQueryResults(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String expected) throws Exception {
-        final StringSink sink = new StringSink();
-        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
-             RecordCursor cursor = factory.getCursor(ctx)) {
-            final Record rec = cursor.getRecord();
-            final int cols = factory.getMetadata().getColumnCount();
-            while (cursor.hasNext()) {
-                for (int c = 0; c < cols; c++) {
-                    if (c > 0) {
-                        sink.put('\t');
-                    }
-                    final int type = factory.getMetadata().getColumnType(c);
-                    switch (ColumnType.tagOf(type)) {
-                        case ColumnType.BOOLEAN -> sink.put(rec.getBool(c));
-                        case ColumnType.INT -> sink.put(rec.getInt(c));
-                        case ColumnType.LONG -> sink.put(rec.getLong(c));
-                        case ColumnType.SYMBOL -> sink.put(rec.getSymA(c));
-                        case ColumnType.STRING -> sink.put(rec.getStrA(c));
-                        case ColumnType.TIMESTAMP -> MicrosTimestampDriver.INSTANCE.append(sink, rec.getTimestamp(c));
-                        default -> throw new AssertionError("unexpected type: " + ColumnType.nameOf(type));
-                    }
-                }
-                sink.put('\n');
-            }
-        }
-        Assert.assertEquals(expected, sink.toString());
-    }
-
-    private static void assertSingleLong(SqlCompiler compiler, SqlExecutionContext ctx, String sql, long expected) throws Exception {
-        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
-            assertSingleLongFromFactory(factory, ctx, expected);
-        }
-    }
-
-    private static void assertSingleLongFromFactory(RecordCursorFactory factory, SqlExecutionContext ctx, long expected) throws Exception {
-        try (RecordCursor cursor = factory.getCursor(ctx)) {
-            Assert.assertTrue("expected 1 row", cursor.hasNext());
-            final int colType = factory.getMetadata().getColumnType(0);
-            final long actual = ColumnType.tagOf(colType) == ColumnType.INT
-                    ? cursor.getRecord().getInt(0)
-                    : cursor.getRecord().getLong(0);
-            Assert.assertEquals(expected, actual);
-            Assert.assertFalse("expected exactly 1 row", cursor.hasNext());
-        }
-    }
-
-    private static void assertSingleRow(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String expected) throws Exception {
-        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
-             RecordCursor cursor = factory.getCursor(ctx)) {
-            Assert.assertTrue("expected 1 row", cursor.hasNext());
-            final StringSink sink = new StringSink();
-            final Record rec = cursor.getRecord();
-            for (int c = 0, n = factory.getMetadata().getColumnCount(); c < n; c++) {
-                if (c > 0) {
-                    sink.put('\t');
-                }
-                sink.put(rec.getLong(c));
-            }
-            Assert.assertEquals(expected, sink.toString());
-            Assert.assertFalse("expected exactly 1 row", cursor.hasNext());
-        }
     }
 
     private static String buildNestedGroupByQuery(int depth, boolean withCloseCounter) {
@@ -1486,6 +1432,21 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             Assert.assertTrue(cursor.hasNext());
             return cursor.getRecord().getStrA(0).toString();
         }
+    }
+
+    private QueryAssertion assertParallelQuery(CairoEngine engine, SqlExecutionContext ctx, CharSequence sql) {
+        return assertQuery(sql)
+                .withEngine(engine)
+                .withContext(ctx)
+                .noLeakCheck();
+    }
+
+    private QueryAssertion assertParallelQuery(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext ctx, CharSequence sql) {
+        return assertQuery(sql)
+                .withEngine(engine)
+                .withCompiler(compiler)
+                .withContext(ctx)
+                .noLeakCheck();
     }
 
     private void withParallelPool(CustomisableRunnable runnable) throws Exception {

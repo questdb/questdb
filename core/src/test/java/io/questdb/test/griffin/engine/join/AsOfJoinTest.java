@@ -2038,13 +2038,22 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         execute("CREATE TABLE t AS (SELECT x id, " + sharedKeyValue(types[0]) + " k1, " + sharedKeyValue(types[1]) + " k2, "
                                 + sharedKeyValue(types[0]) + " k3, timestamp_sequence(500_000, 1_000_000) ts FROM long_sequence(300)) TIMESTAMP(ts) PARTITION BY HOUR");
                         for (String query : queries) {
-                            final String message = query + ", key types: " + String.join(", ", types);
-                            assertQuery(query).noLeakCheck().assertsPlanContaining("sharedKeyCheck: true");
-                            assertQuery(query).withCompiler(fullFatCompiler).noLeakCheck().assertsPlanNotContaining("AsOf Join Fast");
-                            printSql(query, true);
+                            TestUtils.printSql(fullFatCompiler, sqlExecutionContext, query, sink);
                             final String fullFatResult = sink.toString();
-                            printSql(query, false);
-                            TestUtils.assertEquals(message, fullFatResult, sink);
+                            assertQuery(query)
+                                    .withCompiler(fullFatCompiler)
+                                    .noLeakCheck()
+                                    .assertsPlanNotContaining("AsOf Join Fast");
+                            try {
+                                assertQuery(query)
+                                        .noLeakCheck()
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .withPlanContaining("sharedKeyCheck: true")
+                                        .returns(fullFatResult);
+                            } catch (AssertionError e) {
+                                throw new AssertionError(query + ", key types: " + String.join(", ", types) + ": " + e.getMessage(), e);
+                            }
                         }
                     }
                 }

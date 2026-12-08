@@ -713,12 +713,14 @@ public class ParallelQueryCleanupTest extends AbstractCairoTest {
                             w1.close();
                             w2.close();
 
+                            assertQuery(sql)
+                                    .withEngine(db)
+                                    .withContext(ctx)
+                                    .noLeakCheck()
+                                    .assertsPlanContaining("Async Filter");
+
                             final long leaksBefore = db.getMetrics().healthMetrics().readerLeakCounter();
                             try (RecordCursorFactory factory = db.select(sql, ctx)) {
-                                final StringSink planSink = new StringSink();
-                                TestUtils.printSql(db, ctx, "EXPLAIN " + sql, planSink);
-                                TestUtils.assertContains(planSink, "Async Filter");
-
                                 final RecordCursor cursor = factory.getCursor(ctx);
                                 Assert.assertTrue(cursor.hasNext());
                                 if (sql.contains("UNION")) {

@@ -870,6 +870,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 // k=1 -> 3 matches, k=2 -> 2 matches, k=3 -> 4 matches, k=4 -> 1 match, k=9 -> 0 matches.
                 execute("INSERT INTO fs VALUES (1, 10), (1, 11), (1, 12), (2, 20), (2, 21), (3, 30), (3, 31), (3, 32), (3, 33), (4, 40)");
 
+                final StringSink expectedSink = new StringSink();
                 for (String baseSql : new String[]{
                         "SELECT fm.id, fs.tag FROM fm JOIN fs ON fm.k = fs.k WHERE fm.x > 1",
                         "SELECT fm.id, fs.tag FROM fm JOIN fs ON fm.k = fs.k",
@@ -879,8 +880,8 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     final List<String> allRows = queryRows(baseSql);
                     Assert.assertTrue(allRows.size() >= 10);
                     for (int n = 1; n <= allRows.size() + 2; n++) {
-                        final List<String> expected = allRows.subList(Math.max(0, allRows.size() - n), allRows.size());
-                        assertTailWindowRows(baseSql + " LIMIT -" + n, expected);
+                        final int start = Math.max(0, allRows.size() - n);
+                        assertTailWindowQuery(baseSql + " LIMIT -" + n, formatExpected(expectedSink, "id\ttag", allRows, start, allRows.size()));
                     }
                     // Negative range bounds: LIMIT -lo, -hi and swapped LIMIT -hi, -lo.
                     for (int[] range : new int[][]{{-7, -2}, {-2, -7}, {-5, -4}, {-12, -1}, {-3, -1}, {-20, -15}}) {
@@ -888,8 +889,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                         final int hi = Math.max(range[0], range[1]);
                         final int start = Math.max(0, allRows.size() + lo);
                         final int end = Math.max(start, Math.min(allRows.size(), allRows.size() + hi));
-                        final List<String> expected = allRows.subList(start, end);
-                        assertTailWindowRows(baseSql + " LIMIT " + range[0] + ", " + range[1], expected);
+                        assertTailWindowQuery(baseSql + " LIMIT " + range[0] + ", " + range[1], formatExpected(expectedSink, "id\ttag", allRows, start, end));
                     }
                 }
             });
@@ -910,6 +910,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     + " (4, 3, '2024-01-02T02:00:00.000000Z')");
             execute("INSERT INTO big_s SELECT (x % 3 + 1)::INT, x::INT, timestamp_sequence(0, 1_000_000) FROM long_sequence(12)");
 
+            final StringSink expectedSink = new StringSink();
             for (String baseSql : new String[]{
                     "SELECT s.id, b.tag FROM small_m s JOIN big_s b ON s.k = b.k",
                     "SELECT sub.id, b.tag FROM (SELECT id, k FROM small_m) sub JOIN big_s b ON sub.k = b.k",
@@ -917,22 +918,28 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             }) {
                 final List<String> allRows = queryRows(baseSql);
                 Assert.assertTrue(allRows.size() >= 6);
-                for (String lim : new String[]{" LIMIT -1", " LIMIT -3", " LIMIT -5, -2"}) {
-                    final List<String> expected;
+                for (String lim : new String[]{" LIMIT -1", " LIMIT -2", " LIMIT -3", " LIMIT -5, -2"}) {
+                    final int start;
+                    final int end;
                     if (lim.equals(" LIMIT -1")) {
-                        expected = allRows.subList(allRows.size() - 1, allRows.size());
+                        start = allRows.size() - 1;
+                        end = allRows.size();
+                    } else if (lim.equals(" LIMIT -2")) {
+                        start = allRows.size() - 2;
+                        end = allRows.size();
                     } else if (lim.equals(" LIMIT -3")) {
-                        expected = allRows.subList(allRows.size() - 3, allRows.size());
+                        start = allRows.size() - 3;
+                        end = allRows.size();
                     } else {
-                        expected = allRows.subList(allRows.size() - 5, allRows.size() - 2);
+                        start = allRows.size() - 5;
+                        end = allRows.size() - 2;
                     }
-                    Assert.assertEquals("sql=" + baseSql + lim, expected, queryRows(baseSql + lim));
+                    // Open plan reports no tail-window because HashJoinLight swapped sides.
+                    assertQuery(baseSql + lim)
+                            .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                            .withPlanNotContaining("tail-window: true")
+                            .returns(formatExpected(expectedSink, "id\ttag", allRows, start, end));
                 }
-                // Open plan reports no tail-window because HashJoinLight swapped sides.
-                assertQuery(baseSql + " LIMIT -2")
-                        .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                        .withPlanNotContaining("tail-window: true")
-                        .returns("id\ttag\n" + String.join("\n", allRows.subList(allRows.size() - 2, allRows.size())) + "\n");
             }
         });
     }
@@ -955,6 +962,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
             final int callerJit = sqlExecutionContext.getJitMode();
             final boolean callerParallel = sqlExecutionContext.isParallelFilterEnabled();
+            final StringSink expectedSink = new StringSink();
             try {
                 for (int i = 0; i < FUZZ_QUERIES; i++) {
                     final int t0 = rnd.nextInt(4);
@@ -1004,9 +1012,14 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     final int normHi = isRange ? Math.max(lo, hi) : 0;
                     final int start = Math.max(0, allRows.size() + normLo);
                     final int end = Math.max(start, Math.min(allRows.size(), allRows.size() + normHi));
-                    final List<String> expected = allRows.subList(start, end);
-                    final List<String> actual = queryRows(sql + limitClause);
-                    Assert.assertEquals("query=" + sql + limitClause, expected, actual);
+                    final CharSequence expected = formatExpected(expectedSink, "id\tv", allRows, start, end);
+                    final String limitedSql = sql + limitClause;
+                    try (RecordCursorFactory factory = select(limitedSql);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expected, cursor, factory.getMetadata());
+                    } catch (AssertionError e) {
+                        throw new AssertionError("query=" + limitedSql + ": " + e.getMessage(), e);
+                    }
                 }
             } finally {
                 sqlExecutionContext.setJitMode(callerJit);
@@ -2190,32 +2203,6 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertMixedModeQueries(CairoEngine e, SqlExecutionContext ctx) throws SqlException {
-        final String[] queries = {
-                "SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k WHERE wt.x > 1",
-                "SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k",
-                "SELECT wt.id, wd.tag FROM wt LEFT JOIN wd ON wt.k = wd.k WHERE wt.x > 1 AND wd.tag > 100",
-                "SELECT wt.id, wq.v FROM wt ASOF JOIN wq WHERE wt.x > 1 AND wq.v = 2",
-                "SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k WHERE wt.x > 1 ORDER BY wt.ts DESC"
-        };
-        for (String q : queries) {
-            final List<String> all = queryRows(e, ctx, q);
-            Assert.assertTrue("expected non-empty result for " + q, all.size() > 20);
-            for (String lim : new String[]{" LIMIT -1", " LIMIT -7", " LIMIT -12, -3"}) {
-                final List<String> actual = queryRows(e, ctx, q + lim);
-                final List<String> expected;
-                if (lim.equals(" LIMIT -1")) {
-                    expected = all.subList(all.size() - 1, all.size());
-                } else if (lim.equals(" LIMIT -7")) {
-                    expected = all.subList(all.size() - 7, all.size());
-                } else {
-                    expected = all.subList(all.size() - 12, all.size() - 3);
-                }
-                Assert.assertEquals("query=" + q + lim, expected, actual);
-            }
-        }
-    }
-
     private static <T extends RecordCursorFactory> T findFactory(RecordCursorFactory root, Class<T> targetClass) {
         RecordCursorFactory current = root;
         while (current != null) {
@@ -2229,6 +2216,15 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             current = next;
         }
         return null;
+    }
+
+    private static CharSequence formatExpected(StringSink sink, String header, List<String> rows, int start, int end) {
+        sink.clear();
+        sink.put(header).put('\n');
+        for (int i = start; i < end; i++) {
+            sink.put(rows.get(i)).put('\n');
+        }
+        return sink;
     }
 
     private static List<String> queryRows(CairoEngine engine, SqlExecutionContext ctx, String sql) throws SqlException {
@@ -2257,7 +2253,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             planSink.of(factory, sqlExecutionContext);
             final String plan = planSink.getSink().toString();
             Assert.assertEquals("plan for LIMIT " + lo + ", " + hi + ":\n" + plan, expectTailWindow, plan.contains("tail-window: true"));
-            assertCursor(expected, cursor, factory.getMetadata(), true);
+            assertCursorTwoPass(expected, cursor, factory.getMetadata());
         }
     }
 
@@ -2273,11 +2269,50 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             planSink.of(factory, sqlExecutionContext);
             final String plan = planSink.getSink().toString();
             Assert.assertEquals("plan for LIMIT " + val + ":\n" + plan, expectTailWindow, plan.contains("tail-window: true"));
-            assertCursor(expected, cursor, factory.getMetadata(), true);
+            assertCursorTwoPass(expected, cursor, factory.getMetadata());
         }
     }
 
-    private void assertTailWindowQuery(String sql, String expected) throws Exception {
+    private void assertMixedModeQueries(CairoEngine e, SqlExecutionContext ctx) throws Exception {
+        final String[][] queries = {
+                {"SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k WHERE wt.x > 1", "id\ttag"},
+                {"SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k", "id\ttag"},
+                {"SELECT wt.id, wd.tag FROM wt LEFT JOIN wd ON wt.k = wd.k WHERE wt.x > 1 AND wd.tag > 100", "id\ttag"},
+                {"SELECT wt.id, wq.v FROM wt ASOF JOIN wq WHERE wt.x > 1 AND wq.v = 2", "id\tv"},
+                {"SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k WHERE wt.x > 1 ORDER BY wt.ts DESC", "id\ttag"}
+        };
+        final StringSink expectedSink = new StringSink();
+        for (String[] entry : queries) {
+            final String q = entry[0];
+            final String header = entry[1];
+            final List<String> all = queryRows(e, ctx, q);
+            Assert.assertTrue("expected non-empty result for " + q, all.size() > 20);
+            for (String lim : new String[]{" LIMIT -1", " LIMIT -7", " LIMIT -12, -3"}) {
+                final int start;
+                final int end;
+                if (lim.equals(" LIMIT -1")) {
+                    start = all.size() - 1;
+                    end = all.size();
+                } else if (lim.equals(" LIMIT -7")) {
+                    start = all.size() - 7;
+                    end = all.size();
+                } else {
+                    start = all.size() - 12;
+                    end = all.size() - 3;
+                }
+                assertQuery(q + lim)
+                        .withEngine(e)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .returns(formatExpected(expectedSink, header, all, start, end));
+            }
+        }
+    }
+
+    private void assertTailWindowQuery(String sql, CharSequence expected) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
                 .noRandomAccess()
@@ -2285,14 +2320,6 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 .sizeMayVary()
                 .withPlanContaining("tail-window: true")
                 .returns(expected);
-    }
-
-    private void assertTailWindowRows(String sql, List<String> expectedRows) throws Exception {
-        assertQuery(sql)
-                .noLeakCheck()
-                .assertsPlanContaining("tail-window: true");
-        final List<String> actual = queryRows(sql);
-        Assert.assertEquals("sql=" + sql, expectedRows, actual);
     }
 
     private void createBaseTables() throws SqlException {
