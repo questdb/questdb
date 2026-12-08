@@ -2934,6 +2934,313 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPromoteUncommittedWalLagBuffersBeforeCommitAndDoesNotAdvanceWalAppliedSeqTxn() throws Exception {
+        // When O3 DATA(b1) is followed by a second O3 DATA txn and WAL apply stops after b1 with
+        // maxBlockRowCount=1 and table time quota 0, b1 enters uncommitted WAL LAG
+        // (writer.getSeqTxn() < writer.getAppliedSeqTxn()). ApplyWal2TableJob must pass writer.getSeqTxn()
+        // so walAppliedSeqTxn stays below lagDataSeqTxn and pendingRefreshWalSeqTxn stays set until LAG flushes.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+        node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        node1.setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_TXN_COUNT, 10);
+        node1.setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_SIZE, 1024 * 1024);
+        node1.setProperty(PropertyKey.CAIRO_O3_MAX_LAG, 600_000L);
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+            // Seed an applied row at 10:30 so b1 (10:20) and b2 (10:15) are out-of-order.
+            insertBackfill("b0", "2024-09-10T10:30:00");
+            drainWalQueue();
+
+            final long sqlSeqTxn;
+            final long lagDataSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 HOURS");
+                sqlSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                appendViewRow(writer, "b1", "2024-09-10T10:20:00");
+                writer.commit();
+                lagDataSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                promote();
+                Assert.assertEquals(lagDataSeqTxn, viewState().getPendingRefreshWalSeqTxn());
+                // Follow b1 with a second O3 DATA txn so WalTxnDetails does not stamp b1 with FORCE_FULL_COMMIT.
+                appendViewRow(writer, "b2", "2024-09-10T10:15:00");
+                writer.commit();
+            }
+
+            engine.getTableSequencerAPI().getTxnTracker(viewToken()).getMemPressureControl().setMaxBlockRowCount(1);
+            testMicrosClock = () -> ++currentMicros;
+            try {
+                try (ApplyWal2TableJob walApplyJob = createWalApplyJob(engine)) {
+                    // First apply SQL (sqlSeqTxn), stopping after one txn because table time quota is 0.
+                    while (engine.readMatViewAppliedSeqTxn(viewToken()) < sqlSeqTxn) {
+                        Assert.assertTrue(walApplyJob.run());
+                    }
+                    // Next tick applies O3 DATA(b1) into uncommitted WAL LAG without committing _txn.
+                    Assert.assertTrue(walApplyJob.run());
+                }
+
+                final long committedSeqTxn = engine.readMatViewAppliedSeqTxn(viewToken());
+                Assert.assertEquals(sqlSeqTxn, committedSeqTxn);
+                Assert.assertTrue(committedSeqTxn < lagDataSeqTxn);
+                Assert.assertEquals(sqlSeqTxn, viewState().getWalAppliedSeqTxn());
+                Assert.assertTrue(viewState().getWalAppliedSeqTxn() < lagDataSeqTxn);
+                Assert.assertEquals(lagDataSeqTxn, viewState().getPendingRefreshWalSeqTxn());
+
+                // A FULL refresh must remain deferred until WAL LAG flushes past lagDataSeqTxn.
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainMatViewQueue(engine);
+                Assert.assertEquals(lagDataSeqTxn, viewState().getPendingRefreshWalSeqTxn());
+
+                // Apply b2 (last WAL txn, FORCE_FULL_COMMIT), flushing LAG and unblocking FULL refresh.
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+                Assert.assertEquals(2, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+                assertViewRows("""
+                        sym\tprice\tts
+                        b2\t99.0\t2024-09-10T10:15:00.000000Z
+                        b1\t99.0\t2024-09-10T10:20:00.000000Z
+                        b0\t99.0\t2024-09-10T10:30:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            } finally {
+                testMicrosClock = defaultMicrosecondClock;
+            }
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP2SyncViewDefinitionEnqueuesTimerUpdate() throws Exception {
+        // Window P2: ALTER SET REFRESH EVERY 1h applies under NoOp after hydrateMatViewStateStore.
+        // Draining MatViewTimerJob before reconciliation registers only 1 timer (MANUAL);
+        // reconcilePendingRefreshWal then calls syncViewDefinition which enqueues timerTask.ofUpdate,
+        // increasing registeredTimerCount from 1 to 2 on the next MatViewTimerJob drain.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T10:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            demote();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH EVERY 1h START '2024-09-10T00:00:00.000000Z';");
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target);
+            // Apply ALTER while NoOp is still installed (Window P2).
+            drainWalQueue();
+            install(target);
+
+            // Drain MatViewTimerJob while viewState still holds MANUAL: addViewState's ofAdd registers 1 timer.
+            final MatViewTimerJob timerJob = new MatViewTimerJob(engine);
+            drainMatViewTimerQueue(timerJob);
+            Assert.assertEquals(MatViewDefinition.REFRESH_TYPE_MANUAL, viewState().getViewDefinition().getRefreshType());
+            Assert.assertEquals(1, viewState().getRegisteredTimerCount());
+            Assert.assertTrue(viewState().getPendingRefreshWalSeqTxn() > 0);
+
+            // Trigger reconcilePendingRefreshWal -> syncViewDefinition updates definition and enqueues ofUpdate.
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainMatViewQueue(engine);
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(MatViewDefinition.REFRESH_TYPE_TIMER, viewState().getViewDefinition().getRefreshType());
+
+            drainMatViewTimerQueue(timerJob);
+            Assert.assertEquals(2, viewState().getRegisteredTimerCount());
+        });
+    }
+
+    @Test
+    public void testReconcileFullRefreshOomFallbackOnInvalidViewRequestsPendingFullRefresh() throws Exception {
+        // FULL_REFRESH reconcile _mv.s read failure + queue OOM on an invalid view must call
+        // requestPendingFullRefreshReenqueue (not requestPendingIncrementalRefreshReenqueue, which skips
+        // invalid views and leaves fullRefreshOwner stranded).
+        final AtomicBoolean failStateRead = new AtomicBoolean();
+        final StringSink stateFile = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (failStateRead.get() && stateFile.length() > 0 && Utf8s.endsWithAscii(name, stateFile)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            // Invalidate the view so only a FULL_REFRESH can restore validity and clear fullRefreshOwner.
+            engine.getMatViewStateStore().enqueueInvalidate(viewToken(), "test invalidation");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertTrue(viewState().isInvalid());
+
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                appendViewRow(writer, "b", "2024-09-10T10:20:00");
+                writer.commit();
+            }
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target);
+            drainWalQueue();
+            install(target);
+            Assert.assertTrue(viewState().isInvalid());
+            Assert.assertTrue(viewState().getPendingRefreshWalSeqTxn() > 0);
+
+            stateFile.put(viewToken().getDirName()).put(Files.SEPARATOR).put(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            failStateRead.set(true);
+            target.setOnTaskQueueAppendForTesting(() -> {
+                throw new OutOfMemoryError("simulated queue growth OOM");
+            });
+            try (MatViewRefreshJob job = new MatViewRefreshJob(engine, 0)) {
+                job.run();
+            }
+            Assert.assertEquals(0, engine.getMetrics().healthMetrics().unhandledErrorsCount());
+            Assert.assertTrue(viewState().isInvalid());
+            Assert.assertTrue(viewState().isPendingInvalidation());
+            Assert.assertTrue(viewState().getPendingRefreshWalSeqTxn() > 0);
+
+            // Recover _mv.s and queue append -> reenqueueFailedPendingTasks() redelivers FULL refresh.
+            failStateRead.set(false);
+            target.setOnTaskQueueAppendForTesting(null);
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertFalse(viewState().isInvalid());
+            Assert.assertFalse(viewState().isPendingInvalidation());
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            Assert.assertEquals(1, viewState().getViewDefinition().getRefreshLimitHoursOrMonths());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-10T10:20:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testPromoteUnreadableTxnLogPartBelowBackfillSetsBarrierAndSkipsSeeding() throws Exception {
+        // When TransactionLogCursor.hasNext() throws CairoException on an unreadable _txn_parts file below
+        // an unapplied DATA backfill, loadMatViewUnappliedWal must treat the txn as unreadable, reset
+        // candidateMaxBucketEnd (no stale-limit seeding), and record pendingRefreshWalSeqTxn = backfillSeqTxn.
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 1);
+        final AtomicBoolean failPartOpen = new AtomicBoolean();
+        final StringSink failingPart = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (failingPart.length() > 0 && Utf8s.endsWithAscii(name, failingPart)
+                        && failPartOpen.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                if (failingPart.length() > 0 && Utf8s.endsWithAscii(name, failingPart)
+                        && failPartOpen.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRONoCache(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase("('a', 1.0, '2024-09-10T12:00'), ('a', 2.0, '2024-09-11T12:00'), ('a', 3.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 48 HOURS");
+            drainWalQueue();
+            setClock("2024-09-13T12:30:00");
+
+            final long olderSeqTxn;
+            final long backfillSeqTxn;
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                demote();
+                appendViewRow(writer, "b0", "2024-09-10T17:00:00");
+                writer.commit();
+                olderSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+                appendViewRow(writer, "b1", "2024-09-10T18:00:00");
+                writer.commit();
+                backfillSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
+            }
+
+            failingPart.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.SEQ_DIR).put(Files.SEPARATOR)
+                    .put(WalUtils.TXNLOG_PARTS_DIR).put(Files.SEPARATOR).put(olderSeqTxn - 1);
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            failPartOpen.set(true);
+            engine.hydrateMatViewStateStore(target);
+            Assert.assertFalse("expected _txn_parts open failure to fire", failPartOpen.get());
+            install(target);
+
+            Assert.assertEquals(Long.MIN_VALUE, viewState().getAcceptedBackfillFrontier());
+            Assert.assertEquals(Long.MIN_VALUE, viewState().getAcceptedBackfillBucketEnd());
+            Assert.assertEquals(backfillSeqTxn, viewState().getPendingRefreshWalSeqTxn());
+
+            // Once the part file is readable again, WAL applies and FULL refresh reconciles cleanly.
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            Assert.assertEquals(-1, viewState().getPendingRefreshWalSeqTxn());
+            assertViewRows("""
+                    sym\tprice\tts
+                    b0\t99.0\t2024-09-10T17:00:00.000000Z
+                    b1\t99.0\t2024-09-10T18:00:00.000000Z
+                    a\t2.0\t2024-09-11T12:00:00.000000Z
+                    a\t3.0\t2024-09-13T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testPromoteWindowP1ConcurrentAlterToImmediateKickstartsRefresh() throws Exception {
+        // Window P1: promote a valid MANUAL DEFERRED view with unrefreshed base rows while
+        // ALTER SET REFRESH IMMEDIATE applies inside createViewState. loadMatViewIntoStore must re-read
+        // state.getViewDefinition() after loadMatViewUnappliedWal so it sees REFRESH_TYPE_IMMEDIATE
+        // and enqueues the kickstart incremental refresh without any manual REFRESH.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            setClock("2024-09-10T12:30:00");
+
+            // Queue ALTER SET REFRESH IMMEDIATE (sequenced, not yet applied), then demote.
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH IMMEDIATE");
+            demote();
+
+            final AtomicBoolean appliedInP1 = new AtomicBoolean();
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine) {
+                @Override
+                public void createViewState(MatViewDefinition viewDefinition) {
+                    super.createViewState(viewDefinition);
+                    if (viewDefinition.getMatViewToken().equals(viewToken()) && appliedInP1.compareAndSet(false, true)) {
+                        drainWalQueue();
+                    }
+                }
+            };
+            engine.hydrateMatViewStateStore(target);
+            install(target);
+
+            Assert.assertTrue("Window P1 hook must fire", appliedInP1.get());
+            Assert.assertFalse(viewState().isInvalid());
+            Assert.assertEquals(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, viewState().getViewDefinition().getRefreshType());
+
+            // Drain MatViewRefreshJob without issuing any manual REFRESH: the kickstarted IMMEDIATE refresh populates rows.
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T10:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
     private static WorkerPool newFiberHostPool() {
         return new WorkerPool(new WorkerPoolConfiguration() {
             @Override
