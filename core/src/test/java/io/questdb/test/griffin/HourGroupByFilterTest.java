@@ -125,13 +125,27 @@ public class HourGroupByFilterTest extends AbstractCairoTest {
             Assert.assertNotNull(innerShallow.getBackupWhereClause());
             Assert.assertEquals("keep_shallow", innerShallow.getBackupWhereClause().token);
 
-            // Simulate codegen consuming outer and both inner WHERE clauses.
-            outer.setWhereClause(null);
+            // Repeated backup calls must be idempotent: zero additional clones and existing
+            // pre-extraction backups must not be overwritten by narrowed residuals or null.
+            final int poolPosAfterBackup = pool.getPos();
+            IQueryModel.backupWhereClause(pool, outer);
+            Assert.assertEquals(poolPosAfterBackup, pool.getPos());
+
+            // Simulate codegen narrowing outer and consuming both inner WHERE clauses.
+            outer.setWhereClause(pool.next().of(ExpressionNode.LITERAL, "narrowed_outer", 0, 0));
             innerDeep.setWhereClause(null);
             innerShallow.setWhereClause(null);
+            final int poolPosAfterNarrow = pool.getPos();
+            IQueryModel.backupWhereClause(pool, outer);
+            Assert.assertEquals(poolPosAfterNarrow, pool.getPos());
+            Assert.assertEquals("keep_deep", innerDeep.getBackupWhereClause().token);
+            Assert.assertEquals("keep_shallow", innerShallow.getBackupWhereClause().token);
+
+            outer.setWhereClause(null);
 
             IQueryModel.restoreWhereClause(pool, outer);
             Assert.assertNotNull(outer.getWhereClause());
+            Assert.assertEquals("and", outer.getWhereClause().token);
             Assert.assertNotNull(innerDeep.getWhereClause());
             Assert.assertEquals("keep_deep", innerDeep.getWhereClause().token);
             Assert.assertNotNull(innerShallow.getWhereClause());

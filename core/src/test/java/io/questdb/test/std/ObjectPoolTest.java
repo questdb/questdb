@@ -60,6 +60,50 @@ public class ObjectPoolTest extends AbstractTest {
     }
 
     @Test
+    public void testExpandFailureRollsBackPartialFill() {
+        final int[] created = {0};
+        final boolean[] shouldFail = {true};
+        final ObjectPool<TestObject> failingPool = new ObjectPool<>(() -> {
+            if (shouldFail[0] && created[0] == INITIAL_SIZE + 2) {
+                throw new IllegalStateException("simulated expand failure");
+            }
+            created[0]++;
+            return new TestObject();
+        }, INITIAL_SIZE);
+
+        for (int i = 0; i < INITIAL_SIZE; i++) {
+            Assert.assertNotNull(failingPool.next());
+        }
+        Assert.assertEquals(INITIAL_SIZE, failingPool.getCapacity());
+        Assert.assertEquals(INITIAL_SIZE, failingPool.getPos());
+
+        try {
+            failingPool.next();
+            Assert.fail("expected expand failure");
+        } catch (IllegalStateException e) {
+            Assert.assertEquals("simulated expand failure", e.getMessage());
+        }
+
+        // Partial fill rolled back cleanly: capacity and position remain consistent.
+        Assert.assertEquals(INITIAL_SIZE, failingPool.getCapacity());
+        Assert.assertEquals(INITIAL_SIZE, failingPool.getPos());
+
+        failingPool.clear();
+        for (int i = 0; i < INITIAL_SIZE; i++) {
+            Assert.assertNotNull(failingPool.next());
+        }
+        Assert.assertEquals(INITIAL_SIZE, failingPool.getCapacity());
+
+        // Subsequent expansion succeeds cleanly once the factory recovers.
+        shouldFail[0] = false;
+        for (int i = 0; i < INITIAL_SIZE; i++) {
+            Assert.assertNotNull(failingPool.next());
+        }
+        Assert.assertEquals(INITIAL_SIZE * 2, failingPool.getCapacity());
+        Assert.assertEquals(INITIAL_SIZE * 2, failingPool.getPos());
+    }
+
+    @Test
     public void testGrowing() {
         TestObject[] objects = new TestObject[INITIAL_SIZE * 2];
 
@@ -128,6 +172,26 @@ public class ObjectPoolTest extends AbstractTest {
         pool.release(obj1);
         Assert.assertSame("Should get same object back", obj0, pool.peekQuick(0));
         Assert.assertSame("Should get same object back", obj2, pool.peekQuick(1));
+    }
+
+    @Test
+    public void testResetCapacityDropsOversizedPoolWithoutMutatingLeasedObjects() {
+        final TestObject first = pool.next();
+        first.setValue(42);
+        for (int i = 1; i < INITIAL_SIZE * 2; i++) {
+            pool.next();
+        }
+        Assert.assertEquals(INITIAL_SIZE * 2, pool.getCapacity());
+
+        pool.resetCapacity();
+
+        Assert.assertEquals(INITIAL_SIZE, pool.getCapacity());
+        Assert.assertEquals(0, pool.getPos());
+        // resetCapacity() clears the old backing array without mutating previously leased objects.
+        Assert.assertEquals(42, first.getValue());
+        final TestObject fresh = pool.next();
+        Assert.assertNotSame(first, fresh);
+        Assert.assertEquals(0, fresh.getValue());
     }
 
     @Test

@@ -547,13 +547,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         lexer.of(sqlText);
         isSingleQueryMode = true;
 
-        compileInner(executionContext, sqlText, true);
+        try {
+            compileInner(executionContext, sqlText, true);
+        } catch (Throwable th) {
+            trimOversizedSqlNodePool();
+            throw th;
+        }
 
         // Verify all input was consumed — reject trailing content.
         // Skip in validation-only mode: handlers may return early without consuming all tokens.
         if (!executionContext.isValidationOnly()) {
             CharSequence tok = SqlUtil.fetchNext(lexer);
             if (tok != null && !isSemicolon(tok)) {
+                Misc.free(compiledQuery.getRecordCursorFactory());
+                Misc.free(compiledQuery.getOperation());
+                compiledQuery.closeAllButSelect();
+                compiledQuery.clear();
+                trimOversizedSqlNodePool();
                 throw SqlException.unexpectedToken(lexer.lastTokenPosition(), tok);
             }
         }
@@ -618,7 +628,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // lexer.restart() rewinds to. A retry, in generateSelectWithRetries() or below,
                     // must re-parse this statement, not the batch's first one.
                     lexer.of(batchText, position, batchText.length());
-                    compileInner(executionContext, sqlText, true);
+                    try {
+                        compileInner(executionContext, sqlText, true);
+                    } catch (Throwable th) {
+                        trimOversizedSqlNodePool();
+                        throw th;
+                    }
 
                     // consume residual text, such as semicolon
                     goToQueryEnd();
@@ -775,7 +790,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     public ExecutionModel generateExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
         clear();
         lexer.of(sqlText);
-        return compileExecutionModel(executionContext, false, null, null);
+        try {
+            return compileExecutionModel(executionContext, false, null, null);
+        } catch (Throwable th) {
+            trimOversizedSqlNodePool();
+            throw th;
+        }
     }
 
     @Override
@@ -826,7 +846,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     ) throws SqlException {
         clear();
         lexer.of(viewSql);
-        return compileExecutionModel(executionContext, false, viewSql, dependencies);
+        try {
+            return compileExecutionModel(executionContext, false, viewSql, dependencies);
+        } catch (Throwable th) {
+            trimOversizedSqlNodePool();
+            throw th;
+        }
     }
 
     @Override
@@ -995,6 +1020,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getSqlNodePoolCapacityForTesting() {
         return sqlNodePool.getCapacity();
+    }
+
+    @TestOnly
+    public int getSqlNodePoolPosForTesting() {
+        return sqlNodePool.getPos();
     }
 
     @TestOnly
@@ -7819,6 +7849,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
         }
         return token;
+    }
+
+    private void trimOversizedSqlNodePool() {
+        if (sqlNodePool.getCapacity() > maxRetainedExpressionNodes) {
+            sqlNodePool.resetCapacity();
+        }
     }
 
     private void validateAndOptimiseInsertAsSelect(SqlExecutionContext executionContext, InsertModel model) throws SqlException {

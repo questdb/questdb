@@ -117,6 +117,9 @@ public class ObjectPool<T extends Mutable> implements Mutable {
     }
 
     public void resetCapacity() {
+        // Clear the old backing array without mutating pooled objects so GC can
+        // reclaim an oversized tail before the replacement pool allocates.
+        list.clear();
         this.list = new ObjList<>(initialSize);
         this.size = initialSize;
         fill();
@@ -124,7 +127,16 @@ public class ObjectPool<T extends Mutable> implements Mutable {
     }
 
     private void expand() {
-        fill();
+        final int oldSize = size;
+        try {
+            fill();
+        } catch (Throwable th) {
+            for (int i = oldSize, n = list.size(); i < n; i++) {
+                list.setQuick(i, null);
+            }
+            list.setPos(oldSize);
+            throw th;
+        }
         size <<= 1;
         LOG.debug().$("pool resize [class=").$(factory.getClass().getName()).$(", size=").$(size).$(']').$();
     }

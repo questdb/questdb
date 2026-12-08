@@ -36,6 +36,8 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.BatchCallback;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -51,6 +53,8 @@ import io.questdb.griffin.engine.functions.test.TestCloseCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -691,6 +695,105 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeepNestedWhereSubQueriesAllocateLinearExpressionNodes() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 50);
+            final SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0)
+                    .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+
+            final String[] shapes = {"in_sym", "eq_scalar_limit1", "eq_scalar_max", "eq_scalar_max_nts"};
+            try (SqlCompilerImpl compilerImpl = new SqlCompilerImpl(engine)) {
+                for (String shape : shapes) {
+                    for (int mode = 0; mode < 2; mode++) {
+                        final SqlExecutionContext runCtx = mode == 0 ? serialCtx : ctx;
+                        final String sql20 = buildWideNestedWhereQuery(shape, 20, 20);
+                        final int pos20;
+                        try (RecordCursorFactory ignored = compilerImpl.compile(sql20, runCtx).getRecordCursorFactory()) {
+                            pos20 = compilerImpl.getSqlNodePoolPosForTesting();
+                        }
+
+                        final String sql60 = buildWideNestedWhereQuery(shape, 60, 20);
+                        final int pos60;
+                        final int cap60;
+                        try (RecordCursorFactory ignored = compilerImpl.compile(sql60, runCtx).getRecordCursorFactory()) {
+                            pos60 = compilerImpl.getSqlNodePoolPosForTesting();
+                            cap60 = compilerImpl.getSqlNodePoolCapacityForTesting();
+                        }
+
+                        // Tripling nesting depth (20 -> 60) must grow sqlNodePool linearly (~3x),
+                        // never quadratically (~9x).
+                        Assert.assertTrue(
+                                "quadratic expression node growth for " + shape + " mode=" + mode
+                                        + " [pos20=" + pos20 + ", pos60=" + pos60 + ']',
+                                pos60 <= pos20 * 4
+                        );
+                        Assert.assertTrue(
+                                "oversized sqlNodePool capacity for " + shape + " mode=" + mode + " [cap60=" + cap60 + ']',
+                                cap60 <= 65_536
+                        );
+                    }
+                }
+            }
+
+            // Verify exact results for parallel operators whose dead restoreWhereClause calls were removed:
+            // AsyncGroupByNotKeyed, AsyncGroupBy with HAVING, AsyncGroupingSets, and AsyncTopK over stolen filter.
+            assertSingleLong(
+                    compiler,
+                    ctx,
+                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max", 8, 5) + ")",
+                    1
+            );
+            assertSingleLong(
+                    compiler,
+                    ctx,
+                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max_nts", 8, 5) + ")",
+                    1
+            );
+            assertSingleRow(
+                    compiler,
+                    ctx,
+                    """
+                            SELECT count(), max(id)
+                            FROM (
+                                SELECT sym, count() c, max(id) id
+                                FROM t
+                                WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
+                                GROUP BY sym
+                            )
+                            WHERE c >= 10
+                            """,
+                    "2\t20"
+            );
+            assertSingleRow(
+                    compiler,
+                    ctx,
+                    """
+                            SELECT count(), sum(c)
+                            FROM (
+                                SELECT sym, count() c
+                                FROM t
+                                WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
+                                GROUP BY GROUPING SETS ((sym), ())
+                            )
+                            """,
+                    "3\t40"
+            );
+            assertSingleLong(
+                    compiler,
+                    ctx,
+                    """
+                            SELECT id
+                            FROM t
+                            WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """,
+                    20
+            );
+        });
+    }
+
+    @Test
     public void testGenerateSelectGroupByPostStealFailureDoesNotLeak() throws Exception {
         withParallelPool((engine, compiler, ctx) -> {
             createStandardTables(engine, ctx, 30);
@@ -1083,6 +1186,88 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSqlNodePoolCapacityResetsImmediatelyOnCompileFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pool_fail_t (id INT, s STRING)");
+            final StringBuilder widePrefix = new StringBuilder("SELECT id FROM pool_fail_t WHERE id IN (0");
+            for (int i = 1; i <= 17_000; i++) {
+                widePrefix.append(',').append(i);
+            }
+            widePrefix.append(')');
+
+            final String wideOptimiseFail = widePrefix + " AND missing_col = 1";
+            final String wideCodegenFail = widePrefix + " AND s ~ '['";
+            final String wideTrailingTokenFail = widePrefix + "; trailing_junk";
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // Small failing query does not exceed maxRetainedExpressionNodes.
+                try {
+                    compiler.compile("SELECT missing_col FROM pool_fail_t", sqlExecutionContext);
+                    Assert.fail("expected invalid column");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column");
+                }
+                Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+
+                // compile() failure in optimiser, codegen, and trailing-token check must reset immediately.
+                for (String sql : new String[]{wideOptimiseFail, wideCodegenFail, wideTrailingTokenFail}) {
+                    try {
+                        compiler.compile(sql, sqlExecutionContext);
+                        Assert.fail("expected compile failure for: " + sql.substring(sql.length() - 32));
+                    } catch (SqlException expected) {
+                        Assert.assertTrue(
+                                "expected sqlNodePool capacity to reset immediately after compile() failure, was "
+                                        + compiler.getSqlNodePoolCapacityForTesting(),
+                                compiler.getSqlNodePoolCapacityForTesting() <= 16_384
+                        );
+                    }
+                }
+
+                // compileBatch() failure resets immediately; valid batch still succeeds.
+                try {
+                    compiler.compileBatch(wideOptimiseFail, sqlExecutionContext, null);
+                    Assert.fail("expected compileBatch failure");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+                }
+                compiler.compileBatch("SELECT 1", sqlExecutionContext, new BatchCallback() {
+                    @Override
+                    public void postCompile(SqlCompiler c, CompiledQuery cq, CharSequence queryText) {
+                        Misc.free(cq.getRecordCursorFactory());
+                    }
+
+                    @Override
+                    public boolean preCompile(SqlCompiler c, CharSequence queryText) {
+                        return true;
+                    }
+                });
+
+                // generateExecutionModel() failure resets immediately; valid model still succeeds.
+                try {
+                    compiler.generateExecutionModel(wideOptimiseFail, sqlExecutionContext);
+                    Assert.fail("expected generateExecutionModel failure");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+                }
+                Assert.assertNotNull(compiler.generateExecutionModel("SELECT 1", sqlExecutionContext));
+
+                // generateViewExecutionModel() failure resets immediately; valid view model still succeeds.
+                final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> deps = new LowerCaseCharSequenceObjHashMap<>();
+                try {
+                    compiler.generateViewExecutionModel(wideOptimiseFail, sqlExecutionContext, deps);
+                    Assert.fail("expected generateViewExecutionModel failure");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+                }
+                Assert.assertNotNull(compiler.generateViewExecutionModel("SELECT 1", sqlExecutionContext, deps));
+
+                // Compiler remains fully usable after failure resets.
+                assertSingleLong(compiler, sqlExecutionContext, "SELECT 42", 42);
+            }
+        });
+    }
+
+    @Test
     public void testSubQueryCompileLimitEnforcedCleanly() throws Exception {
         withParallelPool((engine, compiler, ctx) -> {
             createStandardTables(engine, ctx, 20);
@@ -1212,6 +1397,40 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
         }
         for (int i = 0; i < depth; i++) {
             sb.append(')');
+        }
+        return sb.toString();
+    }
+
+    private static String buildWideNestedWhereQuery(String shape, int depth, int width) {
+        final StringBuilder sb = new StringBuilder(depth * (width * 24 + 64));
+        final boolean isNts = "eq_scalar_max_nts".equals(shape);
+        for (int i = 0; i < depth; i++) {
+            switch (shape) {
+                case "in_sym" -> sb.append("SELECT sym FROM t WHERE ");
+                case "eq_scalar_limit1" -> sb.append("SELECT id FROM t WHERE ");
+                case "eq_scalar_max", "eq_scalar_max_nts" -> sb.append(i == 0 ? "SELECT id FROM t WHERE " : "SELECT max(id) FROM t WHERE ");
+                default -> throw new IllegalArgumentException(shape);
+            }
+            for (int j = 0; j < width; j++) {
+                if (j > 0) {
+                    sb.append(" AND ");
+                }
+                if (isNts && j == 0) {
+                    sb.append("s ~ 'a'");
+                } else {
+                    sb.append("id + ").append(j + 1).append(" != ").append(100_000 + i * 100 + j);
+                }
+            }
+            if (i < depth - 1) {
+                if ("in_sym".equals(shape)) {
+                    sb.append(" AND sym IN (");
+                } else {
+                    sb.append(" AND id = (");
+                }
+            }
+        }
+        for (int i = 0; i < depth - 1; i++) {
+            sb.append("eq_scalar_limit1".equals(shape) ? " LIMIT 1)" : ")");
         }
         return sb.toString();
     }

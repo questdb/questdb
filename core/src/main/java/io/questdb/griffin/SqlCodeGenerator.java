@@ -12884,8 +12884,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         }
 
                                         if (allKeysResolved) {
-                                            IQueryModel.restoreWhereClause(expressionNodePool, model);
-
                                             final RecordCursorFactory topK = buildAsyncTopKOverStolenFilter(
                                                     executionContext,
                                                     filterFactory,
@@ -14875,7 +14873,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ObjList<Function> bindVarFunctions = null;
                 Function filter = null;
                 if (!factory.supportsPageFrameCursor()) {
-                    IQueryModel.restoreWhereClause(expressionNodePool, model);
                     final RecordCursorFactory filterFactory = factory;
                     final RecordCursorFactory filterBase = filterFactory.getBaseFactory();
                     assert filterBase.supportsPageFrameCursor();
@@ -14987,9 +14984,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
 
                 if (supportsParallelism) {
-                    IQueryModel.restoreWhereClause(expressionNodePool, model);
-
-                    // back up required lists as generateSubQuery or compileWorkerFilterConditionally may overwrite them
+                    // back up required lists as compileWorkerFiltersConditionally may overwrite them
                     ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes().addAll(keyTypes);
                     ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes().addAll(valueTypes);
                     ListColumnFilter listColumnFilterCopy = listColumnFilterA.copy();

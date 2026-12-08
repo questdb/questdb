@@ -105,7 +105,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     String SUB_QUERY_ALIAS_PREFIX = "_xQdbA";
 
     /**
-     * Recursively clones the current value of whereClause for the model and its sub-models into the backupWhereClause field.
+     * Recursively clones the current value of whereClause for the model and its sub-models into the
+     * backupWhereClause field, preserving any backup already recorded on a model.
      */
     static void backupWhereClause(final ObjectPool<ExpressionNode> pool, final IQueryModel model) {
         IQueryModel current = model;
@@ -123,8 +124,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
                 }
             }
             final ExpressionNode where = current.getWhereClause();
-            current.setBackupWhereClause(ExpressionNode.deepClone(pool, where));
-            if (where != null) {
+            if (where != null && current.getBackupWhereClause() == null) {
+                current.setBackupWhereClause(ExpressionNode.deepClone(pool, where));
                 walkWhereSubQueries(pool, where, false, 0);
             }
             current = current.getNestedModel();
