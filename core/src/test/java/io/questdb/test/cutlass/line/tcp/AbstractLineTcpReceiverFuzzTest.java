@@ -1400,7 +1400,8 @@ abstract class AbstractLineTcpReceiverFuzzTest extends AbstractLineTcpReceiverTe
             void managed(int v) {
                 switch (rnd.nextInt(5)) {
                     case 0 -> managedAt(v, TS_1100 * 1000, randomTimestampKind(), Shape.BOUNDARY);
-                    case 1 -> managedAt(v, (TS_1100 + tsSeq.incrementAndGet()) * 1000 + rnd.nextInt(1000), randomTimestampKind(), null);
+                    case 1 ->
+                            managedAt(v, (TS_1100 + tsSeq.incrementAndGet()) * 1000 + rnd.nextInt(1000), randomTimestampKind(), null);
                     case 2 -> managedAt(v, (TS_1200 + tsSeq.incrementAndGet()) * 1000, randomTimestampKind(), null);
                     case 3 -> managedAt(v, TS_2099_01_01 * 1000, randomTimestampKind(), null);
                     default -> managedAtMax(v);
@@ -1608,9 +1609,11 @@ abstract class AbstractLineTcpReceiverFuzzTest extends AbstractLineTcpReceiverTe
                 for (int i = 0, n = 1 + rnd.nextInt(3); i < n; i++) {
                     final String line = switch (rnd.nextInt(3)) {
                         case 0 -> generateLine().toLine(pickTableName(threadId));
-                        case 1 -> randomCase(rnd, BASES[rnd.nextInt(BASES.length)]) + ",sym=s0 price=" + idSeq.incrementAndGet() + ".0 "
-                                + (TS_0500 + tsSeq.incrementAndGet()) * 1000 + '\n';
-                        default -> viewLine(rnd.nextInt(VIEWS.length), idSeq.incrementAndGet(), randomSymbol(), (TS_1000 + tsSeq.incrementAndGet()) * 1000, TIMESTAMP_LINE, NO_LINE_TIMESTAMP);
+                        case 1 ->
+                                randomCase(rnd, BASES[rnd.nextInt(BASES.length)]) + ",sym=s0 price=" + idSeq.incrementAndGet() + ".0 "
+                                        + (TS_0500 + tsSeq.incrementAndGet()) * 1000 + '\n';
+                        default ->
+                                viewLine(rnd.nextInt(VIEWS.length), idSeq.incrementAndGet(), randomSymbol(), (TS_1000 + tsSeq.incrementAndGet()) * 1000, TIMESTAMP_LINE, NO_LINE_TIMESTAMP);
                     };
                     try {
                         sendToSocket(socket, line);
