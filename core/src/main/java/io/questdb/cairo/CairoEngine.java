@@ -3140,6 +3140,11 @@ public class CairoEngine implements Closeable, WriterSource {
         hydrateMatViewStateStore(matViewStateStore);
     }
 
+    public long readMatViewAppliedSeqTxn(TableToken viewToken) {
+        final Path path = Path.PATH2.get().of(configuration.getDbRoot());
+        return readMatViewAppliedSeqTxn(viewToken, path, path.size());
+    }
+
     /**
      * Repopulates {@code target} from the view graph and the on-disk {@code _mv} state, for every
      * mat-view already present in {@code dependentViewGraph}. Unlike {@link #buildViewGraphs()} (which
@@ -5450,7 +5455,6 @@ public class CairoEngine implements Closeable, WriterSource {
             MatViewStateReader matViewStateReader,
             boolean forceCreateState
     ) {
-        final MatViewDefinition viewDefinition;
         final MatViewState state;
         try {
             MatViewDefinition definition = dependentViewGraph.getViewDefinition(tableToken);
@@ -5475,7 +5479,6 @@ public class CairoEngine implements Closeable, WriterSource {
                 // definition so the store is populated rather than empty.
                 target.createViewState(definition);
             }
-            viewDefinition = definition;
             state = target.getViewState(tableToken);
         } catch (Throwable th) {
             logMatViewLoadFailure(tableToken, th);
@@ -5497,7 +5500,8 @@ public class CairoEngine implements Closeable, WriterSource {
         // finds applied, or whose purged event it cannot read, is in the file that the read below takes, and one
         // that applies after the walk is in the walk's records. The other order loses a backfill that applies
         // between the read and the walk.
-        loadMatViewUnappliedWal(state, tableToken, path, pathLen, walEventReader, !forceCreateState);
+        loadMatViewUnappliedWal(target, state, tableToken, path, pathLen, walEventReader, !forceCreateState);
+        final MatViewDefinition viewDefinition = state.getViewDefinition();
         try {
             final TableToken baseTableToken = tableNameRegistry.getTableToken(viewDefinition.getBaseTableName());
             final boolean baseTableExists = baseTableToken != null && !tableNameRegistry.isTableDropped(baseTableToken);
@@ -5596,6 +5600,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // record counts as a pending REFRESH LIMIT, since it may be one, and the apply run that passes it ends the claim. An
     // unknown applied seqTxn or log records nothing.
     private void loadMatViewUnappliedWal(
+            MatViewStateStore target,
             MatViewState state,
             TableToken viewToken,
             Path path,
@@ -5603,10 +5608,8 @@ public class CairoEngine implements Closeable, WriterSource {
             WalEventReader walEventReader,
             boolean isRecordingPendingDefinition
     ) {
-        final MatViewDefinition bootDefinition = state.getViewDefinition();
-        final int refreshLimitHoursOrMonths = bootDefinition.getRefreshLimitHoursOrMonths();
-        final boolean isSeedingAcceptedBackfill = refreshLimitHoursOrMonths != 0 && !configuration.isMatViewRefreshLimitWallClockEnabled();
-        if (!isSeedingAcceptedBackfill && !isRecordingPendingDefinition) {
+        final boolean isWallClockEnabled = configuration.isMatViewRefreshLimitWallClockEnabled();
+        if (isWallClockEnabled && !isRecordingPendingDefinition) {
             return;
         }
         // built on the first backfill the walk seeds; null when the stored sampler params are unreadable
@@ -5618,10 +5621,45 @@ public class CairoEngine implements Closeable, WriterSource {
         // the newest SQL transaction or definition event is claimed as a pending REFRESH LIMIT, the older ones are below it
         boolean isRefreshLimitClaimed = false;
         try {
-            final long appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
-            if (appliedSeqTxn < 0) {
-                return;
+            MatViewDefinition bootDefinition = state.getViewDefinition();
+            long appliedSeqTxn = -1;
+            if (!isRecordingPendingDefinition) {
+                // On promote, ApplyWal2TableJob runs concurrently and updates dependentViewGraph before committing _txn.
+                // Sandwich readMatViewAppliedSeqTxn between dependentViewGraph reads so bootDefinition matches appliedSeqTxn.
+                boolean isDefinitionConsistent = false;
+                for (int attempt = 0; attempt < 4; attempt++) {
+                    final MatViewDefinition defBefore = dependentViewGraph.getViewDefinition(viewToken);
+                    if (defBefore != null && defBefore != bootDefinition) {
+                        target.syncViewDefinition(viewToken, state, bootDefinition, defBefore);
+                        bootDefinition = state.getViewDefinition();
+                    }
+                    appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
+                    if (appliedSeqTxn < 0) {
+                        return;
+                    }
+                    final MatViewDefinition defAfter = dependentViewGraph.getViewDefinition(viewToken);
+                    if (defAfter == null || defAfter == bootDefinition) {
+                        isDefinitionConsistent = true;
+                        break;
+                    }
+                    target.syncViewDefinition(viewToken, state, bootDefinition, defAfter);
+                    bootDefinition = state.getViewDefinition();
+                }
+                if (!isDefinitionConsistent) {
+                    final long lastTxn = tableSequencerAPI.lastTxn(viewToken);
+                    if (lastTxn > -1) {
+                        state.recordPendingRefreshWalSeqTxn(lastTxn);
+                    }
+                    return;
+                }
+            } else {
+                appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
+                if (appliedSeqTxn < 0) {
+                    return;
+                }
             }
+            final int refreshLimitHoursOrMonths = bootDefinition.getRefreshLimitHoursOrMonths();
+            final boolean isSeedingAcceptedBackfill = refreshLimitHoursOrMonths != 0 && !isWallClockEnabled;
             // The header counts at least every committed record, so a view with nothing above its applied seqTxn opens
             // no sequencer. A short read gives -1.
             final FilesFacade ff = configuration.getFilesFacade();
@@ -5641,52 +5679,64 @@ public class CairoEngine implements Closeable, WriterSource {
                 return;
             }
             long unreadSeqTxn = -1;
+            long candidateMaxBucketEnd = Long.MIN_VALUE;
+            long newestBackfillSeqTxn = -1;
+            long pendingRefreshWalSeqTxn = -1;
+            boolean hasPendingDefinition = false;
             try (TransactionLogCursor cursor = tableSequencerAPI.getCursor(viewToken, appliedSeqTxn)) {
                 for (long seqTxn = Math.min(lastTxn, cursor.getMaxTxn()); seqTxn > appliedSeqTxn; seqTxn--) {
                     cursor.setPosition(seqTxn - 1);
-                    final boolean hasRecord;
+                    boolean isUnreadable = false;
+                    boolean hasRecord = false;
                     try {
                         // moves the cursor onto record seqTxn; on a log in parts, it maps the record's part and checks
                         // the record's checksum
                         hasRecord = cursor.hasNext();
                     } catch (CairoException e) {
-                        unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
-                        continue;
+                        isUnreadable = true;
                     }
-                    if (!hasRecord || cursor.getTxn() != seqTxn) {
-                        // Within the cursor's count, hasNext() lands on record seqTxn or throws. A cursor anywhere else
-                        // would pin this seqTxn on another record's event, so nothing is recorded.
-                        isCursorMisstepped = true;
-                        LOG.error().$("materialized view WAL cursor is not on the expected transaction, recording no pending definition [view=")
-                                .$(viewToken)
-                                .$(", seqTxn=").$(seqTxn)
-                                .$(", cursorTxn=").$(cursor.getTxn())
-                                .I$();
-                        break;
-                    }
-                    final int walId = cursor.getWalId();
-                    if (walId <= 0) {
-                        // a structural change or a drop carries no event
-                        continue;
-                    }
-                    final int segmentId = cursor.getSegmentId();
-                    final int segmentTxn = cursor.getSegmentTxn();
-                    path.trimTo(pathLen).concat(viewToken).concat(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segmentId);
-                    final byte type;
-                    final WalEventCursor eventCursor;
-                    try {
-                        // The reader keeps the segment's files mapped for the segment's older transactions, which the
-                        // walk reads next, so it opens each segment once.
-                        eventCursor = walEventReader.of(path, walId, segmentId, segmentTxn);
-                        // An event stores the segment txn it was written at, so another value is another record's
-                        // event, which a damaged event index can point at.
-                        type = eventCursor.getTxn() == segmentTxn ? eventCursor.getType() : WalTxnType.NONE;
-                    } catch (CairoException e) {
-                        unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
-                        continue;
+                    byte type = WalTxnType.NONE;
+                    WalEventCursor eventCursor = null;
+                    if (!isUnreadable) {
+                        if (!hasRecord || cursor.getTxn() != seqTxn) {
+                            // Within the cursor's count, hasNext() lands on record seqTxn or throws. A cursor anywhere else
+                            // would pin this seqTxn on another record's event, so nothing is recorded.
+                            isCursorMisstepped = true;
+                            LOG.error().$("materialized view WAL cursor is not on the expected transaction, recording no pending definition [view=")
+                                    .$(viewToken)
+                                    .$(", seqTxn=").$(seqTxn)
+                                    .$(", cursorTxn=").$(cursor.getTxn())
+                                    .I$();
+                            break;
+                        }
+                        final int walId = cursor.getWalId();
+                        if (walId <= 0) {
+                            // a structural change or a drop carries no event
+                            continue;
+                        }
+                        final int segmentId = cursor.getSegmentId();
+                        final int segmentTxn = cursor.getSegmentTxn();
+                        path.trimTo(pathLen).concat(viewToken).concat(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segmentId);
+                        try {
+                            // The reader keeps the segment's files mapped for the segment's older transactions, which the
+                            // walk reads next, so it opens each segment once.
+                            eventCursor = walEventReader.of(path, walId, segmentId, segmentTxn);
+                            // An event stores the segment txn it was written at, so another value is another record's
+                            // event, which a damaged event index can point at.
+                            type = eventCursor.getTxn() == segmentTxn ? eventCursor.getType() : WalTxnType.NONE;
+                        } catch (CairoException e) {
+                            type = WalTxnType.NONE;
+                        }
                     }
                     if (type == WalTxnType.NONE) {
                         unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
+                        candidateMaxBucketEnd = Long.MIN_VALUE;
+                        if (!isWallClockEnabled) {
+                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(seqTxn, newestBackfillSeqTxn));
+                        }
+                        if (hasPendingDefinition) {
+                            break;
+                        }
                         continue;
                     }
                     if (isRecordingPendingDefinition && !isRefreshLimitClaimed
@@ -5694,42 +5744,66 @@ public class CairoEngine implements Closeable, WriterSource {
                         state.recordPendingRefreshLimitSeqTxn(seqTxn);
                         isRefreshLimitClaimed = true;
                     }
-                    if (type == WalTxnType.DATA && isSeedingAcceptedBackfill) {
+                    if (type == WalTxnType.SQL) {
+                        candidateMaxBucketEnd = Long.MIN_VALUE;
+                        if (!isWallClockEnabled) {
+                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(seqTxn, newestBackfillSeqTxn));
+                        }
+                        if (hasPendingDefinition) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (type == WalTxnType.DATA) {
                         // A user backfill carries the default dedup mode; the refresh's range replace commits carry
                         // REPLACE_RANGE, and its last commit MAT_VIEW_DATA.
                         final WalEventCursor.DataInfo dataInfo = eventCursor.getDataInfo();
                         if (dataInfo.getDedupMode() == WalUtils.WAL_DEDUP_MODE_DEFAULT) {
-                            if (backfillSampler == null) {
-                                backfillSampler = MatViewBackfillValidator.createBucketSampler(bootDefinition);
-                            }
-                            final long maxTimestamp = dataInfo.getMaxTimestamp();
-                            // The check mirrors ApplyWal2TableJob.reconstructBackfillFrontier(), and neither side
-                            // fails: MatViewDefinition.initDefinition() refuses the sampler params that
-                            // createBucketSampler() cannot read, and a user commit writes its record only with rows,
-                            // whose timestamps are never before 1970.
-                            if (backfillSampler != null && maxTimestamp >= 0) {
-                                final long bucketEnd = backfillSampler.nextTimestamp(backfillSampler.round(maxTimestamp));
-                                state.advanceAcceptedBackfillFrontier(MatViewBackfillValidator.safeBackfillAnchor(
-                                        bootDefinition.getBaseTableTimestampDriver(),
-                                        bucketEnd,
-                                        refreshLimitHoursOrMonths
-                                ));
-                                state.advanceAcceptedBackfillBucketEnd(bucketEnd);
-                            } else {
-                                isBackfillUnseeded = true;
+                            newestBackfillSeqTxn = Math.max(newestBackfillSeqTxn, seqTxn);
+                            if (isSeedingAcceptedBackfill && !hasPendingDefinition) {
+                                if (backfillSampler == null) {
+                                    backfillSampler = MatViewBackfillValidator.createBucketSampler(bootDefinition);
+                                }
+                                final long maxTimestamp = dataInfo.getMaxTimestamp();
+                                // The check mirrors ApplyWal2TableJob.reconstructBackfillFrontier(), and neither side
+                                // fails: MatViewDefinition.initDefinition() refuses the sampler params that
+                                // createBucketSampler() cannot read, and a user commit writes its record only with rows,
+                                // whose timestamps are never before 1970.
+                                if (backfillSampler != null && maxTimestamp >= 0) {
+                                    final long bucketEnd = backfillSampler.nextTimestamp(backfillSampler.round(maxTimestamp));
+                                    candidateMaxBucketEnd = Math.max(candidateMaxBucketEnd, bucketEnd);
+                                } else {
+                                    isBackfillUnseeded = true;
+                                }
                             }
                         }
                         continue;
                     }
-                    if (type == WalTxnType.MAT_VIEW_DEFINITION && isRecordingPendingDefinition) {
+                    if (type == WalTxnType.MAT_VIEW_DEFINITION && isRecordingPendingDefinition && !hasPendingDefinition) {
                         state.recordPendingDefinitionSeqTxn(seqTxn);
+                        hasPendingDefinition = true;
                         LOG.info().$("materialized view definition waits in its WAL, refreshes and view ALTERs wait for it [view=")
                                 .$(viewToken)
                                 .$(", definitionSeqTxn=").$(seqTxn)
                                 .$(", appliedSeqTxn=").$(appliedSeqTxn)
                                 .I$();
-                        // every refresh waits for this definition, so the older records apply before any refresh runs
-                        break;
+                        if (newestBackfillSeqTxn < 0) {
+                            // every refresh waits for this definition, and no backfill sits above it
+                            break;
+                        }
+                    }
+                }
+                if (!isCursorMisstepped) {
+                    if (candidateMaxBucketEnd != Long.MIN_VALUE) {
+                        state.advanceAcceptedBackfillFrontier(MatViewBackfillValidator.safeBackfillAnchor(
+                                bootDefinition.getBaseTableTimestampDriver(),
+                                candidateMaxBucketEnd,
+                                refreshLimitHoursOrMonths
+                        ));
+                        state.advanceAcceptedBackfillBucketEnd(candidateMaxBucketEnd);
+                    }
+                    if (pendingRefreshWalSeqTxn > -1) {
+                        state.recordPendingRefreshWalSeqTxn(pendingRefreshWalSeqTxn);
                     }
                 }
             } finally {

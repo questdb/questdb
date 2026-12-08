@@ -589,6 +589,22 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
     }
 
     @Override
+    public void syncViewDefinition(
+            @NotNull TableToken matViewToken,
+            @NotNull MatViewState state,
+            @NotNull MatViewDefinition expected,
+            @NotNull MatViewDefinition updated
+    ) {
+        // Register the base table before publishing the definition via CAS so no thread observing
+        // state.getViewDefinition() == updated can see a missing base-table notification entry.
+        lastNotifiedTxnByTableName.computeIfAbsent(updated.getBaseTableName(), createLastNotifiedTxn);
+        if (state.compareAndSetViewDefinition(expected, updated)) {
+            final MatViewTimerTask timerTask = tlTimerTask.get();
+            timerTaskQueue.enqueue(timerTask.ofUpdate(matViewToken));
+        }
+    }
+
+    @Override
     public boolean tryDequeueRefreshTask(MatViewRefreshTask task) {
         return taskQueue.tryDequeue(task);
     }
@@ -744,10 +760,16 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
     // the refresh job's retry scan, which delivers the refresh from there, so the wake logs a queue growth failure
     // (OutOfMemoryError) and does not rethrow it. Any other throwable is a defect, and the wake rethrows it.
     private void wakeDeferredDefinitionRefresh(TableToken matViewToken, MatViewState state) {
-        if (!state.claimDeferredDefinitionRefresh()) {
+        final boolean wokeDefinition = state.claimDeferredDefinitionRefresh();
+        final boolean wokeWal = state.claimDeferredRefreshWal();
+        if (!wokeDefinition && !wokeWal) {
             return;
         }
-        LOG.info().$("materialized view definition is no longer pending, waking deferred refresh [view=").$(matViewToken).I$();
+        if (wokeDefinition) {
+            LOG.info().$("materialized view definition is no longer pending, waking deferred refresh [view=").$(matViewToken).I$();
+        } else {
+            LOG.info().$("materialized view WAL is applied, waking deferred refresh [view=").$(matViewToken).I$();
+        }
         try {
             enqueueIncrementalRefresh(matViewToken);
         } catch (Throwable th) {

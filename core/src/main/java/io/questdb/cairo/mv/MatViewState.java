@@ -118,6 +118,8 @@ public class MatViewState implements QuietCloseable {
     // refresh may have just armed. See clearRefreshRetry(long).
     private static final AtomicLongFieldUpdater<MatViewState> REFRESH_RETRY_AFTER_UPDATER =
             AtomicLongFieldUpdater.newUpdater(MatViewState.class, "refreshRetryAfterMicros");
+    private static final AtomicReferenceFieldUpdater<MatViewState, MatViewDefinition> VIEW_DEFINITION_UPDATER =
+            AtomicReferenceFieldUpdater.newUpdater(MatViewState.class, MatViewDefinition.class, "viewDefinition");
     // Accepted-backfill frontier in the base table's timestamp driver units: the highest
     // MatViewBackfillValidator.safeBackfillAnchor(bucket end, LIMIT) of the user backfills that the
     // commit-time check accepted, recorded before their transactions are sequenced, and of those the
@@ -182,6 +184,13 @@ public class MatViewState implements QuietCloseable {
     // walAppliedSeqTxn, the view may gain a REFRESH LIMIT without user action, see isBackfillOpening(). Only grows; kept
     // in memory: the boot load claims the unapplied records again, a promote's reload claims none.
     private final AtomicLong pendingRefreshLimitSeqTxn = new AtomicLong(-1);
+    // The sequencer txn up to which WAL apply must advance before a refresh reconciles viewDefinition and _mv.s, or -1.
+    // CairoEngine.loadMatViewUnappliedWal sets this when the view's WAL holds an unapplied SQL transaction or unreadable
+    // record (or when promote definition consistency retries exhaust). MatViewRefreshJob clears it via CAS after syncing
+    // viewDefinition and _mv.s once WAL apply passes it.
+    private final AtomicLong pendingRefreshWalSeqTxn = new AtomicLong(-1);
+    // The highest pendingRefreshWalSeqTxn whose wait MatViewRefreshJob logged, or -1.
+    private final AtomicLong refreshWalWaitLoggedSeqTxn = new AtomicLong(-1);
     // Protected by this.latch.
     // Holds cached txn intervals read from WAL transactions (_event files) of the base table.
     // Lets WalPurgeJob to make progress and delete applied WAL segments of a base table without
@@ -269,6 +278,9 @@ public class MatViewState implements QuietCloseable {
     // Set by a refresh that deferred on a pending definition, cleared by the claim that enqueues one incremental refresh
     // for every refresh that deferred since, see claimDeferredDefinitionRefresh(). Written under definitionLock.
     private volatile boolean hasDeferredDefinitionRefresh;
+    // Set by a refresh that deferred on pendingRefreshWalSeqTxn, cleared by claimDeferredRefreshWal() or
+    // clearDeferredRefreshWal(). Written under definitionLock.
+    private volatile boolean hasDeferredRefreshWal;
     private volatile boolean invalid;
     private volatile String invalidationReason;
     // Set under this.latch while REFRESH MATERIALIZED VIEW ... RESUME recovers the view. An invalidation published
@@ -816,11 +828,52 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Claims the request of refreshes that deferred on {@code pendingRefreshWalSeqTxn}, once WAL apply passes it
+     * or the barrier clears.
+     */
+    public boolean claimDeferredRefreshWal() {
+        if (!hasDeferredRefreshWal) {
+            return false;
+        }
+        synchronized (definitionLock) {
+            final long pending = pendingRefreshWalSeqTxn.get();
+            if (!hasDeferredRefreshWal || (pending >= 0 && walAppliedSeqTxn.get() < pending)) {
+                return false;
+            }
+            hasDeferredRefreshWal = false;
+            return true;
+        }
+    }
+
+    /**
      * Returns true once per pending definition: the refresh job logs the wait of the first refresh that meets it.
      */
     boolean claimDefinitionWaitLog() {
         final long pendingSeqTxn = pendingDefinitionSeqTxn.get();
         return definitionWaitLoggedSeqTxn.getAndAccumulate(pendingSeqTxn, Math::max) < pendingSeqTxn;
+    }
+
+    /**
+     * Returns true once per {@code pendingRefreshWalSeqTxn}: the refresh job logs the first wait for that barrier.
+     */
+    public boolean claimRefreshWalWaitLog(long pendingSeqTxn) {
+        return refreshWalWaitLoggedSeqTxn.getAndAccumulate(pendingSeqTxn, Math::max) < pendingSeqTxn;
+    }
+
+    public void clearDeferredRefreshWal() {
+        if (hasDeferredRefreshWal) {
+            synchronized (definitionLock) {
+                hasDeferredRefreshWal = false;
+            }
+        }
+    }
+
+    public boolean clearPendingRefreshWalSeqTxn(long expected) {
+        return pendingRefreshWalSeqTxn.compareAndSet(expected, -1);
+    }
+
+    public boolean compareAndSetViewDefinition(MatViewDefinition expected, MatViewDefinition updated) {
+        return VIEW_DEFINITION_UPDATER.compareAndSet(this, expected, updated);
     }
 
     boolean claimPendingIncrementalRefresh() {
@@ -1234,6 +1287,19 @@ public class MatViewState implements QuietCloseable {
     @TestOnly
     public long getPendingRefreshLimitSeqTxnForTesting() {
         return pendingRefreshLimitSeqTxn.get();
+    }
+
+    public long getPendingRefreshWalSeqTxn() {
+        return pendingRefreshWalSeqTxn.get();
+    }
+
+    public long getWalAppliedSeqTxn() {
+        return walAppliedSeqTxn.get();
+    }
+
+    @TestOnly
+    public boolean hasDeferredRefreshWalForTesting() {
+        return hasDeferredRefreshWal;
     }
 
     public long getRecordRowCopierMetadataVersion() {
@@ -1863,6 +1929,10 @@ public class MatViewState implements QuietCloseable {
         pendingRefreshLimitSeqTxn.accumulateAndGet(seqTxn, Math::max);
     }
 
+    public void recordPendingRefreshWalSeqTxn(long seqTxn) {
+        pendingRefreshWalSeqTxn.accumulateAndGet(seqTxn, Math::max);
+    }
+
     /**
      * Folds a sampled base-table scan into the two rolling scan averages
      * (wall-clock duration and timestamp range width) used by the gap-merge
@@ -1893,6 +1963,13 @@ public class MatViewState implements QuietCloseable {
      * RESUME WAL FROM TXN as it skips the view's WAL past it, see {@link #isBackfillOpening()}. The record only grows.
      */
     public void recordWalAppliedSeqTxn(long seqTxn) {
+        final long pending = pendingRefreshWalSeqTxn.get();
+        if (pending > -1 && seqTxn >= pending) {
+            synchronized (definitionLock) {
+                walAppliedSeqTxn.accumulateAndGet(seqTxn, Math::max);
+            }
+            return;
+        }
         walAppliedSeqTxn.accumulateAndGet(seqTxn, Math::max);
     }
 
@@ -2023,6 +2100,16 @@ public class MatViewState implements QuietCloseable {
                 return false;
             }
             hasDeferredDefinitionRefresh = true;
+            return true;
+        }
+    }
+
+    public boolean requestDeferredRefreshWal(long targetSeqTxn) {
+        synchronized (definitionLock) {
+            if (pendingRefreshWalSeqTxn.get() != targetSeqTxn || walAppliedSeqTxn.get() >= targetSeqTxn) {
+                return false;
+            }
+            hasDeferredRefreshWal = true;
             return true;
         }
     }

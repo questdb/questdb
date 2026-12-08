@@ -9,6 +9,8 @@ import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
+import io.questdb.cairo.mv.MatViewStateStore;
+import io.questdb.cairo.mv.NoOpMatViewStateStore;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
@@ -32,6 +34,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -619,6 +622,300 @@ public class MatViewStateTest extends AbstractCairoTest {
                         reader.getRefreshIntervals() == null || reader.getRefreshIntervals().size() == 0);
             }
         });
+    }
+
+    @Test
+    public void testDeferredRefreshWalConcurrentRequestAndRecordHasNoLostWakeup() throws Exception {
+        final int rounds = 200;
+        final CyclicBarrier start = new CyclicBarrier(3);
+        final CyclicBarrier end = new CyclicBarrier(3);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final AtomicBoolean requested = new AtomicBoolean();
+        final AtomicBoolean claimed = new AtomicBoolean();
+        final AtomicReference<MatViewState> stateRef = new AtomicReference<>();
+        final AtomicInteger casWins = new AtomicInteger();
+        final AtomicInteger claimWins = new AtomicInteger();
+        final MatViewDefinition def0 = new MatViewDefinition();
+        final MatViewDefinition def1 = new MatViewDefinition();
+        final MatViewDefinition def2 = new MatViewDefinition();
+
+        final Thread refresher = new Thread(() -> {
+            try {
+                for (int r = 0; r < rounds; r++) {
+                    start.await();
+                    final MatViewState s = stateRef.get();
+                    requested.set(s.requestDeferredRefreshWal(10));
+                    if (s.compareAndSetViewDefinition(def0, def1)) {
+                        casWins.incrementAndGet();
+                    }
+                    end.await();
+                    // Second barrier: both threads race claimDeferredRefreshWal() on a fresh state.
+                    start.await();
+                    if (stateRef.get().claimDeferredRefreshWal()) {
+                        claimWins.incrementAndGet();
+                    }
+                    end.await();
+                }
+            } catch (Throwable th) {
+                failure.compareAndSet(null, th);
+            }
+        });
+        final Thread applier = new Thread(() -> {
+            try {
+                for (int r = 0; r < rounds; r++) {
+                    start.await();
+                    final MatViewState s = stateRef.get();
+                    s.recordWalAppliedSeqTxn(10);
+                    claimed.set(s.claimDeferredRefreshWal());
+                    if (s.compareAndSetViewDefinition(def0, def2)) {
+                        casWins.incrementAndGet();
+                    }
+                    end.await();
+                    start.await();
+                    if (stateRef.get().claimDeferredRefreshWal()) {
+                        claimWins.incrementAndGet();
+                    }
+                    end.await();
+                }
+            } catch (Throwable th) {
+                failure.compareAndSet(null, th);
+            }
+        });
+
+        refresher.start();
+        applier.start();
+        for (int r = 0; r < rounds; r++) {
+            final MatViewState s = new MatViewState(def0, null);
+            s.recordPendingRefreshWalSeqTxn(10);
+            stateRef.set(s);
+            casWins.set(0);
+            start.await();
+            end.await();
+            assertNull(failure.get());
+            // Either refresher saw walApplied >= 10 (requested == false) and reconciles immediately,
+            // or applier saw hasDeferredRefreshWal == true (claimed == true) and wakes the refresher.
+            assertTrue("lost wakeup at round " + r, !requested.get() || claimed.get());
+            assertEquals("exactly one CAS winner at round " + r, 1, casWins.get());
+
+            final MatViewState s2 = new MatViewState(def0, null);
+            s2.recordPendingRefreshWalSeqTxn(10);
+            assertTrue(s2.requestDeferredRefreshWal(10));
+            s2.recordWalAppliedSeqTxn(10);
+            stateRef.set(s2);
+            claimWins.set(0);
+            start.await();
+            end.await();
+            assertNull(failure.get());
+            assertEquals("exactly one claim winner at round " + r, 1, claimWins.get());
+        }
+        refresher.join();
+        applier.join();
+        assertNull(failure.get());
+    }
+
+    @Test
+    public void testPendingRefreshWalSeqTxnAndViewDefinitionCasLifecycle() {
+        final MatViewDefinition def0 = new MatViewDefinition();
+        final MatViewDefinition def1 = new MatViewDefinition();
+        final MatViewDefinition def2 = new MatViewDefinition();
+        final MatViewState state = new MatViewState(def0, null);
+
+        assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+        assertEquals(-1, state.getWalAppliedSeqTxn());
+        assertFalse(state.hasDeferredRefreshWalForTesting());
+        assertFalse(state.claimDeferredRefreshWal());
+        state.clearDeferredRefreshWal();
+
+        // Monotonic pendingRefreshWalSeqTxn and CAS clear.
+        state.recordPendingRefreshWalSeqTxn(5);
+        assertEquals(5, state.getPendingRefreshWalSeqTxn());
+        state.recordPendingRefreshWalSeqTxn(3);
+        assertEquals(5, state.getPendingRefreshWalSeqTxn());
+        state.recordPendingRefreshWalSeqTxn(7);
+        assertEquals(7, state.getPendingRefreshWalSeqTxn());
+
+        // Wait-log deduplication per barrier seqTxn.
+        assertTrue(state.claimRefreshWalWaitLog(5));
+        assertFalse(state.claimRefreshWalWaitLog(5));
+        assertTrue(state.claimRefreshWalWaitLog(7));
+        assertFalse(state.claimRefreshWalWaitLog(7));
+
+        // Request/claim/clear deferred refresh WAL handshake.
+        assertFalse(state.requestDeferredRefreshWal(5)); // target != pending (7)
+        assertTrue(state.requestDeferredRefreshWal(7));
+        assertTrue(state.hasDeferredRefreshWalForTesting());
+        // Cannot claim while walApplied < pending.
+        state.recordWalAppliedSeqTxn(6);
+        assertEquals(6, state.getWalAppliedSeqTxn());
+        assertFalse(state.claimDeferredRefreshWal());
+        assertTrue(state.hasDeferredRefreshWalForTesting());
+        // clearDeferredRefreshWal clears it.
+        state.clearDeferredRefreshWal();
+        assertFalse(state.hasDeferredRefreshWalForTesting());
+        // Re-request, advance walApplied to target, then claim succeeds once.
+        assertTrue(state.requestDeferredRefreshWal(7));
+        state.recordWalAppliedSeqTxn(7);
+        assertEquals(7, state.getWalAppliedSeqTxn());
+        assertFalse(state.requestDeferredRefreshWal(7)); // already applied
+        assertTrue(state.claimDeferredRefreshWal());
+        assertFalse(state.hasDeferredRefreshWalForTesting());
+        assertFalse(state.claimDeferredRefreshWal());
+
+        // Request and clear barrier to -1 -> claim succeeds when pending < 0.
+        state.recordPendingRefreshWalSeqTxn(9);
+        assertTrue(state.requestDeferredRefreshWal(9));
+        assertFalse(state.clearPendingRefreshWalSeqTxn(7));
+        assertTrue(state.clearPendingRefreshWalSeqTxn(9));
+        assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+        assertTrue(state.claimDeferredRefreshWal());
+        assertFalse(state.hasDeferredRefreshWalForTesting());
+
+        // compareAndSetViewDefinition and default MatViewStateStore.syncViewDefinition.
+        assertFalse(state.compareAndSetViewDefinition(def1, def2));
+        assertSame(def0, state.getViewDefinition());
+        assertTrue(state.compareAndSetViewDefinition(def0, def1));
+        assertSame(def1, state.getViewDefinition());
+
+        final AtomicInteger updateCalls = new AtomicInteger();
+        final MatViewStateStore customStore = new MatViewStateStore() {
+            @Override
+            public MatViewState addViewState(MatViewDefinition viewDefinition) {
+                return null;
+            }
+
+            @Override
+            public void clear() {
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public void createViewState(MatViewDefinition viewDefinition) {
+            }
+
+            @Override
+            public void enqueueAddRefreshRange(TableToken matViewToken, TableToken baseTableToken, long rangeFrom, long rangeTo, long baseTableTxn) {
+            }
+
+            @Override
+            public void enqueueFullRefresh(TableToken matViewToken) {
+            }
+
+            @Override
+            public void enqueueFullRefresh(TableToken matViewToken, @Nullable Object fullRefreshOwner) {
+            }
+
+            @Override
+            public void enqueueIncrementalRefresh(TableToken matViewToken) {
+            }
+
+            @Override
+            public void enqueueInvalidate(TableToken matViewToken, String invalidationReason) {
+            }
+
+            @Override
+            public void enqueueInvalidate(TableToken matViewToken, String invalidationReason, @Nullable TableToken invalidationBaseTableToken, long invalidationBaseTxn, boolean isInvalidationForced) {
+            }
+
+            @Override
+            public void enqueueInvalidateDependentViews(TableToken baseTableToken, String invalidationReason) {
+            }
+
+            @Override
+            public void enqueueRangeRefresh(TableToken matViewToken, long rangeFrom, long rangeTo) {
+            }
+
+            @Override
+            public void enqueueUpdateRefreshIntervals(TableToken matViewToken) {
+            }
+
+            @Override
+            public long getLastBaseTableTruncateTxn(TableToken baseTableToken) {
+                return -1;
+            }
+
+            @Override
+            public @Nullable MatViewState getViewState(TableToken matViewToken) {
+                return null;
+            }
+
+            @Override
+            public boolean isRefreshQueueEmpty() {
+                return true;
+            }
+
+            @Override
+            public void notifyBaseInvalidated(TableToken baseTableToken) {
+            }
+
+            @Override
+            public void notifyBaseRefreshed(io.questdb.cairo.mv.MatViewRefreshTask task, long seqTxn) {
+            }
+
+            @Override
+            public void notifyBaseTableCommit(io.questdb.cairo.mv.MatViewRefreshTask task, long seqTxn) {
+            }
+
+            @Override
+            public void notifyBaseTableTruncate(TableToken baseTableToken, long seqTxn) {
+            }
+
+            @Override
+            public void notifyRefreshRetry(TableToken matViewToken, long retryAfterMicros) {
+            }
+
+            @Override
+            public void reenqueueFailedPendingTasks() {
+            }
+
+            @Override
+            public void reenqueuePendingOnResume(TableToken matViewToken) {
+            }
+
+            @Override
+            public void reenqueueRefreshTask(io.questdb.cairo.mv.MatViewRefreshTask task) {
+            }
+
+            @Override
+            public void removeViewState(TableToken matViewToken) {
+            }
+
+            @Override
+            public void requestPendingFullRefreshReenqueue(MatViewState viewState) {
+            }
+
+            @Override
+            public void requestPendingIncrementalRefreshReenqueue(MatViewState viewState) {
+            }
+
+            @Override
+            public void requestPendingInvalidationReenqueue(MatViewState viewState) {
+            }
+
+            @Override
+            public boolean tryDequeueRefreshTask(io.questdb.cairo.mv.MatViewRefreshTask task) {
+                return false;
+            }
+
+            @Override
+            public void updateViewDefinition(TableToken matViewToken, MatViewDefinition newDefinition) {
+                updateCalls.incrementAndGet();
+            }
+        };
+        final TableToken dummyToken = new TableToken("mv", "mv~1", null, 1, true, false, false);
+        // CAS mismatch does not call updateViewDefinition.
+        customStore.syncViewDefinition(dummyToken, state, def0, def2);
+        assertEquals(0, updateCalls.get());
+        assertSame(def1, state.getViewDefinition());
+        // CAS match updates definition and calls updateViewDefinition.
+        customStore.syncViewDefinition(dummyToken, state, def1, def2);
+        assertEquals(1, updateCalls.get());
+        assertSame(def2, state.getViewDefinition());
+        // NoOpMatViewStateStore.syncViewDefinition is a no-op.
+        NoOpMatViewStateStore.INSTANCE.syncViewDefinition(dummyToken, state, def2, def0);
+        assertSame(def2, state.getViewDefinition());
     }
 
     private static void assertState(

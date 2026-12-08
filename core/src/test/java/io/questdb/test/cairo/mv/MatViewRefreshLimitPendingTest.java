@@ -402,9 +402,11 @@ public class MatViewRefreshLimitPendingTest extends AbstractCairoTest {
     @Test
     public void testPromoteClaimsNoPendingRefreshLimit() throws Exception {
         // A promote loads the view's state while the WAL apply runs, which can apply what the view's WAL holds before
-        // the new state is installed, so the load claims none of it, as it records no pending definition: neither the
-        // SET REFRESH LIMIT and the definition event that wait in the view's WAL, nor the record it cannot read. It still
-        // seeds the accepted-backfill frontier from the readable backfill that waits there.
+        // the new state is installed, so the load claims none of it as pendingRefreshLimitSeqTxn or pendingDefinitionSeqTxn:
+        // neither the SET REFRESH LIMIT and the definition event that wait in the view's WAL, nor the record it cannot read.
+        // It still seeds the accepted-backfill frontier from the pre-SQL backfill under the applied 1 HOUR limit, skips
+        // seeding post-SQL backfills under the stale limit, and records pendingRefreshWalSeqTxn so refreshes reconcile
+        // after WAL apply catches up.
         final AtomicBoolean isFailingEventOpen = new AtomicBoolean();
         final StringSink viewWalDir = new StringSink();
         final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
@@ -422,11 +424,14 @@ public class MatViewRefreshLimitPendingTest extends AbstractCairoTest {
             createRefreshedView();
             setRefreshLimit("1 HOUR");
             viewWalDir.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.WAL_NAME_BASE);
+            // Pre-SQL backfill under the applied 1 HOUR limit: bucket end 07:00 + 1h = 08:00.
+            execute("INSERT INTO price_1h VALUES ('a', 5.0, '2024-09-10T06:00')");
             execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 HOURS");
             execute("ALTER MATERIALIZED VIEW price_1h AS (" + MAX_SQL + ")");
-            // the 08:00 bucket ends at the 11:00 boundary bucket floor or below; the promote cannot read it
+            // Post-SQL backfills: 08:00 must NOT be seeded under the stale 1 HOUR limit, and 07:00 is unreadable.
             execute("INSERT INTO price_1h VALUES ('a', 7.0, '2024-09-10T08:00')");
             execute("INSERT INTO price_1h VALUES ('a', 6.0, '2024-09-10T07:00')");
+            final long expectedBarrierSeqTxn = viewSeqTxn();
             final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
             try {
                 isFailingEventOpen.set(true);
@@ -436,8 +441,9 @@ public class MatViewRefreshLimitPendingTest extends AbstractCairoTest {
                 Assert.assertNotNull(state);
                 Assert.assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
                 Assert.assertEquals(-1, state.getPendingDefinitionSeqTxn());
-                // the 08:00 backfill below the unreadable 07:00 one: its bucket end plus the limit of 1 hour
-                Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T10:00"), state.getAcceptedBackfillFrontier());
+                // Only the pre-SQL 06:00 backfill is seeded under 1 HOUR (07:00 + 1h = 08:00), not the post-SQL 08:00 one.
+                Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T08:00"), state.getAcceptedBackfillFrontier());
+                Assert.assertEquals(expectedBarrierSeqTxn, state.getPendingRefreshWalSeqTxn());
             } finally {
                 target.close();
             }

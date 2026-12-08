@@ -163,6 +163,15 @@ public class NoOpMatViewStateStore implements MatViewStateStore {
     }
 
     @Override
+    public void syncViewDefinition(
+            @NotNull TableToken matViewToken,
+            @NotNull MatViewState state,
+            @NotNull MatViewDefinition expected,
+            @NotNull MatViewDefinition updated
+    ) {
+    }
+
+    @Override
     public boolean tryDequeueRefreshTask(MatViewRefreshTask task) {
         return false;
     }

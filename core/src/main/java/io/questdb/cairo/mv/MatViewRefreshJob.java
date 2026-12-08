@@ -39,6 +39,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TimestampFinder;
+import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -2185,6 +2186,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
 
+        if (deferOrReconcilePendingRefreshWal(viewToken, viewState, refreshTask, "full", false)) {
+            return false;
+        }
+
         if (!tryLockForFullRefresh(viewState)) {
             LOG.debug().$("could not lock materialized view for full refresh, the lock holder enqueues it on release [view=")
                     .$(viewToken).I$();
@@ -2649,6 +2654,50 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 Misc.free(factory);
             }
         }
+    }
+
+    private boolean deferOrReconcilePendingRefreshWal(
+            TableToken viewToken,
+            MatViewState viewState,
+            @Nullable MatViewRefreshTask refreshTask,
+            String kind,
+            boolean requestDeferredRefresh
+    ) {
+        final long pendingSeqTxn = viewState.getPendingRefreshWalSeqTxn();
+        if (pendingSeqTxn < 0) {
+            return false;
+        }
+        if (isRefreshWalBarrierReached(viewToken, viewState, pendingSeqTxn)) {
+            if (reconcilePendingRefreshWal(viewToken, viewState, pendingSeqTxn)) {
+                return false;
+            }
+            scheduleReconcileRetry(viewToken, viewState, refreshTask);
+            return true;
+        }
+        if (requestDeferredRefresh) {
+            if (!viewState.requestDeferredRefreshWal(pendingSeqTxn)) {
+                if (reconcilePendingRefreshWal(viewToken, viewState, pendingSeqTxn)) {
+                    return false;
+                }
+                scheduleReconcileRetry(viewToken, viewState, refreshTask);
+                return true;
+            }
+            if (isRefreshWalBarrierReached(viewToken, viewState, pendingSeqTxn)) {
+                viewState.clearDeferredRefreshWal();
+                if (reconcilePendingRefreshWal(viewToken, viewState, pendingSeqTxn)) {
+                    return false;
+                }
+                scheduleReconcileRetry(viewToken, viewState, refreshTask);
+                return true;
+            }
+        }
+        if (viewState.claimRefreshWalWaitLog(pendingSeqTxn)) {
+            LOG.info().$("materialized view WAL is not applied yet, refresh waits for it [view=").$(viewToken)
+                    .$(", pendingSeqTxn=").$(pendingSeqTxn)
+                    .$(", refresh=").$(kind)
+                    .I$();
+        }
+        return true;
     }
 
     private void deferRefreshSameKind(TableToken viewToken, MatViewRefreshTask refreshTask) {
@@ -4124,6 +4173,60 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    private boolean isRefreshWalBarrierReached(TableToken viewToken, MatViewState viewState, long pendingSeqTxn) {
+        if (viewState.getWalAppliedSeqTxn() >= pendingSeqTxn) {
+            return true;
+        }
+        if (engine.getTableSequencerAPI().getTxnTracker(viewToken).getWriterTxn() >= pendingSeqTxn) {
+            return true;
+        }
+        return engine.readMatViewAppliedSeqTxn(viewToken) >= pendingSeqTxn;
+    }
+
+    private boolean reconcilePendingRefreshWal(TableToken viewToken, MatViewState viewState, long pendingSeqTxn) {
+        final MatViewDefinition stateDef = viewState.getViewDefinition();
+        final MatViewDefinition graphDef = engine.getDependentViewGraph().getViewDefinition(viewToken);
+        if (graphDef != null && graphDef != stateDef) {
+            stateStore.syncViewDefinition(viewToken, viewState, stateDef, graphDef);
+        }
+        final Path path = Path.PATH.get();
+        path.of(configuration.getDbRoot()).concat(viewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+        if (configuration.getFilesFacade().exists(path.$())) {
+            try (BlockFileReader blockReader = new BlockFileReader(configuration)) {
+                blockReader.of(path.$());
+                final MatViewStateReader stateReader = new MatViewStateReader();
+                stateReader.ofFrozenZoneOverlay(blockReader);
+                viewState.advanceBackfillFrontier(stateReader.getBackfillFrontier());
+                viewState.advanceBackfillBucketEnd(stateReader.getBackfillBucketEnd());
+            } catch (CairoException e) {
+                LOG.error().$("could not read materialized view state to reconcile pending WAL barrier, will retry [view=").$(viewToken)
+                        .$(", pendingSeqTxn=").$(pendingSeqTxn)
+                        .$(", msg=").$safe(e.getFlyweightMessage())
+                        .$(", errno=").$(e.getErrno())
+                        .I$();
+                return false;
+            }
+        }
+        viewState.clearPendingRefreshWalSeqTxn(pendingSeqTxn);
+        return true;
+    }
+
+    private void scheduleReconcileRetry(TableToken viewToken, MatViewState viewState, @Nullable MatViewRefreshTask refreshTask) {
+        try {
+            deferRefreshSameKind(viewToken, refreshTask);
+        } catch (OutOfMemoryError oom) {
+            if (refreshTask != null && refreshTask.operation == MatViewRefreshTask.FULL_REFRESH) {
+                stateStore.requestPendingFullRefreshReenqueue(viewState);
+            } else {
+                stateStore.requestPendingIncrementalRefreshReenqueue(viewState);
+            }
+            LOG.error().$("could not re-enqueue materialized view refresh after WAL barrier reconcile failure, retry scan delivers it [view=")
+                    .$(viewToken)
+                    .$(", ex=").$(oom)
+                    .I$();
+        }
+    }
+
     private boolean rangeRefresh(MatViewRefreshTask refreshTask) {
         final TableToken viewToken = refreshTask.matViewToken;
         assert viewToken != null;
@@ -4169,6 +4272,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // lock, and the incremental refresh that the WAL apply job enqueues as it applies or skips the definition
             // event re-includes every complete-but-unrefreshed period, as the re-drive after a backoff does.
             logDefinitionWait(viewToken, viewState, "period");
+            return false;
+        }
+
+        if (periodRefresh && deferOrReconcilePendingRefreshWal(viewToken, viewState, refreshTask, "period", true)) {
             return false;
         }
 
@@ -4430,7 +4537,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     LOG.debug().$("skipping incremental refresh, materialized view is suspended [view=").$(viewToken).I$();
                     continue;
                 }
-                final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+                MatViewDefinition viewDefinition = viewState.getViewDefinition();
                 if (viewDefinition.getRefreshType() != MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
                     // The refresh is not immediate, i.e. it's either manual or timer.
                     // Increment the sequence, so that mat view timer job knows it should enqueue a caching task
@@ -4453,6 +4560,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     continue;
                 }
 
+                if (deferOrReconcilePendingRefreshWal(viewToken, viewState, null, "immediate", true)) {
+                    continue;
+                }
+                viewDefinition = viewState.getViewDefinition();
+                if (viewDefinition.getRefreshType() != MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                    viewState.incrementRefreshIntervalsSeq();
+                    continue;
+                }
+
                 if (!lockForIncrementalRefresh(viewToken, viewState)) {
                     continue;
                 }
@@ -4463,7 +4579,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // base table of a valid view's definition stays put: a base change takes the latch and makes the view
                 // invalid before its definition event applies, and RESUME waits for that event before it makes the view
                 // valid again.
-                final String lockedBaseTableName = viewState.getViewDefinition().getBaseTableName();
+                viewDefinition = viewState.getViewDefinition();
+                final String lockedBaseTableName = viewDefinition.getBaseTableName();
                 if (!Chars.equalsIgnoreCase(lockedBaseTableName, baseTableToken.getTableName())) {
                     LOG.info().$("skipping incremental refresh, materialized view follows another base table now [view=").$(viewToken)
                             .$(", baseTable=").$(baseTableToken)
@@ -4675,6 +4792,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // finished task, and the WAL apply job enqueues one incremental refresh of the view as it applies or skips
             // the definition event.
             logDefinitionWait(viewToken, viewState, "incremental");
+            return skipIncrementalRefresh(viewState);
+        }
+
+        if (deferOrReconcilePendingRefreshWal(viewToken, viewState, refreshTask, "incremental", true)) {
             return skipIncrementalRefresh(viewState);
         }
 

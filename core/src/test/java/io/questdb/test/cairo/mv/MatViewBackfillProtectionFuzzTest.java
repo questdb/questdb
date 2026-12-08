@@ -30,9 +30,13 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.mv.ForwardingMatViewStateStore;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.mv.MatViewStateStore;
+import io.questdb.cairo.mv.MatViewStateStoreImpl;
 import io.questdb.cairo.mv.MatViewTimerJob;
+import io.questdb.cairo.mv.NoOpMatViewStateStore;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
@@ -42,6 +46,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -58,6 +63,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Sequential model fuzz of user backfill into a materialized view with REFRESH LIMIT. A round runs random operations
@@ -226,6 +232,20 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBackfillSurvivesUnappliedLimitChangeRestartAndPromoteFuzz() throws Exception {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 12);
+        final UnappliedLimitChangeShapeCounts counts = new UnappliedLimitChangeShapeCounts();
+        assertMemoryLeak(() -> {
+            for (int round = 0; round < rounds; round++) {
+                LOG.info().$("fuzz: unapplied limit change restart/promote round ").$(round).$();
+                runUnappliedLimitChangeRound(rnd, counts, round);
+            }
+        });
+        LOG.info().$("fuzz: unapplied limit change shapes ").$(counts.toString()).$();
+    }
+
+    @Test
     public void testBackfillSurvivesUnlimitedRefreshFuzz() throws Exception {
         // The unlimited rounds, see the class comment.
         final Rnd rnd = TestUtils.generateRandom(LOG);
@@ -289,6 +309,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         final Rnd pendingLimitRnd = new Rnd(4246, 46);
         final UnlimitedShapeCounts unlimitedPeriodCounts = new UnlimitedShapeCounts();
         final Rnd unlimitedPeriodRnd = new Rnd(4245, 45);
+        final UnappliedLimitChangeShapeCounts unappliedLimitCounts = new UnappliedLimitChangeShapeCounts();
+        final Rnd unappliedLimitRnd = new Rnd(4247, 47);
         assertMemoryLeak(() -> {
             for (int round = 0; round < 8; round++) {
                 runRound(rnd, counts, false);
@@ -302,11 +324,15 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             for (int round = 0; round < 8; round++) {
                 runUnlimitedPeriodRound(unlimitedPeriodRnd, unlimitedPeriodCounts);
             }
+            for (int round = 0; round < 20; round++) {
+                runUnappliedLimitChangeRound(unappliedLimitRnd, unappliedLimitCounts, round);
+            }
         });
         LOG.info().$("fuzz: backfill protection shapes ").$(counts.toString()).$();
         LOG.info().$("fuzz: period backfill protection shapes ").$(periodCounts.toString()).$();
         LOG.info().$("fuzz: unlimited backfill protection shapes ").$(unlimitedCounts.toString()).$();
         LOG.info().$("fuzz: unlimited period backfill protection shapes ").$(unlimitedPeriodCounts.toString()).$();
+        LOG.info().$("fuzz: unapplied limit change shapes ").$(unappliedLimitCounts.toString()).$();
         // the seed gives 3, 15, 13 and 5; the floors are half of each
         Assert.assertTrue(counts.toString(), counts.retreatThenRefreshBeforeApply >= 1);
         Assert.assertTrue(counts.toString(), counts.acceptedDuringRun >= 7);
@@ -338,6 +364,17 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         Assert.assertTrue(unlimitedPeriodCounts.toString(), unlimitedPeriodCounts.acceptedAboveLowestBucketFloor >= 1);
         Assert.assertTrue(unlimitedPeriodCounts.toString(), unlimitedPeriodCounts.acceptedDuringUnlimitedRun >= 7);
         Assert.assertTrue(unlimitedPeriodCounts.toString(), unlimitedPeriodCounts.refusedDuringUnlimitedRun >= 12);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.addLimit >= 1);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.shrinkLimit >= 1);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.extendLimit >= 1);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.removeLimit >= 1);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.promoteRounds >= 4);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.coldBootRounds >= 4);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.withPreSqlBackfill >= 2);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.withMatViewDefinition >= 2);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.immediateKickstart >= 2);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.fullRefresh >= 2);
+        Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.incrementalRefresh >= 2);
     }
 
     @Test
@@ -2052,6 +2089,316 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                     + ", limitAddedAfterPlanning=" + limitAddedAfterPlanning
                     + ", limitAddedDuringUnlimitedPeriodRefresh=" + limitAddedDuringUnlimitedPeriodRefresh
                     + ", acceptedAboveLowestBucketFloor=" + acceptedAboveLowestBucketFloor
+                    + ']';
+        }
+    }
+
+    private void runUnappliedLimitChangeRound(Rnd rnd, UnappliedLimitChangeShapeCounts counts, int round) throws Exception {
+        final int[] limits = {0, 1, 6, 24, 48};
+        final int initialLimit = limits[rnd.nextInt(limits.length)];
+        int targetLimit;
+        do {
+            targetLimit = limits[rnd.nextInt(limits.length)];
+        } while (targetLimit == initialLimit);
+
+        if (initialLimit == 0) {
+            counts.addLimit++;
+        } else if (targetLimit == 0) {
+            counts.removeLimit++;
+        } else if (targetLimit < initialLimit) {
+            counts.shrinkLimit++;
+        } else {
+            counts.extendLimit++;
+        }
+
+        final boolean isPromote = rnd.nextBoolean();
+        if (isPromote) {
+            counts.promoteRounds++;
+        } else {
+            counts.coldBootRounds++;
+        }
+        final int refreshKind = rnd.nextInt(3); // 0 = IMMEDIATE kickstart, 1 = FULL, 2 = INCREMENTAL
+        if (refreshKind == 0) {
+            counts.immediateKickstart++;
+        } else if (refreshKind == 1) {
+            counts.fullRefresh++;
+        } else {
+            counts.incrementalRefresh++;
+        }
+        final boolean isImmediate = refreshKind == 0;
+        final boolean includePreSql = initialLimit > 0 && rnd.nextBoolean();
+        final boolean includeMatViewDef = rnd.nextBoolean();
+        final boolean includePostSql = targetLimit > 0;
+        if (includePreSql) {
+            counts.withPreSqlBackfill++;
+        }
+        if (includeMatViewDef) {
+            counts.withMatViewDefinition++;
+        }
+
+        final String baseName = "base_ulc_" + round;
+        final String viewName = "mv_ulc_" + round;
+        final String viewSql = "SELECT sym, last(price) AS price, ts FROM " + baseName + " SAMPLE BY 1h";
+        final long clock = START_MICROS + 72 * HOUR_MICROS + 30 * MINUTE_MICROS;
+        currentMicros = clock;
+
+        execute("CREATE TABLE " + baseName + " (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        // Seed base rows spanning 72h up to clock bucket so both frozen and managed zones have rows.
+        final StringSink insert = new StringSink();
+        insert.put("INSERT INTO ").put(baseName).put(" VALUES ");
+        for (int h = 0; h <= 72; h += 12) {
+            if (h > 0) {
+                insert.put(", ");
+            }
+            insert.put("('a").put(h).put("', ").put(h + 1).put(".0, '");
+            MicrosFormatUtils.appendDateTimeUSec(insert, START_MICROS + h * HOUR_MICROS);
+            insert.put("')");
+        }
+        execute(insert);
+        drainWalQueue();
+
+        final String refreshClause = isImmediate ? "REFRESH IMMEDIATE DEFERRED" : "REFRESH MANUAL DEFERRED";
+        execute("CREATE MATERIALIZED VIEW " + viewName + " " + refreshClause + " AS (" + viewSql + ") PARTITION BY DAY");
+        if (initialLimit > 0) {
+            execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT " + initialLimit + " HOURS");
+        }
+        drainWalQueue();
+        // Release writers before opening a fresh engine on the same dbRoot for promote/cold-boot simulation.
+        engine.releaseInactive();
+        engine.releaseAllWriters();
+
+        final long maxBaseTs = START_MICROS + 72 * HOUR_MICROS;
+        final long preTs = includePreSql
+                ? maxBaseTs - (initialLimit + 2) * HOUR_MICROS + 15 * MINUTE_MICROS
+                : Long.MIN_VALUE;
+        final long postTs = includePostSql
+                ? maxBaseTs - (targetLimit + 1) * HOUR_MICROS + 20 * MINUTE_MICROS
+                : Long.MIN_VALUE;
+        final long expectedPreFrontier = includePreSql
+                ? (preTs / HOUR_MICROS) * HOUR_MICROS + (initialLimit + 1) * HOUR_MICROS
+                : Long.MIN_VALUE;
+        final long expectedPostFrontier = includePostSql
+                ? (postTs / HOUR_MICROS) * HOUR_MICROS + (targetLimit + 1) * HOUR_MICROS
+                : Long.MIN_VALUE;
+        final long expectedBackfillFrontier = Math.max(expectedPreFrontier, expectedPostFrontier);
+
+        final AtomicReference<ForwardingMatViewStateStore> fwdRef = new AtomicReference<>();
+        try (
+                CairoEngine node = new CairoEngine(configuration) {
+                    @Override
+                    protected MatViewStateStore createMatViewStateStore() {
+                        final ForwardingMatViewStateStore fwd = new ForwardingMatViewStateStore(super.createMatViewStateStore());
+                        fwdRef.set(fwd);
+                        return fwd;
+                    }
+                };
+                SqlExecutionContext nodeCtx = TestUtils.createSqlExecutionCtx(node)
+        ) {
+            node.load();
+            node.buildViewGraphs();
+            final TableToken token = node.verifyTableName(viewName);
+
+            // Switch to replica mode so WAL transactions remain unapplied.
+            Misc.free(fwdRef.get().swapDelegate(NoOpMatViewStateStore.INSTANCE));
+            try (WalWriter writer = node.getWalWriter(token)) {
+                if (includePreSql) {
+                    final TableWriter.Row row = writer.newRow(preTs);
+                    row.putSym(0, "pre_b");
+                    row.putDouble(1, 99.0);
+                    row.append();
+                    writer.commit();
+                }
+                node.execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT " + targetLimit + " HOURS", nodeCtx);
+                if (includeMatViewDef) {
+                    writer.appendMatViewDefinition(baseName, viewSql, false, MatViewState.BASE_TABLE_ID_UNKNOWN, 0);
+                }
+                if (includePostSql) {
+                    final TableWriter.Row row = writer.newRow(postTs);
+                    row.putSym(0, "post_b");
+                    row.putDouble(1, 99.0);
+                    row.append();
+                    writer.commit();
+                }
+            }
+
+            if (isPromote) {
+                final MatViewStateStoreImpl target = new MatViewStateStoreImpl(node);
+                node.hydrateMatViewStateStore(target);
+                Misc.free(fwdRef.get().swapDelegate(target));
+                verifyUnappliedLimitChangeOnNode(
+                        node, nodeCtx, token, baseName, viewName,
+                        true, initialLimit, targetLimit, refreshKind,
+                        includePreSql, preTs, expectedPreFrontier,
+                        includeMatViewDef, includePostSql, postTs, expectedBackfillFrontier,
+                        maxBaseTs, clock
+                );
+            }
+        }
+        if (!isPromote) {
+            try (
+                    CairoEngine restarted = new CairoEngine(configuration);
+                    SqlExecutionContext restartedCtx = TestUtils.createSqlExecutionCtx(restarted)
+            ) {
+                restarted.load();
+                restarted.buildViewGraphs();
+                final TableToken restartedToken = restarted.verifyTableName(viewName);
+                verifyUnappliedLimitChangeOnNode(
+                        restarted, restartedCtx, restartedToken, baseName, viewName,
+                        false, initialLimit, targetLimit, refreshKind,
+                        includePreSql, preTs, expectedPreFrontier,
+                        includeMatViewDef, includePostSql, postTs, expectedBackfillFrontier,
+                        maxBaseTs, clock
+                );
+            }
+        }
+        engine.execute("DROP MATERIALIZED VIEW " + viewName, sqlExecutionContext);
+        engine.execute("DROP TABLE " + baseName, sqlExecutionContext);
+        drainWalQueue();
+    }
+
+    private void verifyUnappliedLimitChangeOnNode(
+            CairoEngine node,
+            SqlExecutionContext ctx,
+            TableToken viewToken,
+            String baseName,
+            String viewName,
+            boolean isPromote,
+            int initialLimit,
+            int targetLimit,
+            int refreshKind,
+            boolean includePreSql,
+            long preTs,
+            long expectedPreFrontier,
+            boolean includeMatViewDef,
+            boolean includePostSql,
+            long postTs,
+            long expectedBackfillFrontier,
+            long maxBaseTs,
+            long clock
+    ) throws Exception {
+        final MatViewState state = node.getMatViewStateStore().getViewState(viewToken);
+        Assert.assertNotNull(state);
+        // Post-SQL backfill must never inflate acceptedBackfillFrontier under stale initialLimit.
+        Assert.assertTrue(
+                "acceptedBackfillFrontier exceeded pre-SQL expectation",
+                state.getAcceptedBackfillFrontier() <= expectedPreFrontier
+        );
+        if (!isPromote && includeMatViewDef && !includePostSql) {
+            Assert.assertTrue("pendingDefinitionSeqTxn must be set", state.getPendingDefinitionSeqTxn() > 0);
+        } else {
+            Assert.assertTrue("pendingRefreshWalSeqTxn must be set", state.getPendingRefreshWalSeqTxn() > 0);
+        }
+
+        // Trigger the selected refresh BEFORE WAL drains. When a MAT_VIEW_DEFINITION is pending on cold boot,
+        // SQL REFRESH blocks in MatViewAlter.awaitPendingDefinition waiting for WAL apply, so enqueue directly
+        // to exercise MatViewRefreshJob's pre-lock deferral while no background ApplyWal2TableJob thread runs.
+        if (refreshKind == 1) {
+            if (state.isDefinitionPending()) {
+                node.getMatViewStateStore().enqueueFullRefresh(viewToken);
+            } else {
+                node.execute("REFRESH MATERIALIZED VIEW " + viewName + " FULL", ctx);
+            }
+        } else if (refreshKind == 2) {
+            if (state.isDefinitionPending()) {
+                node.getMatViewStateStore().enqueueIncrementalRefresh(viewToken);
+            } else {
+                node.execute("REFRESH MATERIALIZED VIEW " + viewName + " INCREMENTAL", ctx);
+            }
+        }
+        // First refresh pass defers on pendingRefreshWalSeqTxn; WAL apply wakes and reconciles; second pass refreshes.
+        drainMatViewQueue(node);
+        drainWalQueue(node);
+        drainMatViewQueue(node);
+        drainWalQueue(node);
+
+        Assert.assertEquals(-1, state.getPendingRefreshWalSeqTxn());
+        Assert.assertEquals(targetLimit, state.getViewDefinition().getRefreshLimitHoursOrMonths());
+        Assert.assertEquals(expectedBackfillFrontier, state.getBackfillFrontier());
+
+        // Check accepted backfills survived (except pre-SQL when limit was removed or extended over preTs).
+        final Map<String, Long> mustSurvive = new HashMap<>();
+        final Set<String> mayBeOverwritten = new HashSet<>();
+        if (includePostSql) {
+            mustSurvive.put("post_b", postTs);
+        }
+        if (includePreSql) {
+            if (targetLimit == 0 || targetLimit > initialLimit) {
+                mayBeOverwritten.add("pre_b");
+            } else {
+                mustSurvive.put("pre_b", preTs);
+            }
+        }
+        assertBackfillRowsForView(viewName, mustSurvive, mayBeOverwritten, node, ctx);
+
+        // Independent oracle: managed-zone buckets match base SQL via TestUtils.assertSqlCursors.
+        final long managedLo;
+        if (targetLimit == 0) {
+            managedLo = START_MICROS;
+        } else {
+            final long anchorTs = Math.min(maxBaseTs, clock);
+            final long effectiveAnchor = Math.max(anchorTs, Math.max(state.getBackfillFrontier(), state.getAcceptedBackfillFrontier()));
+            managedLo = ((effectiveAnchor - targetLimit * HOUR_MICROS) / HOUR_MICROS) * HOUR_MICROS;
+        }
+        final StringSink loStr = new StringSink();
+        MicrosFormatUtils.appendDateTimeUSec(loStr, managedLo);
+        final String expectedSql = "SELECT sym, last(price) AS price, ts FROM " + baseName
+                + " WHERE ts >= '" + loStr + "' SAMPLE BY 1h ORDER BY ts, sym";
+        final String actualSql = "SELECT sym, price, ts FROM " + viewName
+                + " WHERE ts >= '" + loStr + "' ORDER BY ts, sym";
+        TestUtils.assertSqlCursors(node, ctx, expectedSql, actualSql, LOG);
+    }
+
+    private void assertBackfillRowsForView(
+            String viewName,
+            Map<String, Long> mustSurvive,
+            Set<String> mayBeOverwritten,
+            CairoEngine targetEngine,
+            SqlExecutionContext context
+    ) throws Exception {
+        final Map<String, Long> seen = new HashMap<>();
+        try (RecordCursorFactory factory = targetEngine.select("SELECT sym, ts FROM " + viewName + " WHERE price = 99.0", context)) {
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                while (cursor.hasNext()) {
+                    final String sym = cursor.getRecord().getSymA(0).toString();
+                    final long ts = cursor.getRecord().getTimestamp(1);
+                    Assert.assertNull("duplicate backfill row for " + sym, seen.put(sym, ts));
+                }
+            }
+        }
+        for (Map.Entry<String, Long> entry : mustSurvive.entrySet()) {
+            Assert.assertEquals("missing backfill row " + entry.getKey(), entry.getValue(), seen.get(entry.getKey()));
+        }
+        for (String sym : seen.keySet()) {
+            Assert.assertTrue("unexpected backfill row " + sym, mustSurvive.containsKey(sym) || mayBeOverwritten.contains(sym));
+        }
+    }
+
+    private static class UnappliedLimitChangeShapeCounts {
+        int addLimit;
+        int coldBootRounds;
+        int extendLimit;
+        int fullRefresh;
+        int immediateKickstart;
+        int incrementalRefresh;
+        int promoteRounds;
+        int removeLimit;
+        int shrinkLimit;
+        int withMatViewDefinition;
+        int withPreSqlBackfill;
+
+        @Override
+        public String toString() {
+            return "[addLimit=" + addLimit
+                    + ", shrinkLimit=" + shrinkLimit
+                    + ", extendLimit=" + extendLimit
+                    + ", removeLimit=" + removeLimit
+                    + ", promoteRounds=" + promoteRounds
+                    + ", coldBootRounds=" + coldBootRounds
+                    + ", withPreSqlBackfill=" + withPreSqlBackfill
+                    + ", withMatViewDefinition=" + withMatViewDefinition
+                    + ", immediateKickstart=" + immediateKickstart
+                    + ", fullRefresh=" + fullRefresh
+                    + ", incrementalRefresh=" + incrementalRefresh
                     + ']';
         }
     }
