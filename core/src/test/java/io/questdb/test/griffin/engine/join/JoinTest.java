@@ -4139,6 +4139,412 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHashJoinKeepsSymbolIdKeysForUnsharedComponents() throws Exception {
+        // convertSymbolJoinKeysToInt() disqualifies only the connected components that contain a
+        // non-convertible key or a column with two distinct partners, so unrelated static SYMBOL pairs
+        // such as hm.k1 = hs.k1 keep integer symbol-id comparison across light, swapped-build and full-fat
+        // INNER, LEFT, RIGHT and FULL hash joins.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE hm (id INT, s1 SYMBOL, s2 SYMBOL, v1 VARCHAR, k1 SYMBOL)");
+            execute("""
+                    INSERT INTO hm VALUES
+                        (1, 'C', 'C', 'C', 'K3'),
+                        (2, 'A', 'A', 'A', 'K1'),
+                        (3, 'B', 'A', 'B', 'K2'),
+                        (4, 'A', 'B', 'B', 'K1'),
+                        (5, NULL, NULL, NULL, NULL),
+                        (6, 'Z', 'Z', 'Z', 'K9')
+                    """);
+            execute("CREATE TABLE hs (id INT, a SYMBOL, b SYMBOL, k1 SYMBOL)");
+            execute("""
+                    INSERT INTO hs VALUES
+                        (10, 'B', 'A', 'K1'),
+                        (20, 'A', 'A', 'K1'),
+                        (30, 'C', 'C', 'K3'),
+                        (40, 'B', 'B', 'K2'),
+                        (50, NULL, NULL, NULL),
+                        (60, 'C', 'B', 'K3')
+                    """);
+            // Larger slave table forces HashJoinLightRecordCursorFactory to swap build and probe sides.
+            execute("CREATE TABLE hs_big AS (SELECT * FROM hs)");
+            execute("""
+                    INSERT INTO hs_big
+                    SELECT (100 + x)::INT, 'Q'::SYMBOL, 'Q'::SYMBOL, 'KQ'::SYMBOL
+                    FROM long_sequence(20)
+                    """);
+
+            // 1. Master column with two slave partners (lowercase and mixed-case) plus unshared k1 = k1.
+            final String twoPartnerInner = """
+                    hid\tsid
+                    1\t30
+                    2\t20
+                    3\t40
+                    4\t20
+                    5\t50
+                    """;
+            final String twoPartnerLeft = """
+                    hid\tsid
+                    1\t30
+                    2\t20
+                    3\t40
+                    4\t20
+                    5\t50
+                    6\tnull
+                    """;
+            final String twoPartnerRight = """
+                    hid\tsid
+                    null\t10
+                    null\t60
+                    1\t30
+                    2\t20
+                    3\t40
+                    4\t20
+                    5\t50
+                    """;
+            final String twoPartnerFull = """
+                    hid\tsid
+                    null\t10
+                    null\t60
+                    1\t30
+                    2\t20
+                    3\t40
+                    4\t20
+                    5\t50
+                    6\tnull
+                    """;
+            for (String on : new String[]{
+                    "hm.s1 = hs.a AND hm.s1 = hs.b AND hm.k1 = hs.k1",
+                    "hm.s1 = hs.a AND hm.S1 = hs.b AND hm.k1 = hs.k1"
+            }) {
+                assertHashJoinVariantsWithSymbolKeyJoin("hs", on, twoPartnerInner, twoPartnerLeft, twoPartnerRight, twoPartnerFull);
+                assertQuery("SELECT hm.id hid, hs.id sid FROM hm JOIN hs_big hs ON " + on + " ORDER BY hid, sid")
+                        .noLeakCheck()
+                        .withPlanContaining("symbolKeyJoin: true")
+                        .returns(twoPartnerInner);
+            }
+
+            // 2. Slave column with two master partners plus unshared k1 = k1.
+            final String slaveTwoPartnerInner = """
+                    hid\tsid
+                    1\t30
+                    1\t60
+                    2\t20
+                    5\t50
+                    """;
+            final String slaveTwoPartnerLeft = """
+                    hid\tsid
+                    1\t30
+                    1\t60
+                    2\t20
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            final String slaveTwoPartnerRight = """
+                    hid\tsid
+                    null\t10
+                    null\t40
+                    1\t30
+                    1\t60
+                    2\t20
+                    5\t50
+                    """;
+            final String slaveTwoPartnerFull = """
+                    hid\tsid
+                    null\t10
+                    null\t40
+                    1\t30
+                    1\t60
+                    2\t20
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            assertHashJoinVariantsWithSymbolKeyJoin(
+                    "hs",
+                    "hm.s1 = hs.a AND hm.s2 = hs.a AND hm.k1 = hs.k1",
+                    slaveTwoPartnerInner,
+                    slaveTwoPartnerLeft,
+                    slaveTwoPartnerRight,
+                    slaveTwoPartnerFull
+            );
+            assertQuery("SELECT hm.id hid, hs.id sid FROM hm JOIN hs_big hs ON hm.s1 = hs.a AND hm.s2 = hs.a AND hm.k1 = hs.k1 ORDER BY hid, sid")
+                    .noLeakCheck()
+                    .withPlanContaining("symbolKeyJoin: true")
+                    .returns(slaveTwoPartnerInner);
+
+            // 3. Mixed SYMBOL/VARCHAR shared slave column plus unshared k1 = k1.
+            final String mixedInner = """
+                    hid\tsid
+                    1\t30
+                    1\t60
+                    2\t20
+                    3\t40
+                    5\t50
+                    """;
+            final String mixedLeft = """
+                    hid\tsid
+                    1\t30
+                    1\t60
+                    2\t20
+                    3\t40
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            final String mixedRight = """
+                    hid\tsid
+                    null\t10
+                    1\t30
+                    1\t60
+                    2\t20
+                    3\t40
+                    5\t50
+                    """;
+            final String mixedFull = """
+                    hid\tsid
+                    null\t10
+                    1\t30
+                    1\t60
+                    2\t20
+                    3\t40
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            for (String on : new String[]{
+                    "hm.s1 = hs.a AND hm.v1 = hs.a AND hm.k1 = hs.k1",
+                    "hm.v1 = hs.a AND hm.s1 = hs.a AND hm.k1 = hs.k1"
+            }) {
+                assertHashJoinVariantsWithSymbolKeyJoin("hs", on, mixedInner, mixedLeft, mixedRight, mixedFull);
+            }
+
+            // 4. Transitive 3-position mixed and pure-SYMBOL chains plus unshared k1 = k1.
+            final String transitiveMixedInner = """
+                    hid\tsid
+                    1\t30
+                    2\t20
+                    3\t40
+                    5\t50
+                    """;
+            final String transitiveMixedLeft = """
+                    hid\tsid
+                    1\t30
+                    2\t20
+                    3\t40
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            final String transitiveMixedRight = """
+                    hid\tsid
+                    null\t10
+                    null\t60
+                    1\t30
+                    2\t20
+                    3\t40
+                    5\t50
+                    """;
+            final String transitiveMixedFull = """
+                    hid\tsid
+                    null\t10
+                    null\t60
+                    1\t30
+                    2\t20
+                    3\t40
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            for (String on : new String[]{
+                    "hm.s1 = hs.a AND hm.S1 = hs.b AND hm.v1 = hs.b AND hm.k1 = hs.k1",
+                    "hm.v1 = hs.b AND hm.S1 = hs.b AND hm.s1 = hs.a AND hm.k1 = hs.k1"
+            }) {
+                assertHashJoinVariantsWithSymbolKeyJoin(
+                        "hs",
+                        on,
+                        transitiveMixedInner,
+                        transitiveMixedLeft,
+                        transitiveMixedRight,
+                        transitiveMixedFull
+                );
+            }
+            assertHashJoinVariantsWithSymbolKeyJoin(
+                    "hs",
+                    "hm.s1 = hs.a AND hm.S1 = hs.b AND hm.s2 = hs.b AND hm.k1 = hs.k1",
+                    """
+                            hid\tsid
+                            1\t30
+                            2\t20
+                            5\t50
+                            """,
+                    """
+                            hid\tsid
+                            1\t30
+                            2\t20
+                            3\tnull
+                            4\tnull
+                            5\t50
+                            6\tnull
+                            """,
+                    """
+                            hid\tsid
+                            null\t10
+                            null\t40
+                            null\t60
+                            1\t30
+                            2\t20
+                            5\t50
+                            """,
+                    """
+                            hid\tsid
+                            null\t10
+                            null\t40
+                            null\t60
+                            1\t30
+                            2\t20
+                            3\tnull
+                            4\tnull
+                            5\t50
+                            6\tnull
+                            """
+            );
+
+            // 5. Duplicate identical pair (same master and slave column in two letter cases).
+            assertHashJoinVariantsWithSymbolKeyJoin(
+                    "hs",
+                    "hm.s1 = hs.a AND hm.S1 = hs.a AND hm.k1 = hs.k1",
+                    """
+                            hid\tsid
+                            1\t30
+                            1\t60
+                            2\t20
+                            3\t40
+                            4\t20
+                            5\t50
+                            """,
+                    """
+                            hid\tsid
+                            1\t30
+                            1\t60
+                            2\t20
+                            3\t40
+                            4\t20
+                            5\t50
+                            6\tnull
+                            """,
+                    """
+                            hid\tsid
+                            null\t10
+                            1\t30
+                            1\t60
+                            2\t20
+                            3\t40
+                            4\t20
+                            5\t50
+                            """,
+                    """
+                            hid\tsid
+                            null\t10
+                            1\t30
+                            1\t60
+                            2\t20
+                            3\t40
+                            4\t20
+                            5\t50
+                            6\tnull
+                            """
+            );
+
+            // 6. Disqualified later component merged into an earlier clean component, plus a 3-way
+            // same-column cycle (rootJ == rootK), while unrelated k1 = k1 keeps symbolKeyJoin: true.
+            execute("CREATE TABLE hs3 (id INT, a SYMBOL, b SYMBOL, c SYMBOL, k1 SYMBOL)");
+            execute("""
+                    INSERT INTO hs3 VALUES
+                        (10, 'B', 'A', 'C', 'K1'),
+                        (20, 'A', 'A', 'A', 'K1'),
+                        (30, 'C', 'C', 'C', 'K3'),
+                        (40, 'B', 'B', 'B', 'K2'),
+                        (50, NULL, NULL, NULL, NULL),
+                        (60, 'C', 'B', 'C', 'K3')
+                    """);
+            final String bridgeInner = """
+                    hid\tsid
+                    1\t30
+                    2\t20
+                    5\t50
+                    """;
+            final String bridgeLeft = """
+                    hid\tsid
+                    1\t30
+                    2\t20
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            final String bridgeRight = """
+                    hid\tsid
+                    null\t10
+                    null\t40
+                    null\t60
+                    1\t30
+                    2\t20
+                    5\t50
+                    """;
+            final String bridgeFull = """
+                    hid\tsid
+                    null\t10
+                    null\t40
+                    null\t60
+                    1\t30
+                    2\t20
+                    3\tnull
+                    4\tnull
+                    5\t50
+                    6\tnull
+                    """;
+            // Conjuncts reverse during optimisation so {s1=a} forms root 0, {s2=b, S2=c} becomes disqualified
+            // root 1, and S1=c bridges root 0 to disqualified child 1; k1=k1 stays an independent symbol-id key.
+            assertHashJoinVariantsWithSymbolKeyJoin(
+                    "hs3",
+                    "hm.k1 = hs.k1 AND hm.S1 = hs.c AND hm.S2 = hs.c AND hm.s2 = hs.b AND hm.s1 = hs.a",
+                    bridgeInner,
+                    bridgeLeft,
+                    bridgeRight,
+                    bridgeFull
+            );
+            // Three positions sharing hm.s1 across three slave columns hit the rootJ == rootK union-find branch.
+            assertHashJoinVariantsWithSymbolKeyJoin(
+                    "hs3",
+                    "hm.s1 = hs.a AND hm.S1 = hs.b AND hm.s1 = hs.c AND hm.k1 = hs.k1",
+                    twoPartnerInner,
+                    twoPartnerLeft,
+                    twoPartnerRight,
+                    twoPartnerFull
+            );
+
+            // 7. When every component is disqualified (no unshared k1 = k1), symbolKeyJoin is absent.
+            assertQuery("SELECT hm.id hid, hs.id sid FROM hm FULL JOIN hs ON hm.s1 = hs.a AND hm.S1 = hs.b ORDER BY hid, sid")
+                    .noLeakCheck()
+                    .withPlanNotContaining("symbolKeyJoin")
+                    .returns("""
+                            hid\tsid
+                            null\t10
+                            null\t60
+                            1\t30
+                            2\t20
+                            3\t40
+                            4\t20
+                            5\t50
+                            6\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testCrossJoinedTableKeyedToTablesSharingColumnName() throws Exception {
         // #7716: the optimiser moves c.k = d.k and c.k = e.k onto the CROSS-joined c and joins c last,
         // after a, d and e. Code generation looked up those keys by the plain name k, as if c joined a
@@ -26806,6 +27212,33 @@ public class JoinTest extends AbstractCairoTest {
                             "14\t197\t50\n" +
                             "14\t197\t68\n");
         });
+    }
+
+    private void assertHashJoinVariantsWithSymbolKeyJoin(
+            String slaveTable,
+            String onClause,
+            String expectedInner,
+            String expectedLeft,
+            String expectedRight,
+            String expectedFull
+    ) throws Exception {
+        final String[][] joinSpecs = {
+                {"JOIN", expectedInner},
+                {"LEFT JOIN", expectedLeft},
+                {"RIGHT JOIN", expectedRight},
+                {"FULL JOIN", expectedFull}
+        };
+        for (String[] spec : joinSpecs) {
+            final String sql = "SELECT hm.id hid, hs.id sid FROM hm " + spec[0] + " " + slaveTable + " hs ON " + onClause + " ORDER BY hid, sid";
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize(isFullFat && "JOIN".equals(spec[0]))
+                        .fullFatJoins(isFullFat)
+                        .withPlanContaining("symbolKeyJoin: true")
+                        .returns(spec[1]);
+            }
+        }
     }
 
     private void testTypeMismatch0(boolean fullFatJoins) throws Exception {

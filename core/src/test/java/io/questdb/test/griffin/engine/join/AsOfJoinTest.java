@@ -3070,6 +3070,238 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinKeepsSymbolIdKeysForUnsharedComponents() throws Exception {
+        // convertSymbolJoinKeysToInt() disqualifies only the connected components that contain a
+        // non-convertible key, so unshared static SYMBOL = SYMBOL keys and separate multi-partner
+        // pure-SYMBOL components keep integer symbol-id comparison across fast, filtered, dense,
+        // linear, full-fat ASOF and LT joins.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s (id INT, a SYMBOL, b SYMBOL, c SYMBOL, k1 SYMBOL, px INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                        (1, 'B', 'A', 'C', 'K2', 10, 1::TIMESTAMP),
+                        (2, 'A', 'A', 'A', 'K1', 10, 2::TIMESTAMP),
+                        (3, 'C', 'C', 'C', 'K3', 10, 3::TIMESTAMP),
+                        (4, 'B', 'B', 'B', 'K2', 10, 4::TIMESTAMP),
+                        (5, NULL, NULL, NULL, NULL, 10, 5::TIMESTAMP),
+                        (6, 'A', 'B', 'A', 'K1', 10, 6::TIMESTAMP),
+                        (7, 'A', 'A', 'A', 'K1', -1, 7::TIMESTAMP)
+                    """);
+            execute("CREATE TABLE m (id INT, s1 SYMBOL, x1 SYMBOL, v1 VARCHAR, k1 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, 'C', 'C', 'C', 'K3', 3::TIMESTAMP),
+                        (2, 'A', 'A', 'A', 'K1', 6::TIMESTAMP),
+                        (3, 'A', 'A', 'B', 'K1', 8::TIMESTAMP),
+                        (4, 'B', 'B', 'B', 'K2', 8::TIMESTAMP),
+                        (5, NULL, NULL, NULL, NULL, 8::TIMESTAMP),
+                        (6, 'Z', 'Z', 'Z', 'K1', 8::TIMESTAMP),
+                        (7, 'A', 'A', 'A', 'K9', 8::TIMESTAMP),
+                        (8, 'A', 'A', 'A', 'K1', 8::TIMESTAMP)
+                    """);
+
+            // 1. Mixed SYMBOL/VARCHAR shared slave key plus unshared static SYMBOL key k1 = k1.
+            final String mixedAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t6
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            final String mixedFilteredAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t6
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t6
+                    """;
+            final String mixedLt = """
+                    mid\tsid
+                    1\tnull
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            for (String on : new String[]{
+                    "m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1",
+                    "m.v1 = s.a AND m.s1 = s.a AND m.k1 = s.k1"
+            }) {
+                assertAsOfAndLtSymbolKeyJoinVariants(on, mixedAsOf, mixedFilteredAsOf, mixedLt, true);
+            }
+
+            // 2. Transitive 3-position mixed chain {s1=a, S1=b, v1=b} plus unshared k1 = k1.
+            final String transitiveAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            final String transitiveFilteredAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t2
+                    """;
+            final String transitiveLt = """
+                    mid\tsid
+                    1\tnull
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\tnull
+                    8\t7
+                    """;
+            for (String on : new String[]{
+                    "m.s1 = s.a AND m.S1 = s.b AND m.v1 = s.b AND m.k1 = s.k1",
+                    "m.v1 = s.b AND m.S1 = s.b AND m.s1 = s.a AND m.k1 = s.k1"
+            }) {
+                assertAsOfAndLtSymbolKeyJoinVariants(on, transitiveAsOf, transitiveFilteredAsOf, transitiveLt, true);
+            }
+
+            // 3. Mixed shared component plus separate multi-partner pure-SYMBOL component (x1=b, X1=c).
+            final String multiPartnerAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\t7
+                    8\t7
+                    """;
+            final String multiPartnerFilteredAsOf = """
+                    mid\tsid
+                    1\t3
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\t2
+                    8\t2
+                    """;
+            final String multiPartnerLt = """
+                    mid\tsid
+                    1\tnull
+                    2\t2
+                    3\tnull
+                    4\t4
+                    5\t5
+                    6\tnull
+                    7\t7
+                    8\t7
+                    """;
+            assertAsOfAndLtSymbolKeyJoinVariants(
+                    "m.s1 = s.a AND m.v1 = s.a AND m.x1 = s.b AND m.X1 = s.c",
+                    multiPartnerAsOf,
+                    multiPartnerFilteredAsOf,
+                    multiPartnerLt,
+                    true
+            );
+
+            // 4. Duplicate identical pair (same master and slave column in two letter cases).
+            assertAsOfAndLtSymbolKeyJoinVariants(
+                    "m.s1 = s.a AND m.S1 = s.a AND m.k1 = s.k1",
+                    """
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\t7
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\tnull
+                            8\t7
+                            """,
+                    """
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\t6
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\tnull
+                            8\t6
+                            """,
+                    """
+                            mid\tsid
+                            1\tnull
+                            2\t2
+                            3\t7
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\tnull
+                            8\t7
+                            """,
+                    true
+            );
+
+            // 5. Single-key ASOF join and all-disqualified multi-key ASOF join (no symbolKeyJoin).
+            assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN s ON m.s1 = s.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("AsOf Join Fast")
+                    .withPlanNotContaining("symbolKeyJoin")
+                    .returns("""
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\t7
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\t7
+                            8\t7
+                            """);
+            assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN s ON m.s1 = s.a AND m.v1 = s.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("AsOf Join Fast", "sharedKeyCheck: true")
+                    .withPlanNotContaining("symbolKeyJoin")
+                    .returns("""
+                            mid\tsid
+                            1\t3
+                            2\t6
+                            3\tnull
+                            4\t4
+                            5\t5
+                            6\tnull
+                            7\t7
+                            8\t7
+                            """);
+        });
+    }
+
+    @Test
     public void testAsOfJoinOnNullSymbolKeys() throws Exception {
         assertMemoryLeak(() -> {
             final String expected = """
@@ -9018,6 +9250,70 @@ public class AsOfJoinTest extends AbstractCairoTest {
         printSql("select * from " + leftTable + " asof join " + rightTable + " on s", actualSink);
 
         TestUtils.assertEquals(expectedSink, actualSink);
+    }
+
+    private void assertAsOfAndLtSymbolKeyJoinVariants(
+            String onClause,
+            String expectedAsOf,
+            String expectedFilteredAsOf,
+            String expectedLt,
+            boolean hasSharedKeyCheck
+    ) throws Exception {
+        final String[] fastPlan = hasSharedKeyCheck
+                ? new String[]{"AsOf Join Fast", "symbolKeyJoin: true", "sharedKeyCheck: true"}
+                : new String[]{"AsOf Join Fast", "symbolKeyJoin: true"};
+        final String[] filteredFastPlan = hasSharedKeyCheck
+                ? new String[]{"Filtered AsOf Join Fast", "symbolKeyJoin: true", "sharedKeyCheck: true"}
+                : new String[]{"Filtered AsOf Join Fast", "symbolKeyJoin: true"};
+
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(fastPlan)
+                .returns(expectedAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN (SELECT * FROM s WHERE px > 0) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(filteredFastPlan)
+                .returns(expectedFilteredAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN (SELECT id, a, b, c, k1, ts FROM s WHERE px > 0) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(filteredFastPlan)
+                .returns(expectedFilteredAsOf);
+        assertQuery("SELECT /*+ asof_linear(m s) */ m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("AsOf Join Light", "symbolKeyJoin: true")
+                .returns(expectedAsOf);
+        assertQuery("SELECT /*+ asof_dense(m s) */ m.id mid, s.id sid FROM m ASOF JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("AsOf Join Dense", "symbolKeyJoin: true")
+                .returns(expectedAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m ASOF JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("AsOf Join")
+                .returns(expectedAsOf);
+        assertQuery("SELECT m.id mid, s.id sid FROM m LT JOIN s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("Lt Join Light", "symbolKeyJoin: true")
+                .returns(expectedLt);
+        assertQuery("SELECT m.id mid, s.id sid FROM m LT JOIN ((SELECT * FROM s UNION ALL SELECT * FROM s WHERE id < 0) TIMESTAMP(ts)) s ON " + onClause)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("Lt Join")
+                .returns(expectedLt);
     }
 
     private void assertSharedTimestampKeyJoin(String query, String expected, boolean isUnfiltered, CharSequence... planFragments) throws Exception {

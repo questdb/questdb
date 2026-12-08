@@ -573,6 +573,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ArrayColumnTypes arrayColumnTypes = new ArrayColumnTypes();
     private final BytecodeAssembler asm = new BytecodeAssembler();
     private final CairoConfiguration configuration;
+    private final BitSet disqualifiedSymbolIdGroups = new BitSet();
     private final boolean enableJitDebug;
     private final EntityColumnFilter entityColumnFilter = new EntityColumnFilter();
     private final ObjectPool<ExpressionNode> expressionNodePool;
@@ -643,7 +644,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // creates the cursors of the SHOW statements the compiler defines, see generateShowQuery()
     private final SqlParserCallback sqlParserCallback;
     private final WhereClauseSymbolEstimator symbolEstimator = new WhereClauseSymbolEstimator();
-    // the key positions whose two columns could compare symbol ids, see hasMixedSymbolIdKeyColumn()
+    // Leaf-only scratch state for filterSymbolIdKeys() and symbol-id key translation.
+    private final IntList symbolIdKeyGroups = new IntList();
     private final BitSet symbolIdKeys = new BitSet();
     private final IntList tempAggIndex = new IntList();
     private final ObjList<QueryColumn> tempColumnsList = new ObjList<>();
@@ -653,7 +655,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final IntList tempKeyIndex = new IntList();
     private final IntList tempKeyIndexesInBase = new IntList();
     private final IntList tempKeyKinds = new IntList();
+    private final IntList tempMasterSymbolKeyCols = new IntList();
     private final GenericRecordMetadata tempMetadata = new GenericRecordMetadata();
+    private final IntList tempSlaveSymbolKeyCols = new IntList();
     private final IntList tempSymbolSkewIndexes = new IntList();
     private final ObjList<VectorAggregateFunction> tempVaf = new ObjList<>();
     private final IntList tempVecConstructorArgIndexes = new IntList();
@@ -2274,6 +2278,25 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return masterColIndex + translationCount * masterColumnCount;
     }
 
+    // Returns the types of the master columns that masterKeyColumns reads. A column index past the master column
+    // count reads the master column of that index modulo the count through a symbol id translation of its own, see
+    // convertSymbolJoinKeysToInt() and prepareHorizonJoinKeys().
+    private static ColumnTypes getMasterKeyColumnTypes(RecordMetadata masterMetadata, ListColumnFilter masterKeyColumns) {
+        final int columnCount = masterMetadata.getColumnCount();
+        int columnIndexBound = columnCount;
+        for (int k = 0, n = masterKeyColumns.getColumnCount(); k < n; k++) {
+            columnIndexBound = Math.max(columnIndexBound, masterKeyColumns.getColumnIndexFactored(k) + 1);
+        }
+        if (columnIndexBound == columnCount) {
+            return masterMetadata;
+        }
+        final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
+        for (int i = 0; i < columnIndexBound; i++) {
+            columnTypes.add(masterMetadata.getColumnType(i % columnCount));
+        }
+        return columnTypes;
+    }
+
     private static int getOrderByDirectionOrDefault(IQueryModel model, int index) {
         final IntList direction = model.getOrderByDirectionAdvice();
         return index >= direction.size() ? IQueryModel.ORDER_DIRECTION_ASCENDING : direction.getQuick(index);
@@ -2444,26 +2467,100 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         };
     }
 
-    // A record copier writes a column in one encoding at every key position, so a column shared by a key
-    // that compares symbol ids and a key that compares strings would need two encodings. The callers keep
-    // every key a string then. symbolIdKeys holds the key positions whose columns could compare symbol ids.
-    private static boolean hasMixedSymbolIdKeyColumn(
+    // Records (masterKeyColIndex, slaveColIndex) for SymbolTranslatingRecord once per distinct pair,
+    // so duplicate key pairs in the ON clause (for example, in two letter cases) share one cache.
+    private static void addUniqueSymbolKeyPair(
+            IntList masterSymbolKeyCols,
+            IntList slaveSymbolKeyCols,
+            int masterKeyColIndex,
+            int slaveColIndex
+    ) {
+        for (int i = 0, n = masterSymbolKeyCols.size(); i < n; i++) {
+            if (masterSymbolKeyCols.getQuick(i) == masterKeyColIndex) {
+                assert slaveSymbolKeyCols.getQuick(i) == slaveColIndex;
+                return;
+            }
+        }
+        masterSymbolKeyCols.add(masterKeyColIndex);
+        slaveSymbolKeyCols.add(slaveColIndex);
+    }
+
+    // Drops symbol-id encoding only for the connected components of key positions that cannot compare
+    // symbol ids, leaving unrelated static SYMBOL = SYMBOL components eligible:
+    // - Record copiers encode each column once at every key position, so any component containing a
+    //   non-convertible position (such as mixed SYMBOL/VARCHAR or non-static SYMBOL) must compare strings.
+    // - When isTwoPartnersDisallowed is true (hash joins, which translate slave columns and may swap
+    //   build and probe sides at runtime), any component where a master or slave column pairs with two
+    //   distinct partner columns must also compare strings because hash joins keep one translation per
+    //   column. ASOF, LT and HORIZON joins translate master columns per partner through synthetic column
+    //   indices, see getMasterKeyColumnIndex(), so they pass false.
+    private static void filterSymbolIdKeys(
             ListColumnFilter slaveKeyColumns,
             ListColumnFilter masterKeyColumns,
-            BitSet symbolIdKeys
+            BitSet symbolIdKeys,
+            IntList groups,
+            BitSet disqualifiedGroups,
+            boolean isTwoPartnersDisallowed
     ) {
-        for (int k = 1, m = slaveKeyColumns.getColumnCount(); k < m; k++) {
-            final int slaveColIndex = slaveKeyColumns.getColumnIndexFactored(k);
-            final int masterColIndex = masterKeyColumns.getColumnIndexFactored(k);
-            final boolean isSymbolIdKey = symbolIdKeys.get(k);
+        final int n = slaveKeyColumns.getColumnCount();
+        if (n < 2) {
+            return;
+        }
+        boolean hasSharedColumn = false;
+        for (int k = 1; k < n && !hasSharedColumn; k++) {
+            final int slaveCol = slaveKeyColumns.getColumnIndexFactored(k);
+            final int masterCol = masterKeyColumns.getColumnIndexFactored(k);
             for (int j = 0; j < k; j++) {
-                if ((slaveColIndex == slaveKeyColumns.getColumnIndexFactored(j) || masterColIndex == masterKeyColumns.getColumnIndexFactored(j))
-                        && isSymbolIdKey != symbolIdKeys.get(j)) {
-                    return true;
+                if (slaveCol == slaveKeyColumns.getColumnIndexFactored(j)
+                        || masterCol == masterKeyColumns.getColumnIndexFactored(j)) {
+                    hasSharedColumn = true;
+                    break;
                 }
             }
         }
-        return false;
+        if (!hasSharedColumn) {
+            return;
+        }
+        groups.clear();
+        for (int i = 0; i < n; i++) {
+            groups.add(i);
+        }
+        disqualifiedGroups.clear();
+        for (int k = 1; k < n; k++) {
+            final int slaveCol = slaveKeyColumns.getColumnIndexFactored(k);
+            final int masterCol = masterKeyColumns.getColumnIndexFactored(k);
+            for (int j = 0; j < k; j++) {
+                final boolean isSlaveShared = slaveCol == slaveKeyColumns.getColumnIndexFactored(j);
+                final boolean isMasterShared = masterCol == masterKeyColumns.getColumnIndexFactored(j);
+                if (isSlaveShared || isMasterShared) {
+                    final int rootJ = findKeyGroup(groups, j);
+                    final int rootK = findKeyGroup(groups, k);
+                    final int root = Math.min(rootJ, rootK);
+                    if (rootJ != rootK) {
+                        final int child = Math.max(rootJ, rootK);
+                        groups.setQuick(child, root);
+                        if (disqualifiedGroups.get(child)) {
+                            disqualifiedGroups.set(root);
+                        }
+                    }
+                    // Inside (isSlaveShared || isMasterShared), (isSlaveShared != isMasterShared) holds
+                    // exactly when one side's column pairs with two distinct columns on the other side.
+                    if (isTwoPartnersDisallowed && isSlaveShared != isMasterShared) {
+                        disqualifiedGroups.set(root);
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < n; k++) {
+            if (!symbolIdKeys.get(k)) {
+                disqualifiedGroups.set(findKeyGroup(groups, k));
+            }
+        }
+        for (int k = 0; k < n; k++) {
+            if (symbolIdKeys.get(k) && disqualifiedGroups.get(findKeyGroup(groups, k))) {
+                symbolIdKeys.unset(k);
+            }
+        }
     }
 
     private static boolean hasFillValues(IQueryModel fillModel) {
@@ -2581,35 +2678,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final BitSet copy = new BitSet(bits);
         copy.copyBelow(src, bits);
         return copy;
-    }
-
-    // SymbolTranslatingRecord translates each column it reads through the symbol table of one partner column.
-    // A translated column that compares symbol ids with two different columns would be translated through
-    // the wrong symbol table for one of them, so the callers keep every key a string. HORIZON joins
-    // translate master columns. Hash joins translate slave columns, and the light hash joins translate
-    // master columns when they swap the build side at runtime. ASOF and LT joins translate master columns
-    // and read such a column through a column index for each partner, see convertSymbolJoinKeysToInt().
-    private static boolean hasSymbolIdKeyColumnWithTwoPartners(
-            ListColumnFilter slaveKeyColumns,
-            ListColumnFilter masterKeyColumns,
-            BitSet symbolIdKeys,
-            boolean isSlaveTranslated
-    ) {
-        for (int k = 1, m = slaveKeyColumns.getColumnCount(); k < m; k++) {
-            final int slaveColIndex = slaveKeyColumns.getColumnIndexFactored(k);
-            final int masterColIndex = masterKeyColumns.getColumnIndexFactored(k);
-            for (int j = 0; j < k; j++) {
-                final int otherSlaveColIndex = slaveKeyColumns.getColumnIndexFactored(j);
-                final int otherMasterColIndex = masterKeyColumns.getColumnIndexFactored(j);
-                final boolean isMasterWithTwoPartners = masterColIndex == otherMasterColIndex && slaveColIndex != otherSlaveColIndex;
-                final boolean isSlaveWithTwoPartners = slaveColIndex == otherSlaveColIndex && masterColIndex != otherMasterColIndex;
-                // hasMixedSymbolIdKeyColumn() has ruled out a shared column whose keys differ in encoding
-                if ((isMasterWithTwoPartners || (isSlaveTranslated && isSlaveWithTwoPartners)) && symbolIdKeys.get(k)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     /**
@@ -2742,32 +2810,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
         }
         return false;
-    }
-
-    // HORIZON JOIN translates master key columns, as ASOF and LT joins do, so a pair of SYMBOL columns
-    // compares symbol ids under the rules of convertSymbolJoinKeysToInt(), except that a master column
-    // that two slave columns share has one translation only, see hasSymbolIdKeyColumnWithTwoPartners().
-    // A slave SYMBOL column that two master SYMBOL columns share keeps symbol ids: SymbolTranslatingRecord
-    // translates both into the symbol table of that one slave column. SqlOptimiser.mergeContexts() leaves
-    // one key pair of a master column that two slave columns share, but it tells column names apart by
-    // letter case, so t.s and t.S still put one master column at two key positions. Those keys compare
-    // strings when they name two slave columns, and keep symbol ids when they name the same one.
-    private static boolean isHorizonSymbolIdKeyAllowed(
-            ListColumnFilter masterKeyColumns,
-            RecordMetadata masterMetadata,
-            ListColumnFilter slaveKeyColumns,
-            RecordMetadata slaveMetadata,
-            BitSet symbolIdKeys
-    ) {
-        symbolIdKeys.clear();
-        for (int k = 0, n = slaveKeyColumns.getColumnCount(); k < n; k++) {
-            if (slaveMetadata.getColumnType(slaveKeyColumns.getColumnIndexFactored(k)) == ColumnType.SYMBOL
-                    && masterMetadata.getColumnType(masterKeyColumns.getColumnIndexFactored(k)) == ColumnType.SYMBOL) {
-                symbolIdKeys.set(k);
-            }
-        }
-        return !hasMixedSymbolIdKeyColumn(slaveKeyColumns, masterKeyColumns, symbolIdKeys)
-                && !hasSymbolIdKeyColumnWithTwoPartners(slaveKeyColumns, masterKeyColumns, symbolIdKeys, false);
     }
 
     // Returns true when every column the expression reads resolves, as the function parser resolves it,
@@ -3271,6 +3313,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         while (groups[position] != position) {
             groups[position] = groups[groups[position]];
             position = groups[position];
+        }
+        return position;
+    }
+
+    private static int findKeyGroup(IntList groups, int position) {
+        while (groups.getQuick(position) != position) {
+            final int grandParent = groups.getQuick(groups.getQuick(position));
+            groups.setQuick(position, grandParent);
+            position = grandParent;
         }
         return position;
     }
@@ -5302,7 +5353,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      *   <li>Changes the keyTypes entry from STRING to INT</li>
      *   <li>Collects master/slave column indices into arrays</li>
      * </ul>
-     * Must be called after createSymbolShortCircuit() and before createRecordCopierMaster/Slave().
+     * Must be called before createRecordCopierMaster/Slave() and before residual createSymbolShortCircuit().
+     * <p>
+     * Disqualifies only connected components that cannot compare symbol ids (see filterSymbolIdKeys()),
+     * keeping unrelated static SYMBOL-SYMBOL components on integer comparison.
      * <p>
      * ASOF and LT joins translate master key columns, see SymbolTranslatingRecord, which translates
      * each column it reads through the symbol table of one slave column. A master column that keys
@@ -5327,45 +5381,38 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 symbolIdKeys.set(k);
             }
         }
-        if (hasMixedSymbolIdKeyColumn(listColumnFilterA, listColumnFilterB, symbolIdKeys)
-                || (isSlaveTranslated && hasSymbolIdKeyColumnWithTwoPartners(listColumnFilterA, listColumnFilterB, symbolIdKeys, true))) {
-            return null;
-        }
+        filterSymbolIdKeys(listColumnFilterA, listColumnFilterB, symbolIdKeys, symbolIdKeyGroups, disqualifiedSymbolIdGroups, isSlaveTranslated);
         final int masterColumnCount = masterMetadata.getColumnCount();
-        IntList masterSymbolKeyCols = null;
-        IntList slaveSymbolKeyCols = null;
+        tempMasterSymbolKeyCols.clear();
+        tempSlaveSymbolKeyCols.clear();
         for (int k = 0, m = listColumnFilterA.getColumnCount(); k < m; k++) {
-            final int slaveColIndex = listColumnFilterA.getColumnIndexFactored(k);
-            final int masterColIndex = listColumnFilterB.getColumnIndexFactored(k);
             if (symbolIdKeys.get(k)) {
+                final int slaveColIndex = listColumnFilterA.getColumnIndexFactored(k);
+                final int masterColIndex = listColumnFilterB.getColumnIndexFactored(k);
+                assert !writeStringAsVarcharA.get(slaveColIndex) && !writeStringAsVarcharB.get(masterColIndex);
                 // This is a non-self-join SYMBOL-SYMBOL pair currently using string comparison
                 keyTypes.set(k, ColumnType.INT);
-                if (masterSymbolKeyCols == null) {
-                    masterSymbolKeyCols = new IntList();
-                    slaveSymbolKeyCols = new IntList();
-                }
                 final int masterKeyColIndex = isSlaveTranslated
                         ? masterColIndex
-                        : getMasterKeyColumnIndex(masterColIndex, slaveColIndex, masterColumnCount, masterSymbolKeyCols, slaveSymbolKeyCols);
+                        : getMasterKeyColumnIndex(masterColIndex, slaveColIndex, masterColumnCount, tempMasterSymbolKeyCols, tempSlaveSymbolKeyCols);
                 if (masterKeyColIndex != masterColIndex) {
                     listColumnFilterB.setQuick(k, masterKeyColIndex + 1);
                 }
-                masterSymbolKeyCols.add(masterKeyColIndex);
-                slaveSymbolKeyCols.add(slaveColIndex);
+                addUniqueSymbolKeyPair(tempMasterSymbolKeyCols, tempSlaveSymbolKeyCols, masterKeyColIndex, slaveColIndex);
             }
         }
-        if (masterSymbolKeyCols != null) {
+        if (tempMasterSymbolKeyCols.size() > 0) {
             // Unset the bits AFTER the loop, so that a column used by more than one
             // key pair keeps its bit until the loop has checked every pair. The column
             // index of a second translation of a master column has no bit.
-            for (int i = 0, n = masterSymbolKeyCols.size(); i < n; i++) {
-                final int masterKeyColIndex = masterSymbolKeyCols.getQuick(i);
+            for (int i = 0, n = tempMasterSymbolKeyCols.size(); i < n; i++) {
+                final int masterKeyColIndex = tempMasterSymbolKeyCols.getQuick(i);
                 if (masterKeyColIndex < masterColumnCount) {
                     writeSymbolAsStringB.unset(masterKeyColIndex);
                 }
-                writeSymbolAsStringA.unset(slaveSymbolKeyCols.getQuick(i));
+                writeSymbolAsStringA.unset(tempSlaveSymbolKeyCols.getQuick(i));
             }
-            return new int[][]{masterSymbolKeyCols.toArray(), slaveSymbolKeyCols.toArray()};
+            return new int[][]{tempMasterSymbolKeyCols.toArray(), tempSlaveSymbolKeyCols.toArray()};
         }
         return null;
     }
@@ -5810,7 +5857,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return RecordSinkFactory.getInstance(
                 configuration,
                 asm,
-                getMasterKeyColumnTypes(masterMetadata),
+                getMasterKeyColumnTypes(masterMetadata, listColumnFilterB),
                 listColumnFilterB,
                 writeSymbolAsStringB,
                 writeStringAsVarcharB,
@@ -5822,7 +5869,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // the encodings of the join's own master key copier, so the check compares the bytes that the key
     // map compares. Returns null when no slave key column repeats.
     private @Nullable HorizonJoinSharedKeyCheckTemplate createHorizonSharedKeyCheckTemplate(
-            RecordMetadata masterMetadata,
+            ColumnTypes masterKeyColumnTypes,
             ListColumnFilter slaveKeyColumns,
             ListColumnFilter masterKeyColumns,
             BitSet writeSymbolAsString,
@@ -5837,8 +5884,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         assert laterColumns != null;
         return new HorizonJoinSharedKeyCheckTemplate(
                 configuration,
-                new RecordSinkTemplate(configuration, asm, masterMetadata, earliestColumns, writeSymbolAsString, writeStringAsVarchar, writeTimestampAsNanos),
-                new RecordSinkTemplate(configuration, asm, masterMetadata, laterColumns, writeSymbolAsString, writeStringAsVarchar, writeTimestampAsNanos)
+                new RecordSinkTemplate(configuration, asm, masterKeyColumnTypes, earliestColumns, writeSymbolAsString, writeStringAsVarchar, writeTimestampAsNanos),
+                new RecordSinkTemplate(configuration, asm, masterKeyColumnTypes, laterColumns, writeSymbolAsString, writeStringAsVarchar, writeTimestampAsNanos)
         );
     }
 
@@ -5870,7 +5917,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return RecordSinkFactory.getInstance(
                 configuration,
                 asm,
-                getMasterKeyColumnTypes(masterMetadata),
+                getMasterKeyColumnTypes(masterMetadata, listColumnFilterB),
                 filter,
                 writeSymbolAsStringB,
                 writeStringAsVarcharB,
@@ -5925,14 +5972,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private @NotNull SymbolShortCircuit createSymbolShortCircuit(
             RecordMetadata masterMetadata,
             RecordMetadata slaveMetadata,
-            boolean isSelfJoin
+            boolean isSelfJoin,
+            boolean isSkipConvertedSymbolKeys
     ) {
         SymbolShortCircuit symbolShortCircuit = NoopSymbolShortCircuit.INSTANCE;
         assert listColumnFilterA.getColumnCount() == listColumnFilterB.getColumnCount();
         SymbolJoinKeyMapping[] mappings = null;
         for (int i = 0, n = listColumnFilterA.getColumnCount(); i < n; i++) {
-            int masterIndex = listColumnFilterB.getColumnIndexFactored(i);
             int slaveIndex = listColumnFilterA.getColumnIndexFactored(i);
+            if (isSkipConvertedSymbolKeys && !writeSymbolAsStringA.get(slaveIndex)) {
+                // SymbolTranslatingRecord already short-circuits converted integer symbol keys.
+                continue;
+            }
+            int masterIndex = listColumnFilterB.getColumnIndexFactored(i);
+            assert masterIndex < masterMetadata.getColumnCount();
             if (slaveMetadata.getColumnType(slaveIndex) == ColumnType.SYMBOL && slaveMetadata.isSymbolTableStatic(slaveIndex)) {
                 int masterColType = masterMetadata.getColumnType(masterIndex);
                 SymbolJoinKeyMapping newMapping;
@@ -9179,10 +9232,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // keep the filters and bit sets, so they can't be the shared scratch fields.
                 final ListColumnFilter slaveKeyColumnFilter = new ListColumnFilter();
                 final ListColumnFilter masterKeyColumnFilter = new ListColumnFilter();
-                lookupColumnIndexesUsingVanillaNames(slaveKeyColumnFilter, asOfJoinContext.aNames, slaveMetadata);
-                lookupColumnIndexes(masterKeyColumnFilter, asOfJoinContext.bNodes, masterMetadata);
-
-                // Build ASOF join key types and configure symbol/string handling
                 asOfJoinKeyTypes = new ArrayColumnTypes();
                 final BitSet asOfWriteSymbolAsStringA = new BitSet();
                 final BitSet asOfWriteSymbolAsStringB = new BitSet();
@@ -9190,66 +9239,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final BitSet asOfWriteStringAsVarcharB = new BitSet();
                 final BitSet asOfWriteTimestampAsNanosA = new BitSet();
                 final BitSet asOfWriteTimestampAsNanosB = new BitSet();
-                IntList masterSymbolKeyCols = null;
-                IntList slaveSymbolKeyCols = null;
-                final boolean isSymbolIdKeyAllowed = isHorizonSymbolIdKeyAllowed(masterKeyColumnFilter, masterMetadata, slaveKeyColumnFilter, slaveMetadata, symbolIdKeys);
-
-                for (int k = 0, m = slaveKeyColumnFilter.getColumnCount(); k < m; k++) {
-                    final int columnIndexA = slaveKeyColumnFilter.getColumnIndexFactored(k);
-                    final int columnIndexB = masterKeyColumnFilter.getColumnIndexFactored(k);
-                    final int columnTypeA = slaveMetadata.getColumnType(columnIndexA);
-                    final int columnTypeB = masterMetadata.getColumnType(columnIndexB);
-
-                    if (columnTypeB != columnTypeA
-                            && !(isSymbolOrStringOrVarchar(columnTypeB) && isSymbolOrStringOrVarchar(columnTypeA))
-                            && !(isTimestamp(columnTypeB) && isTimestamp(columnTypeA))) {
-                        throw SqlException.$(asOfJoinContext.aNodes.getQuick(k).position, "join column type mismatch");
-                    }
-
-                    // For SYMBOL columns from different tables, write as STRING for comparison
-                    if (ColumnType.isVarchar(columnTypeA) || ColumnType.isVarchar(columnTypeB)) {
-                        asOfJoinKeyTypes.add(ColumnType.VARCHAR);
-                        if (ColumnType.isVarchar(columnTypeA)) {
-                            asOfWriteStringAsVarcharB.set(columnIndexB);
-                        } else {
-                            asOfWriteStringAsVarcharA.set(columnIndexA);
-                        }
-                        asOfWriteSymbolAsStringA.set(columnIndexA);
-                        asOfWriteSymbolAsStringB.set(columnIndexB);
-                    } else if (columnTypeA == ColumnType.SYMBOL && columnTypeB == ColumnType.SYMBOL && isSymbolIdKeyAllowed) {
-                        // Both sides are SYMBOL: use integer comparison with translation cache
-                        asOfJoinKeyTypes.add(ColumnType.SYMBOL);
-                        // Do NOT set asOfWriteSymbolAsStringA/B — copiers will use getInt/putInt
-                        if (masterSymbolKeyCols == null) {
-                            masterSymbolKeyCols = new IntList();
-                            slaveSymbolKeyCols = new IntList();
-                        }
-                        masterSymbolKeyCols.add(columnIndexB);
-                        slaveSymbolKeyCols.add(columnIndexA);
-                    } else if (columnTypeB == ColumnType.SYMBOL || columnTypeA == ColumnType.SYMBOL) {
-                        // Mixed SYMBOL + non-SYMBOL: write as STRING
-                        asOfJoinKeyTypes.add(ColumnType.STRING);
-                        asOfWriteSymbolAsStringA.set(columnIndexA);
-                        asOfWriteSymbolAsStringB.set(columnIndexB);
-                    } else if (ColumnType.isString(columnTypeA) || ColumnType.isString(columnTypeB)) {
-                        asOfJoinKeyTypes.add(columnTypeB);
-                        asOfWriteSymbolAsStringA.set(columnIndexA);
-                        asOfWriteSymbolAsStringB.set(columnIndexB);
-                    } else if (columnTypeA != columnTypeB && isTimestamp(columnTypeA) && isTimestamp(columnTypeB)) {
-                        asOfJoinKeyTypes.add(ColumnType.TIMESTAMP);
-                        asOfWriteTimestampAsNanosA.set(columnIndexA);
-                        asOfWriteTimestampAsNanosB.set(columnIndexB);
-                    } else {
-                        asOfJoinKeyTypes.add(columnTypeA);
-                    }
-                }
-
-                unifyRepeatedKeyColumnTypes(
-                        asOfJoinKeyTypes,
+                final int[][] horizonSymbolKeyIndices = prepareHorizonJoinKeys(
+                        asOfJoinContext,
+                        masterMetadata,
+                        slaveMetadata,
                         slaveKeyColumnFilter,
                         masterKeyColumnFilter,
-                        slaveMetadata,
-                        masterMetadata,
+                        asOfJoinKeyTypes,
                         asOfWriteSymbolAsStringA,
                         asOfWriteSymbolAsStringB,
                         asOfWriteStringAsVarcharA,
@@ -9257,19 +9253,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         asOfWriteTimestampAsNanosA,
                         asOfWriteTimestampAsNanosB
                 );
-                validateRepeatedKeyColumnTypes(asOfJoinContext, asOfJoinKeyTypes, slaveKeyColumnFilter, masterKeyColumnFilter);
-                if (masterSymbolKeyCols != null) {
-                    masterSymbolKeyColumnIndices = masterSymbolKeyCols.toArray();
-                    slaveSymbolKeyColumnIndices = slaveSymbolKeyCols.toArray();
+                if (horizonSymbolKeyIndices != null) {
+                    masterSymbolKeyColumnIndices = horizonSymbolKeyIndices[0];
+                    slaveSymbolKeyColumnIndices = horizonSymbolKeyIndices[1];
                 }
 
                 // Generate key copier classes with proper symbol/varchar handling. Two-phase
                 // pattern: generate the class once, create per-worker instances in atoms. The
                 // templates fall back to LoopingRecordSink when class generation declines.
+                final ColumnTypes masterKeyColumnTypes = getMasterKeyColumnTypes(masterMetadata, masterKeyColumnFilter);
                 masterAsOfJoinMapSinkTemplate = new RecordSinkTemplate(
                         configuration,
                         asm,
-                        masterMetadata,
+                        masterKeyColumnTypes,
                         masterKeyColumnFilter,
                         asOfWriteSymbolAsStringB,
                         asOfWriteStringAsVarcharB,
@@ -9285,7 +9281,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         asOfWriteTimestampAsNanosA
                 );
                 sharedKeyCheckTemplate = createHorizonSharedKeyCheckTemplate(
-                        masterMetadata,
+                        masterKeyColumnTypes,
                         slaveKeyColumnFilter,
                         masterKeyColumnFilter,
                         asOfWriteSymbolAsStringB,
@@ -9639,7 +9635,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         try {
             boolean hasLinearHint = SqlHints.hasAsOfLinearHint(model, masterAlias, slaveAlias);
             if (isKeyedTemporalJoin(masterMetadata, slaveMetadata)) {
-                SymbolShortCircuit symbolShortCircuit = createSymbolShortCircuit(masterMetadata, slaveMetadata, isSelfJoin);
+                SymbolShortCircuit symbolShortCircuit = listColumnFilterA.getColumnCount() == 1
+                        ? createSymbolShortCircuit(masterMetadata, slaveMetadata, isSelfJoin, false)
+                        : NoopSymbolShortCircuit.INSTANCE;
                 int joinColumnSplit = masterMetadata.getColumnCount();
                 JoinContext slaveContext = slaveModel.getJoinContext();
                 if (!hasLinearHint) {
@@ -9736,6 +9734,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             final RecordSink earliestSharedKeySink = createSharedKeyCopier(masterMetadata, true);
                             final RecordSink laterSharedKeySink = createSharedKeyCopier(masterMetadata, false);
                             removeSharedSlaveKeyPositions();
+                            // Build short-circuit mappings only for remaining non-converted slave SYMBOL keys,
+                            // keeping O(1) short-circuiting on residual string/varchar/non-static keys while
+                            // SymbolTranslatingRecord short-circuits converted integer keys.
+                            final SymbolShortCircuit residualShortCircuit = createSymbolShortCircuit(
+                                    masterMetadata,
+                                    slaveMetadata,
+                                    isSelfJoin,
+                                    fastSymbolKeyIndices != null
+                            );
                             return new AsOfJoinFastRecordCursorFactory(
                                     configuration,
                                     joinMetadata,
@@ -9744,7 +9751,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slave,
                                     createRecordCopierSlave(slaveMetadata),
                                     joinColumnSplit,
-                                    fastSymbolKeyIndices != null ? NoopSymbolShortCircuit.INSTANCE : symbolShortCircuit,
+                                    residualShortCircuit,
                                     slaveContext,
                                     toleranceInterval,
                                     fastSymbolKeyIndices != null ? fastSymbolKeyIndices[0] : null,
@@ -12684,9 +12691,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // shared scratch fields.
                     final ListColumnFilter slaveKeyColumnFilter = new ListColumnFilter();
                     final ListColumnFilter masterKeyColumnFilter = new ListColumnFilter();
-                    lookupColumnIndexesUsingVanillaNames(slaveKeyColumnFilter, asOfJoinContext.aNames, slaveMeta);
-                    lookupColumnIndexes(masterKeyColumnFilter, asOfJoinContext.bNodes, masterMetadata);
-
                     asOfJoinKeyTypes = new ArrayColumnTypes();
                     final BitSet asOfWriteSymbolAsStringA = new BitSet();
                     final BitSet asOfWriteSymbolAsStringB = new BitSet();
@@ -12694,62 +12698,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final BitSet asOfWriteStringAsVarcharB = new BitSet();
                     final BitSet asOfWriteTimestampAsNanosA = new BitSet();
                     final BitSet asOfWriteTimestampAsNanosB = new BitSet();
-                    IntList masterSymbolKeyCols = null;
-                    IntList slaveSymbolKeyCols = null;
-                    final boolean isSymbolIdKeyAllowed = isHorizonSymbolIdKeyAllowed(masterKeyColumnFilter, masterMetadata, slaveKeyColumnFilter, slaveMeta, symbolIdKeys);
-
-                    for (int k = 0, m = slaveKeyColumnFilter.getColumnCount(); k < m; k++) {
-                        final int columnIndexA = slaveKeyColumnFilter.getColumnIndexFactored(k);
-                        final int columnIndexB = masterKeyColumnFilter.getColumnIndexFactored(k);
-                        final int columnTypeA = slaveMeta.getColumnType(columnIndexA);
-                        final int columnTypeB = masterMetadata.getColumnType(columnIndexB);
-
-                        if (columnTypeB != columnTypeA
-                                && !(isSymbolOrStringOrVarchar(columnTypeB) && isSymbolOrStringOrVarchar(columnTypeA))
-                                && !(isTimestamp(columnTypeB) && isTimestamp(columnTypeA))) {
-                            throw SqlException.$(asOfJoinContext.aNodes.getQuick(k).position, "join column type mismatch");
-                        }
-
-                        if (ColumnType.isVarchar(columnTypeA) || ColumnType.isVarchar(columnTypeB)) {
-                            asOfJoinKeyTypes.add(ColumnType.VARCHAR);
-                            if (ColumnType.isVarchar(columnTypeA)) {
-                                asOfWriteStringAsVarcharB.set(columnIndexB);
-                            } else {
-                                asOfWriteStringAsVarcharA.set(columnIndexA);
-                            }
-                            asOfWriteSymbolAsStringA.set(columnIndexA);
-                            asOfWriteSymbolAsStringB.set(columnIndexB);
-                        } else if (columnTypeA == ColumnType.SYMBOL && columnTypeB == ColumnType.SYMBOL && isSymbolIdKeyAllowed) {
-                            asOfJoinKeyTypes.add(ColumnType.SYMBOL);
-                            if (masterSymbolKeyCols == null) {
-                                masterSymbolKeyCols = new IntList();
-                                slaveSymbolKeyCols = new IntList();
-                            }
-                            masterSymbolKeyCols.add(columnIndexB);
-                            slaveSymbolKeyCols.add(columnIndexA);
-                        } else if (columnTypeB == ColumnType.SYMBOL || columnTypeA == ColumnType.SYMBOL) {
-                            asOfJoinKeyTypes.add(ColumnType.STRING);
-                            asOfWriteSymbolAsStringA.set(columnIndexA);
-                            asOfWriteSymbolAsStringB.set(columnIndexB);
-                        } else if (ColumnType.isString(columnTypeA) || ColumnType.isString(columnTypeB)) {
-                            asOfJoinKeyTypes.add(columnTypeB);
-                            asOfWriteSymbolAsStringA.set(columnIndexA);
-                            asOfWriteSymbolAsStringB.set(columnIndexB);
-                        } else if (columnTypeA != columnTypeB && isTimestamp(columnTypeA) && isTimestamp(columnTypeB)) {
-                            asOfJoinKeyTypes.add(ColumnType.TIMESTAMP);
-                            asOfWriteTimestampAsNanosA.set(columnIndexA);
-                            asOfWriteTimestampAsNanosB.set(columnIndexB);
-                        } else {
-                            asOfJoinKeyTypes.add(columnTypeA);
-                        }
-                    }
-
-                    unifyRepeatedKeyColumnTypes(
-                            asOfJoinKeyTypes,
+                    final int[][] horizonSymbolKeyIndices = prepareHorizonJoinKeys(
+                            asOfJoinContext,
+                            masterMetadata,
+                            slaveMeta,
                             slaveKeyColumnFilter,
                             masterKeyColumnFilter,
-                            slaveMeta,
-                            masterMetadata,
+                            asOfJoinKeyTypes,
                             asOfWriteSymbolAsStringA,
                             asOfWriteSymbolAsStringB,
                             asOfWriteStringAsVarcharA,
@@ -12757,10 +12712,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             asOfWriteTimestampAsNanosA,
                             asOfWriteTimestampAsNanosB
                     );
-                    validateRepeatedKeyColumnTypes(asOfJoinContext, asOfJoinKeyTypes, slaveKeyColumnFilter, masterKeyColumnFilter);
-                    if (masterSymbolKeyCols != null) {
-                        masterSymbolKeyColumnIndices = masterSymbolKeyCols.toArray();
-                        slaveSymbolKeyColumnIndices = slaveSymbolKeyCols.toArray();
+                    if (horizonSymbolKeyIndices != null) {
+                        masterSymbolKeyColumnIndices = horizonSymbolKeyIndices[0];
+                        slaveSymbolKeyColumnIndices = horizonSymbolKeyIndices[1];
                     }
 
                     // Store ASOF join sink templates for this slave.
@@ -12769,8 +12723,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // instances from these templates: the MultiHorizonJoin*RecordCursorFactory
                     // constructor takes one per slave for the single-threaded cursor, and the
                     // BaseAsyncMultiHorizonJoinAtom constructor takes owner + per-worker ones.
+                    final ColumnTypes masterKeyColumnTypes = getMasterKeyColumnTypes(masterMetadata, masterKeyColumnFilter);
                     masterAsOfJoinMapSinkTemplate = new RecordSinkTemplate(
-                            configuration, asm, masterMetadata, masterKeyColumnFilter,
+                            configuration, asm, masterKeyColumnTypes, masterKeyColumnFilter,
                             asOfWriteSymbolAsStringB, asOfWriteStringAsVarcharB, asOfWriteTimestampAsNanosB
                     );
                     slaveAsOfJoinMapSinkTemplate = new RecordSinkTemplate(
@@ -12778,7 +12733,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             asOfWriteSymbolAsStringA, asOfWriteStringAsVarcharA, asOfWriteTimestampAsNanosA
                     );
                     sharedKeyCheckTemplate = createHorizonSharedKeyCheckTemplate(
-                            masterMetadata,
+                            masterKeyColumnTypes,
                             slaveKeyColumnFilter,
                             masterKeyColumnFilter,
                             asOfWriteSymbolAsStringB,
@@ -18705,25 +18660,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return -1;
     }
 
-    // Returns the types of the master columns that listColumnFilterB reads. A column index past the master column
-    // count reads the master column of that index modulo the count through a symbol id translation of its own, see
-    // convertSymbolJoinKeysToInt().
-    private ColumnTypes getMasterKeyColumnTypes(RecordMetadata masterMetadata) {
-        final int columnCount = masterMetadata.getColumnCount();
-        int columnIndexBound = columnCount;
-        for (int k = 0, n = listColumnFilterB.getColumnCount(); k < n; k++) {
-            columnIndexBound = Math.max(columnIndexBound, listColumnFilterB.getColumnIndexFactored(k) + 1);
-        }
-        if (columnIndexBound == columnCount) {
-            return masterMetadata;
-        }
-        final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
-        for (int i = 0; i < columnIndexBound; i++) {
-            columnTypes.add(masterMetadata.getColumnType(i % columnCount));
-        }
-        return columnTypes;
-    }
-
     // Returns the shared primary of the model, or null when the code generator has not built one, or when the primary
     // closed because the code generator dropped every place that read it, such as the sub-tree of a constant false
     // join. A reader of such a model then builds a copy of its own, and the model itself builds a new primary.
@@ -19799,6 +19735,125 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // factory. Its metadata names columns without a table alias, so plain names resolve the master key
     // columns. A join metadata can hold the same plain name for several tables, so later joins resolve
     // the master key columns through the alias-qualified key nodes.
+    // Resolves one HORIZON JOIN slave's key filters, key types, encoding bitsets and symbol-id translation
+    // pairs. Eligible static SYMBOL = SYMBOL components compare translated symbol ids (with synthetic master
+    // column indices for a master column paired with multiple slave columns), while disqualified components
+    // fall back to string/varchar comparison without disabling unrelated symbol-id keys.
+    private int @Nullable [][] prepareHorizonJoinKeys(
+            JoinContext asOfJoinContext,
+            RecordMetadata masterMetadata,
+            RecordMetadata slaveMetadata,
+            ListColumnFilter slaveKeyColumnFilter,
+            ListColumnFilter masterKeyColumnFilter,
+            ArrayColumnTypes asOfJoinKeyTypes,
+            BitSet asOfWriteSymbolAsStringA,
+            BitSet asOfWriteSymbolAsStringB,
+            BitSet asOfWriteStringAsVarcharA,
+            BitSet asOfWriteStringAsVarcharB,
+            BitSet asOfWriteTimestampAsNanosA,
+            BitSet asOfWriteTimestampAsNanosB
+    ) throws SqlException {
+        lookupColumnIndexesUsingVanillaNames(slaveKeyColumnFilter, asOfJoinContext.aNames, slaveMetadata);
+        lookupColumnIndexes(masterKeyColumnFilter, asOfJoinContext.bNodes, masterMetadata);
+
+        final int keyCount = slaveKeyColumnFilter.getColumnCount();
+        symbolIdKeys.clear();
+        for (int k = 0; k < keyCount; k++) {
+            final int slaveCol = slaveKeyColumnFilter.getColumnIndexFactored(k);
+            final int masterCol = masterKeyColumnFilter.getColumnIndexFactored(k);
+            if (slaveMetadata.getColumnType(slaveCol) == ColumnType.SYMBOL
+                    && masterMetadata.getColumnType(masterCol) == ColumnType.SYMBOL
+                    && masterMetadata.isSymbolTableStatic(masterCol)) {
+                assert slaveMetadata.isSymbolTableStatic(slaveCol);
+                symbolIdKeys.set(k);
+            }
+        }
+        filterSymbolIdKeys(slaveKeyColumnFilter, masterKeyColumnFilter, symbolIdKeys, symbolIdKeyGroups, disqualifiedSymbolIdGroups, false);
+
+        for (int k = 0; k < keyCount; k++) {
+            final int columnIndexA = slaveKeyColumnFilter.getColumnIndexFactored(k);
+            final int columnIndexB = masterKeyColumnFilter.getColumnIndexFactored(k);
+            final int columnTypeA = slaveMetadata.getColumnType(columnIndexA);
+            final int columnTypeB = masterMetadata.getColumnType(columnIndexB);
+
+            if (columnTypeB != columnTypeA
+                    && !(isSymbolOrStringOrVarchar(columnTypeB) && isSymbolOrStringOrVarchar(columnTypeA))
+                    && !(isTimestamp(columnTypeB) && isTimestamp(columnTypeA))) {
+                throw SqlException.$(asOfJoinContext.aNodes.getQuick(k).position, "join column type mismatch");
+            }
+
+            if (ColumnType.isVarchar(columnTypeA) || ColumnType.isVarchar(columnTypeB)) {
+                asOfJoinKeyTypes.add(ColumnType.VARCHAR);
+                if (ColumnType.isVarchar(columnTypeA)) {
+                    asOfWriteStringAsVarcharB.set(columnIndexB);
+                } else {
+                    asOfWriteStringAsVarcharA.set(columnIndexA);
+                }
+                asOfWriteSymbolAsStringA.set(columnIndexA);
+                asOfWriteSymbolAsStringB.set(columnIndexB);
+            } else if (symbolIdKeys.get(k)) {
+                // Both sides are static SYMBOL in an eligible component: compare translated symbol ids.
+                asOfJoinKeyTypes.add(ColumnType.SYMBOL);
+            } else if (columnTypeB == ColumnType.SYMBOL || columnTypeA == ColumnType.SYMBOL) {
+                // Mixed SYMBOL + non-SYMBOL, non-static master SYMBOL, or disqualified component: write as STRING.
+                asOfJoinKeyTypes.add(ColumnType.STRING);
+                asOfWriteSymbolAsStringA.set(columnIndexA);
+                asOfWriteSymbolAsStringB.set(columnIndexB);
+            } else if (columnTypeA != columnTypeB) {
+                // The type check above leaves only mixed TIMESTAMP / TIMESTAMP_NS when types still differ.
+                assert isTimestamp(columnTypeA) && isTimestamp(columnTypeB);
+                asOfJoinKeyTypes.add(ColumnType.TIMESTAMP);
+                asOfWriteTimestampAsNanosA.set(columnIndexA);
+                asOfWriteTimestampAsNanosB.set(columnIndexB);
+            } else {
+                asOfJoinKeyTypes.add(columnTypeA);
+            }
+        }
+
+        // Unify and validate before rewriting synthetic master column indices into masterKeyColumnFilter,
+        // so repeated-column detection sees the real master column indices.
+        unifyRepeatedKeyColumnTypes(
+                asOfJoinKeyTypes,
+                slaveKeyColumnFilter,
+                masterKeyColumnFilter,
+                slaveMetadata,
+                masterMetadata,
+                asOfWriteSymbolAsStringA,
+                asOfWriteSymbolAsStringB,
+                asOfWriteStringAsVarcharA,
+                asOfWriteStringAsVarcharB,
+                asOfWriteTimestampAsNanosA,
+                asOfWriteTimestampAsNanosB
+        );
+        validateRepeatedKeyColumnTypes(asOfJoinContext, asOfJoinKeyTypes, slaveKeyColumnFilter, masterKeyColumnFilter);
+
+        final int masterColumnCount = masterMetadata.getColumnCount();
+        tempMasterSymbolKeyCols.clear();
+        tempSlaveSymbolKeyCols.clear();
+        for (int k = 0; k < keyCount; k++) {
+            if (symbolIdKeys.get(k)) {
+                final int columnIndexA = slaveKeyColumnFilter.getColumnIndexFactored(k);
+                final int columnIndexB = masterKeyColumnFilter.getColumnIndexFactored(k);
+                assert !asOfWriteSymbolAsStringA.get(columnIndexA) && !asOfWriteSymbolAsStringB.get(columnIndexB);
+                final int masterKeyColIndex = getMasterKeyColumnIndex(
+                        columnIndexB,
+                        columnIndexA,
+                        masterColumnCount,
+                        tempMasterSymbolKeyCols,
+                        tempSlaveSymbolKeyCols
+                );
+                if (masterKeyColIndex != columnIndexB) {
+                    masterKeyColumnFilter.setQuick(k, masterKeyColIndex + 1);
+                }
+                addUniqueSymbolKeyPair(tempMasterSymbolKeyCols, tempSlaveSymbolKeyCols, masterKeyColIndex, columnIndexA);
+            }
+        }
+        if (tempMasterSymbolKeyCols.size() > 0) {
+            return new int[][]{tempMasterSymbolKeyCols.toArray(), tempSlaveSymbolKeyCols.toArray()};
+        }
+        return null;
+    }
+
     private void processJoinContext(
             boolean vanillaMaster,
             boolean isSelfJoin,

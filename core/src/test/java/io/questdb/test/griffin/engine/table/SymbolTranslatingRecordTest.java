@@ -342,6 +342,51 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDuplicateSymbolKeyPairAllocatesSingleCache() throws Exception {
+        // When the same master and slave SYMBOL columns appear twice in the ON clause (e.g. different
+        // letter cases), convertSymbolJoinKeysToInt() and HORIZON JOIN deduplicate the pair so only
+        // one native DirectIntIntPagedMap translation cache opens instead of two.
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                            CREATE TABLE slave AS (
+                                SELECT ('s' || (10 - x))::SYMBOL sym, x::DOUBLE price, (x * 1_000_000)::TIMESTAMP ts
+                                FROM long_sequence(10)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            execute(
+                    """
+                            CREATE TABLE master AS (
+                                SELECT ('s' || (x - 1))::SYMBOL sym, (20_000_000 + x * 1_000_000)::TIMESTAMP ts
+                                FROM long_sequence(10)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            final long singleCacheInitialSize = 256;
+            final String[] queries = {
+                    "SELECT count(s.price) FROM master m ASOF JOIN slave s ON m.sym = s.sym AND m.SYM = s.sym",
+                    "SELECT count(s.price) FROM master m HORIZON JOIN slave s ON (m.sym = s.sym AND m.SYM = s.sym) LIST (0s) AS h"
+            };
+            sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String query : queries) {
+                    try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                        final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            // Before iteration, only the open empty translation cache(s) occupy NATIVE_JOIN_MAP.
+                            Assert.assertEquals(query, singleCacheInitialSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - baseline);
+                            println(factory, cursor);
+                            TestUtils.assertEquals("count\n10\n", sink);
+                        }
+                        Assert.assertEquals(query, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testTimeSeriesJoinsReleaseCachesOnCursorClose() throws Exception {
         assertMemoryLeak(() -> {
             createTables(engine, sqlExecutionContext);

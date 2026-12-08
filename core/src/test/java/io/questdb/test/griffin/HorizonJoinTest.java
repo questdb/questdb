@@ -3659,14 +3659,14 @@ public class HorizonJoinTest extends AbstractCairoTest {
     @Test
     public void testHorizonJoinOnMasterSymbolInTwoLetterCases() throws Exception {
         // mergeContexts() compares column names as written, so t.s1 and t.S1 leave one left-hand column at
-        // two key positions. Against two right-hand columns, SymbolTranslatingRecord could translate t.s1
-        // into the symbol table of only one of them, so the keys compare strings. Against one right-hand
-        // column twice, both positions translate alike, and the keys compare symbol ids as the single key
-        // does. Next to t.s2 and t.S2, which compare strings with a STRING and a VARCHAR column, the
+        // two key positions. Against two right-hand columns, HORIZON JOIN assigns t.S1 its own column index
+        // past the master column count so SymbolTranslatingRecord translates t.s1 through each right-hand
+        // symbol table independently. Against one right-hand column twice, both positions share one
+        // translation. Next to t.s2 and t.S2, which compare strings with a STRING and a VARCHAR column, the
         // separate key t.s1 = p.s compares symbol ids. Rows checked with DuckDB.
         assertMemoryLeak(() -> {
             createSymbolIdKeyTables();
-            assertSymbolIdKeyRows("t.s1 = p.s AND t.S1 = p.a", """
+            final String twoPartnerExpected = """
                     id\tavg
                     1\tnull
                     2\t5.0
@@ -3675,7 +3675,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     5\t5.0
                     6\t4.0
                     7\tnull
-                    """);
+                    """;
+            assertSymbolIdKeyRows("t.s1 = p.s AND t.S1 = p.a", twoPartnerExpected);
             assertSymbolIdKeyRows("t.s1 = p.s AND t.S1 = p.s", """
                     id\tavg
                     1\t3.0
@@ -3697,9 +3698,192 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     7\tnull
                     """);
             sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-            assertSymbolIdKeys("t.s1 = p.s AND t.S1 = p.a", false);
+            assertSymbolIdKeys("t.s1 = p.s AND t.S1 = p.a", true);
             assertSymbolIdKeys("t.s1 = p.s AND t.S1 = p.s", true);
             assertSymbolIdKeys("t.s2 = p.pst AND t.S2 = p.pv AND t.s1 = p.s", true);
+
+            // LoopingRecordSink handles synthetic master column indices (>= masterColumnCount) too.
+            setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, RecordSinkFactory.SINK_TYPE_LOOPING);
+            assertSymbolIdKeyRows("t.s1 = p.s AND t.S1 = p.a", twoPartnerExpected);
+            assertSymbolIdKeys("t.s1 = p.s AND t.S1 = p.a", true);
+        });
+    }
+
+    @Test
+    public void testHorizonJoinKeepsSymbolIdKeysForUnsharedComponents() throws Exception {
+        // Per-component symbol-id filtering keeps integer symbol-id keys for static SYMBOL = SYMBOL
+        // components even when another component compares mixed SYMBOL/VARCHAR columns or combines
+        // a multi-partner master column with a shared slave column.
+        assertMemoryLeak(() -> {
+            createSymbolIdKeyTables();
+            final String sharedAExpected = """
+                    id\tavg
+                    1\tnull
+                    2\t5.0
+                    3\t6.0
+                    4\t7.0
+                    5\tnull
+                    6\t4.0
+                    7\tnull
+                    """;
+            final String sharedSExpected = """
+                    id\tavg
+                    1\tnull
+                    2\t5.0
+                    3\t6.0
+                    4\t7.0
+                    5\t8.0
+                    6\t4.0
+                    7\tnull
+                    """;
+            // 1. Mixed SYMBOL/VARCHAR shared slave column plus unshared static SYMBOL pair.
+            for (String on : new String[]{
+                    "t.s1 = p.a AND t.v = p.a AND t.s2 = p.s",
+                    "t.v = p.a AND t.s1 = p.a AND t.s2 = p.s",
+                    "t.s2 = p.a AND t.v = p.a AND t.s1 = p.s"
+            }) {
+                assertSymbolIdKeyRows(on, sharedAExpected, "sharedKeyCheck: true");
+                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                assertSymbolIdKeys(on, true);
+            }
+            for (String on : new String[]{
+                    "t.s1 = p.s AND t.v = p.s AND t.s2 = p.a",
+                    "t.v = p.s AND t.s1 = p.s AND t.s2 = p.a"
+            }) {
+                assertSymbolIdKeyRows(on, sharedSExpected, "sharedKeyCheck: true");
+                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                assertSymbolIdKeys(on, true);
+            }
+
+            // 2. Combined multi-partner master (t.s1 -> p.s, t.S1 -> p.a) and shared slave (t.S1, t.s2 -> p.a):
+            // exercises HorizonJoinSharedKeyCheck with synthetic master column indices.
+            for (int copierType : new int[]{RecordSinkFactory.SINK_TYPE_SINGLE_METHOD, RecordSinkFactory.SINK_TYPE_LOOPING}) {
+                setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, copierType);
+                for (String on : new String[]{
+                        "t.s1 = p.s AND t.S1 = p.a AND t.s2 = p.a",
+                        "t.s2 = p.a AND t.S1 = p.a AND t.s1 = p.s"
+                }) {
+                    assertSymbolIdKeyRows(on, sharedAExpected, "sharedKeyCheck: true");
+                    sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                    assertSymbolIdKeys(on, true);
+                }
+            }
+            setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, 0);
+
+            // 3. Transitive mixed chain {s1=s, S1=a, v=a} plus separate unshared static SYMBOL pair s3 = b.
+            executeWithRewriteTimestamp("CREATE TABLE trades3 (id INT, s1 SYMBOL, s3 SYMBOL, v VARCHAR, ts #TIMESTAMP) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE prices3 (id INT, s SYMBOL, a SYMBOL, b SYMBOL, price DOUBLE, ts #TIMESTAMP) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO prices3 VALUES
+                        (1, 'B', 'A', 'K2', 1.0, '1970-01-01T00:00:00.000001Z'),
+                        (2, 'A', 'A', 'K1', 2.0, '1970-01-01T00:00:00.000002Z'),
+                        (3, 'C', 'C', 'K3', 3.0, '1970-01-01T00:00:00.000003Z'),
+                        (4, NULL, NULL, NULL, 4.0, '1970-01-01T00:00:00.000004Z'),
+                        (5, 'A', 'B', 'K1', 5.0, '1970-01-01T00:00:00.000005Z')
+                    """);
+            execute("""
+                    INSERT INTO trades3 VALUES
+                        (1, 'C', 'K3', 'C', '1970-01-01T00:00:00.000010Z'),
+                        (2, 'A', 'K1', 'A', '1970-01-01T00:00:00.000020Z'),
+                        (3, 'A', 'K1', 'B', '1970-01-01T00:00:00.000030Z'),
+                        (4, NULL, NULL, NULL, '1970-01-01T00:00:00.000040Z'),
+                        (5, 'D', 'K9', 'D', '1970-01-01T00:00:00.000050Z')
+                    """);
+            final String transitiveExpected = """
+                    id\tavg
+                    1\t3.0
+                    2\t2.0
+                    3\tnull
+                    4\t4.0
+                    5\tnull
+                    """;
+            for (String on : new String[]{
+                    "t.s1 = p.s AND t.S1 = p.a AND t.v = p.a AND t.s3 = p.b",
+                    "t.v = p.a AND t.S1 = p.a AND t.s1 = p.s AND t.s3 = p.b"
+            }) {
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                    assertQuery("SELECT t.id, avg(p.price) FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
+                            .noLeakCheck()
+                            .expectSize()
+                            .withPlanContaining("sharedKeyCheck: true")
+                            .returns(transitiveExpected);
+                    assertQuery("SELECT t.id, avg(p.price) FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") HORIZON JOIN prices3 r ON (t.s3 = r.b) LIST (0s) AS h ORDER BY t.id")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(transitiveExpected);
+                }
+                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                try (RecordCursorFactory factory = select("SELECT count() FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") LIST (0s) AS h")) {
+                    final AsyncHorizonJoinNotKeyedRecordCursorFactory horizon = findFactoryInTree(factory, AsyncHorizonJoinNotKeyedRecordCursorFactory.class);
+                    Assert.assertTrue(on, horizon.getAtom().getMasterKeyRecord(-1, null) instanceof SymbolTranslatingRecord);
+                }
+                try (RecordCursorFactory factory = select("SELECT count() FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") HORIZON JOIN prices3 r ON (t.s3 = r.b) LIST (0s) AS h")) {
+                    final AsyncMultiHorizonJoinNotKeyedRecordCursorFactory horizon = findFactoryInTree(factory, AsyncMultiHorizonJoinNotKeyedRecordCursorFactory.class);
+                    Assert.assertTrue(on, horizon.getAtom().getMasterKeyRecord(-1, 0, null) instanceof SymbolTranslatingRecord);
+                }
+            }
+
+            // 4. Non-static master SYMBOL column (computed via cast) stays on string comparison while
+            // a separate static SYMBOL = SYMBOL pair still compares symbol ids.
+            // Note: NULL || '' evaluates to '' in QuestDB, so trade 6 (NULL) does not match price 4 (NULL).
+            sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+            assertQuery("""
+                    SELECT t.id, avg(p.price)
+                    FROM (SELECT id, (s1 || '')::SYMBOL s1, s2, ts FROM trades) t
+                    HORIZON JOIN prices p ON (t.s1 = p.a AND t.s2 = p.s)
+                    RANGE FROM 0s TO 0s STEP 1s AS h
+                    ORDER BY t.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tavg
+                            1\tnull
+                            2\t5.0
+                            3\t6.0
+                            4\t7.0
+                            5\tnull
+                            6\tnull
+                            7\tnull
+                            """);
+
+            // 5. All-disqualified HORIZON keys (single and multi-slave), mixed STRING/SYMBOL, INT,
+            // mixed TIMESTAMP/TIMESTAMP_NS, and key type mismatches in prepareHorizonJoinKeys().
+            sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+            assertSymbolIdKeys("t.s1 = p.a AND t.v = p.a", false);
+            assertSymbolIdKeyRows("t.st = p.a AND t.s1 = p.s", sharedSExpected);
+            assertSymbolIdKeys("t.st = p.a AND t.s1 = p.s", true);
+            assertQuery("SELECT t.id, avg(p.price) FROM trades t HORIZON JOIN prices p ON (t.st = p.pst AND t.id = p.id) RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tavg
+                            1\tnull
+                            2\t2.0
+                            3\tnull
+                            4\tnull
+                            5\tnull
+                            6\tnull
+                            7\tnull
+                            """);
+            execute("CREATE TABLE trades_ts (id INT, k_ts TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO trades_ts VALUES (1, '1970-01-01T00:00:00.000001000Z'::TIMESTAMP_NS, '1970-01-01T00:00:00.000010Z')");
+            execute("CREATE TABLE prices_ts (k_ts TIMESTAMP, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO prices_ts VALUES ('1970-01-01T00:00:00.000001Z'::TIMESTAMP, 42.0, '1970-01-01T00:00:00.000005Z')");
+            assertQuery("SELECT t.id, avg(p.price) FROM trades_ts t HORIZON JOIN prices_ts p ON (t.k_ts = p.k_ts) RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tavg
+                            1\t42.0
+                            """);
+            assertQuery("SELECT t.id, avg(p.price) FROM trades t HORIZON JOIN prices p ON (t.s1 = p.i) RANGE FROM 0s TO 0s STEP 1s AS h")
+                    .noLeakCheck()
+                    .fails(73, "join column type mismatch");
+            assertQuery("SELECT t.id, avg(p.price) FROM trades t HORIZON JOIN prices p ON (t.ts = p.i) RANGE FROM 0s TO 0s STEP 1s AS h")
+                    .noLeakCheck()
+                    .fails(73, "join column type mismatch");
         });
     }
 
