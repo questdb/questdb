@@ -71,6 +71,7 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -104,11 +105,7 @@ final class SampleByFactoryGenerator {
             BytecodeAssembler asm,
             EntityColumnFilter entityColumnFilter,
             SortFactoryGenerator sortGenerator,
-            AggregateFactoryGenerator aggregateGenerator,
-            IntList unusedColumnIndexes,
-            IntList unusedFirstLastKinds,
-            IntList unusedFirstLastPositions,
-            IntList unusedGroupByFunctionPositions
+            AggregateFactoryGenerator aggregateGenerator
     ) {
         this.configuration = configuration;
         this.aggregateGenerator = aggregateGenerator;
@@ -325,12 +322,12 @@ final class SampleByFactoryGenerator {
             // of the rows, by encoded keys or not, as the plan records.
             if (algorithm == FillPlan.Algorithm.SORTED) {
                 final RecordMetadata sortMetadata = groupByFactory.getMetadata();
-                final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
-                listColumnFilterA.clear();
-                listColumnFilterA.add(timestampIndex + 1); // positive = ascending
+                final ListColumnFilter sortKeys = CodegenSupport.fillSingleSortKey(
+                        frame.listColumnFilterA, timestampIndex, SortDirection.ASCENDING
+                );
                 final RecordCursorFactory base = groupByFactory;
                 groupByFactory = null;
-                groupByFactory = sortGenerator.generateSort(sortMetadata, base, listColumnFilterA, fill.getSortAlgorithm(), fill.isSortEncoded(),
+                groupByFactory = sortGenerator.generateSort(sortMetadata, base, sortKeys, fill.getSortAlgorithm(), fill.isSortEncoded(),
                         configuration.getSqlSortValueMaxBytes());
             }
 
@@ -724,16 +721,16 @@ final class SampleByFactoryGenerator {
     RecordCursorFactory generateSampleBy(GenerationFrame frame, SampleByPlan sample, SqlExecutionContext executionContext) throws SqlException {
         if (sample.getPreAggregation() == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER) {
             final PreparedFilter prepared = frame.pushPreparedFilter();
-            final RecordCursorFactory factory;
+            Throwable primary = null;
             try {
                 final RecordCursorFactory leaf = codeGenerator.generateSource(frame, PlanToFactoryRules.sampleByBase(sample), prepared, executionContext);
-                factory = generateSampleBy(frame, sample, leaf, prepared, executionContext);
+                return generateSampleBy(frame, sample, leaf, prepared, executionContext);
             } catch (Throwable th) {
-                frame.popPreparedFilter(th);
+                primary = th;
                 throw th;
+            } finally {
+                frame.popPreparedFilter(primary);
             }
-            frame.popPreparedFilter(null);
-            return factory;
         }
         final RecordCursorFactory base = codeGenerator.generate(frame, PlanToFactoryRules.sampleByBase(sample), executionContext);
         return generateSampleBy(frame, sample, base, null, executionContext);

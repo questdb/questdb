@@ -38,7 +38,6 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.map.RecordValueSink;
@@ -267,14 +266,14 @@ final class JoinFactoryGenerator {
     /**
      * Lays out the resolved keys of the join step over the factories, see {@link #resolveKeys}, and checks under
      * {@link ParanoiaState#PLAN_PARANOIA_MODE} that the mapping recorded for each key agrees with them, see
-     * {@link JoinKeyLayout#areMappingsOf}: only a self-join, {@code isSelfJoin}, other than a full-fat temporal join,
+     * {@link JoinKeyLayout#hasMappingsOf}: only a self-join, {@code isSelfJoin}, other than a full-fat temporal join,
      * which reads slave key symbols back from its map as text, shares symbol tables.
      */
     private static void layOutKeys(JoinKeyLayout joinKeys, JoinInput step, boolean isSelfJoin, RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
         joinKeys.of(masterMetadata, slaveMetadata);
         final boolean isSymbolTableShareable = isSelfJoin && step.getAlgorithm() != JoinInput.Algorithm.FULL_FAT_TEMPORAL;
         if (ParanoiaState.PLAN_PARANOIA_MODE
-                && !joinKeys.areMappingsOf(masterMetadata, slaveMetadata, isSymbolTableShareable, step.isSlaveSymbolKeyMapped())) {
+                && !joinKeys.hasMappingsOf(masterMetadata, slaveMetadata, isSymbolTableShareable, step.isSlaveSymbolKeyMapped())) {
             throw new AssertionError("recorded join key mappings differ from the factories");
         }
     }
@@ -791,8 +790,7 @@ final class JoinFactoryGenerator {
                 valueTypes.add(BOOLEAN);
             }
 
-            entityColumnFilter.of(slaveMetadata.getColumnCount());
-            RecordSink slaveSink = RecordSinkFactory.getInstance(configuration, asm, slaveMetadata, entityColumnFilter);
+            final RecordSink slaveSink = CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, slaveMetadata);
 
             if (joinType == JoinKind.INNER) {
                 isTransferred = true;
@@ -907,8 +905,7 @@ final class JoinFactoryGenerator {
     ) {
         final RecordSink slaveSink;
         try {
-            entityColumnFilter.of(slave.getMetadata().getColumnCount());
-            slaveSink = RecordSinkFactory.getInstance(configuration, asm, slave.getMetadata(), entityColumnFilter);
+            slaveSink = CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, slave.getMetadata());
         } catch (Throwable th) {
             Misc.free(metadata, th);
             Misc.free(master, th);
@@ -1599,7 +1596,7 @@ final class JoinFactoryGenerator {
     ) throws SqlException {
         final ProjectPlan projection = PlanToFactoryRules.temporalSlaveProjection(step.getInput());
         final PreparedFilter prepared = frame.pushPreparedFilter();
-        final RecordCursorFactory factory;
+        Throwable primary = null;
         try {
             final RecordCursorFactory slave;
             try {
@@ -1608,28 +1605,26 @@ final class JoinFactoryGenerator {
                 Misc.free(master, th);
                 throw th;
             }
-            RecordMetadata slaveMetadata = slave.getMetadata();
-            IntList crossIndex = null;
-            if (projection != null) {
-                try {
-                    final GenericRecordMetadata projectedMetadata = new GenericRecordMetadata();
-                    crossIndex = new IntList(projection.getExpressions().size());
-                    ProjectionFactoryGenerator.selectColumns(projection, slaveMetadata, projectedMetadata, crossIndex);
-                    slaveMetadata = projectedMetadata;
-                } catch (Throwable th) {
-                    Misc.free(slave, th);
-                    Misc.free(master, th);
-                    throw th;
-                }
+            final RecordMetadata slaveMetadata;
+            final IntList crossIndex;
+            try {
+                final CodegenSupport.ProjectedSelection selection = frame.projectedSelection;
+                selection.of(projection, slave.getMetadata());
+                slaveMetadata = selection.metadata;
+                crossIndex = selection.crossIndex;
+            } catch (Throwable th) {
+                Misc.free(slave, th);
+                Misc.free(master, th);
+                throw th;
             }
-            factory = generateTemporal(frame, step, isSelfJoin, masterOutput, masterAlias, master, slave, slaveMetadata, crossIndex,
+            return generateTemporal(frame, step, isSelfJoin, masterOutput, masterAlias, master, slave, slaveMetadata, crossIndex,
                     prepared, placementLo, executionContext);
         } catch (Throwable th) {
-            frame.popPreparedFilter(th);
+            primary = th;
             throw th;
+        } finally {
+            frame.popPreparedFilter(primary);
         }
-        frame.popPreparedFilter(null);
-        return factory;
     }
 
     /**
@@ -1822,29 +1817,28 @@ final class JoinFactoryGenerator {
         final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
         final boolean isFilterStolen = steps.size() > 0 && steps.getQuick(0).getAlgorithm() == WindowJoinStep.Algorithm.PARALLEL_STOLEN_FILTER;
         final PreparedFilter prepared = frame.pushPreparedFilter(isFilterStolen);
-        RecordCursorFactory master;
+        final RecordCursorFactory master;
+        Throwable primary = null;
         try {
-            master = codeGenerator.generateSource(frame, windowJoin.getMaster(), prepared, executionContext);
+            RecordCursorFactory current = codeGenerator.generateSource(frame, windowJoin.getMaster(), prepared, executionContext);
             for (int i = 0, n = steps.size(); i < n; i++) {
                 final WindowJoinStep step = steps.getQuick(i);
                 final RecordCursorFactory slave;
                 try {
                     slave = codeGenerator.generate(frame, step.getSlave(), executionContext);
                 } catch (Throwable th) {
-                    Misc.free(master, th);
+                    Misc.free(current, th);
                     throw th;
                 }
-                master = generateWindowJoin(frame, windowJoin, i, i == n - 1 ? projection : null, master, slave,
+                current = generateWindowJoin(frame, windowJoin, i, i == n - 1 ? projection : null, current, slave,
                         i == 0 ? prepared : null, executionContext);
             }
+            master = current;
         } catch (Throwable th) {
-            if (isFilterStolen) {
-                frame.popPreparedFilter(th);
-            }
+            primary = th;
             throw th;
-        }
-        if (isFilterStolen) {
-            frame.popPreparedFilter(null);
+        } finally {
+            frame.popPreparedFilter(isFilterStolen, primary);
         }
         return windowJoin.isEmpty() ? frame.emptied(placementLo, frame.placementMark(), master) : master;
     }

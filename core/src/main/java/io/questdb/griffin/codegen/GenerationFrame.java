@@ -24,9 +24,6 @@
 
 package io.questdb.griffin.codegen;
 
-import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.IntervalExtractor;
-import io.questdb.griffin.ParquetPushdownExtractor;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
@@ -38,6 +35,8 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.IntervalExtractor;
+import io.questdb.griffin.ParquetPushdownExtractor;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.join.DomainKeepingEmptyRecordCursorFactory;
 import io.questdb.griffin.engine.join.SharedRecordCursorFactory;
@@ -47,6 +46,7 @@ import io.questdb.griffin.engine.window.WindowMapSpec;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -87,6 +87,7 @@ final class GenerationFrame implements Closeable, Mutable {
     final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     final ListColumnFilter listColumnFilterB = new ListColumnFilter();
     final IntList masterSymbolColumns = new IntList();
+    final CodegenSupport.ProjectedSelection projectedSelection = new CodegenSupport.ProjectedSelection();
     final GenericRecordMetadata projectionScopeMetadata = new GenericRecordMetadata();
     final ParquetPushdownExtractor pushdown = new ParquetPushdownExtractor(expressions, intListB);
     final IntList sampleByFirstLastIndexes = new IntList();
@@ -159,12 +160,7 @@ final class GenerationFrame implements Closeable, Mutable {
     ScanPlan masterSuffixScan;
     private int preparedFilterCount;
 
-    GenerationFrame(
-            CairoConfiguration configuration,
-            IntList unusedSymbolKeyFlags,
-            IntList unusedMasterSymbolColumns,
-            IntList unusedSlaveSymbolColumns
-    ) {
+    GenerationFrame(CairoConfiguration configuration) {
         this.intervals = new IntervalExtractor(configuration);
         // Frame owns its own symbol-key scratch lists so nested generations never alias CompilerTemporaries.
         this.joinKeys = new JoinKeyLayout(listColumnFilterA, listColumnFilterB, keyTypes, intListA, intListB, symbolAsString,
@@ -208,6 +204,7 @@ final class GenerationFrame implements Closeable, Mutable {
         sharedConsumers.clear();
         sharedFactories.clear();
         sharedPlans.clear();
+        projectedSelection.clear();
         projectionScopeMetadata.clear();
         windowGroups.clear();
         windowMetadata.clear();
@@ -395,6 +392,15 @@ final class GenerationFrame implements Closeable, Mutable {
             Misc.free(filter);
         } else {
             Misc.free(filter, primary);
+        }
+    }
+
+    /**
+     * Pops the innermost holder when {@code isFilterStolen}, see {@link #popPreparedFilter(Throwable)}.
+     */
+    void popPreparedFilter(boolean isFilterStolen, @Nullable Throwable primary) {
+        if (isFilterStolen) {
+            popPreparedFilter(primary);
         }
     }
 

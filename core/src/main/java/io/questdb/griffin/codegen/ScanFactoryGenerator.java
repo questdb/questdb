@@ -678,7 +678,7 @@ final class ScanFactoryGenerator {
 
     void configurePushdown(GenerationFrame frame, FunctionSourcePlan source, RecordCursorFactory base, BoundExpression residual,
                            SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursorFactory target = base instanceof SelectedRecordCursorFactory ? base.getBaseFactory() : base;
+        final RecordCursorFactory target = CodegenSupport.unwrapSelected(base);
         if (target.mayHaveParquetPartitions(executionContext) && executionContext.isParquetRowGroupPruningEnabled()) {
             target.setPushdownFilterCondition(frame.pushdown.extract(residual, source.getOutput(), base.getMetadata(),
                     target == base ? null : source.getSourceColumnIndexes(), target.getMetadata(), functionInstantiator, executionContext));

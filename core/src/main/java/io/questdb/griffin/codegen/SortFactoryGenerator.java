@@ -31,7 +31,6 @@ import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
@@ -160,12 +159,9 @@ final class SortFactoryGenerator {
                 return applyLimit(ordered, bounds);
             }
             final OutputSchema input = sort.getChild().getOutput();
-            final ListColumnFilter keys = frame.listColumnFilterB;
-            keys.clear();
-            for (int i = 0, n = sort.getColumnIds().size(); i < n; i++) {
-                final int index = input.getColumnIndexById(sort.getColumnIds().getQuick(i));
-                keys.add(sort.getDirections().getQuick(i) == SortDirection.DESCENDING ? -index - 1 : index + 1);
-            }
+            final ListColumnFilter keys = CodegenSupport.fillSortKeys(
+                    frame.listColumnFilterB, sort.getColumnIds(), sort.getDirections(), input
+            );
             final int firstKey = keys.getQuick(0);
             final GenericRecordMetadata metadata = GenericRecordMetadata.copyOfNew(base.getMetadata());
             metadata.setTimestampIndex(PhysicalProperties.timestampIndex(sort));
@@ -214,6 +210,7 @@ final class SortFactoryGenerator {
         final RecordCursorFactory topK;
         RecordCursorFactory leaf = null;
         boolean isLeafTransferred = false;
+        Throwable primary = null;
         try {
             leaf = codeGenerator.generateSource(frame, source, prepared, executionContext);
             final long count = LogicalPlans.limitValue((ConstantExpression) limit.getLo());
@@ -226,7 +223,7 @@ final class SortFactoryGenerator {
             final ListColumnFilter keys = new ListColumnFilter();
             for (int i = 0, n = sort.getColumnIds().size(); i < n; i++) {
                 final int index = sourceIndex(projection, sorted, input, sorted.getColumnIndexById(sort.getColumnIds().getQuick(i)));
-                keys.add(sort.getDirections().getQuick(i) == SortDirection.DESCENDING ? -index - 1 : index + 1);
+                keys.add(CodegenSupport.encodedSortKey(index, sort.getDirections().getQuick(i)));
             }
             final RecordMetadata leafMetadata = leaf.getMetadata();
             final GenericRecordMetadata metadata = GenericRecordMetadata.copyOfNew(leafMetadata);
@@ -241,16 +238,13 @@ final class SortFactoryGenerator {
                     metadata, leaf, filterResources, recordComparatorCompiler, keys, leafMetadata, count,
                     executionContext.getSharedQueryWorkerCount());
         } catch (Throwable th) {
+            primary = th;
             if (!isLeafTransferred) {
                 Misc.free(leaf, th);
             }
-            if (isFilterStolen) {
-                frame.popPreparedFilter(th);
-            }
             throw th;
-        }
-        if (isFilterStolen) {
-            frame.popPreparedFilter(null);
+        } finally {
+            frame.popPreparedFilter(isFilterStolen, primary);
         }
         return projection != null ? projectionGenerator.generateProjection(frame, projection, topK,
                 PhysicalProperties.timestampIndex(sort), executionContext) : topK;
@@ -324,8 +318,7 @@ final class SortFactoryGenerator {
             retainedKeys = keys.copy();
             assert !isEncoded || SortKeyEncoder.isSupported(metadata, keys) : "encoded sort keys do not encode";
             if (isMaterialized) {
-                entityColumnFilter.of(orderedMetadata.getColumnCount());
-                sink = RecordSinkFactory.getInstance(configuration, asm, orderedMetadata, entityColumnFilter);
+                sink = CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, orderedMetadata);
             }
             if (bounds == null && !isMaterialized && !isEncoded && base instanceof VirtualRecordCursorFactory virtual) {
                 final int threshold = configuration.getSqlSortKeyMaterializationThreshold();

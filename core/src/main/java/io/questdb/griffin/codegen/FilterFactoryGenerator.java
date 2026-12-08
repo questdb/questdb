@@ -314,7 +314,7 @@ final class FilterFactoryGenerator {
             return filter;
         }
         final PreparedFilter jit = frame.pushPreparedFilter();
-        Throwable failure = null;
+        Throwable primary = null;
         try {
             if (!tryCompileJit(frame, jit, null, predicate, input, metadata, executionContext)) {
                 return filter;
@@ -329,10 +329,10 @@ final class FilterFactoryGenerator {
             jit.setJit(null, null, null);
             return result;
         } catch (Throwable th) {
-            failure = th;
+            primary = th;
             throw th;
         } finally {
-            frame.popPreparedFilter(failure);
+            frame.popPreparedFilter(primary);
         }
     }
 
@@ -635,26 +635,19 @@ final class FilterFactoryGenerator {
             return null;
         }
         final PreparedFilter jit = frame.pushPreparedFilter();
-        final boolean isCompiled;
-        try {
-            isCompiled = tryCompileJit(frame, jit, base, predicate, input, base.getMetadata(), executionContext);
-        } catch (Throwable th) {
-            frame.popPreparedFilter(th);
-            Misc.free(filter, th);
-            Misc.free(base, th);
-            throw th;
-        }
-        if (!isCompiled) {
-            frame.popPreparedFilter(null);
-            return null;
-        }
-        LOG.debug().$("JIT enabled for (sub)query [fd=").$(executionContext.getRequestFd()).I$();
-        jit.of(predicate, input, filter, true);
-        jit.setColumns(columns);
         Function limit = null;
         final int limitPosition;
         final AsyncFilterResources resources;
+        boolean isFilterOwnedByJit = false;
+        Throwable primary = null;
         try {
+            if (!tryCompileJit(frame, jit, base, predicate, input, base.getMetadata(), executionContext)) {
+                return null;
+            }
+            LOG.debug().$("JIT enabled for (sub)query [fd=").$(executionContext.getRequestFd()).I$();
+            jit.of(predicate, input, filter, true);
+            isFilterOwnedByJit = true;
+            jit.setColumns(columns);
             if (limitCount != null) {
                 limit = instantiateLimit(frame, limitCount, input, executionContext);
                 limitPosition = limitCount.getPosition();
@@ -665,12 +658,16 @@ final class FilterFactoryGenerator {
                     executionContext.getSharedQueryWorkerCount(), executionContext));
             resources = jit.adopt();
         } catch (Throwable th) {
+            primary = th;
             Misc.free(limit, th);
-            frame.popPreparedFilter(th);
+            if (!isFilterOwnedByJit) {
+                Misc.free(filter, th);
+            }
             Misc.free(base, th);
             throw th;
+        } finally {
+            frame.popPreparedFilter(primary);
         }
-        frame.popPreparedFilter(null);
         return new AsyncJitFilteredRecordCursorFactory(
                 executionContext.getCairoEngine(), configuration, executionContext.getMessageBus(),
                 base, resources, reduceTaskFactory, limit, limitPosition,

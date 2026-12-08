@@ -82,7 +82,7 @@ final class ProjectionFactoryGenerator {
 
     private static boolean hasProjectionReferences(ProjectPlan project) {
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (referencesOutput(project.getExpressions().getQuick(i), project.getOutput(), project.getChild().getOutput())) {
+            if (hasOutputReference(project.getExpressions().getQuick(i), project.getOutput(), project.getChild().getOutput())) {
                 return true;
             }
         }
@@ -106,15 +106,7 @@ final class ProjectionFactoryGenerator {
     private static RecordCursorFactory newSelected(GenericRecordMetadata metadata, IntList mapping, RecordCursorFactory base, LogicalPlan input) {
         final RecordCursorFactory target;
         try {
-            if (input instanceof JoinPlan && base instanceof SelectedRecordCursorFactory selected) {
-                final IntList inner = selected.getColumnCrossIndex();
-                for (int i = 0, n = mapping.size(); i < n; i++) {
-                    mapping.setQuick(i, inner.getQuick(mapping.getQuick(i)));
-                }
-                target = selected.getBaseFactory();
-            } else {
-                target = base;
-            }
+            target = input instanceof JoinPlan ? CodegenSupport.unwrapSelected(base, mapping) : base;
         } catch (Throwable th) {
             Misc.free(base, th);
             throw th;
@@ -122,13 +114,13 @@ final class ProjectionFactoryGenerator {
         return new SelectedRecordCursorFactory(metadata, mapping, target);
     }
 
-    private static boolean referencesOutput(BoundExpression expression, OutputSchema output, OutputSchema input) {
+    private static boolean hasOutputReference(BoundExpression expression, OutputSchema output, OutputSchema input) {
         if (expression instanceof ColumnExpression column) {
             return output.getColumnIndexById(column.getColumnId()) >= 0 && input.getColumnIndexById(column.getColumnId()) < 0;
         }
         if (expression instanceof FunctionExpression call) {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (referencesOutput(call.argumentAt(i), output, input)) {
+                if (hasOutputReference(call.argumentAt(i), output, input)) {
                     return true;
                 }
             }

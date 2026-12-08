@@ -78,7 +78,6 @@ import io.questdb.griffin.engine.table.HorizonJoinSlaveState;
 import io.questdb.griffin.engine.table.MultiHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.MultiHorizonJoinRecord;
 import io.questdb.griffin.engine.table.MultiHorizonJoinRecordCursorFactory;
-import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -94,7 +93,6 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
-import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
@@ -121,9 +119,6 @@ public final class AggregateFactoryGenerator {
             FunctionInstantiator functionInstantiator,
             BytecodeAssembler asm,
             EntityColumnFilter entityColumnFilter,
-            IntList unusedSymbolKeyFlags,
-            IntList unusedMasterSymbolColumns,
-            IntList unusedSlaveSymbolColumns,
             PageFrameReduceTaskFactory reduceTaskFactory
     ) {
         this.codeGenerator = codeGenerator;
@@ -226,9 +221,7 @@ public final class AggregateFactoryGenerator {
                 frame.popPreparedFilter(primary);
             }
         }
-        if (isFilterStolen) {
-            frame.popPreparedFilter(primary);
-        }
+        frame.popPreparedFilter(isFilterStolen, primary);
     }
 
     private static void sharedRecordFunctions(
@@ -301,11 +294,9 @@ public final class AggregateFactoryGenerator {
     private RecordCursorFactory generateCount(GenerationFrame frame, AggregatePlan plan, SqlExecutionContext executionContext) throws SqlException {
         final RecordMetadata metadata = countMetadata(plan);
         final RecordCursorFactory base = codeGenerator.generate(frame, PlanToFactoryRules.aggregateBase(plan), executionContext);
-        if (plan.getAggregates().size() > 0 && base instanceof SelectedRecordCursorFactory selected
-                && selected.getMetadata().getColumnCount() == 0) {
-            return new CountRecordCursorFactory(metadata, selected.getBaseFactory());
-        }
-        return new CountRecordCursorFactory(metadata, base);
+        final RecordCursorFactory target = plan.getAggregates().size() > 0 && base.getMetadata().getColumnCount() == 0
+                ? CodegenSupport.unwrapSelected(base) : base;
+        return new CountRecordCursorFactory(metadata, target);
     }
 
     private RecordCursorFactory generateFunctions(
@@ -491,17 +482,10 @@ public final class AggregateFactoryGenerator {
         slaveFilters.add(prepared);
         final RecordCursorFactory leaf = codeGenerator.generateStolenFilter(frame, filter, prepared, executionContext);
         slaves.add(leaf);
-        final ProjectPlan projection = PlanToFactoryRules.horizonSlaveProjection(slave);
-        if (projection == null) {
-            slaveMetadatas.add(leaf.getMetadata());
-            slaveCrossIndexes.add(null);
-            return;
-        }
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        final IntList crossIndex = new IntList(projection.getExpressions().size());
-        ProjectionFactoryGenerator.selectColumns(projection, leaf.getMetadata(), metadata, crossIndex);
-        slaveMetadatas.add(metadata);
-        slaveCrossIndexes.add(crossIndex);
+        final CodegenSupport.ProjectedSelection selection = frame.projectedSelection;
+        selection.of(PlanToFactoryRules.horizonSlaveProjection(slave), leaf.getMetadata());
+        slaveMetadatas.add(selection.metadata);
+        slaveCrossIndexes.add(selection.crossIndex);
     }
 
     /**
@@ -510,16 +494,16 @@ public final class AggregateFactoryGenerator {
     private RecordCursorFactory generateStolenFilterGroupBy(GenerationFrame frame, AggregatePlan aggregate, SqlExecutionContext executionContext)
             throws SqlException {
         final PreparedFilter prepared = frame.pushPreparedFilter();
-        final RecordCursorFactory factory;
+        Throwable primary = null;
         try {
             final RecordCursorFactory leaf = codeGenerator.generateSource(frame, PlanToFactoryRules.aggregateBase(aggregate), prepared, executionContext);
-            factory = generateFunctions(frame, aggregate, leaf, prepared, executionContext);
+            return generateFunctions(frame, aggregate, leaf, prepared, executionContext);
         } catch (Throwable th) {
-            frame.popPreparedFilter(th);
+            primary = th;
             throw th;
+        } finally {
+            frame.popPreparedFilter(primary);
         }
-        frame.popPreparedFilter(null);
-        return factory;
     }
 
     /**
@@ -1071,7 +1055,7 @@ public final class AggregateFactoryGenerator {
                 ? aggregate.getAlgorithm() == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER
                 : horizon.getAlgorithm() == HorizonJoinPlan.Algorithm.PARALLEL_STOLEN_FILTER;
         final PreparedFilter prepared = frame.pushPreparedFilter(isFilterStolen);
-        final RecordCursorFactory factory;
+        Throwable primary = null;
         try {
             final RecordCursorFactory master = codeGenerator.generateSource(frame, horizon.getMaster(), prepared, executionContext);
             try {
@@ -1084,14 +1068,14 @@ public final class AggregateFactoryGenerator {
                 Misc.free(master, th);
                 throw th;
             }
-            factory = generateHorizonJoin(frame, aggregate, horizon, master, slaves, slaveFilters, slaveMetadatas, slaveCrossIndexes,
+            return generateHorizonJoin(frame, aggregate, horizon, master, slaves, slaveFilters, slaveMetadatas, slaveCrossIndexes,
                     prepared, executionContext);
         } catch (Throwable th) {
-            popHorizonFilters(frame, slaveFilters, isFilterStolen, th);
+            primary = th;
             throw th;
+        } finally {
+            popHorizonFilters(frame, slaveFilters, isFilterStolen, primary);
         }
-        popHorizonFilters(frame, slaveFilters, isFilterStolen, null);
-        return factory;
     }
 
     /**

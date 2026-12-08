@@ -118,6 +118,325 @@ final class WindowFactoryGenerator {
         this.characterStore = characterStore;
     }
 
+    private static ObjList<WindowFunction> bucketCachedFunction(
+            WindowFunction function,
+            WindowSpec spec,
+            WindowMapSpec mapSpec,
+            IntList order,
+            IntList directions,
+            boolean isOrderDismissed,
+            ObjList<WindowFunction> specFunctions,
+            ObjList<WindowMapSpec> specs,
+            ObjObjHashMap<IntList, SortGroup> groups,
+            @Nullable ObjList<WindowFunction> naturalFunctions
+    ) {
+        specFunctions.add(function);
+        specs.add(mapSpec);
+        if (order.size() > 0 && !isOrderDismissed) {
+            if (function.getPass1ScanDirection() == WindowFunction.Pass1ScanDirection.BACKWARD) {
+                for (int k = 0, n = order.size(); k < n; k++) {
+                    order.setQuick(k, -order.getQuick(k));
+                    directions.setQuick(k, 1 - directions.getQuick(k));
+                }
+            }
+            SortGroup group = groups.get(order);
+            if (group == null) {
+                groups.put(new IntList(order), group = new SortGroup(spec.isEncoded()));
+            }
+            assert group.isEncoded == spec.isEncoded() : "windows of one sort group differ in key encoding";
+            group.functions.add(function);
+            return naturalFunctions;
+        }
+        if (naturalFunctions == null) {
+            naturalFunctions = new ObjList<>();
+        }
+        naturalFunctions.add(function);
+        return naturalFunctions;
+    }
+
+    private static void freeWindowGroups(ObjObjHashMap<IntList, SortGroup> groups, Throwable primary) {
+        for (ObjObjHashMap.Entry<IntList, SortGroup> entry : groups) {
+            Misc.freeObjList(entry.value.functions, primary);
+        }
+        groups.clear();
+    }
+
+    private static ObjList<CharSequence> resolveOrderBy(
+            WindowSpec spec,
+            OutputSchema bindSchema,
+            IntList order,
+            IntList directions
+    ) {
+        order.clear();
+        directions.clear();
+        final IntList columnIds = spec.getOrderByColumnIds();
+        final ObjList<SortDirection> sortDirections = spec.getOrderByDirections();
+        final ObjList<CharSequence> orderNames = new ObjList<>(spec.getOrderByNames().size());
+        for (int k = 0, n = columnIds.size(); k < n; k++) {
+            final int index = bindSchema.getColumnIndexById(columnIds.getQuick(k));
+            if (index < 0) {
+                throw new IllegalStateException("bound window order input has changed");
+            }
+            final SortDirection direction = sortDirections.getQuick(k);
+            order.add(CodegenSupport.encodedSortKey(index, direction));
+            directions.add(direction == SortDirection.DESCENDING
+                    ? QueryModel.ORDER_DIRECTION_DESCENDING : QueryModel.ORDER_DIRECTION_ASCENDING);
+            orderNames.add(Chars.toString(spec.getOrderByNames().getQuick(k)));
+        }
+        return orderNames;
+    }
+
+    /**
+     * Consumes the base, sort groups and natural-order functions on entry, including on failure.
+     */
+    private RecordCursorFactory buildCachedWindow(
+            GenerationFrame frame,
+            RecordCursorFactory base,
+            GenericRecordMetadata metadata,
+            GenericRecordMetadata chainMetadata,
+            @Nullable ObjList<WindowFunction> naturalFunctions,
+            @Nullable ObjList<SymbolFunction> symbolFunctions,
+            boolean isLight,
+            boolean isRowSelecting
+    ) throws SqlException {
+        final IntList sources = frame.intListC;
+        final ArrayColumnTypes chainTypes = frame.valueTypes;
+        final ObjList<TableColumnMetadata> windowMetadata = frame.windowMetadata;
+        final ListColumnFilter sourceFilter = frame.listColumnFilterB;
+        final ListColumnFilter copyFilter = frame.listColumnFilterA;
+        final IntList indexes;
+        try {
+            sourceFilter.clear();
+            copyFilter.clear();
+            indexes = new IntList(sources.size());
+            for (int i = 0, n = sources.size(); i < n; i++) {
+                final int source = sources.getQuick(i);
+                if (source >= 0) {
+                    copyFilter.add(i + 1);
+                    sourceFilter.add(source);
+                    indexes.add(source);
+                } else {
+                    // Slot i was seeded from chainSchema; update it to the instantiated window function's runtime type.
+                    chainTypes.set(i, windowMetadata.getQuick(i).getColumnType());
+                    copyFilter.add(-i - 1);
+                    sourceFilter.add(-1);
+                    indexes.add(-1);
+                }
+            }
+        } catch (Throwable th) {
+            freeWindowGroups(frame.windowGroups, th);
+            Misc.freeObjList(naturalFunctions, th);
+            Misc.free(base, th);
+            throw th;
+        }
+        return generateCachedWindow(base, metadata, chainMetadata, chainTypes, indexes, copyFilter, sourceFilter,
+                frame.windowGroups, naturalFunctions, frame.windowSpecFunctions, frame.windowSpecs, windowMetadata,
+                symbolFunctions, isLight, isRowSelecting);
+    }
+
+    /**
+     * Lays out the window's output and cached-chain columns into the frame's scratch lists and returns the chain
+     * metadata with unique internal column names.
+     */
+    private GenericRecordMetadata buildChainLayout(
+            GenerationFrame frame,
+            WindowPlan plan,
+            @Nullable ProjectPlan projection,
+            RecordMetadata inputMetadata
+    ) {
+        final OutputSchema input = plan.getChild().getOutput();
+        final int inputCount = inputMetadata.getColumnCount();
+        final OutputSchema output = projection == null ? plan.getOutput() : projection.getOutput();
+        final int outputCount = output.getColumnCount();
+        final IntList sources = frame.intListC;
+        final IntList inputPositions = frame.intListA;
+        final IntList functionPositions = frame.windowFunctionPositions;
+        final OutputSchema windowOutput = plan.getOutput();
+        final int firstFunctionIndex = windowOutput.getColumnCount() - plan.getFunctionColumnIds().size();
+        sources.clear();
+        inputPositions.setAll(inputCount, -1);
+        functionPositions.setAll(plan.getFunctionColumnIds().size(), -1);
+        for (int i = 0; i < outputCount; i++) {
+            final int columnId = projection == null ? output.getColumnId(i)
+                    : ((ColumnExpression) projection.getExpressions().getQuick(i)).getColumnId();
+            final int inputIndex = input.getColumnIndexById(columnId);
+            if (inputIndex >= 0) {
+                sources.add(inputIndex);
+                if (inputPositions.getQuick(inputIndex) < 0) {
+                    inputPositions.setQuick(inputIndex, i);
+                }
+            } else {
+                final int function = windowOutput.getColumnIndexById(columnId) - firstFunctionIndex;
+                sources.add(-function - 1);
+                if (functionPositions.getQuick(function) < 0) {
+                    functionPositions.setQuick(function, i);
+                }
+            }
+        }
+        for (int i = 0; i < inputCount; i++) {
+            if (inputPositions.getQuick(i) < 0) {
+                inputPositions.setQuick(i, sources.size());
+                sources.add(i);
+            }
+        }
+        final OutputSchema chainSchema = frame.schema;
+        chainSchema.clear();
+        final GenericRecordMetadata chainMetadata = new GenericRecordMetadata();
+        final ObjList<TableColumnMetadata> outputColumns = frame.windowOutputColumns;
+        outputColumns.clear();
+        outputColumns.setPos(outputCount);
+        final UniqueColumnNames uniqueNames = frame.columnNames.of(inputMetadata);
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            final int source = sources.getQuick(i);
+            if (source >= 0) {
+                final TableColumnMetadata column = inputMetadata.getColumnMetadata(source);
+                chainSchema.add(input.getColumnId(source), input.getColumnName(source), input.getColumnType(source), input.getMetadata(source), true);
+                if (i < outputCount) {
+                    final CharSequence name = output.getColumnName(i);
+                    outputColumns.setQuick(i, projection == null || Chars.equals(name, column.getColumnName()) ? column
+                            : TableColumnMetadata.passThroughOf(column, Chars.toString(name)));
+                }
+                if (inputPositions.getQuick(source) == i) {
+                    chainMetadata.add(i, column);
+                } else {
+                    chainMetadata.add(i, TableColumnMetadata.passThroughOf(column,
+                            Chars.toString(uniqueNames.take(column.getColumnName(), characterStore, '_'))));
+                }
+                if (source == inputMetadata.getTimestampIndex() && chainMetadata.getTimestampIndex() < 0) {
+                    chainMetadata.setTimestampIndex(i);
+                }
+            } else {
+                final int columnId = plan.getFunctionColumnIds().getQuick(-source - 1);
+                final int index = windowOutput.getColumnIndexById(columnId);
+                chainSchema.add(columnId, windowOutput.getColumnName(index), windowOutput.getColumnType(index), true);
+            }
+        }
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            if (sources.getQuick(i) < 0) {
+                chainMetadata.add(i, new TableColumnMetadata(
+                        Chars.toString(uniqueNames.take(chainSchema.getColumnName(i), characterStore, '_')),
+                        chainSchema.getColumnType(i), IndexType.NONE, 0, false, null));
+            }
+        }
+        uniqueNames.clear();
+        return chainMetadata;
+    }
+
+    /**
+     * Consumes the base and functions on entry, including on failure; compiles live-view checkpoint plans and
+     * anchor state when {@code isCheckpointed}.
+     */
+    private RecordCursorFactory buildStreamingWindow(
+            GenerationFrame frame,
+            WindowPlan plan,
+            RecordCursorFactory base,
+            GenericRecordMetadata metadata,
+            ObjList<Function> functions,
+            ObjList<WindowMapSpec> specs,
+            boolean isCheckpointed,
+            RecordMetadata inputMetadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!isCheckpointed) {
+            return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null, null);
+        }
+        LiveViewCheckpointKeyProjector keyProjector = null;
+        LiveViewCheckpointRowsPlan rowsPlan = null;
+        LiveViewAnchor anchor = null;
+        boolean isTransferred = false;
+        try {
+            final OutputSchema input = plan.getChild().getOutput();
+            final IntList sources = frame.intListC;
+            final int outputCount = metadata.getColumnCount();
+            // the window of each function output and the position of its call, by output position
+            final ObjList<WindowSpec> windows = new ObjList<>(outputCount);
+            windows.setPos(outputCount);
+            final IntList positions = new IntList(outputCount);
+            positions.setPos(outputCount);
+            ObjList<WindowFunction> anchorable = null;
+            for (int i = 0; i < outputCount; i++) {
+                final int source = sources.getQuick(i);
+                if (source >= 0) {
+                    continue;
+                }
+                final WindowSpec window = plan.getSpecs().getQuick(-source - 1);
+                final FunctionExpression call = plan.getFunctions().getQuick(-source - 1);
+                windows.setQuick(i, window);
+                positions.setQuick(i, call.getPosition());
+                final WindowFunction function = (WindowFunction) functions.getQuick(i);
+                if (function.supportsCheckpointState() || function.isCheckpointStateless()) {
+                    final FunctionFactory factory = call.getOverload().getFactory();
+                    LiveViewCheckpointFunctionCompiler.configure(function, window, factory.getSignature(), factory.isPrefixCount(),
+                            factory.isFrameEndValue(), i, inputMetadata, call.getPosition());
+                }
+                if (window.isAnchorReset() && (window.isAnchored() || function.isCheckpointStateless())) {
+                    if (anchorable == null) {
+                        anchorable = new ObjList<>();
+                    }
+                    anchorable.add(function);
+                }
+            }
+            try {
+                final WindowPartitionKeys keys = frame.windowPartitionKeys.of(functionInstantiator, plan, sources, input,
+                        inputMetadata, executionContext);
+                // the partition key every checkpoint-capable function shares, compiled once for every plan that names a key
+                keyProjector = LiveViewCheckpointFunctionCompiler.sharedKeyProjector(functions, windows, input, inputMetadata,
+                        configuration, asm, keys);
+                rowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(functions, windows, input, inputMetadata, keyProjector,
+                        configuration, asm, keys);
+            } finally {
+                frame.windowPartitionKeys.clear();
+            }
+            final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, positions);
+            final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
+                    anchorable, inputMetadata);
+            anchor = compileAnchor(plan, functions, anchorable, input, inputMetadata, executionContext);
+            isTransferred = true;
+            return generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
+                    windowStatePlan, anchor);
+        } catch (Throwable th) {
+            if (!isTransferred) {
+                Misc.freeObjList(functions, th);
+                Misc.free(rowsPlan, th);
+                Misc.free(keyProjector, th);
+                Misc.free(anchor, th);
+                Misc.free(base, th);
+            }
+            throw th;
+        }
+    }
+
+    /**
+     * Instantiates the PARTITION BY expressions of {@code spec} into {@code partitionFunctions} (which the caller
+     * owns on failure) and populates {@code keyTypes}; returns the SYMBOL-as-STRING bitset for checkpointed windows.
+     */
+    private @Nullable BitSet instantiatePartitionKeys(
+            WindowSpec spec,
+            OutputSchema bindSchema,
+            RecordMetadata bindMetadata,
+            boolean isCheckpointed,
+            ArrayColumnTypes keyTypes,
+            ObjList<Function> partitionFunctions,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        BitSet symbolsAsStrings = null;
+        final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+        for (int k = 0, n = partitionBy.size(); k < n; k++) {
+            final Function function = functionInstantiator.instantiate(partitionBy.getQuick(k), bindSchema, bindMetadata, executionContext);
+            partitionFunctions.add(function);
+            if (isCheckpointed && ColumnType.isSymbol(function.getType())) {
+                if (symbolsAsStrings == null) {
+                    symbolsAsStrings = new BitSet();
+                }
+                symbolsAsStrings.set(k);
+                keyTypes.add(ColumnType.STRING);
+            } else {
+                keyTypes.add(function.getType());
+            }
+        }
+        return symbolsAsStrings;
+    }
+
     /**
      * Compiles the ANCHOR clause of a live view's window, which every function over the anchored window carries, or
      * returns null when no function is anchored. The anchor reads the input of the window, as its window functions do.
@@ -359,84 +678,16 @@ final class WindowFactoryGenerator {
         ObjList<WindowFunction> naturalFunctions = null;
         ObjList<Function> partitionFunctions = null;
         WindowFunction pendingWindow = null;
-        LiveViewCheckpointKeyProjector keyProjector = null;
-        LiveViewCheckpointRowsPlan rowsPlan = null;
-        LiveViewAnchor anchor = null;
         boolean isTransferred = false;
         try {
             final RecordMetadata inputMetadata = base.getMetadata();
-            final int inputCount = inputMetadata.getColumnCount();
             final OutputSchema output = projection == null ? plan.getOutput() : projection.getOutput();
             final int outputCount = output.getColumnCount();
+            final GenericRecordMetadata chainMetadata = buildChainLayout(frame, plan, projection, inputMetadata);
             final IntList sources = frame.intListC;
-            final IntList inputPositions = frame.intListA;
             final IntList functionPositions = frame.windowFunctionPositions;
-            final OutputSchema windowOutput = plan.getOutput();
-            final int firstFunctionIndex = windowOutput.getColumnCount() - plan.getFunctionColumnIds().size();
-            sources.clear();
-            inputPositions.setAll(inputCount, -1);
-            functionPositions.setAll(plan.getFunctionColumnIds().size(), -1);
-            for (int i = 0; i < outputCount; i++) {
-                final int columnId = projection == null ? output.getColumnId(i)
-                        : ((ColumnExpression) projection.getExpressions().getQuick(i)).getColumnId();
-                final int inputIndex = input.getColumnIndexById(columnId);
-                if (inputIndex >= 0) {
-                    sources.add(inputIndex);
-                    if (inputPositions.getQuick(inputIndex) < 0) {
-                        inputPositions.setQuick(inputIndex, i);
-                    }
-                } else {
-                    final int function = windowOutput.getColumnIndexById(columnId) - firstFunctionIndex;
-                    sources.add(-function - 1);
-                    if (functionPositions.getQuick(function) < 0) {
-                        functionPositions.setQuick(function, i);
-                    }
-                }
-            }
-            for (int i = 0; i < inputCount; i++) {
-                if (inputPositions.getQuick(i) < 0) {
-                    inputPositions.setQuick(i, sources.size());
-                    sources.add(i);
-                }
-            }
             final OutputSchema chainSchema = frame.schema;
-            chainSchema.clear();
-            final GenericRecordMetadata chainMetadata = new GenericRecordMetadata();
             final ObjList<TableColumnMetadata> outputColumns = frame.windowOutputColumns;
-            outputColumns.clear();
-            outputColumns.setPos(outputCount);
-            final UniqueColumnNames uniqueNames = frame.columnNames.of(inputMetadata);
-            for (int i = 0, n = sources.size(); i < n; i++) {
-                final int source = sources.getQuick(i);
-                if (source >= 0) {
-                    final TableColumnMetadata column = inputMetadata.getColumnMetadata(source);
-                    chainSchema.add(input.getColumnId(source), input.getColumnName(source), input.getColumnType(source), input.getMetadata(source), true);
-                    if (i < outputCount) {
-                        final CharSequence name = output.getColumnName(i);
-                        outputColumns.setQuick(i, projection == null || Chars.equals(name, column.getColumnName()) ? column
-                                : TableColumnMetadata.passThroughOf(column, Chars.toString(name)));
-                    }
-                    if (inputPositions.getQuick(source) == i) {
-                        chainMetadata.add(i, column);
-                    } else {
-                        chainMetadata.add(i, TableColumnMetadata.passThroughOf(column, Chars.toString(uniqueNames.take(column.getColumnName(), characterStore, '_'))));
-                    }
-                    if (source == inputMetadata.getTimestampIndex() && chainMetadata.getTimestampIndex() < 0) {
-                        chainMetadata.setTimestampIndex(i);
-                    }
-                } else {
-                    final int columnId = plan.getFunctionColumnIds().getQuick(-source - 1);
-                    final int index = plan.getOutput().getColumnIndexById(columnId);
-                    chainSchema.add(columnId, plan.getOutput().getColumnName(index), plan.getOutput().getColumnType(index), true);
-                }
-            }
-            for (int i = 0, n = sources.size(); i < n; i++) {
-                if (sources.getQuick(i) < 0) {
-                    chainMetadata.add(i, new TableColumnMetadata(Chars.toString(uniqueNames.take(chainSchema.getColumnName(i), characterStore, '_')),
-                            chainSchema.getColumnType(i), IndexType.NONE, 0, false, null));
-                }
-            }
-            uniqueNames.clear();
             final ArrayColumnTypes keyTypes = frame.keyTypes;
             final ArrayColumnTypes chainTypes = frame.valueTypes;
             final IntList order = frame.intListA;
@@ -474,47 +725,18 @@ final class WindowFactoryGenerator {
             }
             for (int i = 0, n = plan.getFunctions().size(); i < n; i++) {
                 final WindowSpec spec = plan.getSpecs().getQuick(i);
-                order.clear();
-                directions.clear();
-                final ObjList<CharSequence> orderNames = new ObjList<>(spec.getOrderByNames().size());
-                for (int k = 0; k < spec.getOrderByColumnIds().size(); k++) {
-                    final int index = bindSchema.getColumnIndexById(spec.getOrderByColumnIds().getQuick(k));
-                    if (index < 0) {
-                        throw new IllegalStateException("bound window order input has changed");
-                    }
-                    final SortDirection direction = spec.getOrderByDirections().getQuick(k);
-                    order.add(direction == SortDirection.ASCENDING ? index + 1 : -index - 1);
-                    directions.add(direction == SortDirection.DESCENDING
-                            ? QueryModel.ORDER_DIRECTION_DESCENDING : QueryModel.ORDER_DIRECTION_ASCENDING);
-                    orderNames.add(Chars.toString(spec.getOrderByNames().getQuick(k)));
-                }
+                final ObjList<CharSequence> orderNames = resolveOrderBy(spec, bindSchema, order, directions);
                 final boolean isOrderDismissed = spec.isOrderDelivered();
                 keyTypes.clear();
                 BitSet symbolsAsStrings = null;
                 if (spec.getPartitionBy().size() > 0) {
                     partitionFunctions = new ObjList<>(spec.getPartitionBy().size());
-                    for (int k = 0; k < spec.getPartitionBy().size(); k++) {
-                        final Function function = functionInstantiator.instantiate(spec.getPartitionBy().getQuick(k), bindSchema, bindMetadata, executionContext);
-                        partitionFunctions.add(function);
-                        if (isCheckpointed && ColumnType.isSymbol(function.getType())) {
-                            if (symbolsAsStrings == null) {
-                                symbolsAsStrings = new BitSet();
-                            }
-                            symbolsAsStrings.set(k);
-                            keyTypes.add(ColumnType.STRING);
-                        } else {
-                            keyTypes.add(function.getType());
-                        }
-                    }
+                    symbolsAsStrings = instantiatePartitionKeys(spec, bindSchema, bindMetadata, isCheckpointed, keyTypes,
+                            partitionFunctions, executionContext);
                 }
                 final VirtualRecord partitionRecord = partitionFunctions == null ? null : new VirtualRecord(partitionFunctions);
-                final RecordSink partitionSink;
-                if (partitionRecord == null) {
-                    partitionSink = null;
-                } else {
-                    entityColumnFilter.of(partitionFunctions.size());
-                    partitionSink = RecordSinkFactory.getInstance(configuration, asm, keyTypes, entityColumnFilter, symbolsAsStrings);
-                }
+                final RecordSink partitionSink = partitionRecord == null ? null
+                        : CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, keyTypes, symbolsAsStrings);
                 final WindowMapSpec mapSpec;
                 try {
                     FunctionInstantiator.configureWindowContext(executionContext, spec, partitionRecord, partitionSink, keyTypes,
@@ -539,35 +761,11 @@ final class WindowFactoryGenerator {
                     specs.setQuick(outputIndex, mapSpec);
                     chainTypes.clear();
                 } else {
-                    specFunctions.add(function);
-                    specs.add(mapSpec);
-                    if (order.size() > 0 && !isOrderDismissed) {
-                        if (function.getPass1ScanDirection() == WindowFunction.Pass1ScanDirection.BACKWARD) {
-                            for (int k = 0; k < order.size(); k++) {
-                                order.setQuick(k, -order.getQuick(k));
-                            }
-                        }
-                        SortGroup group = groups.get(order);
-                        if (group == null) {
-                            groups.put(new IntList(order), group = new SortGroup(spec.isEncoded()));
-                        }
-                        assert group.isEncoded == spec.isEncoded() : "windows of one sort group differ in key encoding";
-                        group.functions.add(function);
-                    } else {
-                        if (naturalFunctions == null) {
-                            naturalFunctions = new ObjList<>();
-                        }
-                        naturalFunctions.add(function);
-                    }
+                    naturalFunctions = bucketCachedFunction(function, spec, mapSpec, order, directions, isOrderDismissed,
+                            specFunctions, specs, groups, naturalFunctions);
                     pendingWindow = null;
                 }
                 if (order.size() > 0) {
-                    if (!isStreaming && !isOrderDismissed
-                            && function.getPass1ScanDirection() == WindowFunction.Pass1ScanDirection.BACKWARD) {
-                        for (int k = 0; k < directions.size(); k++) {
-                            directions.setQuick(k, 1 - directions.getQuick(k));
-                        }
-                    }
                     function.initRecordComparator(asm, recordComparatorCompiler, frame.listColumnFilterA, bindMetadata, chainTypes, order,
                             spec.getOrderByPositions(), orderNames, directions);
                 }
@@ -590,93 +788,19 @@ final class WindowFactoryGenerator {
             }
             metadata.setTimestampIndex(projection == null ? inputMetadata.getTimestampIndex()
                     : PlanToFactoryRules.projectedTimestampIndex(projection, inputMetadata.getTimestampIndex()));
-            if (isStreaming) {
-                if (!isCheckpointed) {
-                    isTransferred = true;
-                    return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null, null);
-                }
-                // the window of each function output and the position of its call, by output position
-                final ObjList<WindowSpec> windows = new ObjList<>(outputCount);
-                windows.setPos(outputCount);
-                final IntList positions = new IntList(outputCount);
-                positions.setPos(outputCount);
-                ObjList<WindowFunction> anchorable = null;
-                for (int i = 0; i < outputCount; i++) {
-                    final int source = sources.getQuick(i);
-                    if (source >= 0) {
-                        continue;
-                    }
-                    final WindowSpec window = plan.getSpecs().getQuick(-source - 1);
-                    final FunctionExpression call = plan.getFunctions().getQuick(-source - 1);
-                    windows.setQuick(i, window);
-                    positions.setQuick(i, call.getPosition());
-                    final WindowFunction function = (WindowFunction) functions.getQuick(i);
-                    if (function.supportsCheckpointState() || function.isCheckpointStateless()) {
-                        final FunctionFactory factory = call.getOverload().getFactory();
-                        LiveViewCheckpointFunctionCompiler.configure(function, window, factory.getSignature(), factory.isPrefixCount(),
-                                factory.isFrameEndValue(), i, inputMetadata, call.getPosition());
-                    }
-                    if (window.isAnchorReset() && (window.isAnchored() || function.isCheckpointStateless())) {
-                        if (anchorable == null) {
-                            anchorable = new ObjList<>();
-                        }
-                        anchorable.add(function);
-                    }
-                }
-                try {
-                    final WindowPartitionKeys keys = frame.windowPartitionKeys.of(functionInstantiator, plan, sources, input,
-                            inputMetadata, executionContext);
-                    // the partition key every checkpoint-capable function shares, compiled once for every plan that names a key
-                    keyProjector = LiveViewCheckpointFunctionCompiler.sharedKeyProjector(functions, windows, input, inputMetadata,
-                            configuration, asm, keys);
-                    rowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(functions, windows, input, inputMetadata, keyProjector,
-                            configuration, asm, keys);
-                } finally {
-                    frame.windowPartitionKeys.clear();
-                }
-                final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, positions);
-                final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
-                        anchorable, inputMetadata);
-                anchor = compileAnchor(plan, functions, anchorable, input, inputMetadata, executionContext);
-                isTransferred = true;
-                return generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
-                        windowStatePlan, anchor);
-            }
-            final ListColumnFilter sourceFilter = frame.listColumnFilterB;
-            final ListColumnFilter copyFilter = frame.listColumnFilterA;
-            sourceFilter.clear();
-            copyFilter.clear();
-            final IntList indexes = new IntList();
-            for (int i = 0, n = sources.size(); i < n; i++) {
-                final int source = sources.getQuick(i);
-                if (source >= 0) {
-                    copyFilter.add(i + 1);
-                    sourceFilter.add(source);
-                    indexes.add(source);
-                } else {
-                    chainTypes.add(i, windowMetadata.getQuick(i).getColumnType());
-                    copyFilter.add(-i - 1);
-                    sourceFilter.add(-1);
-                    indexes.add(-1);
-                }
-            }
             isTransferred = true;
-            return generateCachedWindow(base, metadata, chainMetadata, chainTypes, indexes, copyFilter, sourceFilter,
-                    groups, naturalFunctions, specFunctions, specs, windowMetadata, symbolFunctions,
+            if (isStreaming) {
+                return buildStreamingWindow(frame, plan, base, metadata, functions, specs, isCheckpointed, inputMetadata, executionContext);
+            }
+            return buildCachedWindow(frame, base, metadata, chainMetadata, naturalFunctions, symbolFunctions,
                     algorithm == WindowPlan.Algorithm.CACHED_LIGHT, isRowSelecting);
         } catch (Throwable th) {
             if (!isTransferred) {
                 Misc.free(pendingWindow, th);
                 Misc.freeObjList(partitionFunctions, th);
                 Misc.freeObjList(functions, th);
-                for (ObjObjHashMap.Entry<IntList, SortGroup> entry : groups) {
-                    Misc.freeObjList(entry.value.functions, th);
-                }
-                groups.clear();
+                freeWindowGroups(groups, th);
                 Misc.freeObjList(naturalFunctions, th);
-                Misc.free(rowsPlan, th);
-                Misc.free(keyProjector, th);
-                Misc.free(anchor, th);
                 Misc.free(base, th);
             }
             throw th;

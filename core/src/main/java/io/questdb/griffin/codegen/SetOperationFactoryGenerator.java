@@ -33,11 +33,11 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.CastByteToCharFunctionFactory;
@@ -85,31 +85,8 @@ import io.questdb.griffin.engine.functions.cast.CastUuidToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastUuidToVarcharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToGeoHashFunctionFactory;
-import io.questdb.griffin.engine.functions.columns.ArrayColumn;
-import io.questdb.griffin.engine.functions.columns.BinColumn;
-import io.questdb.griffin.engine.functions.columns.BooleanColumn;
-import io.questdb.griffin.engine.functions.columns.ByteColumn;
-import io.questdb.griffin.engine.functions.columns.CharColumn;
-import io.questdb.griffin.engine.functions.columns.DateColumn;
-import io.questdb.griffin.engine.functions.columns.DecimalColumn;
-import io.questdb.griffin.engine.functions.columns.DoubleColumn;
-import io.questdb.griffin.engine.functions.columns.FloatColumn;
-import io.questdb.griffin.engine.functions.columns.GeoByteColumn;
-import io.questdb.griffin.engine.functions.columns.GeoIntColumn;
-import io.questdb.griffin.engine.functions.columns.GeoLongColumn;
-import io.questdb.griffin.engine.functions.columns.GeoShortColumn;
-import io.questdb.griffin.engine.functions.columns.IPv4Column;
-import io.questdb.griffin.engine.functions.columns.IntColumn;
 import io.questdb.griffin.engine.functions.columns.IntervalColumn;
-import io.questdb.griffin.engine.functions.columns.Long128Column;
-import io.questdb.griffin.engine.functions.columns.Long256Column;
-import io.questdb.griffin.engine.functions.columns.LongColumn;
-import io.questdb.griffin.engine.functions.columns.ShortColumn;
 import io.questdb.griffin.engine.functions.columns.StrColumn;
-import io.questdb.griffin.engine.functions.columns.SymbolColumn;
-import io.questdb.griffin.engine.functions.columns.TimestampColumn;
-import io.questdb.griffin.engine.functions.columns.UuidColumn;
-import io.questdb.griffin.engine.functions.columns.VarcharColumn;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.decimal.Decimal64LoaderFunctionFactory;
 import io.questdb.griffin.engine.union.ExceptAllRecordCursorFactory;
@@ -173,73 +150,73 @@ final class SetOperationFactoryGenerator {
             int toTag,
             int toType
     ) throws SqlException {
+        if (toTag == INTERVAL) {
+            // INTERVAL widens timestamp precision (micro -> nano) through the column reader's target type.
+            return IntervalColumn.newInstance(i, toType);
+        }
+        final Function column = FunctionResolver.createColumn(0, i, castFromMetadata);
         return switch (toTag) {
-            case BOOLEAN -> BooleanColumn.newInstance(i);
-            case BYTE -> ByteColumn.newInstance(i);
+            case BOOLEAN, BYTE, LONG256, BINARY -> column;
             // BOOLEAN is never cast to CHAR, SHORT, INT or LONG: both sides of such a pair are cast to STRING.
             // Narrower types are cast to wider types, never the other way around.
             case SHORT -> switch (fromTag) {
-                case BYTE, CHAR, SHORT -> numericColumn(fromTag, i);
+                case BYTE, CHAR, SHORT -> column;
                 default -> throw unvalidatedCast();
             };
             case CHAR -> switch (fromTag) {
-                case BYTE -> new CastByteToCharFunctionFactory.Func(ByteColumn.newInstance(i));
-                case CHAR -> new CharColumn(i);
+                case BYTE -> new CastByteToCharFunctionFactory.Func(column);
+                case CHAR -> column;
                 default -> throw unvalidatedCast();
             };
             case INT -> switch (fromTag) {
-                case BYTE, SHORT, CHAR, INT -> numericColumn(fromTag, i);
+                case BYTE, SHORT, CHAR, INT -> column;
                 default -> throw unvalidatedCast();
             };
             case LONG -> switch (fromTag) {
-                case BYTE, SHORT, CHAR, INT, LONG -> numericColumn(fromTag, i);
+                case BYTE, SHORT, CHAR, INT, LONG -> column;
                 default -> throw unvalidatedCast();
             };
             case FLOAT -> switch (fromTag) {
-                case BYTE, SHORT, INT, LONG, FLOAT -> numericColumn(fromTag, i);
+                case BYTE, SHORT, INT, LONG, FLOAT -> column;
                 default -> throw unvalidatedCast();
             };
             case DOUBLE -> switch (fromTag) {
-                case BYTE, SHORT, INT, LONG, FLOAT, DOUBLE -> numericColumn(fromTag, i);
+                case BYTE, SHORT, INT, LONG, FLOAT, DOUBLE -> column;
                 default -> throw unvalidatedCast();
             };
             case IPv4 -> {
                 if (fromTag != IPv4) {
                     throw unvalidatedCast();
                 }
-                yield IPv4Column.newInstance(i);
+                yield column;
             }
             case DATE -> {
                 if (fromTag != DATE) {
                     throw unvalidatedCast();
                 }
-                yield DateColumn.newInstance(i);
+                yield column;
             }
             case UUID -> {
                 assert fromTag == UUID;
-                yield UuidColumn.newInstance(i);
+                yield column;
             }
             case LONG128 -> {
                 assert fromTag == LONG128;
-                yield Long128Column.newInstance(i);
+                yield column;
             }
-            case TIMESTAMP -> castToTimestamp(i, fromTag, fromType, toType);
-            case STRING -> castToString(castFromMetadata, i, fromTag, fromType);
-            case SYMBOL ->
-                    new CastSymbolToStrFunctionFactory.Func(new SymbolColumn(i, castFromMetadata.isSymbolTableStatic(i)));
-            case LONG256 -> Long256Column.newInstance(i);
-            case GEOBYTE, GEOSHORT, GEOINT, GEOLONG -> castToGeoHash(i, fromTag, fromType, toTag, toType);
+            case TIMESTAMP -> castToTimestamp(column, fromTag, fromType, toType);
+            case STRING -> castToString(column, fromTag, fromType);
+            case SYMBOL -> new CastSymbolToStrFunctionFactory.Func(column);
+            case GEOBYTE, GEOSHORT, GEOINT, GEOLONG -> castToGeoHash(column, fromTag, fromType, toTag, toType);
             case DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256 ->
-                    castToDecimal(executionContext, i, fromTag, fromType, toType);
-            case BINARY -> BinColumn.newInstance(i);
-            case VARCHAR -> castToVarchar(castFromMetadata, i, fromTag, fromType);
-            case INTERVAL -> IntervalColumn.newInstance(i, toType);
-            case ARRAY -> castToArray(i, fromTag, fromType, toType);
+                    castToDecimal(executionContext, column, fromTag, fromType, toType);
+            case VARCHAR -> castToVarchar(column, fromTag, fromType);
+            case ARRAY -> castToArray(column, fromTag, fromType, toType);
             default -> throw unvalidatedCast();
         };
     }
 
-    private static Function castToArray(int i, int fromTag, int fromType, int toType) {
+    private static Function castToArray(Function column, int fromTag, int fromType, int toType) {
         return switch (fromTag) {
             case ARRAY -> {
                 assert decodeArrayElementType(fromType) == DOUBLE;
@@ -248,54 +225,44 @@ final class SetOperationFactoryGenerator {
                 final int toDims = decodeWeakArrayDimensionality(toType);
                 assert toDims != -1 && fromDims <= toDims;
                 assert fromDims != -1 : "getUnionCastType() rejects arrays of unknown dimensionality";
-                if (fromDims == toDims) {
-                    yield ArrayColumn.newInstance(i, fromType);
-                }
-                yield new CastDoubleArrayToDoubleArrayFunctionFactory.Func(
-                        ArrayColumn.newInstance(i, fromType), toType, toDims - fromDims
-                );
+                yield fromDims == toDims ? column : new CastDoubleArrayToDoubleArrayFunctionFactory.Func(column, toType, toDims - fromDims);
             }
             case DOUBLE -> {
                 assert decodeArrayElementType(toType) == DOUBLE && decodeWeakArrayDimensionality(toType) != -1;
-                yield new CastDoubleToDoubleArray.Func(DoubleColumn.newInstance(i), toType);
+                yield new CastDoubleToDoubleArray.Func(column, toType);
             }
             default -> throw unvalidatedCast();
         };
     }
 
-    private static Function castToDecimal(SqlExecutionContext executionContext, int i, int fromTag, int fromType, int toType) throws SqlException {
+    private static Function castToDecimal(SqlExecutionContext executionContext, Function column, int fromTag, int fromType, int toType) throws SqlException {
         if (ColumnType.isDecimalType(fromTag)) {
             if (fromType == toType) {
-                return DecimalColumn.newInstance(i, fromType);
+                return column;
             }
-            return CastDecimalToDecimalFunctionFactory.newInstance(0, new DecimalColumn(i, fromType), toType, executionContext);
+            return CastDecimalToDecimalFunctionFactory.newInstance(0, column, toType, executionContext);
         }
         return switch (fromTag) {
-            case INT ->
-                    CastIntToDecimalFunctionFactory.newInstance(0, IntColumn.newInstance(i), toType, executionContext);
-            case SHORT ->
-                    CastShortToDecimalFunctionFactory.newInstance(0, ShortColumn.newInstance(i), toType, executionContext);
+            case INT -> CastIntToDecimalFunctionFactory.newInstance(0, column, toType, executionContext);
+            case SHORT -> CastShortToDecimalFunctionFactory.newInstance(0, column, toType, executionContext);
             case LONG ->
-                    CastLongToDecimalFunctionFactory.newInstance(0, LongColumn.newInstance(i), toType, executionContext.getDecimal256());
-            case BYTE ->
-                    CastByteToDecimalFunctionFactory.newInstance(0, ByteColumn.newInstance(i), toType, executionContext);
+                    CastLongToDecimalFunctionFactory.newInstance(0, column, toType, executionContext.getDecimal256());
+            case BYTE -> CastByteToDecimalFunctionFactory.newInstance(0, column, toType, executionContext);
             case STRING ->
-                    CastStrToDecimalFunctionFactory.newInstance(executionContext.getDecimal256(), 0, toType, new StrColumn(i));
+                    CastStrToDecimalFunctionFactory.newInstance(executionContext.getDecimal256(), 0, toType, column);
             case VARCHAR ->
-                    CastVarcharToDecimalFunctionFactory.newInstance(executionContext.getDecimal256(), 0, toType, new VarcharColumn(i));
+                    CastVarcharToDecimalFunctionFactory.newInstance(executionContext.getDecimal256(), 0, toType, column);
             default -> throw unvalidatedCast();
         };
     }
 
-    private static Function castToGeoHash(int i, int fromTag, int fromType, int toTag, int toType) throws SqlException {
+    private static Function castToGeoHash(Function column, int fromTag, int fromType, int toTag, int toType) throws SqlException {
         return switch (fromTag) {
-            case STRING -> CastStrToGeoHashFunctionFactory.newInstance(0, toType, new StrColumn(i));
-            case VARCHAR -> CastVarcharToGeoHashFunctionFactory.newInstance(0, toType, new VarcharColumn(i));
+            case STRING -> CastStrToGeoHashFunctionFactory.newInstance(0, toType, column);
+            case VARCHAR -> CastVarcharToGeoHashFunctionFactory.newInstance(0, toType, column);
             case GEOBYTE, GEOSHORT, GEOINT, GEOLONG -> {
                 if (fromTag >= toTag) {
-                    yield CastGeoHashToGeoHashFunctionFactory.newInstance(
-                            0, geoHashColumn(fromTag, i, fromType), toType, fromType
-                    );
+                    yield CastGeoHashToGeoHashFunctionFactory.newInstance(0, column, toType, fromType);
                 }
                 throw unvalidatedCast();
             }
@@ -303,101 +270,90 @@ final class SetOperationFactoryGenerator {
         };
     }
 
-    private static Function castToString(RecordMetadata castFromMetadata, int i, int fromTag, int fromType) {
+    private static Function castToString(Function column, int fromTag, int fromType) {
         return switch (fromTag) {
-            case BOOLEAN -> BooleanColumn.newInstance(i);
-            case BYTE -> new CastByteToStrFunctionFactory.Func(ByteColumn.newInstance(i));
-            case SHORT -> new CastShortToStrFunctionFactory.Func(ShortColumn.newInstance(i));
-            // CharFunction has built-in cast to String
-            case CHAR -> new CharColumn(i);
-            case INT -> new CastIntToStrFunctionFactory.Func(IntColumn.newInstance(i));
-            case LONG -> new CastLongToStrFunctionFactory.Func(LongColumn.newInstance(i));
-            case DATE -> new CastDateToStrFunctionFactory.Func(DateColumn.newInstance(i));
-            case TIMESTAMP -> new CastTimestampToStrFunctionFactory.Func(TimestampColumn.newInstance(i, fromType));
-            case FLOAT -> new CastFloatToStrFunctionFactory.Func(FloatColumn.newInstance(i));
-            case DOUBLE -> new CastDoubleToStrFunctionFactory.Func(DoubleColumn.newInstance(i));
-            case STRING -> new StrColumn(i);
-            // VarcharFunction has built-in cast to string
-            case VARCHAR -> new VarcharColumn(i);
-            case UUID -> new CastUuidToStrFunctionFactory.Func(UuidColumn.newInstance(i));
-            case SYMBOL ->
-                    new CastSymbolToStrFunctionFactory.Func(new SymbolColumn(i, castFromMetadata.isSymbolTableStatic(i)));
-            case LONG256 -> new CastLong256ToStrFunctionFactory.Func(Long256Column.newInstance(i));
+            // CharFunction and VarcharFunction have built-in casts to String
+            case BOOLEAN, CHAR, STRING, VARCHAR -> column;
+            case BYTE -> new CastByteToStrFunctionFactory.Func(column);
+            case SHORT -> new CastShortToStrFunctionFactory.Func(column);
+            case INT -> new CastIntToStrFunctionFactory.Func(column);
+            case LONG -> new CastLongToStrFunctionFactory.Func(column);
+            case DATE -> new CastDateToStrFunctionFactory.Func(column);
+            case TIMESTAMP -> new CastTimestampToStrFunctionFactory.Func(column);
+            case FLOAT -> new CastFloatToStrFunctionFactory.Func(column);
+            case DOUBLE -> new CastDoubleToStrFunctionFactory.Func(column);
+            case UUID -> new CastUuidToStrFunctionFactory.Func(column);
+            case SYMBOL -> new CastSymbolToStrFunctionFactory.Func(column);
+            case LONG256 -> new CastLong256ToStrFunctionFactory.Func(column);
             case GEOBYTE ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoByteToStrCastFunction(GeoByteColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoByteToStrCastFunction(column, getGeoHashBits(fromType));
             case GEOSHORT ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoShortToStrCastFunction(GeoShortColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoShortToStrCastFunction(column, getGeoHashBits(fromType));
             case GEOINT ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoIntToStrCastFunction(GeoIntColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoIntToStrCastFunction(column, getGeoHashBits(fromType));
             case GEOLONG ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoLongToStrCastFunction(GeoLongColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoLongToStrCastFunction(column, getGeoHashBits(fromType));
             case DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64 ->
-                    new CastDecimalToStrFunctionFactory.Func64(Decimal64LoaderFunctionFactory.getInstance(DecimalColumn.newInstance(i, fromType)));
-            case DECIMAL128 -> new CastDecimalToStrFunctionFactory.Func128(DecimalColumn.newInstance(i, fromType));
-            case DECIMAL256 -> new CastDecimalToStrFunctionFactory.Func(DecimalColumn.newInstance(i, fromType));
-            case INTERVAL -> new CastIntervalToStrFunctionFactory.Func(IntervalColumn.newInstance(i, fromType));
+                    new CastDecimalToStrFunctionFactory.Func64(Decimal64LoaderFunctionFactory.getInstance(column));
+            case DECIMAL128 -> new CastDecimalToStrFunctionFactory.Func128(column);
+            case DECIMAL256 -> new CastDecimalToStrFunctionFactory.Func(column);
+            case INTERVAL -> new CastIntervalToStrFunctionFactory.Func(column);
             case ARRAY -> {
                 if (decodeArrayElementType(fromType) != DOUBLE) {
                     throw unvalidatedCast();
                 }
-                yield new CastDoubleArrayToStrFunctionFactory.Func(ArrayColumn.newInstance(i, fromType));
+                yield new CastDoubleArrayToStrFunctionFactory.Func(column);
             }
-            case IPv4 -> new CastIPv4ToStrFunctionFactory.Func(IPv4Column.newInstance(i));
+            case IPv4 -> new CastIPv4ToStrFunctionFactory.Func(column);
             default -> throw unvalidatedCast();
         };
     }
 
-    private static Function castToTimestamp(int i, int fromTag, int fromType, int toType) {
+    private static Function castToTimestamp(Function column, int fromTag, int fromType, int toType) {
         return switch (fromTag) {
-            case DATE -> new CastDateToTimestampFunctionFactory.Func(DateColumn.newInstance(i), toType);
+            case DATE -> new CastDateToTimestampFunctionFactory.Func(column, toType);
             case TIMESTAMP -> fromType == toType
-                    ? TimestampColumn.newInstance(i, fromType)
-                    : new CastTimestampToTimestampFunctionFactory.Func(TimestampColumn.newInstance(i, fromType), fromType, toType);
+                    ? column
+                    : new CastTimestampToTimestampFunctionFactory.Func(column, fromType, toType);
             default -> throw unvalidatedCast();
         };
     }
 
-    private static Function castToVarchar(RecordMetadata castFromMetadata, int i, int fromTag, int fromType) {
+    private static Function castToVarchar(Function column, int fromTag, int fromType) {
         return switch (fromTag) {
-            case BOOLEAN -> BooleanColumn.newInstance(i);
-            case BYTE -> new CastByteToVarcharFunctionFactory.Func(ByteColumn.newInstance(i));
-            case SHORT -> new CastShortToVarcharFunctionFactory.Func(ShortColumn.newInstance(i));
-            // CharFunction has built-in cast to varchar
-            case CHAR -> new CharColumn(i);
-            case INT -> new CastIntToVarcharFunctionFactory.Func(IntColumn.newInstance(i));
-            case LONG -> new CastLongToVarcharFunctionFactory.Func(LongColumn.newInstance(i));
-            case DATE -> new CastDateToVarcharFunctionFactory.Func(DateColumn.newInstance(i));
-            case TIMESTAMP ->
-                    new CastTimestampToVarcharFunctionFactory.Func(TimestampColumn.newInstance(i, fromType), fromType);
-            case FLOAT -> new CastFloatToVarcharFunctionFactory.Func(FloatColumn.newInstance(i));
-            case DOUBLE -> new CastDoubleToVarcharFunctionFactory.Func(DoubleColumn.newInstance(i));
-            // StrFunction has built-in cast to varchar
-            case STRING -> new StrColumn(i);
-            case VARCHAR -> new VarcharColumn(i);
-            case UUID -> new CastUuidToVarcharFunctionFactory.Func(UuidColumn.newInstance(i));
-            case IPv4 -> new CastIPv4ToVarcharFunctionFactory.Func(IPv4Column.newInstance(i));
-            case SYMBOL ->
-                    new CastSymbolToVarcharFunctionFactory.Func(new SymbolColumn(i, castFromMetadata.isSymbolTableStatic(i)));
-            case LONG256 -> new CastLong256ToVarcharFunctionFactory.Func(Long256Column.newInstance(i));
+            // CharFunction and StrFunction have built-in casts to Varchar
+            case BOOLEAN, CHAR, STRING, VARCHAR -> column;
+            case BYTE -> new CastByteToVarcharFunctionFactory.Func(column);
+            case SHORT -> new CastShortToVarcharFunctionFactory.Func(column);
+            case INT -> new CastIntToVarcharFunctionFactory.Func(column);
+            case LONG -> new CastLongToVarcharFunctionFactory.Func(column);
+            case DATE -> new CastDateToVarcharFunctionFactory.Func(column);
+            case TIMESTAMP -> new CastTimestampToVarcharFunctionFactory.Func(column, fromType);
+            case FLOAT -> new CastFloatToVarcharFunctionFactory.Func(column);
+            case DOUBLE -> new CastDoubleToVarcharFunctionFactory.Func(column);
+            case UUID -> new CastUuidToVarcharFunctionFactory.Func(column);
+            case IPv4 -> new CastIPv4ToVarcharFunctionFactory.Func(column);
+            case SYMBOL -> new CastSymbolToVarcharFunctionFactory.Func(column);
+            case LONG256 -> new CastLong256ToVarcharFunctionFactory.Func(column);
             case GEOBYTE ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoByteToVarcharCastFunction(GeoByteColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoByteToVarcharCastFunction(column, getGeoHashBits(fromType));
             case GEOSHORT ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoShortToVarcharCastFunction(GeoShortColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoShortToVarcharCastFunction(column, getGeoHashBits(fromType));
             case GEOINT ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoIntToVarcharCastFunction(GeoIntColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoIntToVarcharCastFunction(column, getGeoHashBits(fromType));
             case GEOLONG ->
-                    CastGeoHashToGeoHashFunctionFactory.getGeoLongToVarcharCastFunction(GeoLongColumn.newInstance(i, fromType), getGeoHashBits(fromType));
+                    CastGeoHashToGeoHashFunctionFactory.getGeoLongToVarcharCastFunction(column, getGeoHashBits(fromType));
             case DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64 ->
-                    new CastDecimalToVarcharFunctionFactory.Func64(Decimal64LoaderFunctionFactory.getInstance(DecimalColumn.newInstance(i, fromType)));
-            case DECIMAL128 -> new CastDecimalToVarcharFunctionFactory.Func128(DecimalColumn.newInstance(i, fromType));
-            case DECIMAL256 -> new CastDecimalToVarcharFunctionFactory.Func(DecimalColumn.newInstance(i, fromType));
+                    new CastDecimalToVarcharFunctionFactory.Func64(Decimal64LoaderFunctionFactory.getInstance(column));
+            case DECIMAL128 -> new CastDecimalToVarcharFunctionFactory.Func128(column);
+            case DECIMAL256 -> new CastDecimalToVarcharFunctionFactory.Func(column);
             // StrFunction has built-in cast to varchar
-            case INTERVAL -> new CastIntervalToStrFunctionFactory.Func(IntervalColumn.newInstance(i, fromType));
+            case INTERVAL -> new CastIntervalToStrFunctionFactory.Func(column);
             case ARRAY -> {
                 if (decodeArrayElementType(fromType) != DOUBLE) {
                     throw unvalidatedCast();
                 }
-                yield new CastDoubleArrayToVarcharFunctionFactory.Func(ArrayColumn.newInstance(i, fromType));
+                yield new CastDoubleArrayToVarcharFunctionFactory.Func(column);
             }
             default -> throw unvalidatedCast();
         };
@@ -443,27 +399,6 @@ final class SetOperationFactoryGenerator {
             SetOperationCasts.validateCast(fromMetadata.getColumnType(i), toMetadata.getColumnType(i), fromMetadata.getColumnName(i), position);
         }
         return generateCastFunctions(executionContext, toMetadata, fromMetadata);
-    }
-
-    private static Function geoHashColumn(int tag, int i, int type) {
-        return switch (tag) {
-            case GEOBYTE -> GeoByteColumn.newInstance(i, type);
-            case GEOSHORT -> GeoShortColumn.newInstance(i, type);
-            case GEOINT -> GeoIntColumn.newInstance(i, type);
-            default -> GeoLongColumn.newInstance(i, type);
-        };
-    }
-
-    private static Function numericColumn(int tag, int i) {
-        return switch (tag) {
-            case BYTE -> ByteColumn.newInstance(i);
-            case SHORT -> ShortColumn.newInstance(i);
-            case CHAR -> new CharColumn(i);
-            case INT -> IntColumn.newInstance(i);
-            case LONG -> LongColumn.newInstance(i);
-            case FLOAT -> FloatColumn.newInstance(i);
-            default -> DoubleColumn.newInstance(i);
-        };
     }
 
     private static IllegalStateException unvalidatedCast() {
@@ -581,9 +516,8 @@ final class SetOperationFactoryGenerator {
                     keyTypes.add(type);
                 }
             }
-            entityColumnFilter.of(metadata.getColumnCount());
-            final RecordSink recordSink = RecordSinkFactory.getInstance(
-                    configuration, asm, metadata, entityColumnFilter, writeSymbolAsString
+            final RecordSink recordSink = CodegenSupport.wholeRowSink(
+                    configuration, asm, entityColumnFilter, metadata, writeSymbolAsString
             );
             isTransferred = true;
             return constructor.create(
@@ -614,8 +548,7 @@ final class SetOperationFactoryGenerator {
         final ListColumnFilter branchSortKeys = frame.listColumnFilterB;
         final GenericRecordMetadata metadata;
         try {
-            branchSortKeys.clear();
-            branchSortKeys.add(direction == SortDirection.DESCENDING ? -orderIndex - 1 : orderIndex + 1);
+            CodegenSupport.fillSingleSortKey(branchSortKeys, orderIndex, direction);
             metadata = GenericRecordMetadata.copyOfNew(branch.getMetadata());
         } catch (Throwable th) {
             Misc.free(branch, th);

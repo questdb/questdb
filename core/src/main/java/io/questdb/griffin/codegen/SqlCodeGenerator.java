@@ -87,13 +87,11 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
-import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.RetainedCapacity;
-import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -128,11 +126,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ScanFactoryGenerator scanGenerator;
     private final SetOperationFactoryGenerator setOperationGenerator;
     private final SortFactoryGenerator sortGenerator;
-    private final IntList tmpIndexes;
-    private final LongList tmpLongs;
-    private final IntList tmpMasterKeys;
-    private final StringSink tmpSink;
-    private final IntList tmpValues;
     private final WindowFactoryGenerator windowGenerator;
     private int generationDepth;
     private int usedFrameCount;
@@ -155,11 +148,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             this.entityColumnFilter = entityColumnFilter;
             this.emptySchema = emptySchema;
             this.functionInstantiator = functionInstantiator;
-            this.tmpSink = temporaries.sink;
-            this.tmpLongs = temporaries.longs;
-            this.tmpIndexes = temporaries.indexes;
-            this.tmpValues = temporaries.values;
-            this.tmpMasterKeys = temporaries.masterKeys;
             final RecordComparatorCompiler recordComparatorCompiler = new RecordComparatorCompiler(asm);
             this.jitIRMem = Vm.getCARWInstance(
                     configuration.getSqlJitIRMemoryPageSize(),
@@ -169,21 +157,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // Pre-touch JIT IR memory to avoid false positive memory leak detections.
             jitIRMem.putByte((byte) 0);
             jitIRMem.truncate();
-            final PageFrameReduceTaskFactory reduceTaskFactory = () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER);
-            this.filterGenerator = new FilterFactoryGenerator(configuration, characterStore, jitIRMem, reduceTaskFactory, functionInstantiator,
-                    tmpSink, tmpIndexes, tmpValues, tmpLongs);
-            this.aggregateGenerator = new AggregateFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,
-                    entityColumnFilter, tmpIndexes, tmpValues, tmpMasterKeys, reduceTaskFactory);
+            final PageFrameReduceTaskFactory reduceTaskFactory =
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER);
+            this.filterGenerator = new FilterFactoryGenerator(configuration, characterStore, jitIRMem, reduceTaskFactory,
+                    functionInstantiator, temporaries.sink, temporaries.indexes, temporaries.values, temporaries.longs);
+            this.aggregateGenerator = new AggregateFactoryGenerator(configuration, this, filterGenerator,
+                    functionInstantiator, asm, entityColumnFilter, reduceTaskFactory);
             this.joinGenerator = new JoinFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,
-                    entityColumnFilter, reduceTaskFactory, tmpSink, temporaries.ids, tmpIndexes);
-            this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, asm, tmpLongs);
+                    entityColumnFilter, reduceTaskFactory, temporaries.sink, temporaries.ids, temporaries.indexes);
+            this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, asm, temporaries.longs);
             this.projectionGenerator = new ProjectionFactoryGenerator(functionInstantiator, characterStore);
             this.scanGenerator = new ScanFactoryGenerator(configuration, filterGenerator, latestByGenerator, functionInstantiator,
                     expressionRewriter, functionSources, reduceTaskFactory, planTables);
             this.sortGenerator = new SortFactoryGenerator(configuration, this, filterGenerator, projectionGenerator, asm, entityColumnFilter,
                     recordComparatorCompiler);
             this.sampleByGenerator = new SampleByFactoryGenerator(configuration, this, functionInstantiator, asm,
-                    entityColumnFilter, sortGenerator, aggregateGenerator, tmpIndexes, tmpValues, tmpMasterKeys, temporaries.slaveKeys);
+                    entityColumnFilter, sortGenerator, aggregateGenerator);
             this.setOperationGenerator = new SetOperationFactoryGenerator(configuration, this, sortGenerator, asm, entityColumnFilter);
             this.windowGenerator = new WindowFactoryGenerator(configuration, this, functionInstantiator, asm, entityColumnFilter,
                     recordComparatorCompiler, characterStore);
@@ -230,7 +219,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             throw new IllegalStateException("query is not bound");
         }
         if (generationFrames.size() == generationDepth) {
-            generationFrames.add(new GenerationFrame(configuration, tmpIndexes, tmpValues, tmpMasterKeys));
+            generationFrames.add(new GenerationFrame(configuration));
         }
         final GenerationFrame frame = generationFrames.getQuick(generationDepth++);
         usedFrameCount = Math.max(usedFrameCount, generationDepth);
@@ -549,8 +538,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             case FilterPlan filter when filter.getAlgorithm() == FilterPlan.Algorithm.WINDOW_KEEP_FLAG -> {
                 final WindowPlan window = PlanToFactoryRules.generatedWindow(input);
-                return copyRows(input, verifiedOperator(input, windowGenerator.generateWindow(frame, window,
-                        input instanceof ProjectPlan project ? project : null, true, executionContext)));
+                return windowGenerator.generateWindow(frame, window,
+                        input instanceof ProjectPlan project ? project : null, true, executionContext);
             }
             case LimitPlan limit when limit.getApplication() == LimitPlan.Application.MASTER_SUFFIX -> {
                 return generateMasterSuffixLimit(frame, limit, executionContext);

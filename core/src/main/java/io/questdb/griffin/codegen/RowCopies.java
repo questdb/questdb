@@ -27,7 +27,6 @@ package io.questdb.griffin.codegen;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.join.MaterializedRecordCursorFactory;
 import io.questdb.griffin.plan.logical.RowCopy;
@@ -56,8 +55,7 @@ final class RowCopies {
     ) {
         final RecordSink sink;
         try {
-            columnFilter.of(base.getMetadata().getColumnCount());
-            sink = RecordSinkFactory.getInstance(configuration, asm, base.getMetadata(), columnFilter);
+            sink = CodegenSupport.wholeRowSink(configuration, asm, columnFilter, base.getMetadata());
         } catch (Throwable th) {
             Misc.free(base, th);
             throw th;

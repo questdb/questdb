@@ -244,7 +244,7 @@ final class JoinKeyLayout implements Mutable {
      * every other key maps exactly when its slave column is a SYMBOL with a static symbol table and its master column a
      * SYMBOL, STRING or VARCHAR.
      */
-    boolean areMappingsOf(RecordMetadata masterMetadata, RecordMetadata slaveMetadata, boolean isSymbolTableShareable, boolean isSlaveSymbolKeyMapped) {
+    boolean hasMappingsOf(RecordMetadata masterMetadata, RecordMetadata slaveMetadata, boolean isSymbolTableShareable, boolean isSlaveSymbolKeyMapped) {
         for (int k = 0, n = mappings.size(); k < n; k++) {
             final int masterType = masterMetadata.getColumnType(masterIndexes.getQuick(k));
             final int slaveIndex = slaveIndexes.getQuick(k);
