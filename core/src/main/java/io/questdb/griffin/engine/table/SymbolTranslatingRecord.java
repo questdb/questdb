@@ -74,6 +74,7 @@ public class SymbolTranslatingRecord extends DelegatingRecord implements QuietCl
     // 32 page table slots of 8 bytes take 256 bytes, as the 16-entry hash map does.
     private static final int CACHE_INITIAL_PAGE_TABLE_CAPACITY = 32;
     private static final double CACHE_LOAD_FACTOR = 0.5;
+    private static final int EXACT_EXTRA_COUNT_SCAN_LIMIT = 64;
     // Master symbol keys are non-negative, and translate() short-circuits VALUE_IS_NULL
     // before a cache lookup, so VALUE_IS_NULL never appears as a real key.
     private static final int NO_ENTRY_KEY = SymbolTable.VALUE_IS_NULL;
@@ -135,30 +136,7 @@ public class SymbolTranslatingRecord extends DelegatingRecord implements QuietCl
         this.masterColumnIndices = masterSymbolKeyColumnIndices;
         this.slaveColumnIndices = slaveSymbolKeyColumnIndices;
         this.isReconfigurable = false;
-
-        int[] map = new int[masterColumnCount];
-        Arrays.fill(map, -1);
-        int extraCount = 0;
-        for (int i = 0; i < joinColumnCount; i++) {
-            final int col = masterSymbolKeyColumnIndices[i];
-            assert col >= 0 && col < masterColumnCount;
-            if (map[col] < 0) {
-                map[col] = i;
-            } else {
-                extraCount++;
-            }
-        }
-        if (extraCount > 0) {
-            map = Arrays.copyOf(map, masterColumnCount + extraCount);
-            int nextSynthetic = masterColumnCount;
-            for (int i = 0; i < joinColumnCount; i++) {
-                if (map[masterSymbolKeyColumnIndices[i]] != i) {
-                    map[nextSynthetic++] = i;
-                }
-            }
-            assert nextSynthetic == map.length;
-        }
-        this.columnToKeyIndex = map;
+        this.columnToKeyIndex = buildColumnToKeyIndex(masterColumnCount, masterSymbolKeyColumnIndices);
     }
 
     // Shares the read-only index lookup arrays across parallel HORIZON JOIN workers while
@@ -276,6 +254,90 @@ public class SymbolTranslatingRecord extends DelegatingRecord implements QuietCl
         for (int i = 0, n = caches.size(); i < n; i++) {
             caches.getQuick(i).setMemoryTracker(tracker);
         }
+    }
+
+    private static int[] buildColumnToKeyIndex(int masterColumnCount, int[] masterCols) {
+        final int joinColumnCount = masterCols.length;
+        final int knownExtraCount = countExtraSlots(masterCols, masterColumnCount);
+        if (knownExtraCount >= 0) {
+            final int[] map = new int[masterColumnCount + knownExtraCount];
+            Arrays.fill(map, 0, masterColumnCount, -1);
+            int nextSynthetic = masterColumnCount;
+            for (int i = 0; i < joinColumnCount; i++) {
+                final int col = masterCols[i];
+                assert col >= 0 && col < masterColumnCount;
+                if (map[col] < 0) {
+                    map[col] = i;
+                } else {
+                    map[nextSynthetic++] = i;
+                }
+            }
+            assert nextSynthetic == map.length;
+            return map;
+        }
+        int[] map = new int[masterColumnCount];
+        Arrays.fill(map, -1);
+        int extraCount = 0;
+        for (int i = 0; i < joinColumnCount; i++) {
+            final int col = masterCols[i];
+            assert col >= 0 && col < masterColumnCount;
+            if (map[col] < 0) {
+                map[col] = i;
+            } else {
+                extraCount++;
+            }
+        }
+        if (extraCount > 0) {
+            map = Arrays.copyOf(map, masterColumnCount + extraCount);
+            int nextSynthetic = masterColumnCount;
+            for (int i = 0; i < joinColumnCount; i++) {
+                if (map[masterCols[i]] != i) {
+                    map[nextSynthetic++] = i;
+                }
+            }
+            assert nextSynthetic == map.length;
+        }
+        return map;
+    }
+
+    // Counts repeated master column indices without allocating or going quadratic.
+    // This method tracks the 64-column aligned block of masterCols[0] in a bitmask,
+    // falls back to a linear scan for small key lists spanning more blocks, and
+    // returns -1 when a wide key list exceeds EXACT_EXTRA_COUNT_SCAN_LIMIT.
+    private static int countExtraSlots(int[] masterCols, int masterColumnCount) {
+        final int n = masterCols.length;
+        if (n <= 1) {
+            return 0;
+        }
+        final int first = masterCols[0];
+        assert first >= 0 && first < masterColumnCount;
+        final int blockBase = first & ~63;
+        long seenMask = 1L << (first - blockBase);
+        int extraCount = 0;
+        for (int i = 1; i < n; i++) {
+            final int col = masterCols[i];
+            assert col >= 0 && col < masterColumnCount;
+            final int delta = col - blockBase;
+            if ((delta & ~63) == 0) {
+                final long bit = 1L << delta;
+                if ((seenMask & bit) != 0) {
+                    extraCount++;
+                } else {
+                    seenMask |= bit;
+                }
+            } else if (n <= EXACT_EXTRA_COUNT_SCAN_LIMIT) {
+                // masterCols[0] belongs to blockBase's 64-column window, so col cannot match index 0.
+                for (int j = 1; j < i; j++) {
+                    if (masterCols[j] == col) {
+                        extraCount++;
+                        break;
+                    }
+                }
+            } else {
+                return -1;
+            }
+        }
+        return extraCount;
     }
 
     private static ObjList<DirectIntIntPagedMap> newCaches(int joinKeyCount) {

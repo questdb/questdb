@@ -24,8 +24,10 @@
 
 package io.questdb.test.griffin.engine.table;
 
+import com.sun.management.ThreadMXBean;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -34,6 +36,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory;
@@ -43,10 +46,12 @@ import io.questdb.griffin.engine.join.HashOuterJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.table.HorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.MultiHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.MultiHorizonJoinRecordCursorFactory;
@@ -170,6 +175,110 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(isHashJoinGroupByEnabled);
             }
+        });
+    }
+
+    @Test
+    public void testAsyncHorizonJoinProjectionSharesLookupMapAndReleasesCaches() throws Exception {
+        assertMemoryLeak(() -> {
+            final int wideColumns = 2_000;
+            final StringBuilder wideCols = new StringBuilder();
+            for (int c = 1; c < wideColumns - 1; c++) {
+                wideCols.append(", c").append(c).append(" INT");
+            }
+            final String createWideMaster = "CREATE TABLE m_wide (s0 SYMBOL"
+                    + wideCols
+                    + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY";
+            final String insertWideMaster = "INSERT INTO m_wide (s0, ts) SELECT ('s' || (x % 4))::SYMBOL, (x * 1_000_000)::TIMESTAMP FROM long_sequence(20)";
+            final String createNarrowMaster = "CREATE TABLE m_narrow (s0 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY";
+            final String insertNarrowMaster = "INSERT INTO m_narrow (s0, ts) SELECT ('s' || (x % 4))::SYMBOL, (x * 1_000_000)::TIMESTAMP FROM long_sequence(20)";
+            final String createSlave = """
+                    CREATE TABLE %s AS (
+                        SELECT
+                            ('s' || (3 - (x %% 4)))::SYMBOL t0,
+                            ('s' || (3 - (x %% 4)))::SYMBOL t1,
+                            ('s' || (3 - (x %% 4)))::SYMBOL t2,
+                            x::DOUBLE price,
+                            (x * 1_000_000)::TIMESTAMP ts
+                        FROM long_sequence(8)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """;
+            final String correctnessQuery = """
+                    SELECT m.ts, m.s0, s1.price p1, s2.price p2, s3.price p3
+                    FROM m_wide m
+                    HORIZON JOIN s1 s1 ON (m.s0 = s1.t0 AND m.S0 = s1.t1 AND m.s0 = s1.t1)
+                    HORIZON JOIN s2 s2 ON (m.s0 = s2.t0 AND m.S0 = s2.t1)
+                    HORIZON JOIN s3 s3
+                    LIST (0s) AS h
+                    ORDER BY m.ts
+                    """;
+            final String allocQueryTemplate = """
+                    SELECT m.*, s1.price p1, s2.price p2, s3.price p3, s4.price p4
+                    FROM %s m
+                    HORIZON JOIN s1 s1 ON (m.s0 = s1.t0 AND m.S0 = s1.t1)
+                    HORIZON JOIN s2 s2 ON (m.s0 = s2.t0 AND m.S0 = s2.t1)
+                    HORIZON JOIN s3 s3 ON (m.s0 = s3.t0 AND m.S0 = s3.t1)
+                    HORIZON JOIN s4 s4 ON (m.s0 = s4.t0 AND m.S0 = s4.t1)
+                    LIST (0s) AS h
+                    """;
+
+            final WorkerPool pool = new TestWorkerPool(8, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(
+                    pool,
+                    (eng, compiler, ctx) -> {
+                        eng.execute(createWideMaster, ctx);
+                        eng.execute(insertWideMaster, ctx);
+                        eng.execute(createNarrowMaster, ctx);
+                        eng.execute(insertNarrowMaster, ctx);
+                        for (int s = 1; s <= 4; s++) {
+                            eng.execute(createSlave.formatted("s" + s), ctx);
+                        }
+                        final StringBuilder serialResult = new StringBuilder();
+                        ctx.setParallelHorizonJoinEnabled(false);
+                        try (
+                                RecordCursorFactory serialFactory = compiler.compile(correctnessQuery, ctx).getRecordCursorFactory();
+                                RecordCursor serialCursor = serialFactory.getCursor(ctx)
+                        ) {
+                            TestUtils.assertFactoryInTree(serialFactory, HorizonJoinProjectionRecordCursorFactory.class, correctnessQuery);
+                            println(serialFactory, serialCursor);
+                            serialResult.append(sink);
+                        }
+                        ctx.setParallelHorizonJoinEnabled(true);
+                        try (RecordCursorFactory factory = compiler.compile(correctnessQuery, ctx).getRecordCursorFactory()) {
+                            TestUtils.assertFactoryInTree(factory, AsyncHorizonJoinProjectionRecordCursorFactory.class, correctnessQuery);
+                            final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+                            for (int pass = 0; pass < 2; pass++) {
+                                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                    println(factory, cursor);
+                                    TestUtils.assertEquals(serialResult, sink);
+                                    Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) > baseline);
+                                }
+                                Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                            }
+                        }
+
+                        final SqlExecutionContext ctx1 = new SqlExecutionContextImpl(eng, 1).with(AllowAllSecurityContext.INSTANCE);
+                        final SqlExecutionContext ctx8 = new SqlExecutionContextImpl(eng, 8).with(AllowAllSecurityContext.INSTANCE);
+                        final String wideQuery = allocQueryTemplate.formatted("m_wide");
+                        final String narrowQuery = allocQueryTemplate.formatted("m_narrow");
+                        final long wide1 = measureCompileAllocation(compiler, ctx1, wideQuery);
+                        final long wide8 = measureCompileAllocation(compiler, ctx8, wideQuery);
+                        final long narrow1 = measureCompileAllocation(compiler, ctx1, narrowQuery);
+                        final long narrow8 = measureCompileAllocation(compiler, ctx8, narrowQuery);
+
+                        // Adding 7 workers across 4 keyed slaves must not allocate 7 * 4 * (4 * 2_000) = 224 KB of
+                        // duplicate columnToKeyIndex arrays when workers share ownerMatcher's lookup maps.
+                        final long perWorkerWidthOverhead = (wide8 - wide1) - (narrow8 - narrow1);
+                        Assert.assertTrue(
+                                "expected shared columnToKeyIndex across projection workers, extra width allocation="
+                                        + perWorkerWidthOverhead + " (wide1=" + wide1 + ", wide8=" + wide8
+                                        + ", narrow1=" + narrow1 + ", narrow8=" + narrow8 + ")",
+                                perWorkerWidthOverhead < 32_768
+                        );
+                    },
+                    configuration,
+                    LOG
+            );
         });
     }
 
@@ -485,6 +594,171 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDuplicateSyntheticAndHashSymbolKeyPairs() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE s_dup (
+                        t0 SYMBOL,
+                        t1 SYMBOL,
+                        t2 SYMBOL,
+                        price DOUBLE,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO s_dup VALUES
+                        ('z0', 'b', 'y0', 1.0, '2025-01-01T00:00:01Z'),
+                        ('a', 'a', 'a', 10.0, '2025-01-01T00:00:02Z'),
+                        ('b', 'b', 'b', 20.0, '2025-01-01T00:00:03Z'),
+                        ('a', 'b', 'a', 99.0, '2025-01-01T00:00:04Z')
+                    """);
+            execute("""
+                    CREATE TABLE m_dup (
+                        sym SYMBOL,
+                        sym2 SYMBOL,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO m_dup VALUES
+                        ('a', 'a', '2025-01-01T00:00:05Z'),
+                        ('b', 'b', '2025-01-01T00:00:06Z'),
+                        ('c', 'c', '2025-01-01T00:00:07Z')
+                    """);
+            final boolean isHashJoinGroupByEnabled = sqlExecutionContext.isParallelHashJoinGroupByEnabled();
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+            sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                // Use distinct letter casings so SqlOptimiser keeps all 4 predicates as join keys;
+                // ASOF and HORIZON must deduplicate the repeated synthetic pair (m.sym, s.t1) and assign
+                // the next sequential synthetic slot to (m.sym, s.t0), opening 3 caches instead of 4.
+                final String[] syntheticQueries = {
+                        "SELECT count(s.price), sum(s.price) FROM m_dup m ASOF JOIN s_dup s ON m.sym = s.t0 AND m.Sym = s.t1 AND m.SYM = s.t1 AND m.sYm = s.t2",
+                        "SELECT count(s.price), sum(s.price) FROM m_dup m HORIZON JOIN s_dup s ON (m.sym = s.t0 AND m.Sym = s.t1 AND m.SYM = s.t1 AND m.sYm = s.t2) LIST (0s) AS h"
+                };
+                for (String query : syntheticQueries) {
+                    try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                        final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertEquals(query, 3 * INITIAL_CACHE_SIZE, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - baseline);
+                            println(factory, cursor);
+                            TestUtils.assertEquals("count\tsum\n2\t30.0\n", sink);
+                        }
+                        Assert.assertEquals(query, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                    }
+                }
+                // HASH JOIN deduplicates (m.sym, s.t0) alongside a distinct second key via addUniqueSymbolKeyPair(),
+                // opening 2 caches instead of 3. Distinct casings on both sides keep all 3 keys past SqlOptimiser.
+                final String hashQuery = "SELECT count(s.price), sum(s.price) FROM m_dup m JOIN s_dup s ON m.sym = s.t0 AND m.sym2 = s.t1 AND m.SYM = s.T0";
+                try (RecordCursorFactory factory = compiler.compile(hashQuery, sqlExecutionContext).getRecordCursorFactory()) {
+                    TestUtils.assertFactoryInTree(factory, HashJoinLightRecordCursorFactory.class, hashQuery);
+                    final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(hashQuery, 2 * INITIAL_CACHE_SIZE, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - baseline);
+                        println(factory, cursor);
+                        TestUtils.assertEquals("count\tsum\n2\t30.0\n", sink);
+                    }
+                    Assert.assertEquals(hashQuery, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                }
+            } finally {
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(isHashJoinGroupByEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testSingleAllocationAndCompactMappingBoundaries() throws Exception {
+        assertMemoryLeak(() -> {
+            final int wideColumnCount = 2_000;
+            // Shapes that must allocate columnToKeyIndex exactly once (no Arrays.copyOf resize).
+            final int[] n64WideWithDup = new int[64];
+            for (int i = 0; i < 63; i++) {
+                n64WideWithDup[i] = i * 20;
+            }
+            n64WideWithDup[63] = 20;
+
+            final int[] n80InWindowWithDups = new int[80];
+            for (int i = 0; i < 80; i++) {
+                n80InWindowWithDups[i] = 128 + (i % 64);
+            }
+
+            final int[][] singleAllocCases = {
+                    {0, 0},
+                    {1_999, 1_999},
+                    {0, 63, 0, 63},
+                    {63, 62, 0, 63, 0},
+                    {0, 64, 1_500, 0, 64, 1_500},
+                    {64, 0, 64},
+                    n64WideWithDup,
+                    n80InWindowWithDups
+            };
+
+            try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                final ThreadMXBean bean = scope.getBean();
+                final long tid = Thread.currentThread().threadId();
+                // Warm up constructor and DirectIntIntPagedMap classloading.
+                for (int w = 0; w < 5; w++) {
+                    try (SymbolTranslatingRecord ignored = new SymbolTranslatingRecord(configuration, wideColumnCount, new int[]{0, 0}, new int[]{0, 1})) {
+                        Assert.assertNotNull(ignored);
+                    }
+                }
+                for (int[] masterCols : singleAllocCases) {
+                    final int k = masterCols.length;
+                    final int[] slaveCols = new int[k];
+                    final int[] distinctMasterCols = new int[k];
+                    for (int i = 0; i < k; i++) {
+                        slaveCols[i] = i;
+                        distinctMasterCols[i] = i;
+                    }
+                    final long distinctBefore = bean.getThreadAllocatedBytes(tid);
+                    try (SymbolTranslatingRecord distinctRec = new SymbolTranslatingRecord(configuration, wideColumnCount, distinctMasterCols, slaveCols)) {
+                        Assert.assertNotNull(distinctRec);
+                    }
+                    final long distinctAlloc = bean.getThreadAllocatedBytes(tid) - distinctBefore;
+
+                    final long repeatBefore = bean.getThreadAllocatedBytes(tid);
+                    try (SymbolTranslatingRecord repeatRec = new SymbolTranslatingRecord(configuration, wideColumnCount, masterCols, slaveCols)) {
+                        final long repeatAlloc = bean.getThreadAllocatedBytes(tid) - repeatBefore;
+                        // Extra slots add at most k * Integer.BYTES (+ alignment), never a full int[wideColumnCount] copy.
+                        final long maxExpectedDelta = (long) k * Integer.BYTES + 64;
+                        Assert.assertTrue(
+                                "double allocation for k=" + k + ": repeat=" + repeatAlloc + ", distinct=" + distinctAlloc,
+                                repeatAlloc - distinctAlloc <= maxExpectedDelta
+                        );
+                        assertExactMapping(wideColumnCount, masterCols, repeatRec);
+                    }
+                }
+            }
+
+            // Edge cases and linear fallback (n > 64 spanning > 64 columns, with and without repeats).
+            final int[] n65WideDistinct = new int[65];
+            final int[] n65WideWithDups = new int[65];
+            for (int i = 0; i < 65; i++) {
+                n65WideDistinct[i] = i * 20;
+                n65WideWithDups[i] = i < 63 ? i * 20 : (i == 63 ? 0 : 62 * 20);
+            }
+            final int[][] boundaryCases = {
+                    {},
+                    {4},
+                    {0, 64},
+                    {63, 0},
+                    n65WideDistinct,
+                    n65WideWithDups
+            };
+            for (int[] masterCols : boundaryCases) {
+                final int[] slaveCols = new int[masterCols.length];
+                for (int i = 0; i < slaveCols.length; i++) {
+                    slaveCols[i] = i;
+                }
+                final int colCount = masterCols.length <= 1 ? 5 : wideColumnCount;
+                try (SymbolTranslatingRecord rec = new SymbolTranslatingRecord(configuration, colCount, masterCols, slaveCols)) {
+                    assertExactMapping(colCount, masterCols, rec);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testTimeSeriesJoinsReleaseCachesOnCursorClose() throws Exception {
         assertMemoryLeak(() -> {
             createTables(engine, sqlExecutionContext);
@@ -536,6 +810,113 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
                 );
             }
         });
+    }
+
+    private static void assertExactMapping(int masterColumnCount, int[] masterCols, SymbolTranslatingRecord record) {
+        final int[] expected = new int[masterColumnCount + masterCols.length];
+        Arrays.fill(expected, -1);
+        int nextSynthetic = masterColumnCount;
+        for (int i = 0; i < masterCols.length; i++) {
+            final int col = masterCols[i];
+            if (expected[col] < 0) {
+                expected[col] = i;
+            } else {
+                expected[nextSynthetic++] = i;
+            }
+        }
+        final int expectedLen = nextSynthetic;
+        final SymbolTableSource masterSrc = new SymbolTableSource() {
+            @Override
+            public SymbolTable getSymbolTable(int col) {
+                return newSymbolTable(col);
+            }
+
+            @Override
+            public SymbolTable newSymbolTable(int col) {
+                return new SymbolTable() {
+                    @Override
+                    public CharSequence valueBOf(int key) {
+                        return Integer.toString(key);
+                    }
+
+                    @Override
+                    public CharSequence valueOf(int key) {
+                        return Integer.toString(key);
+                    }
+                };
+            }
+        };
+        final SymbolTableSource slaveSrc = new SymbolTableSource() {
+            @Override
+            public SymbolTable getSymbolTable(int slaveCol) {
+                return newSymbolTable(slaveCol);
+            }
+
+            @Override
+            public SymbolTable newSymbolTable(int slaveCol) {
+                return new StaticSymbolTable() {
+                    @Override
+                    public boolean containsNullValue() {
+                        return false;
+                    }
+
+                    @Override
+                    public int getSymbolCount() {
+                        return 0;
+                    }
+
+                    @Override
+                    public int keyOf(CharSequence value) {
+                        // Encode slaveCol (= key index i) into the returned symbol key so each slot is distinct.
+                        return 10_000 + slaveCol;
+                    }
+
+                    @Override
+                    public CharSequence valueBOf(int key) {
+                        return null;
+                    }
+
+                    @Override
+                    public CharSequence valueOf(int key) {
+                        return null;
+                    }
+                };
+            }
+        };
+        record.initSources(masterSrc, slaveSrc);
+        record.of(new Record() {
+            @Override
+            public int getInt(int col) {
+                return col;
+            }
+        });
+        for (int col = 0; col < expectedLen; col++) {
+            final int expectedValue = expected[col] >= 0 ? 10_000 + expected[col] : col;
+            Assert.assertEquals("col=" + col, expectedValue, record.getInt(col));
+        }
+        try {
+            record.getInt(expectedLen);
+            Assert.fail("expected ArrayIndexOutOfBoundsException at " + expectedLen);
+        } catch (ArrayIndexOutOfBoundsException ignored) {
+        }
+    }
+
+    private static long measureCompileAllocation(SqlCompiler compiler, SqlExecutionContext ctx, String query) throws Exception {
+        for (int i = 0; i < 3; i++) {
+            try (RecordCursorFactory warmup = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                Assert.assertNotNull(warmup);
+            }
+        }
+        try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+            final ThreadMXBean bean = scope.getBean();
+            final long tid = Thread.currentThread().threadId();
+            final long before = bean.getThreadAllocatedBytes(tid);
+            try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                final long allocated = bean.getThreadAllocatedBytes(tid) - before;
+                TestUtils.assertFactoryInTree(factory, AsyncHorizonJoinProjectionRecordCursorFactory.class, query);
+                return allocated;
+            }
+        }
     }
 
     private static void createTables(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws Exception {

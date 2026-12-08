@@ -2256,27 +2256,25 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     // Registers (masterColIndex, slaveColIndex) once per distinct pair and returns the column index
     // that master key copiers read through: masterColIndex for the first slave column paired with it,
-    // and the next sequential synthetic index starting at masterColumnCount for each additional slave
-    // column. SymbolTranslatingRecord derives the exact same lookup index sequence from masterCols.
+    // and nextSyntheticCol for each additional slave column. Callers start nextSyntheticCol at
+    // masterColumnCount and increment it when this method returns nextSyntheticCol.
+    // SymbolTranslatingRecord derives the exact same lookup index sequence from masterCols.
     private static int registerMasterSymbolKey(
             int masterColIndex,
             int slaveColIndex,
-            int masterColumnCount,
+            int nextSyntheticCol,
             IntList masterCols,
             IntList slaveCols,
             IntList lookupCols
     ) {
+        assert masterColIndex >= 0 && masterColIndex < nextSyntheticCol;
         boolean isMasterSeen = false;
-        int nextSyntheticCol = masterColumnCount;
         for (int i = 0, n = masterCols.size(); i < n; i++) {
             if (masterCols.getQuick(i) == masterColIndex) {
                 if (slaveCols.getQuick(i) == slaveColIndex) {
                     return lookupCols.getQuick(i);
                 }
                 isMasterSeen = true;
-            }
-            if (lookupCols.getQuick(i) >= masterColumnCount) {
-                nextSyntheticCol++;
             }
         }
         final int lookupCol = isMasterSeen ? nextSyntheticCol : masterColIndex;
@@ -2469,6 +2467,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                  IQueryModel.JOIN_LT, IQueryModel.JOIN_WINDOW, IQueryModel.JOIN_CROSS -> true;
             default -> false;
         };
+    }
+
+    // Records (masterColIndex, slaveColIndex) once per distinct pair for hash joins, which
+    // filterSymbolIdKeys() restricts to one partner per column so synthetic slots never exist.
+    private static void addUniqueSymbolKeyPair(
+            IntList masterSymbolKeyCols,
+            IntList slaveSymbolKeyCols,
+            int masterColIndex,
+            int slaveColIndex
+    ) {
+        for (int i = 0, n = masterSymbolKeyCols.size(); i < n; i++) {
+            if (masterSymbolKeyCols.getQuick(i) == masterColIndex) {
+                assert slaveSymbolKeyCols.getQuick(i) == slaveColIndex;
+                return;
+            }
+        }
+        masterSymbolKeyCols.add(masterColIndex);
+        slaveSymbolKeyCols.add(slaveColIndex);
     }
 
     // Drops symbol-id encoding only for the connected components of key positions that cannot compare
@@ -5368,10 +5384,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
         }
         filterSymbolIdKeys(listColumnFilterA, listColumnFilterB, symbolIdKeys, symbolIdKeyGroups, disqualifiedSymbolIdGroups, isSlaveTranslated);
-        final int masterColumnCount = masterMetadata.getColumnCount();
+        int nextSyntheticCol = masterMetadata.getColumnCount();
         tempMasterSymbolKeyCols.clear();
         tempSlaveSymbolKeyCols.clear();
-        tempMasterKeyLookupCols.clear();
+        if (!isSlaveTranslated) {
+            tempMasterKeyLookupCols.clear();
+        }
         for (int k = 0, m = listColumnFilterA.getColumnCount(); k < m; k++) {
             if (symbolIdKeys.get(k)) {
                 final int slaveColIndex = listColumnFilterA.getColumnIndexFactored(k);
@@ -5379,17 +5397,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 assert !writeStringAsVarcharA.get(slaveColIndex) && !writeStringAsVarcharB.get(masterColIndex);
                 // This is a non-self-join SYMBOL-SYMBOL pair currently using string comparison
                 keyTypes.set(k, ColumnType.INT);
-                final int masterKeyColIndex = registerMasterSymbolKey(
-                        masterColIndex,
-                        slaveColIndex,
-                        masterColumnCount,
-                        tempMasterSymbolKeyCols,
-                        tempSlaveSymbolKeyCols,
-                        tempMasterKeyLookupCols
-                );
-                assert !isSlaveTranslated || masterKeyColIndex == masterColIndex;
-                if (masterKeyColIndex != masterColIndex) {
-                    listColumnFilterB.setQuick(k, masterKeyColIndex + 1);
+                if (isSlaveTranslated) {
+                    addUniqueSymbolKeyPair(tempMasterSymbolKeyCols, tempSlaveSymbolKeyCols, masterColIndex, slaveColIndex);
+                } else {
+                    final int masterKeyColIndex = registerMasterSymbolKey(
+                            masterColIndex,
+                            slaveColIndex,
+                            nextSyntheticCol,
+                            tempMasterSymbolKeyCols,
+                            tempSlaveSymbolKeyCols,
+                            tempMasterKeyLookupCols
+                    );
+                    if (masterKeyColIndex != masterColIndex) {
+                        if (masterKeyColIndex == nextSyntheticCol) {
+                            nextSyntheticCol++;
+                        }
+                        listColumnFilterB.setQuick(k, masterKeyColIndex + 1);
+                    }
                 }
             }
         }
@@ -19815,7 +19839,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         );
         validateRepeatedKeyColumnTypes(asOfJoinContext, asOfJoinKeyTypes, slaveKeyColumnFilter, masterKeyColumnFilter);
 
-        final int masterColumnCount = masterMetadata.getColumnCount();
+        int nextSyntheticCol = masterMetadata.getColumnCount();
         tempMasterSymbolKeyCols.clear();
         tempSlaveSymbolKeyCols.clear();
         tempMasterKeyLookupCols.clear();
@@ -19827,12 +19851,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final int masterKeyColIndex = registerMasterSymbolKey(
                         columnIndexB,
                         columnIndexA,
-                        masterColumnCount,
+                        nextSyntheticCol,
                         tempMasterSymbolKeyCols,
                         tempSlaveSymbolKeyCols,
                         tempMasterKeyLookupCols
                 );
                 if (masterKeyColIndex != columnIndexB) {
+                    if (masterKeyColIndex == nextSyntheticCol) {
+                        nextSyntheticCol++;
+                    }
                     masterKeyColumnFilter.setQuick(k, masterKeyColIndex + 1);
                 }
             }
