@@ -1794,9 +1794,12 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
      * a pre-first-refresh backfill becomes durable: a plain user {@code DATA} txn carries no mat-view
      * state, so neither the WAL event nor the refresh-driven state writes capture the frontier.
      * <p>
-     * Reads the existing state file first (preserving the refresh state + invalidation reason) and
-     * rewrites it with the bumped frontier; when no state file exists yet (never refreshed, never
-     * invalidated -> not invalid) it writes a default record carrying just the frozen-zone fields.
+     * Reads the existing committed state file first (preserving the refresh state + invalidation reason) and
+     * rewrites it with the bumped frontier; when no state file exists yet or {@code _mv.s} holds no committed block
+     * (0-byte or {@code version == 0} left by a failed first write), treats the file as absent and writes a default
+     * record carrying just the frozen-zone fields. Read or write failures on an existing committed or corrupted
+     * {@code _mv.s} propagate to the caller so the pre-commit gate aborts and suspends WAL before unprotected backfill
+     * rows commit, while the post-commit caller catches {@link CairoException}.
      * No-op when neither has advanced, so refresh-only workloads pay nothing. The rewrite keeps the larger of the
      * file's records and the new ones, see {@link #readMatViewStateFile(Path, TableToken)}. A view without live state
      * persists the records that the last {@link #reconstructBackfillFrontier} call read, and writes no boundary floor:
@@ -1831,19 +1834,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         boolean haveExisting = false;
         if (config.getFilesFacade().exists(statePath)) {
             try {
-                matViewStateBlockReader.of(statePath);
-                matViewStateReader.of(matViewStateBlockReader, viewToken);
-                haveExisting = true;
-            } catch (Throwable th) {
-                // The state file exists but could not be read (corruption, or a concurrent
-                // writer mid-rewrite). Skip this persist rather than overwrite the file with
-                // default refresh fields -- that would discard the existing refresh state and
-                // invalidation reason. The next accepted backfill retries; the in-memory
-                // frontier is unaffected, so no protection is lost in this process.
-                LOG.error().$("could not read materialized view state for backfill-frontier persist; skipping to avoid clobbering [view=").$(viewToken)
-                        .$(", msg=").$safe(th.getMessage())
-                        .I$();
-                return;
+                if (matViewStateBlockReader.ofCommitted(statePath)) {
+                    matViewStateReader.of(matViewStateBlockReader, viewToken);
+                    haveExisting = true;
+                }
             } finally {
                 matViewStateBlockReader.close();
             }
