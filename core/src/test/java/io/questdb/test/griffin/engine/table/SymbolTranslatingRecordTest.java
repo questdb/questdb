@@ -387,6 +387,104 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompactSequentialSyntheticIndices() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE m_synth (
+                        pad0 INT,
+                        s_a SYMBOL,
+                        pad2 INT,
+                        s_b SYMBOL,
+                        pad4 INT
+                    )
+                    """);
+            execute("""
+                    INSERT INTO m_synth VALUES
+                        (10, 'alpha', 20, 'beta', 30),
+                        (11, NULL, 21, 'missing', 31)
+                    """);
+            execute("""
+                    CREATE TABLE s_synth (
+                        t0 SYMBOL,
+                        t1 SYMBOL,
+                        t2 SYMBOL
+                    )
+                    """);
+            // Assign distinct symbol IDs per slave column for 'alpha' and 'beta'.
+            execute("""
+                    INSERT INTO s_synth VALUES
+                        ('z0', 'beta', 'y0'),
+                        ('beta', 'y1', 'y2'),
+                        ('alpha', 'alpha', 'beta')
+                    """);
+            final int masterColumnCount = 5;
+            // Interleaved real master indices -> lookup indices:
+            //   i=0: s_b (3) -> t0 (0) at col 3
+            //   i=1: s_b (3) -> t1 (1) at synthetic col 5
+            //   i=2: s_a (1) -> t0 (0) at col 1
+            //   i=3: s_b (3) -> t2 (2) at synthetic col 6
+            //   i=4: s_a (1) -> t1 (1) at synthetic col 7
+            final int[] masterCols = {3, 3, 1, 3, 1};
+            final int[] slaveCols = {0, 1, 0, 2, 1};
+            try (
+                    RecordCursorFactory masterFactory = select("m_synth");
+                    RecordCursorFactory slaveFactory = select("s_synth");
+                    RecordCursor masterCursor = masterFactory.getCursor(sqlExecutionContext);
+                    RecordCursor slaveCursor = slaveFactory.getCursor(sqlExecutionContext);
+                    SymbolTranslatingRecord record = new SymbolTranslatingRecord(
+                            configuration,
+                            masterColumnCount,
+                            masterCols,
+                            slaveCols
+                    )
+            ) {
+                record.initSources(masterCursor, slaveCursor);
+                final Record base = masterCursor.getRecord();
+                record.of(base);
+
+                final StaticSymbolTable t0 = (StaticSymbolTable) slaveCursor.getSymbolTable(0);
+                final StaticSymbolTable t1 = (StaticSymbolTable) slaveCursor.getSymbolTable(1);
+                final StaticSymbolTable t2 = (StaticSymbolTable) slaveCursor.getSymbolTable(2);
+
+                Assert.assertTrue(masterCursor.hasNext());
+                record.resetNonExistentKeyFlag();
+                // Non-key columns pass straight through.
+                Assert.assertEquals(10, record.getInt(0));
+                Assert.assertEquals(20, record.getInt(2));
+                Assert.assertEquals(30, record.getInt(4));
+                // Translated key columns use compact sequential indices 5, 6, 7.
+                Assert.assertEquals(t0.keyOf("beta"), record.getInt(3));
+                Assert.assertEquals(t1.keyOf("beta"), record.getInt(5));
+                Assert.assertEquals(t0.keyOf("alpha"), record.getInt(1));
+                Assert.assertEquals(t2.keyOf("beta"), record.getInt(6));
+                Assert.assertEquals(t1.keyOf("alpha"), record.getInt(7));
+                Assert.assertFalse(record.hadNonExistentKey());
+                Assert.assertFalse(record.hasNonExistentKey());
+
+                // Lookup table ends at masterColumnCount + extraCount (5 + 3 = 8), not sparse 3 + 2 * 5 + 1 = 14.
+                try {
+                    record.getInt(8);
+                    Assert.fail("expected ArrayIndexOutOfBoundsException at compact bound 8");
+                } catch (ArrayIndexOutOfBoundsException ignored) {
+                }
+
+                // Row 2: NULL passes through without setting hadNonExistentKey; 'missing' returns VALUE_NOT_FOUND.
+                Assert.assertTrue(masterCursor.hasNext());
+                record.resetNonExistentKeyFlag();
+                Assert.assertEquals(SymbolTable.VALUE_IS_NULL, record.getInt(1));
+                Assert.assertEquals(SymbolTable.VALUE_IS_NULL, record.getInt(7));
+                Assert.assertFalse(record.hadNonExistentKey());
+                Assert.assertEquals(SymbolTable.VALUE_NOT_FOUND, record.getInt(3));
+                Assert.assertEquals(SymbolTable.VALUE_NOT_FOUND, record.getInt(5));
+                Assert.assertEquals(SymbolTable.VALUE_NOT_FOUND, record.getInt(6));
+                Assert.assertTrue(record.hadNonExistentKey());
+                Assert.assertTrue(record.hasNonExistentKey());
+                Assert.assertFalse(masterCursor.hasNext());
+            }
+        });
+    }
+
+    @Test
     public void testTimeSeriesJoinsReleaseCachesOnCursorClose() throws Exception {
         assertMemoryLeak(() -> {
             createTables(engine, sqlExecutionContext);

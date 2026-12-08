@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
@@ -3298,6 +3299,83 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             7\t7
                             8\t7
                             """);
+        });
+    }
+
+    @Test
+    public void testWideMultiPartnerSymbolKeysCompactIndices() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_wide_sym (ts TIMESTAMP, sym SYMBOL, other_sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            // Row 0 assigns sym('x')=0 and other_sym('y')=0 so rows 1..2 hold 'y' with differing raw IDs (1 vs 0).
+            execute("""
+                    INSERT INTO t_wide_sym VALUES
+                        ('2025-01-01T00:00:00.000000Z', 'x', 'y'),
+                        ('2025-01-01T00:01:00.000000Z', 'y', 'y'),
+                        ('2025-01-01T00:02:00.000000Z', 'y', 'y'),
+                        ('2025-01-01T00:03:00.000000Z', NULL, NULL)
+                    """);
+
+            // Mixed-case C=2_000 with P=33 (old sparse index 65_999 -> wrapped +463) and P=43 (85_999 -> +20_463),
+            // with shared slave key s.s0 positioned last after right-to-left AND processing.
+            // Keep SELECT s.ts, m.* outermost so column pruning retains all 2_000 master columns.
+            for (int p : new int[]{33, 43}) {
+                final StringBuilder sql = new StringBuilder();
+                sql.append("SELECT s.ts sts, m.* FROM (SELECT ts");
+                for (int i = 1; i < 1998; i++) {
+                    sql.append(", other_sym c").append(i);
+                }
+                sql.append(", other_sym, sym symkeyname FROM t_wide_sym) m ASOF JOIN (SELECT ts");
+                for (int i = 0; i < p; i++) {
+                    sql.append(", sym s").append(i);
+                }
+                sql.append(" FROM t_wide_sym) s ON (");
+                for (int i = 0; i < p; i++) {
+                    if (i > 0) {
+                        sql.append(" AND ");
+                    }
+                    final String variant = symbolCaseVariant("symkeyname", i);
+                    if (i == 0) {
+                        sql.append("m.").append(variant).append(" = s.s0 AND m.other_sym = s.s0");
+                    } else {
+                        sql.append("m.").append(variant).append(" = s.s").append(i);
+                    }
+                }
+                sql.append(')');
+                assertWideJoinMatches(sql.toString(), 2_001, 4, 3, "symbolKeyJoin: true", "sharedKeyCheck: true");
+            }
+
+            // Pure-lowercase interleaved pairs on ASOF and LT joins:
+            // C=500, P=66 (old sparse index 32_999 -> -32_537) and C=2_000, P=17 (33_999 -> -31_537).
+            for (int[] cp : new int[][]{{500, 66}, {2_000, 17}}) {
+                final int colCount = cp[0];
+                final int p = cp[1];
+                for (boolean isLt : new boolean[]{false, true}) {
+                    final StringBuilder sql = new StringBuilder();
+                    sql.append("SELECT s.ts sts, m.* FROM (SELECT ts");
+                    for (int i = 0; i < p; i++) {
+                        sql.append(", sym k").append(i);
+                    }
+                    for (int i = p + 1; i < colCount - 1; i++) {
+                        sql.append(", other_sym c").append(i);
+                    }
+                    sql.append(", sym symkeyname FROM t_wide_sym) m ")
+                            .append(isLt ? "LT JOIN" : "ASOF JOIN")
+                            .append(" (SELECT ts");
+                    for (int i = 0; i < p; i++) {
+                        sql.append(", sym s").append(i);
+                    }
+                    sql.append(" FROM t_wide_sym) s ON (");
+                    for (int i = 0; i < p; i++) {
+                        if (i > 0) {
+                            sql.append(" AND ");
+                        }
+                        sql.append("m.k").append(i).append(" = s.s").append(i)
+                                .append(" AND m.symkeyname = s.s").append(i);
+                    }
+                    sql.append(')');
+                    assertWideJoinMatches(sql.toString(), colCount + 1, 4, isLt ? 1 : 4, "symbolKeyJoin: true");
+                }
+            }
         });
     }
 
@@ -9082,6 +9160,46 @@ public class AsOfJoinTest extends AbstractCairoTest {
                 """;
         final int header = asOfRows.indexOf('\n') + 1;
         return asOfRows.substring(0, header) + rightRows + asOfRows.substring(header);
+    }
+
+    private static String symbolCaseVariant(String base, int mask) {
+        final char[] chars = base.toCharArray();
+        for (int i = 0; i < chars.length; i++) {
+            if (((mask >>> i) & 1) != 0) {
+                chars[i] = Character.toUpperCase(chars[i]);
+            }
+        }
+        return new String(chars);
+    }
+
+    private void assertWideJoinMatches(
+            String sql,
+            int expectedColCount,
+            int expectedRows,
+            int expectedMatched,
+            String... expectedPlanFragments
+    ) throws Exception {
+        assertQuery(sql).noLeakCheck().assertsPlanContaining(expectedPlanFragments);
+        try (
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            Assert.assertEquals(expectedColCount, factory.getMetadata().getColumnCount());
+            final Record record = cursor.getRecord();
+            for (int pass = 0; pass < 2; pass++) {
+                cursor.toTop();
+                int rows = 0;
+                int matched = 0;
+                while (cursor.hasNext()) {
+                    rows++;
+                    if (record.getTimestamp(0) != Numbers.LONG_NULL) {
+                        matched++;
+                    }
+                }
+                Assert.assertEquals("pass=" + pass, expectedRows, rows);
+                Assert.assertEquals("pass=" + pass, expectedMatched, matched);
+            }
+        }
     }
 
     private void assertAlgoAndResult(String queryBody, String hint, String expectedAlgo, String expectedResult) throws Exception {

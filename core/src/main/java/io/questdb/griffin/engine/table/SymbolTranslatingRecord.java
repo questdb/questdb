@@ -81,11 +81,12 @@ public class SymbolTranslatingRecord extends DelegatingRecord implements QuietCl
     private static final int NO_ENTRY_VALUE = -1;
     // Closed until initSources() opens them; close() releases their native memory.
     private final ObjList<DirectIntIntPagedMap> caches;
-    // Maps column index to cache/symbol table array index; -1 for non-symbol columns.
-    // Sized to the total number of master columns, so no bounds check is needed.
+    // Maps column index (and sequential synthetic indices starting at masterColumnCount for repeat
+    // translations of a master column) to cache/symbol table array index; -1 for non-symbol columns.
     private final int[] columnToKeyIndex;
     private final CairoConfiguration configuration;
-    // Master column indices for symbol key columns, used for symbol table source lookups.
+    private final boolean isReconfigurable;
+    // Real master column indices (< masterColumnCount) for symbol key columns.
     private final int[] masterColumnIndices;
     private final SymbolTable[] masterSymbolTableCache;
     // Slave column indices for symbol key columns, used for symbol table source lookups.
@@ -106,18 +107,18 @@ public class SymbolTranslatingRecord extends DelegatingRecord implements QuietCl
         this.masterColumnIndices = new int[joinKeyCount];
         this.slaveColumnIndices = new int[joinKeyCount];
         this.columnToKeyIndex = new int[maxColumnCount];
+        this.isReconfigurable = true;
         Arrays.fill(this.columnToKeyIndex, -1);
     }
 
     /**
      * @param configuration                configuration that provides the max cache size
      * @param masterColumnCount            total number of columns in the master record metadata
-     * @param masterSymbolKeyColumnIndices the column indices that the key copiers read the master symbol key
-     *                                     columns through. A master column that keys against several slave
-     *                                     columns translates through the symbol table of each of them: the key
-     *                                     copiers read it through the column index plus a multiple of
-     *                                     masterColumnCount for every slave column but the first, see
-     *                                     SqlCodeGenerator.convertSymbolJoinKeysToInt()
+     * @param masterSymbolKeyColumnIndices real master column indices ({@code < masterColumnCount}) for symbol key
+     *                                     columns used in the join. The first entry for a master column maps directly
+     *                                     to its column index; each subsequent entry for a master column maps to the
+     *                                     next sequential synthetic index starting at {@code masterColumnCount},
+     *                                     matching {@code SqlCodeGenerator.registerMasterSymbolKey()}.
      * @param slaveSymbolKeyColumnIndices  slave column indices for symbol key columns used in join
      */
     public SymbolTranslatingRecord(
@@ -131,19 +132,48 @@ public class SymbolTranslatingRecord extends DelegatingRecord implements QuietCl
         this.caches = newCaches(joinColumnCount);
         this.masterSymbolTableCache = new SymbolTable[joinColumnCount];
         this.slaveSymbolTableCache = new StaticSymbolTable[joinColumnCount];
-        this.masterColumnIndices = new int[joinColumnCount];
+        this.masterColumnIndices = masterSymbolKeyColumnIndices;
         this.slaveColumnIndices = slaveSymbolKeyColumnIndices;
+        this.isReconfigurable = false;
 
-        int keyColumnIndexBound = masterColumnCount;
+        int[] map = new int[masterColumnCount];
+        Arrays.fill(map, -1);
+        int extraCount = 0;
         for (int i = 0; i < joinColumnCount; i++) {
-            masterColumnIndices[i] = masterSymbolKeyColumnIndices[i] % masterColumnCount;
-            keyColumnIndexBound = Math.max(keyColumnIndexBound, masterSymbolKeyColumnIndices[i] + 1);
+            final int col = masterSymbolKeyColumnIndices[i];
+            assert col >= 0 && col < masterColumnCount;
+            if (map[col] < 0) {
+                map[col] = i;
+            } else {
+                extraCount++;
+            }
         }
-        columnToKeyIndex = new int[keyColumnIndexBound];
-        Arrays.fill(columnToKeyIndex, -1);
-        for (int i = 0; i < joinColumnCount; i++) {
-            columnToKeyIndex[masterSymbolKeyColumnIndices[i]] = i;
+        if (extraCount > 0) {
+            map = Arrays.copyOf(map, masterColumnCount + extraCount);
+            int nextSynthetic = masterColumnCount;
+            for (int i = 0; i < joinColumnCount; i++) {
+                if (map[masterSymbolKeyColumnIndices[i]] != i) {
+                    map[nextSynthetic++] = i;
+                }
+            }
+            assert nextSynthetic == map.length;
         }
+        this.columnToKeyIndex = map;
+    }
+
+    // Shares the read-only index lookup arrays across parallel HORIZON JOIN workers while
+    // giving each worker its own translation caches and symbol table references.
+    SymbolTranslatingRecord(SymbolTranslatingRecord prototype) {
+        assert !prototype.isReconfigurable;
+        this.configuration = prototype.configuration;
+        final int joinColumnCount = prototype.masterColumnIndices.length;
+        this.caches = newCaches(joinColumnCount);
+        this.masterSymbolTableCache = new SymbolTable[joinColumnCount];
+        this.slaveSymbolTableCache = new StaticSymbolTable[joinColumnCount];
+        this.masterColumnIndices = prototype.masterColumnIndices;
+        this.slaveColumnIndices = prototype.slaveColumnIndices;
+        this.columnToKeyIndex = prototype.columnToKeyIndex;
+        this.isReconfigurable = false;
     }
 
     /**
@@ -216,6 +246,7 @@ public class SymbolTranslatingRecord extends DelegatingRecord implements QuietCl
      */
     public void initSources(SymbolTableSource masterSource, SymbolTableSource slaveSource,
                             int[] masterCols, int[] slaveCols) {
+        assert isReconfigurable;
         reopenCaches();
         Misc.freeIfCloseable(masterSymbolTableCache);
         Misc.freeIfCloseable(slaveSymbolTableCache);

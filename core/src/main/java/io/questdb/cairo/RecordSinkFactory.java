@@ -451,16 +451,22 @@ public class RecordSinkFactory {
 
         // Path 1: Small schema - use single-method approach
         if (estimatedSize <= methodSizeLimit) {
-            return getSingleInstanceClass(
-                    asm,
-                    columnTypes,
-                    columnFilter,
-                    keyFunctions,
-                    skewIndex,
-                    writeSymbolAsString,
-                    writeStringAsVarchar,
-                    writeTimestampAsNanos
-            );
+            try {
+                return getSingleInstanceClass(
+                        asm,
+                        columnTypes,
+                        columnFilter,
+                        keyFunctions,
+                        skewIndex,
+                        writeSymbolAsString,
+                        writeStringAsVarchar,
+                        writeTimestampAsNanos
+                );
+            } catch (BytecodeException e) {
+                // Single-sink generation hit a bytecode limit (for example, an index past Short.MAX_VALUE);
+                // signal callers to fall back to LoopingRecordSink.
+                return null;
+            }
         }
 
         // Path 2: Large schema with chunking enabled

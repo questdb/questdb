@@ -247,7 +247,7 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                 this.ownerSymbolTranslatingRecord = new SymbolTranslatingRecord(configuration, masterColumnCount, masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices);
                 this.perWorkerSymbolTranslatingRecords = new ObjList<>(workerCount);
                 for (int i = 0; i < workerCount; i++) {
-                    perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(configuration, masterColumnCount, masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices));
+                    perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(ownerSymbolTranslatingRecord));
                 }
             } else {
                 this.ownerSymbolTranslatingRecord = null;

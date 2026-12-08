@@ -31,6 +31,7 @@ import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.test.TestWorkerCloneFunctionFactory;
@@ -3706,6 +3707,147 @@ public class HorizonJoinTest extends AbstractCairoTest {
             setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, RecordSinkFactory.SINK_TYPE_LOOPING);
             assertSymbolIdKeyRows("t.s1 = p.s AND t.S1 = p.a", twoPartnerExpected);
             assertSymbolIdKeys("t.s1 = p.s AND t.S1 = p.a", true);
+        });
+    }
+
+    @Test
+    public void testHorizonJoinWideMultiPartnerSymbolKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 2);
+            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
+            final WorkerPool pool = new TestWorkerPool(4);
+            executeWithPool(
+                    pool,
+                    (poolEngine, _, poolCtx) -> {
+                        poolEngine.execute(
+                                "CREATE TABLE t_wide_hz (ts " + leftTableTimestampType.getTypeName() + ", sym SYMBOL, other_sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY",
+                                poolCtx
+                        );
+                        // Row 0 assigns sym('x')=0 and other_sym('y')=0 so rows 1..2 hold 'y' with differing raw IDs (1 vs 0).
+                        poolEngine.execute(
+                                """
+                                        INSERT INTO t_wide_hz VALUES
+                                            ('2025-01-01T00:00:00.000000Z', 'x', 'y'),
+                                            ('2025-01-01T00:01:00.000000Z', 'y', 'y'),
+                                            ('2025-01-01T00:02:00.000000Z', 'y', 'y'),
+                                            ('2025-01-01T00:03:00.000000Z', NULL, NULL),
+                                            ('2025-01-01T00:04:00.000000Z', 'y', 'y'),
+                                            ('2025-01-01T00:05:00.000000Z', 'x', 'y'),
+                                            ('2025-01-01T00:06:00.000000Z', 'y', 'y'),
+                                            ('2025-01-01T00:07:00.000000Z', NULL, NULL)
+                                        """,
+                                poolCtx
+                        );
+                        drainWalQueue(poolEngine);
+
+                        final String expected = """
+                                matched\ttotal\tx
+                                6\t8\ty
+                                """;
+                        // C=2_000, P=33 (old sparse index 65_999 -> +463) and P=43 (85_999 -> +20_463, SIGSEGV without -ea).
+                        for (int p : new int[]{33, 43}) {
+                            final StringBuilder sql = new StringBuilder("SELECT count(s0.ts) matched, count() total, first(coalesce(m.c1");
+                            for (int i = 2; i < 1998; i++) {
+                                sql.append(", m.c").append(i);
+                            }
+                            sql.append(")) x FROM (SELECT ts");
+                            for (int i = 1; i < 1998; i++) {
+                                sql.append(", other_sym c").append(i);
+                            }
+                            sql.append(", other_sym, sym symkeyname FROM t_wide_hz) m HORIZON JOIN (SELECT ts");
+                            for (int i = 0; i < p; i++) {
+                                sql.append(", sym s").append(i);
+                            }
+                            sql.append(" FROM t_wide_hz) s0 ON (");
+                            for (int i = 0; i < p; i++) {
+                                if (i > 0) {
+                                    sql.append(" AND ");
+                                }
+                                final char[] chars = "symkeyname".toCharArray();
+                                for (int b = 0; b < chars.length; b++) {
+                                    if (((i >>> b) & 1) != 0) {
+                                        chars[b] = Character.toUpperCase(chars[b]);
+                                    }
+                                }
+                                if (i == 0) {
+                                    sql.append("m.").append(chars).append(" = s0.s0 AND m.other_sym = s0.s0");
+                                } else {
+                                    sql.append("m.").append(chars).append(" = s0.s").append(i);
+                                }
+                            }
+                            sql.append(") LIST (0s) AS h");
+                            final String query = sql.toString();
+
+                            for (boolean isParallel : new boolean[]{false, true}) {
+                                poolCtx.setParallelHorizonJoinEnabled(isParallel);
+                                assertQuery(query)
+                                        .noLeakCheck()
+                                        .withEngine(poolEngine)
+                                        .withContext(poolCtx)
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .withPlanContaining("sharedKeyCheck: true")
+                                        .returns(expected);
+                            }
+
+                            poolCtx.setParallelHorizonJoinEnabled(true);
+                            try (
+                                    SqlCompiler compiler = poolEngine.getSqlCompiler();
+                                    RecordCursorFactory factory = compiler.compile(query, poolCtx).getRecordCursorFactory()
+                            ) {
+                                final AsyncHorizonJoinNotKeyedRecordCursorFactory horizon =
+                                        findFactoryInTree(factory, AsyncHorizonJoinNotKeyedRecordCursorFactory.class);
+                                Assert.assertEquals(2_000, horizon.getBaseFactory().getMetadata().getColumnCount());
+                                Assert.assertTrue(horizon.getAtom().getMasterKeyRecord(-1, null) instanceof SymbolTranslatingRecord);
+                                Assert.assertTrue(horizon.getAtom().getMasterKeyRecord(0, null) instanceof SymbolTranslatingRecord);
+                            }
+                        }
+
+                        // Multi-slave parallel HORIZON with one keyed slave (shared mapping across 4 workers)
+                        // and one unkeyed slave (exercises both null and non-null ownerRecord branches).
+                        final StringBuilder multiSql = new StringBuilder("SELECT count(s0.ts) matched, count(s1.ts) unkeyed, first(coalesce(m.c1");
+                        for (int i = 2; i < 498; i++) {
+                            multiSql.append(", m.c").append(i);
+                        }
+                        multiSql.append(")) x FROM (SELECT ts");
+                        for (int i = 1; i < 498; i++) {
+                            multiSql.append(", other_sym c").append(i);
+                        }
+                        multiSql.append(", other_sym, sym symkeyname FROM t_wide_hz) m HORIZON JOIN (SELECT ts");
+                        for (int i = 0; i < 17; i++) {
+                            multiSql.append(", sym s").append(i);
+                        }
+                        multiSql.append(" FROM t_wide_hz) s0 ON (");
+                        for (int i = 0; i < 17; i++) {
+                            if (i > 0) {
+                                multiSql.append(" AND ");
+                            }
+                            final char[] chars = "symkeyname".toCharArray();
+                            for (int b = 0; b < chars.length; b++) {
+                                if (((i >>> b) & 1) != 0) {
+                                    chars[b] = Character.toUpperCase(chars[b]);
+                                }
+                            }
+                            if (i == 0) {
+                                multiSql.append("m.").append(chars).append(" = s0.s0 AND m.other_sym = s0.s0");
+                            } else {
+                                multiSql.append("m.").append(chars).append(" = s0.s").append(i);
+                            }
+                        }
+                        multiSql.append(") HORIZON JOIN t_wide_hz s1 LIST (0s) AS h");
+                        poolCtx.setParallelHorizonJoinEnabled(true);
+                        assertQuery(multiSql.toString())
+                                .noLeakCheck()
+                                .withEngine(poolEngine)
+                                .withContext(poolCtx)
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("""
+                                        matched\tunkeyed\tx
+                                        6\t8\ty
+                                        """);
+                    }
+            );
         });
     }
 

@@ -28,6 +28,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.LoopingRecordSink;
 import io.questdb.cairo.RecordSink;
@@ -54,6 +55,7 @@ import io.questdb.std.Long256Impl;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.ex.BytecodeException;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
@@ -1555,6 +1557,97 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
                 final boolean isMicro = (i & 1) == 0;
                 Assert.assertEquals("column=" + i + ", value=" + value, isMicro ? encodedMicro : encodedNano, written.getQuick(i));
             }
+        }
+    }
+
+    @Test
+    public void testColumnIndexExceedingShortMaxFallsBackToLooping() {
+        final ColumnTypes wideIntTypes = new ColumnTypes() {
+            @Override
+            public int getColumnCount() {
+                return 100_000;
+            }
+
+            @Override
+            public int getColumnType(int columnIndex) {
+                return ColumnType.INT;
+            }
+        };
+        final Record indexEchoRecord = new Record() {
+            @Override
+            public int getInt(int col) {
+                return col;
+            }
+        };
+
+        // Short.MAX_VALUE fits in sipush and keeps single-method bytecode generation.
+        final ListColumnFilter maxShortFilter = new ListColumnFilter();
+        maxShortFilter.add(Short.MAX_VALUE + 1);
+        final RecordSink maxShortSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                wideIntTypes,
+                maxShortFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(maxShortSink, RecordSinkFactory.SINK_TYPE_SINGLE_METHOD);
+        final IntList maxShortRead = new IntList();
+        maxShortSink.copy(indexEchoRecord, new TestRecordSink() {
+            @Override
+            public void putInt(int value) {
+                maxShortRead.add(value);
+            }
+        });
+        Assert.assertEquals(1, maxShortRead.size());
+        Assert.assertEquals(Short.MAX_VALUE, maxShortRead.getQuick(0));
+
+        // Indices past Short.MAX_VALUE fall back to LoopingRecordSink in auto and chunked modes
+        // without truncating (for example, 65_999 -> 463 or 85_999 -> 20_463).
+        final int[] wideIndices = {Short.MAX_VALUE, Short.MAX_VALUE + 1, 65_999, 85_999};
+        final ListColumnFilter wideFilter = new ListColumnFilter();
+        for (int idx : wideIndices) {
+            wideFilter.add(idx + 1);
+        }
+        for (int mode : new int[]{0, RecordSinkFactory.SINK_TYPE_CHUNKED}) {
+            final RecordSink fallbackSink = RecordSinkFactory.getInstance(
+                    copierConfiguration(mode),
+                    new BytecodeAssembler(),
+                    wideIntTypes,
+                    wideFilter,
+                    null,
+                    null,
+                    null
+            );
+            assertSinkKind(fallbackSink, RecordSinkFactory.SINK_TYPE_LOOPING);
+            final IntList actual = new IntList();
+            fallbackSink.copy(indexEchoRecord, new TestRecordSink() {
+                @Override
+                public void putInt(int value) {
+                    actual.add(value);
+                }
+            });
+            Assert.assertEquals("mode=" + mode, wideIndices.length, actual.size());
+            for (int i = 0; i < wideIndices.length; i++) {
+                Assert.assertEquals("mode=" + mode + ", i=" + i, wideIndices[i], actual.getQuick(i));
+            }
+        }
+
+        // Forced SINK_TYPE_SINGLE_METHOD still reports BytecodeException loudly.
+        try {
+            RecordSinkFactory.getInstance(
+                    copierConfiguration(RecordSinkFactory.SINK_TYPE_SINGLE_METHOD),
+                    new BytecodeAssembler(),
+                    wideIntTypes,
+                    wideFilter,
+                    null,
+                    null,
+                    null
+            );
+            Assert.fail("expected BytecodeException");
+        } catch (BytecodeException expected) {
+            Assert.assertSame(BytecodeException.INSTANCE, expected);
         }
     }
 
