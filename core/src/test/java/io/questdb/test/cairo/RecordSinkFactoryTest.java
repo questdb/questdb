@@ -1649,6 +1649,116 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         } catch (BytecodeException expected) {
             Assert.assertSame(BytecodeException.INSTANCE, expected);
         }
+
+        // Negative skewed index below Short.MIN_VALUE falls back to LoopingRecordSink.
+        final ListColumnFilter firstColFilter = new ListColumnFilter();
+        firstColFilter.add(1);
+        final IntList negativeSkew = new IntList();
+        negativeSkew.add(Short.MIN_VALUE - 1);
+        final RecordSink negativeSkewSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                wideIntTypes,
+                firstColFilter,
+                null,
+                negativeSkew,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(negativeSkewSink, RecordSinkFactory.SINK_TYPE_LOOPING);
+
+        // Skip (factor < 0) and NULL columns at indices past Short.MAX_VALUE emit no index constant
+        // and stay on the single-method bytecode sink.
+        final ColumnTypes skipAndNullTypes = new ColumnTypes() {
+            @Override
+            public int getColumnCount() {
+                return 50_000;
+            }
+
+            @Override
+            public int getColumnType(int columnIndex) {
+                return columnIndex == 40_000 ? ColumnType.NULL : ColumnType.INT;
+            }
+        };
+        final ListColumnFilter skipAndNullFilter = new ListColumnFilter();
+        skipAndNullFilter.add(-40_000);
+        skipAndNullFilter.add(40_001);
+        final RecordSink skipAndNullSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                skipAndNullTypes,
+                skipAndNullFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(skipAndNullSink, RecordSinkFactory.SINK_TYPE_SINGLE_METHOD);
+
+        // 3D+ ARRAY column type exceeds Short.MAX_VALUE; auto mode falls back to LoopingRecordSink
+        // and preserves the untruncated type argument.
+        final int array3dType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 3);
+        Assert.assertTrue(array3dType > Short.MAX_VALUE);
+        final ArrayColumnTypes array3dTypes = new ArrayColumnTypes();
+        array3dTypes.add(array3dType);
+        final RecordSink array3dSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                array3dTypes,
+                firstColFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(array3dSink, RecordSinkFactory.SINK_TYPE_LOOPING);
+        final IntList seenArrayTypes = new IntList();
+        array3dSink.copy(new Record() {
+            @Override
+            public ArrayView getArray(int col, int columnType) {
+                seenArrayTypes.add(columnType);
+                return null;
+            }
+        }, new TestRecordSink() {
+            @Override
+            public void putArray(ArrayView value) {
+            }
+        });
+        Assert.assertEquals(1, seenArrayTypes.size());
+        Assert.assertEquals(array3dType, seenArrayTypes.getQuick(0));
+
+        // 2D ARRAY column type fits in signed short and keeps single-method bytecode generation.
+        final ArrayColumnTypes array2dTypes = new ArrayColumnTypes();
+        array2dTypes.add(ColumnType.encodeArrayType(ColumnType.DOUBLE, 2));
+        final RecordSink array2dSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                array2dTypes,
+                firstColFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(array2dSink, RecordSinkFactory.SINK_TYPE_SINGLE_METHOD);
+
+        // More than Short.MAX_VALUE + 1 key functions falls back to LoopingRecordSink.
+        final int funcCount = Short.MAX_VALUE + 2;
+        final ObjList<Function> manyFunctions = new ObjList<>(funcCount);
+        final Function fn = new TestFunction(ColumnType.INT);
+        for (int i = 0; i < funcCount; i++) {
+            manyFunctions.add(fn);
+        }
+        final Class<RecordSink> manyFuncClass = RecordSinkFactory.getInstanceClass(
+                configuration,
+                new BytecodeAssembler(),
+                wideIntTypes,
+                new ListColumnFilter(),
+                manyFunctions,
+                null,
+                null,
+                null,
+                null
+        );
+        Assert.assertNull(manyFuncClass);
     }
 
     @NotNull

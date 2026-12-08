@@ -410,6 +410,17 @@ public class RecordSinkFactory {
             int methodSizeLimit
     ) {
         int copierType = configuration.getCopierType();
+        if (copierType == SINK_TYPE_LOOPING) {
+            return null;
+        }
+        // BytecodeAssembler.iconst() encodes constants via sipush (signed 16-bit); guard here
+        // so wide indices or 3D+ ARRAY column types fall back to LoopingRecordSink even under -da.
+        if (!hasOnlyShortConstants(columnTypes, columnFilter, keyFunctions, skewIndex)) {
+            if (copierType == SINK_TYPE_SINGLE_METHOD) {
+                throw BytecodeException.INSTANCE;
+            }
+            return null;
+        }
 
         // Handle forced sink types (for testing)
         switch (copierType) {
@@ -442,8 +453,6 @@ public class RecordSinkFactory {
                 // Fall through to null (looping) if chunked fails
                 LOG.info().$("forced chunked sink generation failed, falling back to looping sink [columnCount=").$(columnFilter.getColumnCount()).I$();
                 return null;
-            case SINK_TYPE_LOOPING:
-                return null;
         }
 
         // Default: auto-select based on bytecode size
@@ -451,22 +460,16 @@ public class RecordSinkFactory {
 
         // Path 1: Small schema - use single-method approach
         if (estimatedSize <= methodSizeLimit) {
-            try {
-                return getSingleInstanceClass(
-                        asm,
-                        columnTypes,
-                        columnFilter,
-                        keyFunctions,
-                        skewIndex,
-                        writeSymbolAsString,
-                        writeStringAsVarchar,
-                        writeTimestampAsNanos
-                );
-            } catch (BytecodeException e) {
-                // Single-sink generation hit a bytecode limit (for example, an index past Short.MAX_VALUE);
-                // signal callers to fall back to LoopingRecordSink.
-                return null;
-            }
+            return getSingleInstanceClass(
+                    asm,
+                    columnTypes,
+                    columnFilter,
+                    keyFunctions,
+                    skewIndex,
+                    writeSymbolAsString,
+                    writeStringAsVarchar,
+                    writeTimestampAsNanos
+            );
         }
 
         // Path 2: Large schema with chunking enabled
@@ -2392,6 +2395,38 @@ public class RecordSinkFactory {
             return src;
         }
         return skewIndex.getQuick(src);
+    }
+
+    private static boolean hasOnlyShortConstants(
+            ColumnTypes columnTypes,
+            @Transient @NotNull ColumnFilter columnFilter,
+            @Nullable ObjList<Function> keyFunctions,
+            @Transient @Nullable IntList skewIndex
+    ) {
+        if (keyFunctions != null && keyFunctions.size() - 1 > Short.MAX_VALUE) {
+            return false;
+        }
+        for (int i = 0, n = columnFilter.getColumnCount(); i < n; i++) {
+            final int rawIndex = columnFilter.getColumnIndex(i);
+            final int factor = columnFilter.getIndexFactor(rawIndex);
+            if (factor < 0) {
+                continue;
+            }
+            final int index = rawIndex * factor - 1;
+            final int type = columnTypes.getColumnType(index);
+            final int tag = ColumnType.tagOf(type);
+            if (tag == ColumnType.NULL) {
+                continue;
+            }
+            final int skewedIdx = getSkewedIndex(index, skewIndex);
+            if ((short) skewedIdx != skewedIdx) {
+                return false;
+            }
+            if (tag == ColumnType.ARRAY && (short) type != type) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
