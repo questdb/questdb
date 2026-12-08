@@ -868,7 +868,36 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("filter: k=1")
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join
+                                  condition: y.k=a.k
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: y.id=x.id
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            Hash
+                                                Async JIT Filter workers: 1
+                                                  filter: k=1
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: y
+                                    Hash
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: y.id=x.id
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: x
+                                                Hash
+                                                    Async JIT Filter workers: 1
+                                                      filter: k=1
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: y
+                            """)
                     .returns("""
                             k\tk1
                             1\t1
