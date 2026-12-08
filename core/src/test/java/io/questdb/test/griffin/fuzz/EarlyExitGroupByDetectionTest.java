@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
@@ -101,6 +102,68 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFusedEmptyInnerBuildDetection() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // l has more rows than r so BuildChoice's primary orientation builds r and alternate builds l.
+            execute("INSERT INTO l SELECT (x % 5)::INT, x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
+            execute("INSERT INTO r SELECT (x % 5)::INT, x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
+
+            // INNER JOIN with empty build via BuildChoice (alternate orientation builds empty l).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01'",
+                    true, true
+            );
+            // INNER JOIN with empty build via BuildChoice (primary orientation builds empty r).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.ts IN '2099-01-01'",
+                    true, true
+            );
+            // INNER JOIN with empty build via build-side filter (no BuildChoice).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999",
+                    true, true
+            );
+            // INNER JOIN with non-empty build: the cursor runs the probe.
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k",
+                    true, false
+            );
+            // INNER JOIN with LIMIT 0: the cursor never builds (frozen == null).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 LIMIT 0",
+                    true, false
+            );
+            // LEFT JOIN with empty build: outer join still probes, so isOuter == true -> false.
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l LEFT JOIN r ON l.k = r.k WHERE r.ts IN '2099-01-01'",
+                    true, false
+            );
+            // RIGHT JOIN with empty build: r has fewer rows than l so the planner fuses it, and the outer join still probes.
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(l.k) FROM r RIGHT JOIN l ON r.k = l.k WHERE r.ts IN '2099-01-01'",
+                    true, false
+            );
+            // Non-fused plan (plain scan).
+            assertFusedProbeSkipped(
+                    "SELECT count() FROM l",
+                    false, false
+            );
+            // Non-fused join (fused flag disabled).
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+            try {
+                assertFusedProbeSkipped(
+                        "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01'",
+                        false, false
+                );
+            } finally {
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+            }
+        });
+    }
+
+    @Test
     public void testLimitOverStreamGroupByDetection() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -145,6 +208,22 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
                     break;
                 }
             }
+        }
+    }
+
+    private void assertFusedProbeSkipped(String sql, boolean expectedFused, boolean expectedProbeSkipped) throws Exception {
+        try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+            assertEquals("fused detection for: " + sql, expectedFused, QueryRunner.factoryHasFusedHashJoin(factory));
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                // Before the first row is pulled, buildResult() has not run (frozen == null).
+                assertEquals("pre-build probe-skipped for: " + sql, false, QueryRunner.factorySkippedFusedProbe(factory));
+                while (cursor.hasNext()) {
+                    // consume
+                }
+                assertEquals("probe-skipped detection for: " + sql, expectedProbeSkipped, QueryRunner.factorySkippedFusedProbe(factory));
+            }
+            // After cursor.close(), atom.clear() clears frozen so isProbeSkipped() is false again.
+            assertEquals("post-close probe-skipped for: " + sql, false, QueryRunner.factorySkippedFusedProbe(factory));
         }
     }
 

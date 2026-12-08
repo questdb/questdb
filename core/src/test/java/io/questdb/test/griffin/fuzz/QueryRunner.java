@@ -56,6 +56,7 @@ import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.Chars;
@@ -940,6 +941,22 @@ public class QueryRunner {
                 || (o.exceptionMessage.contains("right side column") && o.exceptionMessage.contains("is of unsupported type"));
     }
 
+    /**
+     * Erroring side threw a per-row runtime cast error on a non-fused plan while the
+     * succeeding side ran a fused INNER hash join GROUP BY whose chosen build was empty.
+     * {@code AsyncHashJoinGroupByRecordCursor} skips probing when an INNER build produces
+     * zero rows ({@code !atom.isProbeNeeded()}), so a probe-side filter that throws
+     * {@link ImplicitCastException} never runs on the fused plan, whereas the ordinary plan
+     * still scans that input and throws. Requiring {@code !erroring.hasFusedHashJoin} keeps
+     * two fused runs (for example JIT on vs. JIT off) from hiding a build-side divergence.
+     */
+    private static boolean isFusedEmptyInnerBuildAsymmetry(Outcome erroring, Outcome succeeding) {
+        if (succeeding.failure != null || !succeeding.hasFusedEmptyInnerBuild || erroring.hasFusedHashJoin) {
+            return false;
+        }
+        return isPerRowRuntimeError(erroring.failure);
+    }
+
     private static boolean isUnsatisfiableShortCircuitAsymmetry(Outcome erroring, Outcome succeeding) {
         if (succeeding.failure != null || succeeding.rowsRead != 0) {
             return false;
@@ -1220,6 +1237,16 @@ public class QueryRunner {
         return false;
     }
 
+    static boolean factoryHasFusedHashJoin(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncHashJoinGroupByRecordCursorFactory
+                    || f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean factoryHasLimitOverStream(RecordCursorFactory factory) {
         boolean hasLimit = false;
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
@@ -1231,6 +1258,24 @@ public class QueryRunner {
             } else if (!(f instanceof QueryProgress || f instanceof SelectedRecordCursorFactory
                     || f instanceof VirtualRecordCursorFactory || f instanceof FilteredRecordCursorFactory)) {
                 return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Detects whether the executed fused hash join GROUP BY factory on the spine skipped probing
+     * because its INNER join build was empty. Must run while the cursor is still open, before
+     * {@code cursor.close()} clears the atom's frozen build.
+     */
+    static boolean factorySkippedFusedProbe(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; ) {
+            if (f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory choice) {
+                f = choice.isAlternateChosen() ? choice.getAlternate() : choice.getPrimary();
+            } else if (f instanceof AsyncHashJoinGroupByRecordCursorFactory fused) {
+                return fused.getAtom().isProbeSkipped();
+            } else {
+                f = f.getBaseFactory();
             }
         }
         return false;
@@ -1710,6 +1755,15 @@ public class QueryRunner {
         if (isParquetFilteredAsymmetry(a, b) || isParquetFilteredAsymmetry(b, a)) {
             return Result.skipped("parquet-filtered " + exceptionClass);
         }
+        // One side ran a fused INNER hash join GROUP BY whose chosen build was
+        // empty, so AsyncHashJoinGroupByRecordCursor skipped probing the other
+        // input (returning 0 rows for keyed GROUP BY or 1 empty-aggregate row
+        // for non-keyed GROUP BY) without evaluating a probe-side filter that
+        // throws ImplicitCastException. The non-fused side still scanned that
+        // input and threw.
+        if (isFusedEmptyInnerBuildAsymmetry(a, b) || isFusedEmptyInnerBuildAsymmetry(b, a)) {
+            return Result.skipped("fused-empty-inner-build " + exceptionClass);
+        }
         // One side returned an empty result, the other threw an allowlisted
         // cast error. The succeeding side's WHERE was statically
         // satisfiable-as-empty (e.g. WhereClauseParser folded a contradiction
@@ -1944,12 +1998,15 @@ public class QueryRunner {
 
     private Outcome runOnce(String sql, StringSink rows, boolean usesParquet, boolean deterministic) {
         rows.clear();
+        boolean hasFusedHashJoin = false;
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
         ) {
+            hasFusedHashJoin = factoryHasFusedHashJoin(factory);
             int rowsRead;
             boolean[] fpColumnMask;
+            boolean hasFusedEmptyInnerBuild;
             // A Parquet export asks a plan for its direction before it opens the cursor, and only once the plan answered
             // that a table scan orders its timestamp, so a hash join keeps the sides its open picks here as well.
             final int streamedTimestampDirection = verifyCursor
@@ -1972,6 +2029,7 @@ public class QueryRunner {
                 // a genuine one-unit integer divergence.
                 fpColumnMask = buildFpColumnMask(metadata, columnCount);
                 rowsRead = materialize(cursor, metadata, columnCount, rows);
+                hasFusedEmptyInnerBuild = factorySkippedFusedProbe(factory);
                 // toTop() must rewind without re-executing, and size() /
                 // calculateSize() must agree with the materialized row count.
                 // These hold for every cursor, so a violation is a real bug;
@@ -1993,23 +2051,24 @@ public class QueryRunner {
                 buildChoiceRuns++;
             }
             return Outcome.ok(rowsRead, planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+                    hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, fpColumnMask);
         } catch (CursorCheckException e) {
             throw e;
         } catch (SqlException e) {
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin);
         } catch (ImplicitCastException e) {
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin);
         } catch (NumericException e) {
             // Snapshot the flyweight message now: the thread-local instance is
             // reused and cleared, so it is unreadable by the time the oracle
             // renders the failure.
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin);
         } catch (Exception t) {
             // Errors (OOME, StackOverflow, AssertionError, VirtualMachineError) deliberately
             // propagate: catching them would let the fuzzer keep iterating in a degraded JVM.
             String msg = t.getMessage();
-            return Outcome.error(t, msg == null ? "" : msg, usesParquet);
+            return Outcome.error(t, msg == null ? "" : msg, usesParquet, hasFusedHashJoin);
         }
     }
 
@@ -2351,6 +2410,7 @@ public class QueryRunner {
             boolean hasBlockingAggregation,
             boolean usesParquet,
             boolean hasFusedHashJoin,
+            boolean hasFusedEmptyInnerBuild,
             boolean hasStreamGroupBy,
             boolean[] fpColumnMask,
             Throwable failure,
@@ -2359,15 +2419,19 @@ public class QueryRunner {
     ) {
 
         static Outcome error(Throwable t, String message, boolean usesParquet) {
-            return new Outcome(0, false, false, false, false, usesParquet, false, false, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+            return error(t, message, usesParquet, false);
+        }
+
+        static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin) {
+            return new Outcome(0, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
-        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasStreamGroupBy, fpColumnMask, null, null, null);
+        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, fpColumnMask, null, null, null);
         }
     }
 

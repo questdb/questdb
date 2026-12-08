@@ -541,6 +541,16 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     }
 
     /**
+     * True when this execution built an empty INNER hash table and therefore skipped probing; see
+     * {@link #isProbeNeeded()}. False until the cursor builds, for outer joins, and for non-empty
+     * builds.
+     */
+    @TestOnly
+    public boolean isProbeSkipped() {
+        return !isOuter && frozen != null && frozen.getRowCount() == 0;
+    }
+
+    /**
      * True when the open cursor's translation cache of the key-th SYMBOL key pair was filled from
      * the build dictionary rather than opened unresolved; see {@link SymbolKeyTranslator}. False
      * until the cursor builds, and for a factory without that many SYMBOL key pairs.
