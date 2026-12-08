@@ -920,7 +920,7 @@ public class WalTxnDetails implements QuietCloseable {
                                 WalEventCursor.RemoteDataInfo remoteDataInfo = walEventCursor.getRemoteDataInfo();
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, remoteDataInfo.getSourceTxn());
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, remoteDataInfo.getSourceEpoch());
-                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, -1);
+                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, remoteDataInfo.getSourceCommitTs());
                             } else {
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, -1);
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, -1);

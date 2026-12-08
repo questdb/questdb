@@ -544,6 +544,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                                     seqTxn,
                                                     alterOp.getRemoteSourceEpoch(),
                                                     alterOp.getRemoteSourceTxn(),
+                                                    Numbers.LONG_NULL,
                                                     writer.getFlushCommitMode()
                                             );
                                         }
@@ -1031,6 +1032,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 s,
                                 txnDetails.getMatViewRefreshTimestamp(s),
                                 txnDetails.getMatViewRefreshTxn(s),
+                                txnDetails.getMatViewPeriodHi(s),
                                 writer.getFlushCommitMode()
                         );
                         break;

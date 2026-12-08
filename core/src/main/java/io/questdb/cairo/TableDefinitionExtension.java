@@ -217,6 +217,17 @@ public interface TableDefinitionExtension {
     ) {
     }
 
+    default void onRemoteSourceTxnApplied(
+            TableToken tableToken,
+            long localSeqTxn,
+            long sourceEpoch,
+            long sourceTxn,
+            long sourceCommitTs,
+            int commitMode
+    ) {
+        onRemoteSourceTxnApplied(tableToken, localSeqTxn, sourceEpoch, sourceTxn, commitMode);
+    }
+
     /**
      * Writes the definition files of a table being created into the directory that {@code path} holds up
      * to {@code dirLen}: the engine calls it for the table directory, before {@code _txn} is written, and

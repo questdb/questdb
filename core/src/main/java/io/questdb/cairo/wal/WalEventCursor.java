@@ -720,8 +720,13 @@ public class WalEventCursor {
     }
 
     public class RemoteDataInfo extends DataInfo {
+        private long sourceCommitTs;
         private long sourceEpoch;
         private long sourceTxn;
+
+        public long getSourceCommitTs() {
+            return sourceCommitTs;
+        }
 
         public long getSourceEpoch() {
             return sourceEpoch;
@@ -736,6 +741,7 @@ public class WalEventCursor {
             super.read();
             sourceTxn = readLong();
             sourceEpoch = readLong();
+            sourceCommitTs = readLong();
         }
     }
 

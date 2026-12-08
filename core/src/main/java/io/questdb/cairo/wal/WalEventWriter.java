@@ -326,10 +326,15 @@ class WalEventWriter implements Closeable {
         eventMem.putLong(minTimestamp);
         eventMem.putLong(maxTimestamp);
         eventMem.putBool(outOfOrder);
-        if (txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.REMOTE_DATA) {
+        if (txnType == WalTxnType.MAT_VIEW_DATA) {
             assert lastRefreshBaseTxn != Numbers.LONG_NULL;
             eventMem.putLong(lastRefreshBaseTxn);
             eventMem.putLong(lastRefreshTimestamp);
+        } else if (txnType == WalTxnType.REMOTE_DATA) {
+            assert lastRefreshBaseTxn != Numbers.LONG_NULL;
+            eventMem.putLong(lastRefreshBaseTxn);
+            eventMem.putLong(lastRefreshTimestamp);
+            eventMem.putLong(lastPeriodHi);
         } else if (txnType == WalTxnType.LIVE_VIEW_DATA) {
             // Reuses the lastRefreshBaseTxn slot to carry the live view's
             // maxBaseSeqTxnInBlock (highest base sequencer txn this commit reflects).

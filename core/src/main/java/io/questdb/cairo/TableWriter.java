@@ -5196,6 +5196,90 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    public boolean removeLogicalPartitions(@NotNull LongList logicalTimestamps) {
+        if (!PartitionBy.isPartitioned(partitionBy) || logicalTimestamps.size() == 0) {
+            return false;
+        }
+
+        // commit changes, there may be uncommitted rows of any partition
+        commit();
+
+        final int partitionCount = txWriter.getPartitionCount();
+        if (partitionCount == 0) {
+            return false;
+        }
+
+        final int requestedSize = logicalTimestamps.size();
+        final LongList normalized = new LongList(requestedSize);
+        for (int i = 0; i < requestedSize; i++) {
+            normalized.add(txWriter.getLogicalPartitionTimestamp(logicalTimestamps.getQuick(i)));
+        }
+        normalized.sort();
+
+        int uniqueCount = 0;
+        for (int i = 0; i < requestedSize; i++) {
+            final long ts = normalized.getQuick(i);
+            if (uniqueCount == 0 || ts != normalized.getQuick(uniqueCount - 1)) {
+                normalized.setQuick(uniqueCount++, ts);
+            }
+        }
+        normalized.setPos(uniqueCount);
+
+        int distinctExisting = 0;
+        long prevExistingLogicalTs = Long.MIN_VALUE;
+        int reqIdx = 0;
+        final LongList matched = new LongList(Math.min(uniqueCount, partitionCount));
+        for (int i = 0; i < partitionCount; i++) {
+            final long existingLogicalTs = txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i));
+            if (distinctExisting > 0 && existingLogicalTs == prevExistingLogicalTs) {
+                continue;
+            }
+            prevExistingLogicalTs = existingLogicalTs;
+            distinctExisting++;
+
+            while (reqIdx < uniqueCount && normalized.getQuick(reqIdx) < existingLogicalTs) {
+                reqIdx++;
+            }
+            if (reqIdx < uniqueCount && normalized.getQuick(reqIdx) == existingLogicalTs) {
+                matched.add(existingLogicalTs);
+                reqIdx++;
+            }
+        }
+
+        final int matchedCount = matched.size();
+        if (matchedCount == 0) {
+            return false;
+        }
+        if (matchedCount == distinctExisting) {
+            partitionRemoveCandidates.clear();
+            removeAllPartitions();
+            return true;
+        }
+
+        partitionRemoveCandidates.clear();
+        final long lastLogicalTs = txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(partitionCount - 1));
+        boolean dropLast = false;
+        boolean dropped = false;
+
+        for (int i = matchedCount - 1; i >= 0; i--) {
+            final long ts = matched.getQuick(i);
+            if (ts == lastLogicalTs) {
+                dropLast = true;
+                continue;
+            }
+            dropped |= dropLogicalPartitionPieces(ts);
+        }
+
+        if (dropLast) {
+            dropped |= dropLogicalPartitionPieces(lastLogicalTs);
+        }
+
+        if (dropped) {
+            commitRemovePartitionOperation(true);
+        }
+        return dropped;
+    }
+
     @Override
     public boolean removePartition(long timestamp) {
         partitionRemoveCandidates.clear();
@@ -5210,20 +5294,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // One logical partition may be split into multiple physical partitions.
         // For example, partition daily '2024-02-24' can be stored as 2 pieces '2024-02-24' and '2024-02-24T12'
         long logicalPartitionTimestampToDelete = txWriter.getLogicalPartitionTimestamp(timestamp);
-        // The first piece can be '2024-02-24T12' when a replace-range commit removed '2024-02-24'.
-        final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(logicalPartitionTimestampToDelete);
-
-        boolean dropped = false;
-        if (partitionIndex > -1) {
-            long partitionTimestamp;
-            // Dropping a piece shifts the next one into partitionIndex.
-            while (partitionIndex < txWriter.getPartitionCount() &&
-                    txWriter.getLogicalPartitionTimestamp(
-                            partitionTimestamp = txWriter.getPartitionTimestampByIndex(partitionIndex)
-                    ) == logicalPartitionTimestampToDelete) {
-                dropped |= dropPartitionByExactTimestamp(partitionTimestamp);
-            }
-        }
+        final boolean dropped = dropLogicalPartitionPieces(logicalPartitionTimestampToDelete);
 
         if (dropped) {
             commitRemovePartitionOperation(true);
@@ -11000,6 +11071,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private boolean dropLogicalPartitionPieces(long logicalPartitionTimestamp) {
+        // The first piece can be '2024-02-24T12' when a replace-range commit removed '2024-02-24'.
+        final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(logicalPartitionTimestamp);
+        boolean dropped = false;
+        if (partitionIndex > -1) {
+            long partitionTimestamp;
+            // Dropping a piece shifts the next one into partitionIndex.
+            while (partitionIndex < txWriter.getPartitionCount() &&
+                    txWriter.getLogicalPartitionTimestamp(
+                            partitionTimestamp = txWriter.getPartitionTimestampByIndex(partitionIndex)
+                    ) == logicalPartitionTimestamp) {
+                dropped |= dropPartitionByExactTimestamp(partitionTimestamp);
+            }
+        }
+        return dropped;
+    }
+
     private boolean dropPartitionByExactTimestamp(long timestamp) {
         final long minTimestamp = txWriter.getMinTimestamp(); // table min timestamp
         final long maxTimestamp = txWriter.getMaxTimestamp(); // table max timestamp
@@ -11072,8 +11160,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 } else {
                     partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(nextMaxTimestamp);
                 }
+                lastPartitionTimestamp = prevTimestamp;
             } else {
                 rowAction = ROW_ACTION_OPEN_PARTITION;
+                partitionTimestampHi = Long.MIN_VALUE;
+                lastPartitionTimestamp = Long.MIN_VALUE;
             }
         } else {
             // when we want to delete first partition we must find out minTimestamp from
