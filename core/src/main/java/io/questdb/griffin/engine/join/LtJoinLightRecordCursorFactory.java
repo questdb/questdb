@@ -179,7 +179,7 @@ public class LtJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFact
                 int masterTimestampType,
                 int slaveTimestampType
         ) {
-            super(columnSplit);
+            super(columnSplit, false, true);
             this.record = new OuterJoinRecord(columnSplit, nullRecord);
             this.joinKeyMap = joinKeyMap;
             this.masterTimestampIndex = masterTimestampIndex;

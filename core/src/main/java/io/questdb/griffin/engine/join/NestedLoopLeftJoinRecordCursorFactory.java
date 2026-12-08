@@ -126,7 +126,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         private boolean masterHasNext;
 
         public NestedLoopLeftRecordCursor(int columnSplit, Function filter, Record nullRecord) {
-            super(columnSplit);
+            super(columnSplit, false, true);
             this.record = new OuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
             this.isMatch = false;

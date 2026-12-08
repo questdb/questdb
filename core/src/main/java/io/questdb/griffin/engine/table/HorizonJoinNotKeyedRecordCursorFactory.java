@@ -318,6 +318,7 @@ public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursor
                 isOpen = false;
                 Throwable cleanupFailure = null;
                 try {
+                    horizonJoinSymbolTableSource.clear();
                     masterCursor = Misc.free(masterCursor);
                     slaveCursor = Misc.free(slaveCursor);
                     Misc.clearObjList(groupByFunctions);

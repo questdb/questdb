@@ -387,6 +387,7 @@ public class HorizonJoinRecordCursorFactory extends AbstractRecordCursorFactory 
                 isOpen = false;
                 Throwable cleanupFailure = null;
                 try {
+                    horizonJoinSymbolTableSource.clear();
                     masterCursor = Misc.free(masterCursor);
                     slaveCursor = Misc.free(slaveCursor);
                     mapCursor = Misc.free(mapCursor);

@@ -149,7 +149,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
         private Record slaveRecord;
 
         public NestedLoopFullRecordCursor(int columnSplit, Function filter, Map matchIdsMap, Record masterNullRecord, Record slaveNullRecord) {
-            super(columnSplit);
+            super(columnSplit, true, true);
             this.record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
             this.filter = filter;
             this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);

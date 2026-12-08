@@ -32,8 +32,10 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
+import io.questdb.griffin.engine.NullIncludingSymbolTable;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 
@@ -55,6 +57,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     protected final int slaveTimestampIndex;
     // Scale factor for slave timestamps to normalize to nanoseconds.
     protected final long slaveTimestampScale;
+    private final ObjList<NullIncludingSymbolTable> slaveNullSymbolTables = new ObjList<>();
     // Flag for forward/backward scan through slave's time frames.
     protected boolean isSlaveForwardScan;
     // Flag indicating if slave open is pending.
@@ -139,6 +142,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
 
     @Override
     public void close() {
+        NullIncludingSymbolTable.clear(slaveNullSymbolTables);
         masterCursor = Misc.free(masterCursor);
         slaveTimeFrameCursor = Misc.free(slaveTimeFrameCursor);
     }
@@ -153,7 +157,8 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         if (columnIndex < columnSplit) {
             return masterCursor.getSymbolTable(columnIndex);
         }
-        return slaveTimeFrameCursor.getSymbolTable(columnIndex - columnSplit);
+        final int slaveCol = columnIndex - columnSplit;
+        return NullIncludingSymbolTable.wrap(slaveNullSymbolTables, slaveCol, slaveTimeFrameCursor.getSymbolTable(slaveCol));
     }
 
     @Override
@@ -161,7 +166,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         if (columnIndex < columnSplit) {
             return masterCursor.newSymbolTable(columnIndex);
         }
-        return slaveTimeFrameCursor.newSymbolTable(columnIndex - columnSplit);
+        return NullIncludingSymbolTable.wrapOwned(slaveTimeFrameCursor.newSymbolTable(columnIndex - columnSplit));
     }
 
     /**

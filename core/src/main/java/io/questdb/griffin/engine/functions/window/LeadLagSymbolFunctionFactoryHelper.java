@@ -41,11 +41,11 @@ import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.NullIncludingSymbolTable;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
@@ -124,7 +124,7 @@ class LeadLagSymbolFunctionFactoryHelper {
             }
             // Missing neighbors add NULL to the window's domain, even when the source has none.
             // Keep the view stable while its delegate stays the same, for dictionary-key caches.
-            if (staticSymbolTable == null || staticSymbolTable.delegate != table) {
+            if (staticSymbolTable == null || staticSymbolTable.getDelegate() != table) {
                 staticSymbolTable = new NullIncludingSymbolTable(table, false);
             }
             return staticSymbolTable;
@@ -712,53 +712,6 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public CharSequence valueOf(int key) {
             return copyOf(arg.valueOf(key), sinkA);
-        }
-    }
-
-    private static class NullIncludingSymbolTable implements StaticSymbolTable, QuietCloseable {
-        private final StaticSymbolTable delegate;
-        private final boolean isOwned;
-
-        private NullIncludingSymbolTable(StaticSymbolTable delegate, boolean isOwned) {
-            this.delegate = delegate;
-            this.isOwned = isOwned;
-        }
-
-        @Override
-        public void close() {
-            if (isOwned) {
-                Misc.freeIfCloseable(delegate);
-            }
-        }
-
-        @Override
-        public boolean containsNullValue() {
-            return true;
-        }
-
-        @Override
-        public int getSymbolCount() {
-            return delegate.getSymbolCount();
-        }
-
-        @Override
-        public long getSymbolTableGeneration() {
-            return delegate.getSymbolTableGeneration();
-        }
-
-        @Override
-        public int keyOf(CharSequence value) {
-            return delegate.keyOf(value);
-        }
-
-        @Override
-        public CharSequence valueBOf(int key) {
-            return delegate.valueBOf(key);
-        }
-
-        @Override
-        public CharSequence valueOf(int key) {
-            return delegate.valueOf(key);
         }
     }
 }

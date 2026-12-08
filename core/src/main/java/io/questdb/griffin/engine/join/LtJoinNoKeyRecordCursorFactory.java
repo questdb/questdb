@@ -130,7 +130,7 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
                 int slaveTimestampType,
                 long toleranceInterval
         ) {
-            super(columnSplit);
+            super(columnSplit, false, true);
             this.record = new OuterJoinRecord(columnSplit, nullRecord);
             this.masterTimestampIndex = masterTimestampIndex;
             this.slaveTimestampIndex = slaveTimestampIndex;

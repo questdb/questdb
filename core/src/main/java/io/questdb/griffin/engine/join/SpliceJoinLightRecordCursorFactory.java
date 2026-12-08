@@ -203,7 +203,7 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
                 Record nullMasterRecord,
                 Record nullSlaveRecord
         ) {
-            super(columnSplit);
+            super(columnSplit, true, true);
             record = new JoinRecord(columnSplit);
             this.joinKeyMap = joinKeyMap;
             this.masterTimestampIndex = masterTimestampIndex;

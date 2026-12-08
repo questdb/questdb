@@ -29,8 +29,10 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.engine.NullIncludingSymbolTable;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 
 public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessRecordCursor {
     protected final int masterSlaveSplit;
@@ -38,6 +40,7 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
     protected final long slaveTimestampScale;
     private final ColumnFilter masterTableKeyColumns;
     private final IntList slaveColumnIndex;
+    private final ObjList<NullIncludingSymbolTable> slaveNullSymbolTables = new ObjList<>();
     private final int slaveWrappedOverMaster;
     protected RecordCursor masterCursor;
     protected RecordCursor slaveCursor;
@@ -63,6 +66,7 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
 
     @Override
     public void close() {
+        NullIncludingSymbolTable.clear(slaveNullSymbolTables);
         masterCursor = Misc.free(masterCursor);
         slaveCursor = Misc.free(slaveCursor);
     }
@@ -72,14 +76,15 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
         if (columnIndex < masterSlaveSplit) {
             return masterCursor.getSymbolTable(columnIndex);
         }
-        int slaveCol = columnIndex - masterSlaveSplit;
-        if (slaveCol >= slaveWrappedOverMaster) {
-            slaveCol -= slaveWrappedOverMaster;
-            int masterCol = masterTableKeyColumns.getColumnIndexFactored(slaveCol);
-            return masterCursor.getSymbolTable(masterCol);
+        final int rightCol = columnIndex - masterSlaveSplit;
+        final SymbolTable symbolTable;
+        if (rightCol >= slaveWrappedOverMaster) {
+            final int masterCol = masterTableKeyColumns.getColumnIndexFactored(rightCol - slaveWrappedOverMaster);
+            symbolTable = masterCursor.getSymbolTable(masterCol);
+        } else {
+            symbolTable = slaveCursor.getSymbolTable(slaveColumnIndex.getQuick(rightCol));
         }
-        slaveCol = slaveColumnIndex.getQuick(slaveCol);
-        return slaveCursor.getSymbolTable(slaveCol);
+        return NullIncludingSymbolTable.wrap(slaveNullSymbolTables, rightCol, symbolTable);
     }
 
     @Override
@@ -90,19 +95,20 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
         }
 
         // everything after is from slave
-        int slaveCol = columnIndex - masterSlaveSplit;
-        if (slaveCol >= slaveWrappedOverMaster) {
+        final int rightCol = columnIndex - masterSlaveSplit;
+        final SymbolTable symbolTable;
+        if (rightCol >= slaveWrappedOverMaster) {
             // ok, this is technically a slave column, but we get the symbol table from a master cursor.
             // why? key symbols from the slave cursor are converted to strings before
             // copying them to the map used as slave record. this means symbol IDs are lost.
             // so let's use the fact it's a join key column and keys are present in both master and slave cursors
             // this is a bit of a hack, but it works.
             // SymbolWrapOverJoinRecord getInt() is aware of this logic.
-            slaveCol -= slaveWrappedOverMaster;
-            int masterCol = masterTableKeyColumns.getColumnIndexFactored(slaveCol);
-            return masterCursor.newSymbolTable(masterCol);
+            final int masterCol = masterTableKeyColumns.getColumnIndexFactored(rightCol - slaveWrappedOverMaster);
+            symbolTable = masterCursor.newSymbolTable(masterCol);
+        } else {
+            symbolTable = slaveCursor.newSymbolTable(slaveColumnIndex.getQuick(rightCol));
         }
-        slaveCol = slaveColumnIndex.getQuick(slaveCol);
-        return slaveCursor.newSymbolTable(slaveCol);
+        return NullIncludingSymbolTable.wrapOwned(symbolTable);
     }
 }

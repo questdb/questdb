@@ -3555,9 +3555,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // key column, see AbstractSymbolWrapOverCursor. A slave table column joined to a
                 // cast(... AS SYMBOL) master key therefore has no static symbol table to hand to
                 // SymbolColumn, and the column stops being static. A static master key does not
-                // make a column static, though. The join returns a NULL key for a master row
-                // without a match, which the master's symbol table does not report, and a WINDOW
-                // JOIN keyed on a static column asks the symbol table whether to match NULL keys.
+                // make a non-static slave key static either; when both keys are static,
+                // AbstractSymbolWrapOverCursor wraps the exposed symbol table so it reports
+                // containsNullValue() == true for unmatched master rows.
                 final boolean isExposedSymbol = ColumnType.tagOf(exposedType) == ColumnType.SYMBOL;
                 final boolean isExposedStatic = isExposedSymbol
                         && m.isSymbolTableStatic()
