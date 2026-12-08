@@ -1116,14 +1116,14 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             }
 
             drainWalQueue();
-            assertQuery("SELECT x, s, v, a, ts FROM t ORDER BY ts")
+            assertQuery("SELECT x, s, b, v, a, ts FROM t ORDER BY ts")
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
                     .returns("""
-                            x\ts\tv\ta\tts
-                            10\trow0_s\trow0_v_long_string_out_of_line\t[1.5]\t2026-01-01T00:00:00.000000Z
-                            20\t\t\tnull\t2026-01-01T00:00:02.000000Z
+                            x\ts\tb\tv\ta\tts
+                            10\trow0_s\t00000000 72 6f 77 30 5f 62\trow0_v_long_string_out_of_line\t[1.5]\t2026-01-01T00:00:00.000000Z
+                            20\t\t\t\tnull\t2026-01-01T00:00:02.000000Z
                             """);
         });
     }
@@ -1460,6 +1460,24 @@ public class WalRemoteDataTest extends AbstractCairoTest {
                             view_name\tview_status\tinvalidation_reason
                             lv_plain_dedup\tactive\t
                             lv_plain_raw\tactive\t
+                            """);
+            assertQuery("SELECT ts, k, s FROM lv_plain_raw ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tk\ts
+                            2026-01-01T00:00:00.000000Z\ta\t1.0
+                            2026-01-01T01:00:00.000000Z\ta\t3.0
+                            """);
+            assertQuery("SELECT ts, k, s FROM lv_plain_dedup ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tk\ts
+                            2026-01-01T00:00:00.000000Z\ta\t1.0
+                            2026-01-01T01:00:00.000000Z\ta\t3.0
                             """);
         });
     }
@@ -1878,15 +1896,15 @@ public class WalRemoteDataTest extends AbstractCairoTest {
             runApplyOnce(token);
             drainWalQueue();
 
-            assertQuery("SELECT b_bool, b_byte, s_short, c_char, i_int, f_float, l_long, d_double, dec128, dec256, sym, str, vc, arr, ts FROM all_types ORDER BY ts")
+            assertQuery("SELECT b_bool, b_byte, s_short, c_char, i_int, f_float, l_long, d_double, t_ts, u_uuid, dec128, l256, dec256, sym, str, bin, vc, arr, ts FROM all_types ORDER BY ts")
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
                     .returns("""
-                            b_bool\tb_byte\ts_short\tc_char\ti_int\tf_float\tl_long\td_double\tdec128\tdec256\tsym\tstr\tvc\tarr\tts
-                            false\t0\t0\t\tnull\tnull\tnull\tnull\t\t\t\t\t\tnull\t2026-01-01T00:00:10.000000Z
-                            false\t9\t321\tA\t654\t2.5\t987\t6.5\t543.21\t987.65\tbeta\tworld\tvc_row2_long_string\t[9.5]\t2026-01-01T00:00:15.000000Z
-                            true\t7\t123\tZ\t456\t1.5\t789\t3.25\t123.45\t678.90\talpha\thello\tvc_value_long_enough\t[1.25,2.5]\t2026-01-01T00:00:20.000000Z
+                            b_bool\tb_byte\ts_short\tc_char\ti_int\tf_float\tl_long\td_double\tt_ts\tu_uuid\tdec128\tl256\tdec256\tsym\tstr\tbin\tvc\tarr\tts
+                            false\t0\t0\t\tnull\tnull\tnull\tnull\t\t\t\t\t\t\t\t\t\tnull\t2026-01-01T00:00:10.000000Z
+                            false\t9\t321\tA\t654\t2.5\t987\t6.5\t2026-01-01T00:00:15.000000Z\t00000000-0000-0004-0000-000000000003\t543.21\t0x08000000000000000700000000000000060000000000000005\t987.65\tbeta\tworld\t00000000 04 05\tvc_row2_long_string\t[9.5]\t2026-01-01T00:00:15.000000Z
+                            true\t7\t123\tZ\t456\t1.5\t789\t3.25\t2026-01-01T00:00:10.000000Z\t00000000-0000-0002-0000-000000000001\t123.45\t0x04000000000000000300000000000000020000000000000001\t678.90\talpha\thello\t00000000 01 02 03\tvc_value_long_enough\t[1.25,2.5]\t2026-01-01T00:00:20.000000Z
                             """);
 
             try (TableReader reader = getReader(token)) {
