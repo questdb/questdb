@@ -61,10 +61,13 @@ public class QuoteIdentFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             CharSequence val = arg.getStrA(null);
             if (val == null) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             } else {
                 StringSink quotedVal = QuoteIdentFunction.quote(Misc.getThreadLocalSink(), val);
-                return new StrConstant(quotedVal.toString());
+                final Function result = new StrConstant(quotedVal.toString());
+                Misc.freeObjList(args);
+                return result;
             }
         }
         return new QuoteIdentFunction(arg);

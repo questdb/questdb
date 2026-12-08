@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
@@ -63,16 +64,20 @@ public class LtStrVarcharFunctionFactory implements FunctionFactory {
             Utf8Sequence constValue = a.getVarcharA(null);
             if (constValue == null) {
                 // a is the STR-side null, arg=b is VARCHAR
+                Misc.free(a);
                 return new LtVarcharFunctionFactory.VarcharNullSideFunc(b, true);
             }
+            Misc.free(a);
             return new ConstOnLeftFunc(constValue, b);
         }
         if (!a.isConstant() && b.isConstant()) {
             CharSequence constValue = b.getStrA(null);
             if (constValue == null) {
                 // b is the VARCHAR-side null, arg=a is STR
+                Misc.free(b);
                 return new LtStrFunctionFactory.StrNullSideFunc(a, false);
             }
+            Misc.free(b);
             return new LtStrFunctionFactory.ConstOnRightFunc(a, constValue);
         }
         // This implementation does not handle runtime constant for optimisations.

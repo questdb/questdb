@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.table.ShowPartitionsRecordCursorFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class TablePartitionsFunctionFactory implements FunctionFactory {
@@ -84,6 +85,8 @@ public class TablePartitionsFunctionFactory implements FunctionFactory {
             }
             throw SqlException.$(argPos.getQuick(0), e.getFlyweightMessage());
         }
-        return new CursorFunction(new ShowPartitionsRecordCursorFactory(tt, timestampType, argPos.getQuick(0), view));
+        final Function result = new CursorFunction(new ShowPartitionsRecordCursorFactory(tt, timestampType, argPos.getQuick(0), view));
+        Misc.free(args.getQuick(0));
+        return result;
     }
 }
