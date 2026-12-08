@@ -222,7 +222,15 @@ public interface TableNameRegistry extends Closeable {
      */
     TableToken rename(CharSequence oldName, CharSequence newName, TableToken tableToken);
 
-    void rename(TableToken alias, TableToken replaceWith);
+    /**
+     * Completes a table rename in the registry, transitioning from {@code oldToken} to {@code newToken}.
+     * Callers register WAL targets via {@link #addTableAlias(String, TableToken)} and lock non-WAL targets
+     * via {@link #lockTableName} before invoking this method.
+     *
+     * @param oldToken previous table token
+     * @param newToken replacement table token
+     */
+    void rename(TableToken oldToken, TableToken newToken);
 
     /**
      * Resets table name storage memory to initial value. Used to not false detect memory leaks in tests.

@@ -6012,9 +6012,8 @@ public class CairoEngine implements Closeable, WriterSource {
                                 toTableToken.getTableName()
                         );
                     } finally {
-                        unlock(securityContext, fromTableToken, null, false);
+                        unlockTableUnsafe(fromTableToken, null, false);
                     }
-                    tableNameRegistry.dropTable(fromTableToken);
                 } else {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
@@ -6073,7 +6072,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         .put("', to='").put(toPath)
                         .put(']');
             }
-            tableNameRegistry.registerName(toTableToken);
+            tableNameRegistry.rename(fromTableToken, toTableToken);
             return toTableToken;
         } finally {
             tableNameRegistry.unlockTableName(toTableToken);
