@@ -137,29 +137,13 @@ final class TemporalJoinBinder {
         }
         if (node.type == ExpressionNode.LITERAL) {
             final int dot = FunctionBinder.qualifierEnd(node, master);
-            return dot > 0 && Chars.equalsIgnoreCase(GenericLexer.unquote(node.token.subSequence(0, dot)), slaveAlias) ? node : null;
+            return dot > 0 && QualifiedNames.qualifierEqualsIgnoreCase(node.token, dot, slaveAlias) ? node : null;
         }
         ExpressionNode reference = null;
         for (int i = 0, n = node.operandCount(); reference == null && i < n; i++) {
             reference = findSlaveReference(node.operandAt(i), slaveAlias, master);
         }
         return reference;
-    }
-
-    /**
-     * Whether a key of a HORIZON JOIN step after the one at {@code index} of {@code keys} shares its master or its
-     * slave column and cannot key the step, see {@link LogicalPlans#isJoinKeyable}.
-     */
-    private static boolean hasLaterUnkeyableHorizonKey(ObjList<JoinKey> keys, int index, OutputSchema master, OutputSchema slave) {
-        final JoinKey key = keys.getQuick(index);
-        for (int i = index + 1, n = keys.size(); i < n; i++) {
-            final JoinKey later = keys.getQuick(i);
-            if ((later.getMasterColumnId() == key.getMasterColumnId() || later.getSlaveColumnId() == key.getSlaveColumnId())
-                    && !LogicalPlans.isJoinKeyable(master, later.getMasterColumnId(), slave, later.getSlaveColumnId())) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -221,7 +205,7 @@ final class TemporalJoinBinder {
                 return false;
             }
             final int dot = FunctionBinder.qualifierEnd(node, master);
-            return dot < 0 || Chars.equalsIgnoreCaseNc(GenericLexer.unquote(node.token.subSequence(0, dot)), slaveAlias);
+            return dot < 0 || QualifiedNames.qualifierEqualsIgnoreCase(node.token, dot, slaveAlias);
         }
         for (int i = 0, n = node.operandCount(); i < n; i++) {
             if (!isSlavePredicate(node.operandAt(i), master, masterAlias, slaveAlias)) {
@@ -229,20 +213,6 @@ final class TemporalJoinBinder {
             }
         }
         return true;
-    }
-
-    /**
-     * The index of the first of the keys of a HORIZON JOIN step on the master column whose columns can key the step,
-     * see {@link LogicalPlans#isJoinKeyable}, or -1 when none can.
-     */
-    private static int keyableHorizonKeyIndex(ObjList<JoinKey> keys, int masterColumnId, OutputSchema master, OutputSchema slave) {
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final JoinKey key = keys.getQuick(i);
-            if (key.getMasterColumnId() == masterColumnId && LogicalPlans.isJoinKeyable(master, masterColumnId, slave, key.getSlaveColumnId())) {
-                return i;
-            }
-        }
-        return -1;
     }
 
     private static int mergeReferencePosition(int position, int child) {
@@ -255,7 +225,7 @@ final class TemporalJoinBinder {
         }
         if (node.type == ExpressionNode.LITERAL) {
             final int dot = FunctionBinder.qualifierEnd(node, output);
-            if (dot > 0 && !node.isWildcard() && Chars.equalsIgnoreCase(GenericLexer.unquote(node.token.subSequence(0, dot)), horizonAlias)
+            if (dot > 0 && !node.isWildcard() && QualifiedNames.qualifierEqualsIgnoreCase(node.token, dot, horizonAlias)
                     && FunctionBinder.findColumn(node, output, null) < 0) {
                 throw SqlException.invalidColumn(node.position, node.token);
             }
@@ -384,8 +354,8 @@ final class TemporalJoinBinder {
                 final int keyIndex = LogicalPlans.filteredKeyIndex(step.getKeys(), masterId, slaveId, slave);
                 if (keyIndex > -1) {
                     final JoinKey key = step.getKeys().getQuick(keyIndex);
-                    return combineHorizonKeyFilter(keyFilter, key.getSlaveColumnId(), key.getPosition(), slaveId, slaveNode.position,
-                            criteria.position, slave, executionContext);
+                    return JoinKeyRules.combineKeyEqualityFilter(ctx, keyFilter, slave, key.getSlaveColumnId(), key.getPosition(),
+                            slaveId, slaveNode.position, criteria.position, executionContext);
                 }
                 step.addKey(masterId, slaveId, slaveNode.position);
                 return keyFilter;
@@ -496,44 +466,6 @@ final class TemporalJoinBinder {
                     && occurrence.getTableNameExpr().type == ExpressionNode.LITERAL);
             plan.getSteps().add(step);
         }
-    }
-
-    /**
-     * The conjunction of {@code keyFilter} and of the equality of the two slave columns, bound over the slave of a
-     * HORIZON JOIN step, at {@code position}.
-     */
-    private BoundExpression combineHorizonKeyFilter(BoundExpression keyFilter, int leftId, int leftPosition, int rightId, int rightPosition,
-                                                    int position, OutputSchema slave, SqlExecutionContext executionContext) throws SqlException {
-        final BoundExpression equality = ctx.functionBinder.bindCall("=", position,
-                ctx.planNodes.columns.next().of(leftId, slave.getColumnType(slave.getColumnIndexById(leftId)), leftPosition),
-                ctx.planNodes.columns.next().of(rightId, slave.getColumnType(slave.getColumnIndexById(rightId)), rightPosition),
-                slave, executionContext);
-        return ctx.expressionRewriter.combineConjunction(keyFilter, equality, position);
-    }
-
-    /**
-     * Turns each key of the step whose columns cannot key it, see {@link LogicalPlans#isJoinKeyable}, while those of a
-     * key on the same master column can, into a filter of the slave on the equality of the two slave columns, and
-     * returns the conjunction of {@code keyFilter} and those equalities. Other such keys stay, and binding rejects
-     * them.
-     */
-    private BoundExpression filterUnkeyableHorizonKeys(HorizonJoinSlave step, BoundExpression keyFilter, OutputSchema master,
-                                                       OutputSchema slave, SqlExecutionContext executionContext) throws SqlException {
-        final ObjList<JoinKey> keys = step.getKeys();
-        for (int i = 0; i < keys.size(); ) {
-            final JoinKey key = keys.getQuick(i);
-            final int keyIndex = LogicalPlans.isJoinKeyable(master, key.getMasterColumnId(), slave, key.getSlaveColumnId())
-                    ? -1 : keyableHorizonKeyIndex(keys, key.getMasterColumnId(), master, slave);
-            if (keyIndex < 0) {
-                i++;
-                continue;
-            }
-            final JoinKey keyable = keys.getQuick(keyIndex);
-            keyFilter = combineHorizonKeyFilter(keyFilter, keyable.getSlaveColumnId(), keyable.getPosition(), key.getSlaveColumnId(),
-                    key.getPosition(), key.getPosition(), slave, executionContext);
-            keys.remove(i);
-        }
-        return keyFilter;
     }
 
     private int firstUnresolvableReference(ExpressionNode node, OutputSchema scope, CharSequence alias) {
@@ -917,7 +849,7 @@ final class TemporalJoinBinder {
             horizonSlavePredicates.clear();
             final BoundExpression onKeyFilter = bindHorizonKeys(occurrence.getJoinCriteria(), null, horizonSlavePredicates, step,
                     masterOutput, masterAlias, slaveOutput, slaveAlias, executionContext);
-            final BoundExpression keyFilter = filterUnkeyableHorizonKeys(step, onKeyFilter, masterOutput, slaveOutput, executionContext);
+            final BoundExpression keyFilter = JoinKeyRules.demoteUnkeyableHorizonKeys(ctx, step, onKeyFilter, masterOutput, slaveOutput, executionContext);
             ExpressionNode slaveFilter = null;
             for (int k = 0, m = horizonSlavePredicates.size(); k < m; k++) {
                 slaveFilter = ctx.combinePredicates(slaveFilter, horizonSlavePredicates.getQuick(k));
@@ -954,15 +886,7 @@ final class TemporalJoinBinder {
                 executionContext.getCairoEngine().getConfiguration().getSqlHorizonJoinMaxOffsets());
         for (int s = 0, m = plan.getSlaves().size(); s < m; s++) {
             final HorizonJoinSlave step = plan.getSlaves().getQuick(s);
-            final OutputSchema slaveOutput = step.getInput().getOutput();
-            final ObjList<JoinKey> keys = step.getKeys();
-            for (int i = 0, n = keys.size(); i < n; i++) {
-                final JoinKey key = keys.getQuick(i);
-                if (!LogicalPlans.isJoinKeyable(masterOutput, key.getMasterColumnId(), slaveOutput, key.getSlaveColumnId())
-                        && !hasLaterUnkeyableHorizonKey(keys, i, masterOutput, slaveOutput)) {
-                    throw SqlException.$(key.getPosition(), "join column type mismatch");
-                }
-            }
+            JoinKeyRules.validateHorizonKeys(step.getKeys(), masterOutput, step.getInput().getOutput());
         }
         return plan;
     }
@@ -1150,18 +1074,14 @@ final class TemporalJoinBinder {
                 }
             }
         }
-        final LogicalPlan result;
         if (model.isDistinct()) {
             if (isOrderBound) {
                 aggregateBinder.validateDistinctOrder(model, source, plan.getOutput());
             }
-            result = aggregateBinder.bindDistinct(model, source, plan, project, executionContext);
-        } else {
-            result = isOrderBound && source.getOrderBy().size() > 0
-                    ? orderBinder.bindOutputOrder(model, plan, project, source, masterAlias, null, executionContext)
-                    : orderBinder.designateTimestamp(project);
+            return orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, plan, project, executionContext), model, isOrderBound, executionContext);
         }
-        return isOrderBound ? orderBinder.bindLimit(result, model, executionContext) : result;
+        return orderBinder.finishProjection(model, plan, project, source, masterAlias, null,
+                isOrderBound, source.getOrderBy().size() > 0, false, executionContext);
     }
 
     void clear() {

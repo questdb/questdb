@@ -240,9 +240,13 @@ final class BindContext implements Mutable {
     }
 
     static int getColumnIndexQuiet(OutputSchema schema, CharSequence name) {
-        final int index = schema.getColumnIndexQuiet(name);
-        return index >= 0 || !SqlUtil.isQuoteProtectedAlias(name)
-                ? index : schema.getColumnIndexQuiet(name, 1, name.length() - 1);
+        return getColumnIndexQuiet(schema, name, 0, name.length());
+    }
+
+    static int getColumnIndexQuiet(OutputSchema schema, CharSequence name, int lo, int hi) {
+        final int index = schema.getColumnIndexQuiet(name, lo, hi);
+        return index >= 0 || !SqlUtil.isQuoteProtectedAlias(name, lo, hi)
+                ? index : schema.getColumnIndexQuiet(name, lo + 1, hi - 1);
     }
 
     static boolean hasColumnReference(ExpressionNode expression) {
@@ -287,7 +291,7 @@ final class BindContext implements Mutable {
             return true;
         }
         final CharSequence qualifier = input.hasColumnQualifiers() ? input.getColumnQualifier(index) : inputAlias;
-        return Chars.equalsIgnoreCase(GenericLexer.unquote(expression.token.subSequence(0, dot)), qualifier);
+        return QualifiedNames.qualifierEqualsIgnoreCase(expression.token, dot, qualifier);
     }
 
     /**
@@ -785,13 +789,12 @@ final class BindContext implements Mutable {
         if (dot < 0) {
             return;
         }
-        final CharSequence qualifier = GenericLexer.unquote(expression.token.subSequence(0, dot));
-        if (input.hasColumnQualifier(qualifier)) {
+        if (QualifiedNames.hasColumnQualifier(input, expression.token, dot)) {
             return;
         }
         // A valid source can expose no columns, so the output schema alone cannot prove absence.
         for (int i = 0, n = source.getJoinModels().size(); i < n; i++) {
-            if (Chars.equalsIgnoreCaseNc(qualifier, sourceAlias(source.getJoinModels().getQuick(i)))) {
+            if (QualifiedNames.qualifierEqualsIgnoreCase(expression.token, dot, sourceAlias(source.getJoinModels().getQuick(i)))) {
                 return;
             }
         }

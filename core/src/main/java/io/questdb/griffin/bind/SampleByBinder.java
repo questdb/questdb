@@ -280,9 +280,9 @@ final class SampleByBinder {
             throw SqlException.$(position, "FILL(PREV(").put(sourceName)
                     .put(")) is not supported on SYMBOL columns; use bare FILL(PREV) instead");
         }
-        final boolean needsExactType = ColumnType.isDecimal(targetType) || ColumnType.isGeoHash(targetType)
+        final boolean isExactTypeRequired = ColumnType.isDecimal(targetType) || ColumnType.isGeoHash(targetType)
                 || targetTag == ColumnType.ARRAY || targetTag == ColumnType.TIMESTAMP || targetTag == ColumnType.INTERVAL;
-        if (needsExactType ? targetType != sourceType : targetTag != sourceTag) {
+        if (isExactTypeRequired ? targetType != sourceType : targetTag != sourceTag) {
             throw SqlException.$(position, "FILL(PREV(").put(sourceName).put(")): source type ")
                     .put(ColumnType.nameOf(sourceType)).put(" cannot fill target column of type ")
                     .put(ColumnType.nameOf(targetType));

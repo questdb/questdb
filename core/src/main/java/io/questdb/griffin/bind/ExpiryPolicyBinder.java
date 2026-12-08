@@ -59,8 +59,6 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.util.function.Predicate;
 
-import static io.questdb.std.GenericLexer.unquote;
-
 /**
  * Parses, binds and classifies the scalar EXPIRE ROWS policy of a materialized view. DDL validates a policy with it
  * before storing it, and the cleanup job and {@code materialized_views()} classify a stored one. A validation parses
@@ -446,7 +444,7 @@ public final class ExpiryPolicyBinder implements Mutable {
      *         {@code c = -k * unit}; the amount is bounded so the scaled offset cannot overflow even
      *         on a nanosecond timeline.</li>
      * </ul>
-     * Everything else stays a conservative false — calendar units (M/y) shift by a variable amount,
+     * Everything else stays a conservative false -- calendar units (M/y) shift by a variable amount,
      * a look-forward offset expires rows the passage of time un-expires, and arbitrary clock
      * arithmetic (e.g. {@code now() - now()::long * 2}) can decrease. Skipping reclamation is safe;
      * accepting one decreasing transform is not.
@@ -570,17 +568,17 @@ public final class ExpiryPolicyBinder implements Mutable {
 
     // Resolves a predicate LITERAL token to a column index in metadata. Handles a plain (possibly quoted)
     // column name AND a table/alias-qualified reference such as t.v or "t"."v": EXPIRE predicates are
-    // single-table, so a qualifier is the table name — the column is the segment after the last unquoted
+    // single-table, so a qualifier is the table name -- the column is the segment after the last unquoted
     // dot. Returns -1 when the token names no column. Without the qualified-name handling a predicate like
     // `t.v < 2` would be seen as referencing no column, and dropping v would silently brick every read.
     private static int resolveColumnIndex(RecordMetadata metadata, CharSequence token) {
-        int idx = metadata.getColumnIndexQuiet(unquote(token));
+        final int idx = QualifiedNames.findColumnIndex(metadata, token, 0, token.length());
         if (idx >= 0) {
             return idx;
         }
         final int dot = Chars.indexOfLastUnquoted(token, '.');
         if (dot >= 0 && dot + 1 < token.length()) {
-            return metadata.getColumnIndexQuiet(unquote(token.subSequence(dot + 1, token.length())));
+            return QualifiedNames.findColumnIndex(metadata, token, dot + 1, token.length());
         }
         return -1;
     }

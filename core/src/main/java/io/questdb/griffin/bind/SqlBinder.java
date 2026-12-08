@@ -262,6 +262,7 @@ public final class SqlBinder implements Mutable {
         ctx.clear();
         expiryReadBinder.clear();
         expiryPolicyBinder.clear();
+        orderBinder.clear();
         aggregateBinder.clear();
         windowBinder.clear();
         pivotBinder.clear();
@@ -778,7 +779,7 @@ public final class SqlBinder implements Mutable {
                 bindScope.preferredTimestampColumnId = project.getOutput().getColumnId(last);
             }
             if (!isHorizonJoin && hasComputedProjection && index >= 0 && index == output.getTimestampIndex()
-                    && !Chars.equals(unqualified(expression, output), output.getColumnName(index))) {
+                    && !QualifiedNames.unqualifiedEquals(expression, output, output.getColumnName(index))) {
                 // Ordinary computed SELECTs preserve designation only under the source spelling.
                 // Horizon streams resolve timestamp identity independently of its spelling.
                 bindScope.nonTimestampReferenceIds.add(project.getOutput().getColumnId(last));
@@ -799,18 +800,17 @@ public final class SqlBinder implements Mutable {
                     ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source),
                     hasWindows ? bindScope.windowOrderExpressions : null, executionContext)
                     : sampleByBinder.bindSubsample(project, sourcePlan, source, executionContext);
-            return isOrderBound ? orderBinder.bindLimit(sampled, model, executionContext) : sampled;
+            return orderBinder.bindLimit(sampled, model, isOrderBound, executionContext);
         }
-        LogicalPlan result = model.isDistinct()
-                ? aggregateBinder.bindDistinct(model, source, sourcePlan, project, executionContext)
-                : isOrderBound && (hasComputedOrder(project, source)
+        if (model.isDistinct()) {
+            return orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, sourcePlan, project, executionContext), model, isOrderBound, executionContext);
+        }
+        final boolean isOutputOrdered = hasComputedOrder(project, source)
                 || source.getOrderBy().size() > 0 && (!LogicalPlans.isColumnReferenceProjection(project) || sourcePlan instanceof JoinPlan
                 || sourcePlan instanceof SetOperationPlan && isSelectedOrder(project, source, sourcePlan.getOutput(), sourceAlias(source)))
-                || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source)
-        )
-                  ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source), hasWindows ? bindScope.windowOrderExpressions : null, executionContext)
-                  : isOrderBound ? orderBinder.bindSourceOrder(sourcePlan, project, source, sourceAlias(source)) : orderBinder.designateTimestamp(project);
-        return isOrderBound ? orderBinder.bindLimit(result, model, executionContext) : result;
+                || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source);
+        return orderBinder.finishProjection(model, sourcePlan, project, source, sourceAlias(source),
+                hasWindows ? bindScope.windowOrderExpressions : null, isOrderBound, isOutputOrdered, true, executionContext);
     }
 
     private LogicalPlan bindQueryWithHints(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
@@ -858,11 +858,11 @@ public final class SqlBinder implements Mutable {
             final QueryModel next = branch.getUnionModel();
             final LogicalPlan nextShow = bindShow(next, executionContext);
             LogicalPlan right = nextShow != null ? nextShow : bindSetOperationBranch(next, branchIndex, executionContext);
-            final boolean continuesUnion = next.getUnionModel() != null
+            final boolean isContinuingUnion = next.getUnionModel() != null
                     && (next.getSetOperationType() == QueryModel.SET_OPERATION_UNION
                     || next.getSetOperationType() == QueryModel.SET_OPERATION_UNION_ALL);
             final SetOperationPlan operation = ctx.planNodes.setOperations.next().of(
-                    result, right, setOperationKind(branch.getSetOperationType()), branch.getModelPosition(), next.getModelPosition(), !continuesUnion
+                    result, right, setOperationKind(branch.getSetOperationType()), branch.getModelPosition(), next.getModelPosition(), !isContinuingUnion
             );
             SetOperationBinder.resolveTypes(ctx, operation, tmpOutputColumns);
             for (int i = 0, n = tmpOutputColumns.size(); i < n; i++) {
@@ -889,9 +889,8 @@ public final class SqlBinder implements Mutable {
             for (int i = 0, n = result.getOutput().getColumnCount(); i < n; i++) {
                 ctx.addProjection(projection, result.getOutput(), i, result.getOutput().getColumnName(i), getOutputColumnPosition(result, i), true);
             }
-            result = hasComputedOrder(projection, ordering)
-                    ? orderBinder.bindOutputOrder(null, result, projection, ordering, null, null, executionContext)
-                    : orderBinder.bindSourceOrder(result, projection, ordering, null);
+            result = orderBinder.bindProjectionOrder(null, result, projection, ordering, null, null,
+                    true, hasComputedOrder(projection, ordering), true, executionContext);
         }
         return orderBinder.bindLimit(result, branch, executionContext);
     }
@@ -1009,7 +1008,7 @@ public final class SqlBinder implements Mutable {
         } else {
             result = sampleByBinder.bindSubsample(input, sourcePlan, source, executionContext);
         }
-        return isOrderBound ? orderBinder.bindLimit(result, model, executionContext) : result;
+        return orderBinder.bindLimit(result, model, isOrderBound, executionContext);
     }
 
     /**

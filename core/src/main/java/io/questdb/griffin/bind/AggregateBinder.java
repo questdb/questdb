@@ -532,7 +532,7 @@ final class AggregateBinder implements Mutable {
                 result = orderBinder.projectVisible(result, sortInput, sortInput);
             }
         }
-        return isOrderBound ? orderBinder.bindLimit(result, model, executionContext) : result;
+        return orderBinder.bindLimit(result, model, isOrderBound, executionContext);
     }
 
     private BoundExpression bindAggregateOrderValue(
@@ -646,7 +646,7 @@ final class AggregateBinder implements Mutable {
             }
             result = visible;
         }
-        return isOrderBound ? orderBinder.bindLimit(result, model, executionContext) : result;
+        return orderBinder.bindLimit(result, model, isOrderBound, executionContext);
     }
 
     // Checks both operands of a node before it descends into either, lhs subtree first.

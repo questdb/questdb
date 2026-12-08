@@ -2425,6 +2425,89 @@ public class FunctionBinderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testQualifiedNamesZeroAllocationAndEdgeCases() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema single = new OutputSchema()
+                    .add(10, "x", ColumnType.INT, true)
+                    .add(11, "a.b", ColumnType.INT, true);
+            final OutputSchema joined = new OutputSchema()
+                    .add(20, "x", ColumnType.INT, null, true, "t")
+                    .add(21, "x", ColumnType.INT, null, true, "a.b")
+                    .add(22, "x", ColumnType.INT, null, true, "a\"\"b")
+                    .add(23, "y", ColumnType.INT, null, true, "");
+
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                // Single-table alias: unquoted, mixed case, quoted, no dot, whole quoted column with dot.
+                Assert.assertEquals(10, ((ColumnExpression) binder.bind(noSubSequenceLiteral("x", 0, false), single, "t", sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(10, ((ColumnExpression) binder.bind(noSubSequenceLiteral("t.x", 0, false), single, "t", sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(10, ((ColumnExpression) binder.bind(noSubSequenceLiteral("T.x", 0, false), single, "t", sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(10, ((ColumnExpression) binder.bind(noSubSequenceLiteral("\"t\".x", 0, false), single, "t", sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(10, ((ColumnExpression) binder.bind(noSubSequenceLiteral("\"T\".x", 0, false), single, "t", sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(10, ((ColumnExpression) binder.bind(noSubSequenceLiteral("`t`.x", 0, false), single, "t", sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(11, ((ColumnExpression) binder.bind(noSubSequenceLiteral("a.b", 0, true), single, "t", sqlExecutionContext)).getColumnId());
+
+                // Multi-table qualified schema: unquoted, mixed case, dot inside quotes, escaped quotes, empty qualifier.
+                Assert.assertEquals(20, ((ColumnExpression) binder.bind(noSubSequenceLiteral("t.x", 0, false), joined, null, sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(20, ((ColumnExpression) binder.bind(noSubSequenceLiteral("\"T\".x", 0, false), joined, null, sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(21, ((ColumnExpression) binder.bind(noSubSequenceLiteral("\"a.b\".x", 0, false), joined, null, sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(21, ((ColumnExpression) binder.bind(noSubSequenceLiteral("\"A.B\".x", 0, false), joined, null, sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(22, ((ColumnExpression) binder.bind(noSubSequenceLiteral("\"a\"\"b\".x", 0, false), joined, null, sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(23, ((ColumnExpression) binder.bind(noSubSequenceLiteral(".y", 0, false), joined, null, sqlExecutionContext)).getColumnId());
+                Assert.assertEquals(23, ((ColumnExpression) binder.bind(noSubSequenceLiteral("\"\".y", 0, false), joined, null, sqlExecutionContext)).getColumnId());
+
+                // Trailing dot with valid qualifier reports Invalid column (not Invalid table name or alias).
+                try {
+                    binder.bind(noSubSequenceLiteral("t.", 7, false), single, "t", sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(7, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column");
+                }
+
+                // Empty qualifier against non-empty alias reports Invalid table name or alias.
+                try {
+                    binder.bind(noSubSequenceLiteral(".x", 3, false), single, "t", sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(3, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid table name or alias");
+                }
+
+                // Unknown quoted / unquoted / mismatched-quote qualifiers report Invalid table name or alias without subSequence.
+                for (String token : new String[]{"other.x", "\"other\".x", "'t`.x"}) {
+                    try {
+                        binder.bind(noSubSequenceLiteral(token, 5, false), joined, null, sqlExecutionContext);
+                        Assert.fail();
+                    } catch (SqlException e) {
+                        Assert.assertEquals(5, e.getPosition());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Invalid table name or alias");
+                    }
+                }
+
+                // Unclosed double quote hides the dot, so it resolves as an unqualified column name.
+                try {
+                    binder.bind(noSubSequenceLiteral("\"t.x", 6, false), joined, null, sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(6, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column");
+                }
+            }
+
+            // SQL-level end-to-end check for quoted / mixed-case qualified wildcards and joins.
+            execute("CREATE TABLE t_qn (id INT, v INT)");
+            execute("INSERT INTO t_qn VALUES (1, 10)");
+            assertQuery("SELECT \"T_QN\".*, \"a.b\".v AS v2 FROM t_qn JOIN t_qn \"a.b\" ON t_qn.id = \"a.b\".id")
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv\tv2
+                            1\t10\t10
+                            """);
+        });
+    }
+
+    @Test
     public void testVariadicInPreservesEveryArgumentAndRebuildsNativeSets() throws Exception {
         assertMemoryLeak(() -> {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
@@ -2697,11 +2780,45 @@ public class FunctionBinderTest extends AbstractCairoTest {
         };
     }
 
+    private static ExpressionNode noSubSequenceLiteral(String token, int position, boolean isQuoted) {
+        final ExpressionNode node = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, new NoSubSequenceCharSequence(token), 0, position);
+        node.isQuoted = isQuoted;
+        return node;
+    }
+
     private static ExpressionNode unary(String token, int position, ExpressionNode argument) {
         final ExpressionNode expression = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.FUNCTION, token, 0, position);
         expression.paramCount = 1;
         expression.rhs = argument;
         return expression;
+    }
+
+    private static final class NoSubSequenceCharSequence implements CharSequence {
+        private final String value;
+
+        private NoSubSequenceCharSequence(String value) {
+            this.value = value;
+        }
+
+        @Override
+        public char charAt(int index) {
+            return value.charAt(index);
+        }
+
+        @Override
+        public int length() {
+            return value.length();
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            throw new AssertionError("unexpected subSequence(" + start + ", " + end + ") on " + value);
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
     }
 
     private static class CountingIntConstant extends IntConstant {

@@ -51,7 +51,6 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.std.Chars;
-import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -78,7 +77,7 @@ final class JoinBinder implements Mutable {
     private final IntList nonEquiNullingJoinInputs;
     private final IntList nullingJoinBoundaries;
     /**
-     * The equalities of the keys that {@link #demoteUnkeyableKeys} turns into conjuncts of the ON residual of an outer
+     * The equalities of the keys that {@link JoinKeyRules#demoteUnkeyableJoinKeys} turns into conjuncts of the ON residual of an outer
      * input, and in {@link #onKeyEqualityInputs} that input, from the base each {@link #bindJoinConditions} records.
      */
     private final ObjList<BoundExpression> onKeyEqualities = new ObjList<>();
@@ -186,19 +185,6 @@ final class JoinBinder implements Mutable {
         return SqlException.$(reference.position, "join condition references a table joined later [column=").put(reference.token).put(']');
     }
 
-    /**
-     * Whether a key of {@code keys} after the one at {@code index} shares a column with it and its columns cannot key
-     * the join, see {@link JoinGraphBuilder#isKeyable}.
-     */
-    private static boolean hasLaterUnkeyableKey(JoinPlan join, ObjList<JoinEquality> keys, int index) {
-        for (int i = index + 1, n = keys.size(); i < n; i++) {
-            if (sharesColumn(keys.getQuick(index), keys.getQuick(i)) && !JoinGraphBuilder.isKeyable(join, keys.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // A temporal join with an ON residual stays after an earlier RIGHT/FULL join, which drops the master timestamp.
     private static boolean hasPrecedingMasterNullingJoin(JoinPlan join, JoinInput slave) {
         if (join.hasExplicitTimestamp()) {
@@ -291,21 +277,6 @@ final class JoinBinder implements Mutable {
         return index < 0 ? -1 : LogicalPlans.joinColumnSource(join, join.getOutput().getColumnId(index));
     }
 
-    /**
-     * The first of {@code keys} other than {@code key} that reads the column {@code columnId} and whose columns can key
-     * the join, see {@link JoinGraphBuilder#isKeyable}, or null when none does.
-     */
-    private static JoinEquality keyableKey(JoinPlan join, ObjList<JoinEquality> keys, JoinEquality key, int columnId) {
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final JoinEquality other = keys.getQuick(i);
-            if (other != key && (other.getLeftColumnId() == columnId || other.getRightColumnId() == columnId)
-                    && JoinGraphBuilder.isKeyable(join, other)) {
-                return other;
-            }
-        }
-        return null;
-    }
-
     private static int mergeJoinSources(int left, int right) {
         return left == -1 ? right : right == -1 || left == right ? left : -2;
     }
@@ -322,23 +293,6 @@ final class JoinBinder implements Mutable {
             hasMasterNullingJoin |= joinKind(sources.getQuick(end).getJoinType()).isMasterNulling();
         }
         return hasMasterNullingJoin ? end : start;
-    }
-
-    private static boolean sharesColumn(JoinEquality a, JoinEquality b) {
-        return a.getLeftColumnId() == b.getLeftColumnId() || a.getLeftColumnId() == b.getRightColumnId()
-                || a.getRightColumnId() == b.getLeftColumnId() || a.getRightColumnId() == b.getRightColumnId();
-    }
-
-    private static int statedOrigin(IntList owners) {
-        int origin = -1;
-        for (int i = 0, n = owners.size(); i < n; i++) {
-            final int owner = owners.getQuick(i);
-            if (owner < 0) {
-                return -1;
-            }
-            origin = Math.max(origin, owner);
-        }
-        return origin;
     }
 
     private static long tolerance(CharSequence token, int position, int leftTimestampType, int rightTimestampType) throws SqlException {
@@ -361,29 +315,6 @@ final class JoinBinder implements Mutable {
         };
         final int maxValue = (int) Math.min(Long.MAX_VALUE / multiplier, Integer.MAX_VALUE);
         return CommonUtils.parsePositiveInterval(token, k, position, "tolerance", maxValue, unit) * multiplier;
-    }
-
-    /**
-     * Validates the types of the keys an input joins by, unless equalities a later INNER input implies key it, see
-     * {@link JoinDependency#hasImpliedKeys}, and the equalities its ON clause states filter it instead. Of the keys
-     * whose columns cannot key the input and that share a column, the error names the last; each key that can, it
-     * records at its slave column, see {@link BindContext#addKey}.
-     */
-    private static void validateJoinKeys(BindContext ctx, JoinPlan join, JoinDependency dependency) throws SqlException {
-        if (dependency == null || dependency.hasImpliedKeys()) {
-            return;
-        }
-        final ObjList<JoinEquality> keys = dependency.getKeys();
-        final int slave = dependency.getSlave();
-        final OutputSchema slaveOutput = join.getInputs().getQuick(slave).getSourceOutput();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final JoinEquality key = keys.getQuick(i);
-            if (JoinGraphBuilder.isKeyable(join, key)) {
-                ctx.addKey(slaveOutput.getColumnType(slaveOutput.getColumnIndexById(key.getColumnId(slave))), key.getPosition(slave));
-            } else if (!hasLaterUnkeyableKey(join, keys, i)) {
-                throw SqlException.$(key.getPosition(slave), "join column type mismatch");
-            }
-        }
     }
 
     private static void validateOuterJoinColumns(ExpressionNode expression, OutputSchema output) throws SqlException {
@@ -566,7 +497,7 @@ final class JoinBinder implements Mutable {
             final ExpressionNode whereConstants = collectJoinGraph(join, graph, source, where, dependencyBase, modelBase, hasBarriers);
             scope.joinDerivedEqualities.addAll(joinGraphBuilder.getSourceFilters());
             joinGraphBuilder.clear();
-            demoteUnkeyableKeys(join, graph, executionContext);
+            JoinKeyRules.demoteUnkeyableJoinKeys(ctx, join, graph, onKeyEqualities, onKeyEqualityInputs, executionContext);
             if (hasTemporalStep) {
                 validateProvidedTimestamp(inputs.getQuick(0).getInput());
             }
@@ -582,7 +513,7 @@ final class JoinBinder implements Mutable {
                 if (step.getJoinType().isTemporal()) {
                     validateTimeSeriesTimestamps(step.getPosition(), timestampId, step.getInput());
                 }
-                validateJoinKeys(ctx, join, dependency);
+                JoinKeyRules.validateJoinKeys(ctx, join, dependency);
                 validateTemporalKeys(step, dependency, timestampId);
                 if (step.getJoinType().isBarrier()) {
                     bindJoinOnResidual(scope.joinOnNodes.getQuick(i), join, step, source, i, onKeyBase, executionContext);
@@ -601,11 +532,11 @@ final class JoinBinder implements Mutable {
             final ObjList<JoinEquality> derivedEqualities = scope.joinDerivedEqualities;
             for (int i = 0, n = derivedEqualities.size(); i < n; i++) {
                 final JoinEquality equality = derivedEqualities.getQuick(i);
-                final BoundExpression conjunct = bindJoinEquality(equality.getLeftColumnId(), equality.getLeftPosition(),
-                        equality.getRightColumnId(), equality.getRightPosition(), join, executionContext);
+                final BoundExpression conjunct = JoinKeyRules.bindColumnEquality(ctx, join.getOutput(), equality.getLeftColumnId(),
+                        equality.getLeftPosition(), equality.getRightColumnId(), equality.getRightPosition(), equality.getLeftPosition(), executionContext);
                 final IntList owners = equality.getOwners();
                 join.getFilterConjuncts().add(conjunct);
-                join.getFilterConjunctOrigins().add(statedOrigin(owners));
+                join.getFilterConjunctOrigins().add(JoinKeyRules.statedOrigin(owners));
                 assert LogicalPlans.constantTruth(conjunct) < 0;
                 graph.addResidual(conjunct, owners);
             }
@@ -720,18 +651,6 @@ final class JoinBinder implements Mutable {
         }
     }
 
-    /**
-     * Binds the equality of two columns of the join's output, at the positions of their references.
-     */
-    private BoundExpression bindJoinEquality(int leftColumnId, int leftPosition, int rightColumnId, int rightPosition, JoinPlan join,
-                                             SqlExecutionContext executionContext) throws SqlException {
-        final OutputSchema output = join.getOutput();
-        return ctx.functionBinder.bindCall("=", leftPosition,
-                ctx.planNodes.columns.next().of(leftColumnId, output.getColumnType(output.getColumnIndexById(leftColumnId)), leftPosition),
-                ctx.planNodes.columns.next().of(rightColumnId, output.getColumnType(output.getColumnIndexById(rightColumnId)), rightPosition),
-                output, executionContext);
-    }
-
     private void bindJoinInputs(JoinPlan join, QueryModel source, int lo, int hi, boolean hasTemporalJoin, OutputSchema prefix,
                                 SqlExecutionContext executionContext) throws SqlException {
         final ObjList<QueryModel> sources = source.getJoinModels();
@@ -788,7 +707,7 @@ final class JoinBinder implements Mutable {
 
     /**
      * Binds the ON residual of the barrier input {@code input}, {@code slave}: the conjuncts of its ON clause that no
-     * key implements, then the equalities of its keys that {@link #demoteUnkeyableKeys} turned into conjuncts of the
+     * key implements, then the equalities of its keys that {@link JoinKeyRules#demoteUnkeyableJoinKeys} turned into conjuncts of the
      * residual, which {@link #onKeyEqualities} holds from {@code onKeyBase} on.
      */
     private void bindJoinOnResidual(ExpressionNode onFilter, JoinPlan join, JoinInput slave, QueryModel source,
@@ -1279,69 +1198,6 @@ final class JoinBinder implements Mutable {
         return joinFilterInput(conjunction, join, lastInput) == filterInput ? 1 : 0;
     }
 
-    /**
-     * Turns each key whose columns cannot key its input, see {@link JoinGraphBuilder#isKeyable}, and that shares a
-     * column with a key whose columns can, into a predicate the input evaluates instead, and keys the input on the
-     * other key. An INNER or CROSS input filters on the equality of the two columns the keys do not share, the earlier
-     * key's first; an input that filters a repeated master key, see {@link JoinKind#isRepeatedKeyFiltered}, and whose
-     * keys share the master column filters its own rows on the equality of the two slave columns; any other LEFT,
-     * RIGHT or FULL input evaluates the key as a conjunct of its ON residual, see {@link #bindJoinOnResidual}: only its
-     * own ON clause states a key of an outer input, see {@link #canExtractJoinKey}. Other such keys stay, and
-     * {@link #validateJoinKeys} rejects them.
-     */
-    private void demoteUnkeyableKeys(JoinPlan join, JoinGraph graph, SqlExecutionContext executionContext) throws SqlException {
-        final BindScope scope = ctx.scope();
-        final ObjList<JoinInput> inputs = join.getInputs();
-        for (int s = 1, n = inputs.size(); s < n; s++) {
-            final JoinDependency dependency = graph.getDependencies().getQuick(s);
-            if (dependency == null || dependency.hasImpliedKeys()) {
-                continue;
-            }
-            final JoinInput step = inputs.getQuick(s);
-            final JoinKind type = step.getJoinType();
-            final ObjList<JoinEquality> keys = dependency.getKeys();
-            BoundExpression keyFilter = null;
-            for (int i = 0; i < keys.size(); ) {
-                final JoinEquality key = keys.getQuick(i);
-                if (JoinGraphBuilder.isKeyable(join, key)) {
-                    i++;
-                    continue;
-                }
-                final int master = key.getOtherSource(s);
-                final JoinEquality masterKey = keyableKey(join, keys, key, key.getColumnId(master));
-                final JoinEquality keyable = masterKey != null ? masterKey : keyableKey(join, keys, key, key.getColumnId(s));
-                final boolean isSlaveFiltered = masterKey != null && type.isRepeatedKeyFiltered();
-                if (keyable == null || !isSlaveFiltered && !type.isRelational()) {
-                    i++;
-                    continue;
-                }
-                if (type == JoinKind.INNER || type == JoinKind.CROSS) {
-                    final int keyableSide = keyable == masterKey ? s : keyable.getOtherSource(s);
-                    final int side = keyable == masterKey ? s : master;
-                    final JoinEquality equality = ctx.planNodes.joinEqualities.next();
-                    scope.joinDerivedEqualities.add(keys.indexOf(keyable) < i
-                            ? equality.ofDerived(keyable, keyableSide, key, side)
-                            : equality.ofDerived(key, side, keyable, keyableSide));
-                } else if (isSlaveFiltered) {
-                    final BoundExpression equality = bindJoinEquality(key.getColumnId(s), key.getPosition(s), masterKey.getColumnId(s),
-                            masterKey.getPosition(s), join, executionContext);
-                    keyFilter = ctx.expressionRewriter.combineConjunction(keyFilter, equality, equality.getPosition());
-                } else {
-                    if (statedOrigin(key.getOwners()) != s) {
-                        throw new IllegalStateException("key of an outer join stated outside its ON clause");
-                    }
-                    onKeyEqualities.add(bindJoinEquality(key.getLeftColumnId(), key.getLeftPosition(), key.getRightColumnId(),
-                            key.getRightPosition(), join, executionContext));
-                    onKeyEqualityInputs.add(s);
-                }
-                keys.remove(i);
-            }
-            if (keyFilter != null) {
-                step.setKeyFilter(keyFilter);
-            }
-        }
-    }
-
     private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin) {
         if (expression == null) {
             return null;
@@ -1488,7 +1344,7 @@ final class JoinBinder implements Mutable {
         final CharSequence name = output.getColumnName(index);
         final int dot = FunctionBinder.qualifierEnd(node, output);
         if (dot > 0 && output.hasColumnQualifiers() && output.getColumnQualifier(index) != null
-                && !output.hasColumnQualifier(GenericLexer.unquote(node.token.subSequence(0, dot)))) {
+                && !QualifiedNames.hasColumnQualifier(output, node.token, dot)) {
             return ctx.qualifiedJoinName(output.getColumnQualifier(index), name);
         }
         return output.isVisible(index) || Chars.equalsIgnoreCase(name, node.token, dot + 1, node.token.length()) ? node.token : name;
@@ -1701,10 +1557,9 @@ final class JoinBinder implements Mutable {
     private void validateSpliceOnSourceColumn(ExpressionNode expression, JoinInput source) throws SqlException {
         if (expression != null && expression.type == ExpressionNode.LITERAL) {
             final int dot = FunctionBinder.qualifierEnd(expression, source.getSourceOutput());
-            if (dot >= 0 && Chars.equalsIgnoreCaseNc(GenericLexer.unquote(expression.token.subSequence(0, dot)), source.getBindingAlias())) {
-                final CharSequence name = expression.token.subSequence(dot + 1, expression.token.length());
-                if (getColumnIndexQuiet(source.getSourceOutput(), name) < 0) {
-                    throw SqlException.invalidColumn(expression.position, name);
+            if (QualifiedNames.qualifierEqualsIgnoreCase(expression.token, dot, source.getBindingAlias())) {
+                if (getColumnIndexQuiet(source.getSourceOutput(), expression.token, dot + 1, expression.token.length()) < 0) {
+                    throw SqlException.invalidColumn(expression.position, expression.token.subSequence(dot + 1, expression.token.length()));
                 }
             }
         }
@@ -1764,12 +1619,12 @@ final class JoinBinder implements Mutable {
     LogicalPlan bindJoins(QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts, int sourceCount,
                           SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
-        final boolean previous = scope.isInsideJoin;
+        final boolean hasPrevious = scope.isInsideJoin;
         scope.isInsideJoin = true;
         try {
             return bindJoinSources(source, where, conjuncts, sourceCount, executionContext);
         } finally {
-            scope.isInsideJoin = previous;
+            scope.isInsideJoin = hasPrevious;
         }
     }
 

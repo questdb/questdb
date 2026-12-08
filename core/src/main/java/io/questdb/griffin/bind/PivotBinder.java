@@ -441,7 +441,7 @@ final class PivotBinder implements Mutable {
         final ObjList<BoundExpression> fillerValues = columns.fillerValues;
         fillerNodes.clear();
         fillerValues.clear();
-        boolean readsForKey = false;
+        boolean isReadingForKey = false;
         try {
             aggregateBinder.collectAggregateOutputs(ast, input, grouped);
             final OutputSchema groupedOutput = grouped.getOutput();
@@ -455,7 +455,7 @@ final class PivotBinder implements Mutable {
                 final int type = groupedOutput.getColumnType(index);
                 fillerNodes.add(node);
                 if (index < keyCount) {
-                    readsForKey |= scope.pivotKeyIndexes.indexOf(index, 0, scope.pivotKeyIndexes.size()) >= groupByCount;
+                    isReadingForKey |= scope.pivotKeyIndexes.indexOf(index, 0, scope.pivotKeyIndexes.size()) >= groupByCount;
                     fillerValues.add(pivotKeySubstitute(index, type, node.position, output, columns, groupByCount, executionContext));
                 } else {
                     fillerValues.add(ctx.functionBinder.bindEmptyGroupValue(emptyGroupValue(grouped, index - keyCount, windowJoin), type, node.position,
@@ -467,7 +467,7 @@ final class PivotBinder implements Mutable {
             scope.aggregateSubstitutions.clear();
         }
         final BoundExpression filler = ctx.functionBinder.bindValue(ast, output, null, fillerNodes, fillerValues, executionContext);
-        if (!readsForKey) {
+        if (!isReadingForKey) {
             columns.measureFillers.setQuick(fillerSlot, filler);
         }
         return filler;

@@ -48,6 +48,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.bind.BindContext.*;
 import static io.questdb.griffin.bind.TemporalJoinBinder.designateTimestampOffset;
@@ -422,6 +423,10 @@ final class OrderBinder implements Mutable {
         return limit;
     }
 
+    LogicalPlan bindLimit(LogicalPlan input, QueryModel model, boolean isOrderBound, SqlExecutionContext executionContext) throws SqlException {
+        return isOrderBound ? bindLimit(input, model, executionContext) : input;
+    }
+
     /**
      * Sorts the block's output by its ORDER BY. A block with SUBSAMPLE samples its output below the sort.
      */
@@ -431,6 +436,48 @@ final class OrderBinder implements Mutable {
     ) throws SqlException {
         final ProjectPlan subsampleOrdering = source.getSubsample() != null ? createOrderProjection(project, source.getOrderByPosition()) : null;
         return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, subsampleOrdering, executionContext);
+    }
+
+    LogicalPlan bindProjectionOrder(
+            @Nullable QueryModel model,
+            LogicalPlan sourcePlan,
+            ProjectPlan project,
+            QueryModel source,
+            @Nullable CharSequence scopeAlias,
+            @Nullable ObjList<ExpressionNode> orderExpressions,
+            boolean isOrderBound,
+            boolean isOutputOrdered,
+            boolean isSourceOrderAllowed,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (isOrderBound && isOutputOrdered) {
+            return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, executionContext);
+        }
+        return isOrderBound && isSourceOrderAllowed
+                ? bindSourceOrder(sourcePlan, project, source, scopeAlias)
+                : designateTimestamp(project);
+    }
+
+    /**
+     * Applies post-projection ORDER BY (or timestamp designation) and optional LIMIT for a query block.
+     */
+    LogicalPlan finishProjection(
+            QueryModel model,
+            LogicalPlan sourcePlan,
+            ProjectPlan project,
+            QueryModel source,
+            @Nullable CharSequence scopeAlias,
+            @Nullable ObjList<ExpressionNode> orderExpressions,
+            boolean isOrderBound,
+            boolean isOutputOrdered,
+            boolean isSourceOrderAllowed,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final LogicalPlan ordered = bindProjectionOrder(
+                model, sourcePlan, project, source, scopeAlias, orderExpressions,
+                isOrderBound, isOutputOrdered, isSourceOrderAllowed, executionContext
+        );
+        return bindLimit(ordered, model, isOrderBound, executionContext);
     }
 
     LogicalPlan bindRowCount(QueryModel model, QueryModel source, LogicalPlan input, SqlExecutionContext executionContext) throws SqlException {
@@ -458,7 +505,7 @@ final class OrderBinder implements Mutable {
             sort.deriveOutput();
             result = sort;
         }
-        return isOrderBound ? bindLimit(result, model, executionContext) : result;
+        return bindLimit(result, model, isOrderBound, executionContext);
     }
 
     /**
