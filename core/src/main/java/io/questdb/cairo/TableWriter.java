@@ -343,6 +343,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private final DdlListener ddlListener;
     private final MemoryMARW ddlMem;
     private final StringSink debugInvariantSink = new StringSink();
+    // Cumulative since the writer opened; tests assert that key-ordered O3 merges skip the post-merge key sort.
+    private final LongAdder dedupKeyOrderSortCount = new LongAdder();
     private final LongAdder dedupRowsRemovedSinceLastCommit = new LongAdder();
     private final ObjList<PostingSealPurgeTask> deferredPostingSealPurges = new ObjList<>();
     private final PartitionFrameSource deltaBaseSource = new PartitionFrameSource();
@@ -1321,6 +1323,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         finishPartitionReindexes(false);
         LOG.info().$("ADDED index to '").$safe(columnName).$('[').$(ColumnType.nameOf(existingType))
                 .$("]' to ").$substr(pathRootSize, path).$();
+    }
+
+    public void addDedupKeyOrderSort() {
+        dedupKeyOrderSortCount.increment();
     }
 
     /**
@@ -3927,6 +3933,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return walApplySeqTxn > 0 && isCommitDedupMode()
                 ? getDedupSortVersion()
                 : PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+    }
+
+    @TestOnly
+    public long getDedupKeyOrderSortCount() {
+        return dedupKeyOrderSortCount.sum();
     }
 
     public long getDedupVersion() {

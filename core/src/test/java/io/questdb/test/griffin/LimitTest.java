@@ -33,8 +33,10 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
@@ -1829,6 +1831,128 @@ public class LimitTest extends AbstractCairoTest {
                 Assert.assertEquals(169L, recB.getLong(0));
             }
         });
+    }
+
+    @Test
+    public void testReversePageFrameNegativeLimitMultiFrameNativeAndParquet() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 20);
+        assertMemoryLeak(() -> {
+            execute("create table t as (" +
+                    "  select x, (to_timestamp('2024-01-01', 'yyyy-MM-dd') + (x - 1) * 60_000_000L) ts, ('s' || x)::varchar s" +
+                    "  from long_sequence(300)" +
+                    ") timestamp(ts) partition by hour wal");
+            drainWalQueue();
+
+            // Pass 1: all-native multi-partition frames.
+            assertMultiFrameReverseLimitMatchesFilteredOracle();
+
+            // Pass 2: convert first four partitions to Parquet (3 row groups of 20 rows each) + 1 native partition.
+            execute("alter table t convert partition to parquet list " +
+                    "'2024-01-01T00', '2024-01-01T01', '2024-01-01T02', '2024-01-01T03'");
+            drainWalQueue();
+            assertMultiFrameReverseLimitMatchesFilteredOracle();
+        });
+    }
+
+    private void assertMultiFrameReverseLimitMatchesFilteredOracle() throws Exception {
+        final String[] whereClauses = {
+                "ts between '2024-01-01T00:10:00' and '2024-01-01T04:25:00'",
+                "(ts between '2024-01-01T00:10:00' and '2024-01-01T00:40:00' or ts between '2024-01-01T02:15:00' and '2024-01-01T03:45:00')",
+                "ts between '2023-12-31T00:00:00' and '2023-12-31T01:00:00'",
+                "ts between '2024-01-01T01:00:10' and '2024-01-01T01:00:50'",
+                "ts between '2024-01-02T00:00:00' and '2024-01-02T01:00:00'"
+        };
+        final String[] orderClauses = {"", " order by ts desc"};
+        final String[] limitClauses = {
+                "limit -1",
+                "limit -100",
+                "limit -500",
+                "limit -120, -15",
+                "limit -180, -80",
+                "limit -256, -200",
+                "limit -500, -300",
+                "limit -10, -10"
+        };
+        final StringSink expected = new StringSink();
+        final StringSink actual = new StringSink();
+        for (String where : whereClauses) {
+            for (String order : orderClauses) {
+                for (String limit : limitClauses) {
+                    final String query = "select x, ts, s from t where " + where + order + " " + limit;
+                    final String oracle = "select x, ts, s from t where (" + where + ") and x > 0" + order + " " + limit;
+                    expected.clear();
+                    actual.clear();
+                    TestUtils.printSql(engine, sqlExecutionContext, oracle, expected);
+                    TestUtils.printSql(engine, sqlExecutionContext, query, actual);
+                    TestUtils.assertEquals("mismatch for: " + query, expected, actual);
+                }
+            }
+        }
+
+        // Lifecycle across multiple slices (both ASC and DESC): calculateSize, toTop, hasNext, skipRows, recordAt.
+        for (String order : orderClauses) {
+            final String query = "select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T04:25:00'"
+                    + order + " limit -180, -30";
+            final LongList expectedX = new LongList();
+            final LongList rowIds = new LongList();
+            try (RecordCursorFactory factory = select(query);
+                 RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                Assert.assertEquals(150L, counter.get());
+                Assert.assertEquals(150L, cursor.size());
+
+                cursor.toTop();
+                final io.questdb.cairo.sql.Record rec = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    expectedX.add(rec.getLong(0));
+                    rowIds.add(rec.getRowId());
+                }
+                Assert.assertEquals(150, expectedX.size());
+
+                // recordAt across non-current slices (first, middle, last) while positioned at the end.
+                final io.questdb.cairo.sql.Record recB = cursor.getRecordB();
+                for (int idx : new int[]{0, 1, 49, 50, 100, 148, 149}) {
+                    cursor.recordAt(recB, rowIds.getQuick(idx));
+                    final long x = expectedX.getQuick(idx);
+                    Assert.assertEquals("recordAt x at idx=" + idx, x, recB.getLong(0));
+                    TestUtils.assertEquals("s" + x, recB.getVarcharA(2).toString());
+                }
+
+                // skipRows crossing multiple slice boundaries.
+                cursor.toTop();
+                counter.set(75);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(0L, counter.get());
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(expectedX.getQuick(75), rec.getLong(0));
+
+                // skipRows to the exact end of the remaining slices.
+                counter.set(74);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(0L, counter.get());
+                Assert.assertFalse(cursor.hasNext());
+
+                // skipRows past the end leaves leftover count in counter.
+                cursor.toTop();
+                counter.set(200);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(50L, counter.get());
+                Assert.assertFalse(cursor.hasNext());
+            }
+
+            // skipRows on a fresh (unfetched) cursor with countOnly (maxRowsAfterSkip == 0).
+            try (RecordCursorFactory factory = select(query);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                counter.set(150);
+                cursor.skipRows(counter, 0);
+                Assert.assertEquals(0L, counter.get());
+                Assert.assertFalse(cursor.hasNext());
+            }
+        }
     }
 
     @Test

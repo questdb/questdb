@@ -218,10 +218,11 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         final boolean isVariable = keyType.isVariable();
         long estimatedSize = baseCursor.sizeEstimate();
+        final boolean isExactSize = estimatedSize > 0 && baseCursor.isSizeCheap();
         long maxEntries = maxEntryMemBytes / entrySize;
         if (estimatedSize > 0) {
             if (estimatedSize > maxEntries) {
-                if (baseCursor.isSizeCheap()) {
+                if (isExactSize) {
                     throwLimitOverflow();
                 }
                 estimatedSize = maxEntries;
@@ -246,7 +247,7 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
                     throwLimitOverflow();
                 }
             }
-        } else if (estimatedSize > 0) {
+        } else if (isExactSize) {
             while (baseCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 long chainOffset = recordChain.put(record, -1L);
