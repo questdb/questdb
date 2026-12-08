@@ -316,7 +316,7 @@ class WalEventWriter implements Closeable {
             long replaceRangeHiTs,
             byte dedupMode
     ) {
-        assert txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.DATA || txnType == WalTxnType.LIVE_VIEW_DATA
+        assert txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.DATA || txnType == WalTxnType.LIVE_VIEW_DATA || txnType == WalTxnType.REMOTE_DATA
                 : "unexpected txn type: " + txnType;
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -326,7 +326,7 @@ class WalEventWriter implements Closeable {
         eventMem.putLong(minTimestamp);
         eventMem.putLong(maxTimestamp);
         eventMem.putBool(outOfOrder);
-        if (txnType == WalTxnType.MAT_VIEW_DATA) {
+        if (txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.REMOTE_DATA) {
             assert lastRefreshBaseTxn != Numbers.LONG_NULL;
             eventMem.putLong(lastRefreshBaseTxn);
             eventMem.putLong(lastRefreshTimestamp);
@@ -375,6 +375,8 @@ class WalEventWriter implements Closeable {
             eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_MAT_VIEW_FORMAT_VERSION);
         } else if (txnType == WalTxnType.LIVE_VIEW_DATA) {
             eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_LIVE_VIEW_FORMAT_VERSION);
+        } else if (txnType == WalTxnType.REMOTE_DATA) {
+            eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_REMOTE_FORMAT_VERSION);
         }
         return txn++;
     }

@@ -119,6 +119,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     private short command;
     private MemoryFCRImpl deserializeMem;
     private boolean keepMatViewsValid;
+    private long remoteSourceEpoch = 0;
+    private long remoteSourceTxn = -1;
 
     public AlterOperation() {
         this(new LongList(), new ObjList<>());
@@ -281,6 +283,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         activeExtraStrInfo = extraStrInfo;
         extraInfo.clear();
         keepMatViewsValid = false;
+        remoteSourceEpoch = 0;
+        remoteSourceTxn = -1;
         clearCommandCorrelationId();
     }
 
@@ -294,6 +298,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         final AlterOperation alterOperation = newInstance(extraInfo, charSequenceObjList);
         alterOperation.command = this.command;
         alterOperation.activeExtraStrInfo = alterOperation.extraStrInfo;
+        alterOperation.remoteSourceEpoch = this.remoteSourceEpoch;
+        alterOperation.remoteSourceTxn = this.remoteSourceTxn;
         alterOperation.init(this.getCmdType(), this.getCommandName(), this.tableToken, this.getTableId(), this.getTableVersion(), this.tableNamePosition);
         return alterOperation;
     }
@@ -346,12 +352,29 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             extraInfo.add(buffer.getLong(readPtr));
             readPtr += 8;
         }
-        directExtraStrInfo.of(buffer, readPtr, offsetHi);
+        readPtr = directExtraStrInfo.of(buffer, readPtr, offsetHi);
         activeExtraStrInfo = directExtraStrInfo;
+        if (readPtr + 2L * Long.BYTES <= offsetHi) {
+            remoteSourceEpoch = buffer.getLong(readPtr);
+            remoteSourceTxn = buffer.getLong(readPtr + Long.BYTES);
+        }
     }
 
     public short getCommand() {
         return command;
+    }
+
+    public long getRemoteSourceEpoch() {
+        return remoteSourceEpoch;
+    }
+
+    public long getRemoteSourceTxn() {
+        return remoteSourceTxn;
+    }
+
+    public void setRemoteSource(long sourceEpoch, long sourceTxn) {
+        this.remoteSourceEpoch = sourceEpoch;
+        this.remoteSourceTxn = sourceTxn;
     }
 
     @Override
@@ -464,9 +487,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             event.putLong(extraInfo.getQuick(i));
         }
 
-        event.putInt(extraStrInfo.size());
-        for (int i = 0, n = extraStrInfo.size(); i < n; i++) {
-            event.putStr(extraStrInfo.getStrA(i));
+        final CharSequenceList strInfo = activeExtraStrInfo != null ? activeExtraStrInfo : extraStrInfo;
+        event.putInt(strInfo.size());
+        for (int i = 0, n = strInfo.size(); i < n; i++) {
+            event.putStr(strInfo.getStrA(i));
+        }
+        if (remoteSourceTxn >= 0) {
+            event.putLong(remoteSourceEpoch);
+            event.putLong(remoteSourceTxn);
         }
     }
 
@@ -478,9 +506,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             sink.putLong(extraInfo.getQuick(i));
         }
 
-        sink.putInt(extraStrInfo.size());
-        for (int i = 0, n = extraStrInfo.size(); i < n; i++) {
-            sink.putStr(extraStrInfo.getStrA(i));
+        final CharSequenceList strInfo = activeExtraStrInfo != null ? activeExtraStrInfo : extraStrInfo;
+        sink.putInt(strInfo.size());
+        for (int i = 0, n = strInfo.size(); i < n; i++) {
+            sink.putStr(strInfo.getStrA(i));
+        }
+        if (remoteSourceTxn >= 0) {
+            sink.putLong(remoteSourceEpoch);
+            sink.putLong(remoteSourceTxn);
         }
     }
 
@@ -1087,7 +1120,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             return strB;
         }
 
-        public void of(MemoryCR buffer, long lo, long hi) {
+        public long of(MemoryCR buffer, long lo, long hi) {
             if (lo + Integer.BYTES > hi) {
                 throw CairoException.critical(0).put("invalid alter statement serialized to writer queue [11]");
             }
@@ -1106,6 +1139,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                 offsets.add(address, address + stringSize);
                 lo += stringSize;
             }
+            return lo;
         }
 
         @Override

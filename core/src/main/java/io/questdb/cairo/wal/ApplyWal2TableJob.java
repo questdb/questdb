@@ -50,6 +50,7 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -537,6 +538,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     try {
                                         final TableMetadataChange metadataChangeOp = structuralChangeCursor.next();
                                         metadataChangeOp.apply(writer, true);
+                                        if (metadataChangeOp instanceof AlterOperation alterOp && alterOp.getRemoteSourceTxn() >= 0) {
+                                            engine.getTableDefinitionExtension().onRemoteSourceTxnApplied(
+                                                    writer.getTableToken(),
+                                                    seqTxn,
+                                                    alterOp.getRemoteSourceEpoch(),
+                                                    alterOp.getRemoteSourceTxn(),
+                                                    writer.getFlushCommitMode()
+                                            );
+                                        }
                                         final String matViewInvalidationReason = metadataChangeOp.matViewInvalidationReason();
                                         if (matViewInvalidationReason != null) {
                                             mvRefreshTask.operation = MatViewRefreshTask.INVALIDATE;
@@ -602,7 +612,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 assert segmentId == writer.getWalTnxDetails().getSegmentId(seqTxn);
 
                                 final byte walTxnType = writer.getWalTnxDetails().getWalTxnType(seqTxn);
-                                if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA)
+                                if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA || walTxnType == REMOTE_DATA)
                                         && !writer.isDeltaWalApplyReady(seqTxn)) {
                                     isLastApplyStoppedByDeltaPressure = true;
                                     finishedAll = false;
@@ -909,7 +919,19 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             case DATA:
             case MAT_VIEW_DATA:
             case LIVE_VIEW_DATA:
+            case REMOTE_DATA:
                 TableToken tableToken = writer.getTableToken();
+                if (walTxnType == REMOTE_DATA
+                        && engine.getTableDefinitionExtension().isRemoteSourceTxnAlreadyApplied(
+                        tableToken,
+                        txnDetails.getMatViewRefreshTimestamp(seqTxn),
+                        txnDetails.getMatViewRefreshTxn(seqTxn)
+                )) {
+                    if (writer.trySkipWalTransactions(seqTxn, 1)) {
+                        lastCommittedRows = 0;
+                        return 1;
+                    }
+                }
                 walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, txnDetails.getMinTimestamp(seqTxn), txnDetails.getMaxTimestamp(seqTxn));
                 long skipTxnCount = 0;
                 // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
@@ -1001,6 +1023,19 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // every node (primary or replica) runs that refresh-enabled worker and owns its own
                 // LV state, so doRun drops LV notifications and this global apply job never advances
                 // LV state itself; LV WAL is never replicated either.
+
+                for (long s = lastCommittedSeqTxn; s >= seqTxn; s--) {
+                    if (txnDetails.getWalTxnType(s) == REMOTE_DATA && txnDetails.getMatViewRefreshTxn(s) >= 0) {
+                        engine.getTableDefinitionExtension().onRemoteSourceTxnApplied(
+                                writer.getTableToken(),
+                                s,
+                                txnDetails.getMatViewRefreshTimestamp(s),
+                                txnDetails.getMatViewRefreshTxn(s),
+                                writer.getFlushCommitMode()
+                        );
+                        break;
+                    }
+                }
 
                 return (int) (lastCommittedSeqTxn - seqTxn + 1);
             case SQL:

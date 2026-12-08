@@ -193,11 +193,13 @@ public class WalEventReader implements Closeable {
             if (formatVersion != WALE_FORMAT_VERSION
                     && formatVersion != WALE_MAT_VIEW_FORMAT_VERSION
                     && formatVersion != WALE_VIEW_FORMAT_VERSION
-                    && formatVersion != WALE_LIVE_VIEW_FORMAT_VERSION) {
+                    && formatVersion != WALE_LIVE_VIEW_FORMAT_VERSION
+                    && formatVersion != WALE_REMOTE_FORMAT_VERSION) {
                 throw TableUtils.validationException()
                         .put("WAL events file version does not match runtime version [expected=")
                         .put(WALE_FORMAT_VERSION).put(", ").put(WALE_MAT_VIEW_FORMAT_VERSION)
-                        .put(", ").put(WALE_VIEW_FORMAT_VERSION).put(" or ").put(WALE_LIVE_VIEW_FORMAT_VERSION)
+                        .put(", ").put(WALE_VIEW_FORMAT_VERSION).put(", ").put(WALE_LIVE_VIEW_FORMAT_VERSION)
+                        .put(" or ").put(WALE_REMOTE_FORMAT_VERSION)
                         .put(", actual=").put(formatVersion)
                         .put(']');
             }

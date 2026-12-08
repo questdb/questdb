@@ -564,6 +564,128 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         );
     }
 
+    public long commitRemoteData(long sourceEpoch, long sourceTxn) {
+        return commitRemoteData(sourceEpoch, sourceTxn, 0, 0, WAL_DEDUP_MODE_DEFAULT);
+    }
+
+    public long commitRemoteData(long sourceEpoch, long sourceTxn, long replaceRangeLowTs, long replaceRangeHiTs, byte dedupMode) {
+        throwIfCommitPrepared("commit remote data");
+        if (!inTransaction() && dedupMode != WAL_DEDUP_MODE_REPLACE_RANGE) {
+            return NO_TXN;
+        }
+        commit0(
+                WalTxnType.REMOTE_DATA,
+                sourceTxn,
+                sourceEpoch,
+                WAL_DEFAULT_LAST_PERIOD_HI,
+                replaceRangeLowTs,
+                replaceRangeHiTs,
+                dedupMode
+        );
+        if (rollSegmentOnNextRow) {
+            rollSegment();
+            rollSegmentOnNextRow = false;
+        }
+        return lastSeqTxn;
+    }
+
+    public void appendSymbolKeyRaw(int columnIndex, int localKey) {
+        rollSegmentIfNeeded();
+        if (localKey == SymbolTable.VALUE_IS_NULL) {
+            markSymbolMapNull(columnIndex);
+        }
+        getDataColumn(columnIndex).putInt(localKey);
+    }
+
+    public void finishRemoteColumnarWrite(long rowCount, long minTimestamp, long maxTimestamp, boolean outOfOrder) {
+        checkDistressed();
+        throwIfCommitPrepared("finish remote columnar write");
+        if (rowCount < 0) {
+            throw new IllegalArgumentException("rowCount must be non-negative: " + rowCount);
+        }
+        if (rowCount == 0) {
+            return;
+        }
+        final long newSegmentRowCount = segmentRowCount + rowCount;
+        final long lastExpectedRow = newSegmentRowCount - 1;
+        for (int i = 0; i < columnCount; i++) {
+            final int colType = metadata.getColumnType(i);
+            if (colType <= 0) {
+                continue;
+            }
+            final long lastWrittenRow = rowValueIsNotNull.getQuick(i);
+            if (lastWrittenRow < lastExpectedRow) {
+                final boolean writtenDirectly;
+                if (ColumnType.isVarSize(colType)) {
+                    final long expectedAuxSize = ColumnType.getDriver(colType).getAuxVectorSize(newSegmentRowCount);
+                    writtenDirectly = getAuxColumn(i).getAppendOffset() >= expectedAuxSize;
+                } else {
+                    final long expectedDataSize = newSegmentRowCount << ColumnType.getWalDataColumnShl(colType, i == timestampIndex);
+                    writtenDirectly = getDataColumn(i).getAppendOffset() >= expectedDataSize;
+                }
+                if (writtenDirectly) {
+                    rowValueIsNotNull.setQuick(i, lastExpectedRow);
+                } else {
+                    if (i == timestampIndex) {
+                        throw CairoException.nonCritical()
+                                .put("columnar write did not write designated timestamp column [table=")
+                                .put(tableToken.getTableName())
+                                .put(", column=").put(metadata.getColumnName(timestampIndex))
+                                .put(']');
+                    }
+                    final long nullsNeeded = lastExpectedRow - Math.max(lastWrittenRow, segmentRowCount - 1);
+                    final Runnable nullSetter = nullSetters.getQuick(i);
+                    for (long r = 0; r < nullsNeeded; r++) {
+                        nullSetter.run();
+                    }
+                    rowValueIsNotNull.setQuick(i, lastExpectedRow);
+                }
+            }
+        }
+
+        if (!inTransaction()) {
+            txnMinTimestamp = minTimestamp;
+            txnMaxTimestamp = maxTimestamp;
+            txnOutOfOrder = outOfOrder;
+        } else {
+            if (minTimestamp < txnMaxTimestamp) {
+                txnOutOfOrder = true;
+            }
+            if (minTimestamp < txnMinTimestamp) {
+                txnMinTimestamp = minTimestamp;
+            }
+            if (maxTimestamp > txnMaxTimestamp) {
+                txnMaxTimestamp = maxTimestamp;
+            }
+            txnOutOfOrder |= outOfOrder;
+        }
+        segmentRowCount = newSegmentRowCount;
+    }
+
+    public MemoryMA getColumnPrimaryMemory(int columnIndex) {
+        rollSegmentIfNeeded();
+        return getDataColumn(columnIndex);
+    }
+
+    public MemoryMA getColumnSecondaryMemory(int columnIndex) {
+        rollSegmentIfNeeded();
+        return getAuxColumn(columnIndex);
+    }
+
+    public MemoryMA getDesignatedTimestampMemory() {
+        rollSegmentIfNeeded();
+        return getDataColumn(timestampIndex);
+    }
+
+    public void markColumnWrittenForRemote(int columnIndex, long lastWrittenRow) {
+        rowValueIsNotNull.setQuick(columnIndex, lastWrittenRow);
+    }
+
+    public int resolveSymbolForRemote(int columnIndex, CharSequence symbol) {
+        rollSegmentIfNeeded();
+        return resolveSymbol(columnIndex, symbol, symbolMapReaders.getQuick(columnIndex));
+    }
+
     /**
      * Commits a cleanup range replacement only when {@code expectedSeqTxn} is still the table's latest
      * sequencer transaction. The WAL event and row data are prepared and synced before the sequencer makes
@@ -1442,7 +1564,20 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
             throw th;
         }
+        if (alterOp.getRemoteSourceTxn() >= 0 && rollSegmentOnNextRow) {
+            rollSegment();
+            rollSegmentOnNextRow = false;
+        }
         return lastSeqTxn = txn;
+    }
+
+    private void rollSegmentIfNeeded() {
+        checkDistressed();
+        throwIfCommitPrepared("write remote data");
+        if (rollSegmentOnNextRow) {
+            rollSegment();
+            rollSegmentOnNextRow = false;
+        }
     }
 
     private boolean breachedRolloverSizeThreshold() {
@@ -3387,7 +3522,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * Marks a symbol column as containing a NULL value. Package-private for
      * columnar appender so the WAL event includes the null flag change.
      */
-    void markSymbolMapNull(int columnIndex) {
+    public void markSymbolMapNull(int columnIndex) {
         if (!symbolMapNullFlags.get(columnIndex)) {
             symbolMapNullFlags.set(columnIndex, true);
             symbolMapNullFlagsChanged.set(columnIndex, true);

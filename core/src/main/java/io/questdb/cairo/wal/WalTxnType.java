@@ -34,12 +34,13 @@ public class WalTxnType {
     public static final byte MAT_VIEW_DATA = 3;
     public static final byte MAT_VIEW_INVALIDATE = 4;
     public static final byte NONE = -1;
+    public static final byte REMOTE_DATA = 7;
     public static final byte SQL = 1;
     public static final byte TRUNCATE = 2;
     public static final byte VIEW_DEFINITION = 5;
 
     public static boolean isDataType(byte type) {
-        return type == DATA || type == MAT_VIEW_DATA || type == LIVE_VIEW_DATA;
+        return type == DATA || type == MAT_VIEW_DATA || type == LIVE_VIEW_DATA || type == REMOTE_DATA;
     }
 
     public static boolean isDownstreamType(byte type) {
