@@ -1430,6 +1430,46 @@ public class SimdJsonParserTest {
     }
 
     @Test
+    public void testResultIsTruncated() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final GcUtf8String namePtr = path2Pointer(".name");
+            final GcUtf8String descPtr = path2Pointer(".description");
+            final GcUtf8String agePtr = path2Pointer(".age");
+            try (DirectUtf8Sink dest = new DirectUtf8Sink(256)) {
+                // Exact fit: "John" is 4 bytes -> not truncated.
+                dest.clear();
+                parser.queryPointerValue(json, namePtr, result, dest, 4);
+                Assert.assertEquals(SimdJsonError.SUCCESS, result.getError());
+                Assert.assertEquals(SimdJsonType.STRING, result.getType());
+                Assert.assertFalse(result.isTruncated());
+                Assert.assertEquals("John", dest.toString());
+
+                // Smaller maxSize: "John" with maxSize=3 -> truncated.
+                dest.clear();
+                parser.queryPointerValue(json, namePtr, result, dest, 3);
+                Assert.assertEquals(SimdJsonError.SUCCESS, result.getError());
+                Assert.assertEquals(SimdJsonType.STRING, result.getType());
+                Assert.assertTrue(result.isTruncated());
+                Assert.assertEquals("Joh", dest.toString());
+
+                // Larger maxSize on a multi-byte UTF-8 string that still exceeds maxSize -> truncated.
+                dest.clear();
+                parser.queryPointerUtf8(json, descPtr, result, dest, 64);
+                Assert.assertEquals(SimdJsonError.SUCCESS, result.getError());
+                Assert.assertEquals(SimdJsonType.STRING, result.getType());
+                Assert.assertTrue(result.isTruncated());
+
+                // Non-string scalar resets truncated back to false.
+                dest.clear();
+                Assert.assertEquals(30L, parser.queryPointerValue(json, agePtr, result, dest, 3));
+                Assert.assertEquals(SimdJsonError.SUCCESS, result.getError());
+                Assert.assertEquals(SimdJsonType.NUMBER, result.getType());
+                Assert.assertFalse(result.isTruncated());
+            }
+        });
+    }
+
+    @Test
     public void testStringAbsent() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (DirectUtf8Sink dest = new DirectUtf8Sink(100)) {

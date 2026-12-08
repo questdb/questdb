@@ -75,10 +75,13 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -2009,6 +2012,786 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         );
     }
 
+    @Test
+    public void testAllFoldableTypesOfferStateAndReleaseArgInInit() throws SqlException {
+        final Function nonMatching = new IntFunction() {
+            @Override
+            public int getInt(Record rec) {
+                return 0;
+            }
+        };
+
+        // BOOLEAN
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new BooleanFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public boolean getBool(Record rec) {
+                            return state.onRead(ColumnType.BOOLEAN, true, false);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getBool(null),
+                Boolean.TRUE,
+                Boolean.FALSE,
+                1,
+                nonMatching
+        );
+
+        // BYTE
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new ByteFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public byte getByte(Record rec) {
+                            return state.onRead(ColumnType.BYTE, (byte) 17, (byte) 42);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getByte(null),
+                (byte) 17,
+                (byte) 42,
+                1,
+                nonMatching
+        );
+
+        // SHORT
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new ShortFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public short getShort(Record rec) {
+                            return state.onRead(ColumnType.SHORT, (short) 1_234, (short) 5_678);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getShort(null),
+                (short) 1_234,
+                (short) 5_678,
+                1,
+                nonMatching
+        );
+
+        // CHAR
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new CharFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public char getChar(Record rec) {
+                            return state.onRead(ColumnType.CHAR, 'A', 'Z');
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getChar(null),
+                'A',
+                'Z',
+                1,
+                nonMatching
+        );
+
+        // INT
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new IntFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public int getInt(Record rec) {
+                            return state.onRead(ColumnType.INT, 100_001, 200_002);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getInt(null),
+                100_001,
+                200_002,
+                1,
+                nonMatching
+        );
+
+        // LONG
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new LongFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public long getLong(Record rec) {
+                            return state.onRead(ColumnType.LONG, 1_111_111_111L, 2_222_222_222L);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getLong(null),
+                1_111_111_111L,
+                2_222_222_222L,
+                1,
+                nonMatching
+        );
+
+        // FLOAT
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new FloatFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public float getFloat(Record rec) {
+                            return state.onRead(ColumnType.FLOAT, 1.5f, 3.25f);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getFloat(null),
+                1.5f,
+                3.25f,
+                1,
+                nonMatching
+        );
+
+        // DOUBLE
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new DoubleFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public double getDouble(Record rec) {
+                            return state.onRead(ColumnType.DOUBLE, 12.75, -9.5);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getDouble(null),
+                12.75,
+                -9.5,
+                1,
+                nonMatching
+        );
+
+        // DATE
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new DateFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public long getDate(Record rec) {
+                            return state.onRead(ColumnType.DATE, 1_700_000_000_000L, 1_800_000_000_000L);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getDate(null),
+                1_700_000_000_000L,
+                1_800_000_000_000L,
+                1,
+                nonMatching
+        );
+
+        // TIMESTAMP
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new TimestampFunction(ColumnType.TIMESTAMP_MICRO) {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public long getTimestamp(Record rec) {
+                            return state.onRead(ColumnType.TIMESTAMP_MICRO, 1_704_067_200_000_000L, 1_704_153_600_000_000L);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getTimestamp(null),
+                1_704_067_200_000_000L,
+                1_704_153_600_000_000L,
+                1,
+                nonMatching
+        );
+
+        // IPv4
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new IPv4Function() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public int getIPv4(Record rec) {
+                            return state.onRead(ColumnType.IPv4, 0x0A_00_00_01, 0x7F_00_00_01);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getIPv4(null),
+                0x0A_00_00_01,
+                0x7F_00_00_01,
+                1,
+                nonMatching
+        );
+
+        // GEOBYTE
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new GeoByteFunction(ColumnType.getGeoHashTypeWithBits(5)) {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public byte getGeoByte(Record rec) {
+                            return state.onRead(ColumnType.GEOBYTE, (byte) 7, (byte) 19);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getGeoByte(null),
+                (byte) 7,
+                (byte) 19,
+                1,
+                nonMatching
+        );
+
+        // GEOSHORT
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new GeoShortFunction(ColumnType.getGeoHashTypeWithBits(12)) {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public short getGeoShort(Record rec) {
+                            return state.onRead(ColumnType.GEOSHORT, (short) 101, (short) 202);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getGeoShort(null),
+                (short) 101,
+                (short) 202,
+                1,
+                nonMatching
+        );
+
+        // GEOINT
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new GeoIntFunction(ColumnType.getGeoHashTypeWithBits(24)) {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public int getGeoInt(Record rec) {
+                            return state.onRead(ColumnType.GEOINT, 12_345, 54_321);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getGeoInt(null),
+                12_345,
+                54_321,
+                1,
+                nonMatching
+        );
+
+        // GEOLONG
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new GeoLongFunction(ColumnType.getGeoHashTypeWithBits(40)) {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public long getGeoLong(Record rec) {
+                            return state.onRead(ColumnType.GEOLONG, 123_456_789L, 987_654_321L);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getGeoLong(null),
+                123_456_789L,
+                987_654_321L,
+                1,
+                nonMatching
+        );
+
+        // UUID (caches and offers both lo and hi halves)
+        assertOfferStateAndCursorClosedLifecycle(
+                () -> {
+                    final TrackedState state = new TrackedState();
+                    return new TrackedArg(state, new UuidFunction() {
+                        @Override
+                        public void cursorClosed() {
+                            state.onCursorClosed();
+                        }
+
+                        @Override
+                        public long getLong128Hi(Record rec) {
+                            return state.onRead(ColumnType.UUID, 0x1122334455667788L, 0x2233445566778899L);
+                        }
+
+                        @Override
+                        public long getLong128Lo(Record rec) {
+                            return state.onRead(ColumnType.UUID, 0x8877665544332211L, 0x9988776655443322L);
+                        }
+
+                        @Override
+                        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                            state.onInit();
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public void offerStateTo(Function that) {
+                            state.offerCount++;
+                        }
+                    });
+                },
+                f -> f.getLong128Lo(null) + ":" + f.getLong128Hi(null),
+                0x8877665544332211L + ":" + 0x1122334455667788L,
+                0x9988776655443322L + ":" + 0x2233445566778899L,
+                2,
+                nonMatching
+        );
+    }
+
+    private void assertOfferStateAndCursorClosedLifecycle(
+            Supplier<TrackedArg> argFactory,
+            ValueReader reader,
+            Object val1,
+            Object val2,
+            int readsPerEval,
+            Function nonMatching
+    ) throws SqlException {
+        final TrackedArg ownerTracked = argFactory.get();
+        final TrackedArg cloneTracked = argFactory.get();
+        final TrackedState ownerState = ownerTracked.state;
+        final TrackedState cloneState = cloneTracked.state;
+        final RuntimeConstFunction owner = RuntimeConstFunction.newInstance(ownerTracked.fn);
+        final RuntimeConstFunction clone = RuntimeConstFunction.newInstance(cloneTracked.fn);
+        try {
+            // 1. Owner init evaluates once and releases arg immediately via cursorClosed().
+            ownerState.mode = TrackedState.MODE_VAL1;
+            owner.init(null, sqlExecutionContext);
+            assertEquals(1, ownerState.initCount);
+            assertEquals(readsPerEval, ownerState.readCount);
+            assertEquals(1, ownerState.cursorClosedCount);
+            assertEquals(val1, reader.read(owner));
+            assertEquals(readsPerEval, ownerState.readCount);
+            owner.cursorClosed();
+            assertEquals(1, ownerState.cursorClosedCount);
+
+            // 2. offerStateTo ignores a non-matching function type.
+            owner.offerStateTo(nonMatching);
+            assertEquals(0, ownerState.offerCount);
+
+            // 3. offerStateTo(clone) + clone.init() serves the cached value without touching clone's arg.
+            owner.offerStateTo(clone);
+            assertEquals(1, ownerState.offerCount);
+            clone.init(null, sqlExecutionContext);
+            assertEquals(0, cloneState.initCount);
+            assertEquals(0, cloneState.readCount);
+            assertEquals(0, cloneState.cursorClosedCount);
+            assertEquals(val1, reader.read(clone));
+            assertEquals(0, cloneState.readCount);
+            clone.cursorClosed();
+            assertEquals(0, cloneState.cursorClosedCount);
+
+            // 4. Direct clone.init() without a preceding offerStateTo() evaluates fresh.
+            cloneState.mode = TrackedState.MODE_VAL2;
+            clone.init(null, sqlExecutionContext);
+            assertEquals(1, cloneState.initCount);
+            assertEquals(readsPerEval, cloneState.readCount);
+            assertEquals(1, cloneState.cursorClosedCount);
+            assertEquals(val2, reader.read(clone));
+
+            // 5. Deferred error keeps owner arg open until cursorClosed(); clone initializes its own
+            //    arg on offerStateTo + init without evaluating getXxx(), throws fresh on read, and
+            //    deflates the leftover arg on an ERR -> OK transition even without cursorClosed().
+            ownerState.mode = TrackedState.MODE_DEFERRABLE_ERR;
+            cloneState.mode = TrackedState.MODE_DEFERRABLE_ERR;
+            owner.init(null, sqlExecutionContext);
+            assertEquals(2, ownerState.initCount);
+            assertEquals(1, ownerState.cursorClosedCount);
+
+            owner.offerStateTo(clone);
+            assertEquals(2, ownerState.offerCount);
+            final int cloneReadsBeforeErrInit = cloneState.readCount;
+            clone.init(null, sqlExecutionContext);
+            assertEquals(2, cloneState.initCount);
+            assertEquals(cloneReadsBeforeErrInit, cloneState.readCount);
+            assertEquals(1, cloneState.cursorClosedCount);
+            try {
+                reader.read(clone);
+                fail("expected deferred ImplicitCastException on clone");
+            } catch (ImplicitCastException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "deferred");
+            }
+
+            owner.cursorClosed();
+            assertEquals(2, ownerState.cursorClosedCount);
+            owner.cursorClosed();
+            assertEquals(2, ownerState.cursorClosedCount);
+
+            // ERR -> OK transition on clone without calling clone.cursorClosed() first.
+            ownerState.mode = TrackedState.MODE_VAL2;
+            owner.init(null, sqlExecutionContext);
+            assertEquals(3, ownerState.cursorClosedCount);
+            owner.offerStateTo(clone);
+            clone.init(null, sqlExecutionContext);
+            assertEquals(2, cloneState.initCount);
+            assertEquals(2, cloneState.cursorClosedCount);
+            assertEquals(val2, reader.read(clone));
+
+            // 6. cursorClosed() clears an unconsumed offerStateTo() so a subsequent direct init() runs fresh.
+            ownerState.mode = TrackedState.MODE_VAL1;
+            owner.init(null, sqlExecutionContext);
+            owner.offerStateTo(clone);
+            clone.cursorClosed();
+            cloneState.mode = TrackedState.MODE_VAL2;
+            clone.init(null, sqlExecutionContext);
+            assertEquals(3, cloneState.initCount);
+            assertEquals(3, cloneState.cursorClosedCount);
+            assertEquals(val2, reader.read(clone));
+
+            // 7. Non-deferrable failures release arg immediately and fold cleanup failures into primary.
+            final int ownerClosedBeforeOom = ownerState.cursorClosedCount;
+            ownerState.mode = TrackedState.MODE_NON_DEFERRABLE_OOM;
+            try {
+                owner.init(null, sqlExecutionContext);
+                fail("expected OOM CairoException from init()");
+            } catch (CairoException expected) {
+                assertTrue(expected.isOutOfMemory());
+            }
+            assertEquals(ownerClosedBeforeOom + 1, ownerState.cursorClosedCount);
+            owner.cursorClosed();
+            assertEquals(ownerClosedBeforeOom + 1, ownerState.cursorClosedCount);
+
+            final RuntimeException cleanupFailure = new RuntimeException("cleanup boom");
+            ownerState.mode = TrackedState.MODE_FATAL_ERROR;
+            ownerState.cursorClosedFailure = cleanupFailure;
+            try {
+                owner.init(null, sqlExecutionContext);
+                fail("expected AssertionError from init()");
+            } catch (AssertionError expected) {
+                assertEquals("fatal", expected.getMessage());
+                assertArrayEquals(new Throwable[]{cleanupFailure}, expected.getSuppressed());
+            } finally {
+                ownerState.cursorClosedFailure = null;
+            }
+            assertEquals(ownerClosedBeforeOom + 2, ownerState.cursorClosedCount);
+            owner.cursorClosed();
+            assertEquals(ownerClosedBeforeOom + 2, ownerState.cursorClosedCount);
+
+            // 8. Failure inside arg.init() keeps isArgOpen true so enclosing cursorClosed() cleans up.
+            final int ownerClosedBeforeInitFail = ownerState.cursorClosedCount;
+            final RuntimeException initFailure = new RuntimeException("arg init failed");
+            ownerState.initFailure = initFailure;
+            try {
+                owner.init(null, sqlExecutionContext);
+                fail("expected RuntimeException from arg.init()");
+            } catch (RuntimeException expected) {
+                assertSame(initFailure, expected);
+            } finally {
+                ownerState.initFailure = null;
+            }
+            assertEquals(ownerClosedBeforeInitFail, ownerState.cursorClosedCount);
+            owner.cursorClosed();
+            assertEquals(ownerClosedBeforeInitFail + 1, ownerState.cursorClosedCount);
+
+            // 9. close() clears isArgOpen so a subsequent cursorClosed() does not resurrect arg.
+            ownerState.mode = TrackedState.MODE_DEFERRABLE_ERR;
+            owner.init(null, sqlExecutionContext);
+            final int ownerClosedBeforeClose = ownerState.cursorClosedCount;
+            owner.close();
+            owner.cursorClosed();
+            assertEquals(ownerClosedBeforeClose, ownerState.cursorClosedCount);
+        } finally {
+            owner.close();
+            clone.close();
+        }
+    }
+
     private void assertCachedRoundTrip(Function arg, int[] counter, ValueReader reader, Object expected) throws SqlException {
         assertCachedRoundTrip(arg, counter, reader, expected, 1);
     }
@@ -2213,6 +2996,50 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
     @FunctionalInterface
     private interface ValueReader {
         Object read(RuntimeConstFunction f);
+    }
+
+    private record TrackedArg(TrackedState state, Function fn) {
+    }
+
+    private static final class TrackedState {
+        static final int MODE_DEFERRABLE_ERR = 2;
+        static final int MODE_FATAL_ERROR = 4;
+        static final int MODE_NON_DEFERRABLE_OOM = 3;
+        static final int MODE_VAL1 = 0;
+        static final int MODE_VAL2 = 1;
+        int cursorClosedCount;
+        RuntimeException cursorClosedFailure;
+        int initCount;
+        RuntimeException initFailure;
+        int mode;
+        int offerCount;
+        int readCount;
+
+        void onCursorClosed() {
+            cursorClosedCount++;
+            if (cursorClosedFailure != null) {
+                throw cursorClosedFailure;
+            }
+        }
+
+        void onInit() {
+            initCount++;
+            if (initFailure != null) {
+                throw initFailure;
+            }
+        }
+
+        <T> T onRead(int type, T val1, T val2) {
+            readCount++;
+            return switch (mode) {
+                case MODE_VAL1 -> val1;
+                case MODE_VAL2 -> val2;
+                case MODE_DEFERRABLE_ERR -> throw ImplicitCastException.inconvertibleValue("deferred", ColumnType.STRING, type);
+                case MODE_NON_DEFERRABLE_OOM -> throw CairoException.nonCritical().setOutOfMemory(true).put("oom");
+                case MODE_FATAL_ERROR -> throw new AssertionError("fatal");
+                default -> throw new IllegalStateException("unexpected mode: " + mode);
+            };
+        }
     }
 
     private static class BoundaryFunction extends IntFunction implements BinaryFunction {

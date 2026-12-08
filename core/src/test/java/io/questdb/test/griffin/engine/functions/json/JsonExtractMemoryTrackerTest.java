@@ -27,20 +27,28 @@ package io.questdb.test.griffin.engine.functions.json;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.json.JsonExtractFunction;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
+import io.questdb.std.json.SimdJsonParser;
+import io.questdb.std.json.SimdJsonResult;
+import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -153,6 +161,369 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setMemoryTracker(null);
                 tracker.close();
+            }
+        });
+    }
+
+    @Test
+    public void testParallelWhereAndGroupByBindJsonExtractParsesOnceAndDeflatesInInit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 8);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 8);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tb AS (
+                        SELECT
+                            x::int x,
+                            (x % 4)::int k,
+                            (1_704_067_200_000_000L + (x - 1) * 1_000_000L)::timestamp ts2,
+                            (1_704_067_200_000_000L + (x - 1) * 1_000_000L)::timestamp ts
+                        FROM long_sequence(64)
+                    ) TIMESTAMP(ts) PARTITION BY NONE
+                    """);
+            execute("CREATE TABLE tb_empty (x INT, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY NONE");
+
+            final String doc192k = buildBindDoc(196_608, 42, true, "2024-01-01T00:00:05.000000Z", "not_a_byte");
+            final String doc192kAlt = buildBindDoc(196_608, 7, false, "2024-01-01T00:00:02.000000Z", "12");
+
+            final TestWorkerPool pool4 = new TestWorkerPool(4);
+            TestUtils.setupWorkerPool(pool4, engine);
+            pool4.start();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)
+                    .with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null)) {
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String(doc192k));
+
+                // 2 MiB fits one 192 KiB JSON parse (~1.2 MiB peak) but rejects 5x parallel parses (~5.9 MiB).
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024 * 1024);
+                try {
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                        ctx.setJitMode(jitMode);
+
+                        assertBindQueryParsesOnceAndDeflatesInInit(
+                                ctx,
+                                "SELECT x FROM tb WHERE x = json_extract($1, '$.a')::int",
+                                "Async",
+                                "x\n42\n",
+                                true,
+                                false
+                        );
+                        assertBindQueryParsesOnceAndDeflatesInInit(
+                                ctx,
+                                "SELECT x FROM tb_empty WHERE x = json_extract($1, '$.a')::int",
+                                "Async",
+                                "x\n",
+                                true,
+                                false
+                        );
+                        assertBindQueryParsesOnceAndDeflatesInInit(
+                                ctx,
+                                "SELECT x FROM tb WHERE ts2 = json_extract($1, '$.ts')::timestamp",
+                                "Async",
+                                "x\n6\n",
+                                true,
+                                false
+                        );
+                        assertBindQueryParsesOnceAndDeflatesInInit(
+                                ctx,
+                                "SELECT x FROM tb WHERE x = json_extract($1, '$.a')::int + 1",
+                                "Async",
+                                "x\n43\n",
+                                true,
+                                false
+                        );
+                        assertBindQueryParsesOnceAndDeflatesInInit(
+                                ctx,
+                                "SELECT x FROM tb WHERE x < 0 AND json_extract($1, '$.b')::boolean",
+                                "Async",
+                                "x\n",
+                                true,
+                                false
+                        );
+                    }
+
+                    ctx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                    assertBindQueryParsesOnceAndDeflatesInInit(
+                            ctx,
+                            "SELECT CASE WHEN x < 0 THEN json_extract($1, '$.a')::int ELSE 0 END r FROM tb LIMIT 3",
+                            null,
+                            "r\n0\n0\n0\n",
+                            true,
+                            true
+                    );
+                    assertBindQueryParsesOnceAndDeflatesInInit(
+                            ctx,
+                            "SELECT k, sum(x + json_extract($1, '$.a')::int) s FROM tb GROUP BY k ORDER BY k",
+                            "Async Group By",
+                            """
+                                    k\ts
+                                    0\t1216
+                                    1\t1168
+                                    2\t1184
+                                    3\t1200
+                                    """,
+                            false,
+                            true
+                    );
+
+                    // Rebind a single compiled parallel WHERE factory across OK -> deferred ERR -> OK.
+                    try (RecordCursorFactory factory = select(
+                            "SELECT x FROM tb WHERE x = 100 AND json_extract($1, '$.s')::decimal(4, 0) > 0m",
+                            ctx
+                    )) {
+                        bindVariableService.setVarchar(0, new Utf8String(doc192kAlt));
+                        long parsersBefore = SimdJsonParser.getTotalOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertCursorTwoPass("x\n", cursor, factory.getMetadata());
+                        }
+                        Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+
+                        // Deferred ImplicitCastException on unreached branch: owner parses once, workers skip eval.
+                        bindVariableService.setVarchar(0, new Utf8String(doc192k));
+                        parsersBefore = SimdJsonParser.getTotalOpenCount();
+                        final long openParsersBefore = SimdJsonParser.getOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertCursorTwoPass("x\n", cursor, factory.getMetadata());
+                        }
+                        Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        Assert.assertEquals(openParsersBefore, SimdJsonParser.getOpenCount());
+
+                        // Back to OK on the same compiled factory.
+                        bindVariableService.setVarchar(0, new Utf8String(doc192kAlt));
+                        parsersBefore = SimdJsonParser.getTotalOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertCursorTwoPass("x\n", cursor, factory.getMetadata());
+                        }
+                        Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                    }
+
+                    // Reached deferred error across parallel workers throws ImplicitCastException and leaks nothing.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L * 1024 * 1024);
+                    bindVariableService.setVarchar(0, new Utf8String(doc192k));
+                    try (RecordCursorFactory factory = select(
+                            "SELECT x FROM tb WHERE x > 0 AND json_extract($1, '$.s')::decimal(4, 0) > 0m",
+                            ctx
+                    )) {
+                        final long openParsersBefore = SimdJsonParser.getOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected ImplicitCastException on reached parallel bind cast");
+                        } catch (ImplicitCastException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "not_a_byte");
+                        }
+                        Assert.assertEquals(openParsersBefore, SimdJsonParser.getOpenCount());
+                    }
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024 * 1024);
+
+                    // Correlated LATERAL re-init with folded bind json_extract returns exact rows and leaks nothing.
+                    bindVariableService.setVarchar(0, new Utf8String(doc192k));
+                    assertQuery("""
+                            SELECT o.x, s.cnt
+                            FROM (SELECT x FROM tb WHERE x <= 3) o
+                            CROSS JOIN LATERAL (
+                                SELECT count() cnt
+                                FROM tb i
+                                WHERE i.x <= o.x + json_extract($1, '$.a')::int
+                            ) s
+                            ORDER BY o.x
+                            """)
+                            .withContext(ctx)
+                            .noLeakCheck()
+                            .returns("""
+                                    x\tcnt
+                                    1\t43
+                                    2\t44
+                                    3\t45
+                                    """);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            } finally {
+                pool4.halt();
+            }
+
+            // 16 workers with a 950 KiB JSON bind doc under a 16 MiB query memory limit:
+            // previously needed 17 * ~6.5 MiB (~110 MiB) and OOM'd; now parses once (~6.5 MiB peak, 0 while open).
+            final String doc950k = buildBindDoc(972_800, 42, true, "2024-01-01T00:00:05.000000Z", "12");
+            final TestWorkerPool pool16 = new TestWorkerPool(16);
+            TestUtils.setupWorkerPool(pool16, engine);
+            pool16.start();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 16)
+                    .with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null)) {
+                ctx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String(doc950k));
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L * 1024 * 1024);
+                try {
+                    assertBindQueryParsesOnceAndDeflatesInInit(
+                            ctx,
+                            "SELECT x FROM tb WHERE ts2 = json_extract($1, '$.ts')::timestamp",
+                            "Async",
+                            "x\n6\n",
+                            true,
+                            false
+                    );
+                    assertBindQueryParsesOnceAndDeflatesInInit(
+                            ctx,
+                            "SELECT x FROM tb_empty WHERE ts2 = json_extract($1, '$.ts')::timestamp",
+                            "Async",
+                            "x\n",
+                            true,
+                            false
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            } finally {
+                pool16.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testTypedDateTimestampIPv4DestSinkBoundedAndRejectsTruncatedStrings() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Direct padded 256 KiB JSON input: destUtf8Sink stays capped at 128 bytes instead of
+            //    growing to 256 KiB for DATE, TIMESTAMP, TIMESTAMP_NS, and IPv4.
+            final String largeDoc = buildBindDoc(262_144, 1, true, "2024-01-01T00:00:00.123456Z", "10.20.30.40");
+            try (DirectUtf8Sink paddedJson = new DirectUtf8Sink(largeDoc.length() + SimdJsonParser.SIMDJSON_PADDING)) {
+                paddedJson.put(largeDoc);
+                final Function paddedJsonFn = new VarcharFunction() {
+                    @Override
+                    public Utf8Sequence getVarcharA(Record rec) {
+                        return paddedJson;
+                    }
+
+                    @Override
+                    public Utf8Sequence getVarcharB(Record rec) {
+                        return paddedJson;
+                    }
+                };
+                final int maxBuf = configuration.getStrFunctionMaxBufferLength();
+                for (int targetType : new int[]{ColumnType.DATE, ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO, ColumnType.IPv4}) {
+                    final String path = targetType == ColumnType.IPv4 ? "$.s" : "$.ts";
+                    final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    try (JsonExtractFunction fn = new JsonExtractFunction(
+                            targetType,
+                            paddedJsonFn,
+                            new VarcharConstant(new Utf8String(path)),
+                            maxBuf
+                    )) {
+                        fn.init(null, sqlExecutionContext);
+                        switch (targetType) {
+                            case ColumnType.DATE -> Assert.assertEquals(1_704_067_200_123L, fn.getDate(null));
+                            case ColumnType.TIMESTAMP_MICRO -> Assert.assertEquals(1_704_067_200_123_456L, fn.getTimestamp(null));
+                            case ColumnType.TIMESTAMP_NANO -> Assert.assertEquals(1_704_067_200_123_456_000L, fn.getTimestamp(null));
+                            case ColumnType.IPv4 -> Assert.assertEquals(Numbers.parseIPv4("10.20.30.40"), fn.getIPv4(null));
+                            default -> Assert.fail("unexpected type: " + targetType);
+                        }
+                        final long sinkDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
+                        Assert.assertTrue(
+                                "expected bounded destUtf8Sink for " + ColumnType.nameOf(targetType) + ", got " + sinkDelta,
+                                sinkDelta <= 512L
+                        );
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                }
+            }
+
+            // 2. Truncated strings with valid date/timestamp/IPv4 prefixes must return NULL rather
+            //    than silently parsing a truncated prefix (both at the 128-byte cap and small maxSize).
+            final String longDate = "2024-01-01T12:00:00Z" + "x".repeat(120);
+            final String longIp = "10.20.30.40" + "x".repeat(120);
+            final String truncatedJson = "{\"d\":\"" + longDate + "\",\"ip\":\"" + longIp + "\"}";
+            final int maxBuf = configuration.getStrFunctionMaxBufferLength();
+            try (
+                    JsonExtractFunction dateFn = new JsonExtractFunction(
+                            ColumnType.DATE,
+                            new VarcharConstant(new Utf8String(truncatedJson)),
+                            new VarcharConstant(new Utf8String("$.d")),
+                            maxBuf
+                    );
+                    JsonExtractFunction tsFn = new JsonExtractFunction(
+                            ColumnType.TIMESTAMP_MICRO,
+                            new VarcharConstant(new Utf8String(truncatedJson)),
+                            new VarcharConstant(new Utf8String("$.d")),
+                            maxBuf
+                    );
+                    JsonExtractFunction tsNsFn = new JsonExtractFunction(
+                            ColumnType.TIMESTAMP_NANO,
+                            new VarcharConstant(new Utf8String(truncatedJson)),
+                            new VarcharConstant(new Utf8String("$.d")),
+                            maxBuf
+                    );
+                    JsonExtractFunction ipFn = new JsonExtractFunction(
+                            ColumnType.IPv4,
+                            new VarcharConstant(new Utf8String(truncatedJson)),
+                            new VarcharConstant(new Utf8String("$.ip")),
+                            maxBuf
+                    )
+            ) {
+                dateFn.init(null, sqlExecutionContext);
+                tsFn.init(null, sqlExecutionContext);
+                tsNsFn.init(null, sqlExecutionContext);
+                ipFn.init(null, sqlExecutionContext);
+                Assert.assertEquals(Numbers.LONG_NULL, dateFn.getDate(null));
+                Assert.assertEquals(Numbers.LONG_NULL, tsFn.getTimestamp(null));
+                Assert.assertEquals(Numbers.LONG_NULL, tsNsFn.getTimestamp(null));
+                Assert.assertEquals(Numbers.IPv4_NULL, ipFn.getIPv4(null));
+            }
+
+            // Small maxSize cutting mid-value: "2024-01-01T12:00:00Z" at maxSize=10 would truncate
+            // to "2024-01-01" (midnight), and "10.0.0.100" at maxSize=8 would truncate to "10.0.0.1"
+            // (wrong host). Both must return NULL, while exact-fit literals still parse.
+            try (
+                    JsonExtractFunction truncDate = new JsonExtractFunction(
+                            ColumnType.DATE,
+                            new VarcharConstant(new Utf8String("{\"v\":\"2024-01-01T12:00:00Z\"}")),
+                            new VarcharConstant(new Utf8String("$.v")),
+                            10
+                    );
+                    JsonExtractFunction exactDate = new JsonExtractFunction(
+                            ColumnType.DATE,
+                            new VarcharConstant(new Utf8String("{\"v\":\"2024-01-01\"}")),
+                            new VarcharConstant(new Utf8String("$.v")),
+                            10
+                    );
+                    JsonExtractFunction truncTs = new JsonExtractFunction(
+                            ColumnType.TIMESTAMP_MICRO,
+                            new VarcharConstant(new Utf8String("{\"v\":\"2024-01-01T12:00:00Z\"}")),
+                            new VarcharConstant(new Utf8String("$.v")),
+                            10
+                    );
+                    JsonExtractFunction exactTs = new JsonExtractFunction(
+                            ColumnType.TIMESTAMP_MICRO,
+                            new VarcharConstant(new Utf8String("{\"v\":\"2024-01-01\"}")),
+                            new VarcharConstant(new Utf8String("$.v")),
+                            10
+                    );
+                    JsonExtractFunction truncIp = new JsonExtractFunction(
+                            ColumnType.IPv4,
+                            new VarcharConstant(new Utf8String("{\"v\":\"10.0.0.100\"}")),
+                            new VarcharConstant(new Utf8String("$.v")),
+                            8
+                    );
+                    JsonExtractFunction exactIp = new JsonExtractFunction(
+                            ColumnType.IPv4,
+                            new VarcharConstant(new Utf8String("{\"v\":\"10.0.0.1\"}")),
+                            new VarcharConstant(new Utf8String("$.v")),
+                            8
+                    )
+            ) {
+                truncDate.init(null, sqlExecutionContext);
+                exactDate.init(null, sqlExecutionContext);
+                truncTs.init(null, sqlExecutionContext);
+                exactTs.init(null, sqlExecutionContext);
+                truncIp.init(null, sqlExecutionContext);
+                exactIp.init(null, sqlExecutionContext);
+
+                Assert.assertEquals(Numbers.LONG_NULL, truncDate.getDate(null));
+                Assert.assertEquals(1_704_067_200_000L, exactDate.getDate(null));
+                Assert.assertEquals(Numbers.LONG_NULL, truncTs.getTimestamp(null));
+                Assert.assertEquals(1_704_067_200_000_000L, exactTs.getTimestamp(null));
+                Assert.assertEquals(Numbers.IPv4_NULL, truncIp.getIPv4(null));
+                Assert.assertEquals(Numbers.parseIPv4("10.0.0.1"), exactIp.getIPv4(null));
             }
         });
     }
@@ -479,6 +850,21 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
         });
     }
 
+    private static String buildBindDoc(int targetBytes, int a, boolean b, String ts, String s) {
+        final StringBuilder sb = new StringBuilder(targetBytes + 128);
+        sb.append("{\"a\":").append(a)
+                .append(",\"b\":").append(b)
+                .append(",\"ts\":\"").append(ts)
+                .append("\",\"s\":\"").append(s)
+                .append("\",\"pad\":\"");
+        final int padLen = Math.max(0, targetBytes - sb.length() - 2);
+        for (int i = 0; i < padLen; i++) {
+            sb.append('p');
+        }
+        sb.append("\"}");
+        return sb.toString();
+    }
+
     private static String buildStructuredDoc(int targetBytes) {
         final StringBuilder sb = new StringBuilder(targetBytes + 128);
         sb.append("{\"rows\":[");
@@ -516,6 +902,71 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                 new VarcharConstant(new Utf8String(path)),
                 configuration.getStrFunctionMaxBufferLength()
         );
+    }
+
+    private void assertBindQueryParsesOnceAndDeflatesInInit(
+            SqlExecutionContextImpl ctx,
+            String sql,
+            String expectedPlanSubstring,
+            String expected,
+            boolean isExpectZeroTrackerWhileOpen,
+            boolean isExpectSize
+    ) throws Exception {
+        if (expectedPlanSubstring != null) {
+            final var query = assertQuery(sql)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .withPlanContaining(expectedPlanSubstring);
+            if (isExpectSize) {
+                query.expectSize();
+            }
+            query.returns(expected);
+        }
+
+        final long sinkBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+        final long openParsersBefore = SimdJsonParser.getOpenCount();
+        final long openResultsBefore = SimdJsonResult.getOpenCount();
+        try (RecordCursorFactory factory = select(sql, ctx)) {
+            final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            final long parserOpensBefore = SimdJsonParser.getTotalOpenCount();
+            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                Assert.assertEquals(
+                        "expected exactly 1 SimdJsonParser open for " + sql,
+                        1L,
+                        SimdJsonParser.getTotalOpenCount() - parserOpensBefore
+                );
+                Assert.assertEquals(
+                        "expected SimdJsonParser deflated before cursor iteration for " + sql,
+                        openParsersBefore,
+                        SimdJsonParser.getOpenCount()
+                );
+                Assert.assertEquals(
+                        "expected SimdJsonResult deflated before cursor iteration for " + sql,
+                        openResultsBefore,
+                        SimdJsonResult.getOpenCount()
+                );
+                Assert.assertEquals(
+                        "expected zero retained UTF8 sink while cursor open for " + sql,
+                        0L,
+                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore
+                );
+                if (isExpectZeroTrackerWhileOpen) {
+                    final MemoryTracker tracker = ctx.getMemoryTracker();
+                    Assert.assertNotNull(tracker);
+                    Assert.assertEquals("expected zero tracker usage while cursor open for " + sql, 0L, tracker.getUsed());
+                }
+                assertCursorTwoPass(expected, cursor, factory.getMetadata());
+                Assert.assertEquals(
+                        "expected no additional SimdJsonParser opens during iteration for " + sql,
+                        1L,
+                        SimdJsonParser.getTotalOpenCount() - parserOpensBefore
+                );
+            }
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+            Assert.assertEquals(openParsersBefore, SimdJsonParser.getOpenCount());
+            Assert.assertEquals(openResultsBefore, SimdJsonResult.getOpenCount());
+        }
+        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
     }
 
     private void assertCachedGroupByTrackingAndOom(String sql, String expected) throws Exception {

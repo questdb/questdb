@@ -84,7 +84,8 @@ public class JsonExtractFunction implements BinaryFunction {
             case ColumnType.IPv4:
             case ColumnType.DATE:
             case ColumnType.TIMESTAMP:
-                // C++ extraction does not resize the sink; grow it lazily per input document up to maxSize.
+                // C++ extraction caps string copies at INITIAL_DEST_SINK_CAPACITY, which fits
+                // every valid date, timestamp, and IPv4 literal without growing the sink per doc.
                 stateA = new JsonExtractSupportingState(new DirectUtf8Sink(initialSinkCapacity, false), false);
                 stateB = null;
                 break;
@@ -170,6 +171,9 @@ public class JsonExtractFunction implements BinaryFunction {
         switch (stateA.simdJsonResult.getType()) {
             case SimdJsonType.STRING:
                 assert stateA.destUtf8Sink != null;
+                if (stateA.simdJsonResult.isTruncated()) {
+                    return Numbers.LONG_NULL;
+                }
                 try {
                     return MillisTimestampDriver.INSTANCE.implicitCastVarchar(stateA.destUtf8Sink);
                 } catch (ImplicitCastException e) {
@@ -265,7 +269,9 @@ public class JsonExtractFunction implements BinaryFunction {
         return switch (stateA.simdJsonResult.getType()) {
             case SimdJsonType.STRING -> {
                 assert stateA.destUtf8Sink != null;
-                yield Numbers.parseIPv4Quiet(stateA.destUtf8Sink.asAsciiCharSequence());
+                yield stateA.simdJsonResult.isTruncated()
+                        ? Numbers.IPv4_NULL
+                        : Numbers.parseIPv4Quiet(stateA.destUtf8Sink.asAsciiCharSequence());
             }
             case SimdJsonType.NUMBER -> {
                 if (stateA.simdJsonResult.getNumberType() == SimdJsonNumberType.SIGNED_INTEGER) {
@@ -420,6 +426,9 @@ public class JsonExtractFunction implements BinaryFunction {
         switch (stateA.simdJsonResult.getType()) {
             case SimdJsonType.STRING:
                 assert stateA.destUtf8Sink != null;
+                if (stateA.simdJsonResult.isTruncated()) {
+                    return Numbers.LONG_NULL;
+                }
                 try {
                     return driver.parseFloorLiteral(stateA.destUtf8Sink);
                 } catch (NumericException e) {
@@ -559,7 +568,7 @@ public class JsonExtractFunction implements BinaryFunction {
     }
 
     private long queryPointerValue(Utf8Sequence jsonInput) {
-        final int effectiveMaxSize = Math.min(jsonInput.size(), maxSize);
+        final int effectiveMaxSize = Math.min(Math.min(jsonInput.size(), maxSize), INITIAL_DEST_SINK_CAPACITY);
         final DirectUtf8Sink dest = stateA.prepareDestUtf8Sink(effectiveMaxSize);
         return stateA.parser.queryPointerValue(
                 stateA.initPaddedJson(jsonInput),

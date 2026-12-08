@@ -34,6 +34,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.table.WaitWalFunction;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 /**
@@ -53,12 +54,17 @@ import io.questdb.std.ObjList;
  * <p>
  * Every subclass is read-only after init(), so it inherits the argument's thread-safety
  * ({@link UnaryFunction#isThreadSafe()}) and a single instance serves every parallel worker.
+ * When a parallel operator clones a non-thread-safe subtree (for example, one containing
+ * {@code json_extract()}), {@link #offerStateTo(Function)} donates the owner's cached primitive
+ * and error flag to each worker clone so clones skip re-evaluating the subtree in {@code init()}.
+ * After caching the value, the owner calls {@code arg.cursorClosed()} immediately to release
+ * transient native buffers before cursor iteration starts.
  * When evaluating the argument in {@code init()} throws a deferrable runtime error (see
  * {@link #isDeferrableRuntimeError(RuntimeException)}), the wrapper records {@code hasInitError}
- * and returns normally; if a row actually reaches the getter, the getter delegates to
- * {@code arg.getXxx(null)} so each reaching thread raises a fresh exception and unreached guarded
- * branches (e.g. {@code CASE}, {@code COALESCE}, short-circuit {@code AND}/{@code OR}, or empty
- * inputs) never fail prematurely.
+ * and keeps {@code arg} open until cursor close; if a row actually reaches the getter, the getter
+ * delegates to {@code arg.getXxx(null)} so each reaching thread raises a fresh exception and
+ * unreached guarded branches (e.g. {@code CASE}, {@code COALESCE}, short-circuit
+ * {@code AND}/{@code OR}, or empty inputs) never fail prematurely.
  * <p>
  * Transparent in plans ({@link #toPlan(PlanSink)} delegates to the argument).
  */
@@ -220,6 +226,18 @@ public interface RuntimeConstFunction extends UnaryFunction {
                 || function instanceof MultiArgFunction;
     }
 
+    private static void closeArgOnFailure(Function arg, Throwable primary) {
+        try {
+            arg.cursorClosed();
+        } catch (Throwable cleanupTh) {
+            Misc.foldCleanupFailure(primary, cleanupTh);
+        }
+    }
+
+    private static boolean isDeferrable(Throwable th) {
+        return th instanceof RuntimeException re && isDeferrableRuntimeError(re);
+    }
+
     @Override
     default int getComplexity() {
         // Evaluated once per cursor in init() and served from a cached primitive field per row.
@@ -255,10 +273,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class BooleanRuntimeConstFunction extends BooleanFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private boolean value;
 
         BooleanRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -276,15 +312,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getBool(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof BooleanRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -292,10 +354,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class ByteRuntimeConstFunction extends ByteFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private byte value;
 
         ByteRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -313,15 +393,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getByte(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof ByteRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -329,10 +435,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class CharRuntimeConstFunction extends CharFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private char value;
 
         CharRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -350,15 +474,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getChar(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof CharRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -366,10 +516,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class DateRuntimeConstFunction extends DateFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private long value;
 
         DateRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -387,15 +555,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getDate(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof DateRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -403,10 +597,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class DoubleRuntimeConstFunction extends DoubleFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private double value;
 
         DoubleRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -424,15 +636,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getDouble(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof DoubleRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -440,10 +678,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class FloatRuntimeConstFunction extends FloatFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private float value;
 
         FloatRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -461,15 +717,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getFloat(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof FloatRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -477,11 +759,29 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class GeoByteRuntimeConstFunction extends GeoByteFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private byte value;
 
         GeoByteRuntimeConstFunction(Function arg) {
             super(arg.getType());
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -499,15 +799,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoByte(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof GeoByteRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -515,11 +841,29 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class GeoIntRuntimeConstFunction extends GeoIntFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private int value;
 
         GeoIntRuntimeConstFunction(Function arg) {
             super(arg.getType());
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -537,15 +881,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoInt(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof GeoIntRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -553,11 +923,29 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class GeoLongRuntimeConstFunction extends GeoLongFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private long value;
 
         GeoLongRuntimeConstFunction(Function arg) {
             super(arg.getType());
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -575,15 +963,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoLong(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof GeoLongRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -591,11 +1005,29 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class GeoShortRuntimeConstFunction extends GeoShortFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private short value;
 
         GeoShortRuntimeConstFunction(Function arg) {
             super(arg.getType());
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -613,15 +1045,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoShort(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof GeoShortRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -629,10 +1087,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class IPv4RuntimeConstFunction extends IPv4Function implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private int value;
 
         IPv4RuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -650,15 +1126,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getIPv4(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof IPv4RuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -666,10 +1168,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class IntRuntimeConstFunction extends IntFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private int value;
 
         IntRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -687,7 +1207,18 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             // The cached int determines every other width: this class inherits
             // IntFunction.getLong(), which is Numbers.intToLong(getInt()), so one evaluation of the
@@ -696,11 +1227,26 @@ public interface RuntimeConstFunction extends UnaryFunction {
             // Numbers.intToLong maps INT_NULL to LONG_NULL.
             try {
                 value = arg.getInt(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof IntRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -708,10 +1254,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class LongRuntimeConstFunction extends LongFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private long value;
 
         LongRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -729,15 +1293,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getLong(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof LongRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -745,10 +1335,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class ShortRuntimeConstFunction extends ShortFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private short value;
 
         ShortRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -766,15 +1374,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getShort(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof ShortRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -782,11 +1416,29 @@ public interface RuntimeConstFunction extends UnaryFunction {
     final class TimestampRuntimeConstFunction extends TimestampFunction implements RuntimeConstFunction {
         private final Function arg;
         private boolean hasInitError;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private long value;
 
         TimestampRuntimeConstFunction(Function arg) {
             super(arg.getType());
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -804,15 +1456,41 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getTimestamp(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof TimestampRuntimeConstFunction thatF) {
+                thatF.value = value;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }
@@ -821,10 +1499,28 @@ public interface RuntimeConstFunction extends UnaryFunction {
         private final Function arg;
         private boolean hasInitError;
         private long hi;
+        private boolean isArgOpen;
+        private boolean isStateInherited;
         private long lo;
 
         UuidRuntimeConstFunction(Function arg) {
             this.arg = arg;
+        }
+
+        @Override
+        public void close() {
+            isArgOpen = false;
+            isStateInherited = false;
+            RuntimeConstFunction.super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            isStateInherited = false;
+            if (isArgOpen) {
+                isArgOpen = false;
+                arg.cursorClosed();
+            }
         }
 
         @Override
@@ -850,16 +1546,43 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isStateInherited) {
+                isStateInherited = false;
+                if (!hasInitError) {
+                    cursorClosed();
+                    return;
+                }
+                isArgOpen = true;
+                arg.init(symbolTableSource, executionContext);
+                return;
+            }
             hasInitError = false;
+            isArgOpen = true;
             arg.init(symbolTableSource, executionContext);
             try {
                 lo = arg.getLong128Lo(null);
                 hi = arg.getLong128Hi(null);
-            } catch (RuntimeException e) {
-                if (!RuntimeConstFunction.isDeferrableRuntimeError(e)) {
-                    throw e;
+            } catch (Throwable th) {
+                if (RuntimeConstFunction.isDeferrable(th)) {
+                    hasInitError = true;
+                    return;
                 }
-                hasInitError = true;
+                isArgOpen = false;
+                RuntimeConstFunction.closeArgOnFailure(arg, th);
+                throw th;
+            }
+            isArgOpen = false;
+            arg.cursorClosed();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof UuidRuntimeConstFunction thatF) {
+                thatF.lo = lo;
+                thatF.hi = hi;
+                thatF.hasInitError = hasInitError;
+                thatF.isStateInherited = true;
+                arg.offerStateTo(thatF.arg);
             }
         }
     }

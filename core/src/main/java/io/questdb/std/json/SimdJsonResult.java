@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class SimdJsonResult implements QuietCloseable, Reopenable {
     private static final int JSON_RESULT_STRUCT_NUMBER_TYPE_OFFSET = 8;
     private static final int JSON_RESULT_STRUCT_SIZE = 16;
+    private static final int JSON_RESULT_STRUCT_TRUNCATED_OFFSET = 12;
     private static final int JSON_RESULT_STRUCT_TYPE_OFFSET = 4;
     private static final AtomicLong OPEN_COUNT = new AtomicLong();
     private static final AtomicLong TOTAL_OPEN_COUNT = new AtomicLong();
@@ -92,6 +93,10 @@ public class SimdJsonResult implements QuietCloseable, Reopenable {
 
     public boolean isNull() {
         return getType() == SimdJsonType.NULL;
+    }
+
+    public boolean isTruncated() {
+        return Unsafe.getInt(impl + JSON_RESULT_STRUCT_TRUNCATED_OFFSET) != 0;
     }
 
     public long ptr() {
