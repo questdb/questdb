@@ -140,7 +140,8 @@ public final class TickExprParanoiaMain {
                 "$today..$today+300dT09:30;1h",
                 "2025-01-[01..31]T09:30;1h",
                 "$today..$today+30dT09:30@America/New_York;1h",
-                "[$today..$today+200d]T[10:00,09:00]#Tue;1m"
+                "[$today..$today+200d]T[10:00,09:00]#Tue;1m",
+                "2025-01-01T[00:00;1s,00:00;24h,12:00;1s;2s;1025]"
         };
         for (String expr : parseExprs) {
             out.clear();
@@ -167,6 +168,7 @@ public final class TickExprParanoiaMain {
         assertZero("droppedMergeIntervalCount", IntervalUtils.getDroppedMergeIntervalCountForTesting());
         assertZero("durationValidateCallCount", IntervalUtils.getDurationValidateCallCountForTesting());
         assertZero("finalMergeSortedIntervalCount", IntervalUtils.getFinalMergeSortedIntervalCountForTesting());
+        assertZero("repeatCapScanIterationCount", IntervalUtils.getRepeatCapScanIterationCountForTesting());
         assertZero("staticElementCompileCallCount", IntervalUtils.getStaticElementCompileCallCountForTesting());
         assertZero("staticOwnExtentMergeIntervalCount", IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting());
         assertZero("timeSuffixValidateCallCount", IntervalUtils.getTimeSuffixValidateCallCountForTesting());

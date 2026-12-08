@@ -10310,6 +10310,144 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPlainTimeListRepeatingCapAndConcatSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final String compactMicro = "SELECT count() FROM long_sequence(1) WHERE '2024-01-01'::TIMESTAMP IN "
+                    + "concat('2024-01-01T[',rpad('',130880,'00:00;0s;1s;256,'),"
+                    + "'00:00;1s;2s;256,00:00;1s;2s;86,',"
+                    + "rpad('',51100,'12:00;1s;106751991d;1025,'),"
+                    + "'12:00;1s;106751991d;1025]')";
+            final String compactNano = "SELECT count() FROM long_sequence(1) WHERE '2024-01-01'::TIMESTAMP_NS IN "
+                    + "concat('2024-01-01T[',rpad('',130880,'00:00;0s;1s;256,'),"
+                    + "'00:00;1s;2s;256,00:00;1s;2s;86,',"
+                    + "rpad('',44968,'12:00;1s;106751d;1025,'),"
+                    + "'12:00;1s;106751d;1025]')";
+
+            // 1. Default config rejects both compact TIMESTAMP and TIMESTAMP_NS payloads in <= 1_024 cap scans.
+            long scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+            assertExceptionNoLeakCheck(compactMicro, 70, "Bracket expansion produces too many intervals (max 1024)");
+            long scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+            Assert.assertTrue("micro scanned=" + scanned, scanned > 0 && scanned <= 1_024);
+
+            scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+            assertExceptionNoLeakCheck(compactNano, 73, "Bracket expansion produces too many intervals (max 1024)");
+            scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+            Assert.assertTrue("nano scanned=" + scanned, scanned > 0 && scanned <= 1_024);
+
+            // 2. Compile-only /api/v1/sql/validate path rejects cleanly with the same position and bounded scans.
+            try (SqlCompiler compiler = engine.getSqlCompiler();
+                 SqlExecutionContextImpl validateCtx = new SqlExecutionContextImpl(engine, 1)) {
+                validateCtx.with(AllowAllSecurityContext.INSTANCE);
+                validateCtx.initNow();
+                validateCtx.setValidationOnly(true);
+                scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+                try {
+                    final CompiledQuery cq = compiler.compile(compactMicro, validateCtx);
+                    try (RecordCursorFactory ignored = cq.getRecordCursorFactory()) {
+                        Assert.fail("Expected validation cap error");
+                    }
+                } catch (SqlException e) {
+                    Assert.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+                    Assert.assertEquals(70, e.getPosition());
+                }
+                scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+                Assert.assertTrue("validate scanned=" + scanned, scanned > 0 && scanned <= 1_024);
+            }
+
+            // 3. Bind variable and raw literal also reject cleanly.
+            final String literal = "2024-01-01T["
+                    + "00:00;0s;1s;256,".repeat(400)
+                    + "00:00;1s;2s;256,00:00;1s;2s;86,"
+                    + "12:00;1s;106751991d;1025,".repeat(19)
+                    + "12:00;1s;106751991d;1025]";
+            try {
+                setTickExprBindVariable(literal, false);
+                scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+                assertExceptionNoLeakCheck(
+                        "SELECT count() FROM long_sequence(1) WHERE '2024-01-01'::TIMESTAMP IN $1",
+                        70,
+                        "Bracket expansion produces too many intervals (max 1024)"
+                );
+                scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+                Assert.assertTrue("bind scanned=" + scanned, scanned > 0 && scanned <= 1_024);
+            } finally {
+                bindVariableService.clear();
+            }
+
+            // 3b. Per-row dynamic concat() expression fails on row 1 with bounded cap scans, and engine stays usable.
+            final String perRowMicro = "SELECT count() FROM long_sequence(5) WHERE '2024-01-01'::TIMESTAMP IN "
+                    + "concat('2024-01-01T[',rpad('',130880,'00:00;0s;1s;256,'),"
+                    + "'00:00;1s;2s;256,00:00;1s;2s;86,',"
+                    + "rpad('',51100,'12:00;1s;106751991d;1025,'),"
+                    + "'12:00;1s;106751991d;1025]',left(x::string,0))";
+            scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+            assertExceptionNoLeakCheck(perRowMicro, 70, "Bracket expansion produces too many intervals (max 1024)");
+            scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+            Assert.assertTrue("per-row scanned=" + scanned, scanned > 0 && scanned <= 1_024);
+
+            // 4. Multi-rpad concat() with non-repeating duplicate empty slots and negative-year clamping
+            //    succeeds with linear scan count across JIT on and off, and table stays healthy.
+            execute("CREATE TABLE t_plain_cap (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_plain_cap VALUES ('2024-01-01T00:00:00.000000Z'), ('2024-01-02T00:00:00.000000Z')");
+            final String clampSql = "SELECT count() FROM t_plain_cap WHERE ts IN "
+                    + "concat('2024-01-01T[',rpad('',90000,'00:00;0s,'),rpad('',90000,'00:00;0s,'),"
+                    + "'00:00;1s;2s;256,00:00;1s;2s;86,',rpad('',2300,'12:00;1s;-100000y;1025,'),'12:00;1s;-100000y;1025]')";
+            final int prevJit = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+                    assertQuery(clampSql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n1\n");
+                    scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+                    Assert.assertTrue("clamp jit=" + jitMode + " scanned=" + scanned, scanned > 0 && scanned <= 100_000);
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(prevJit);
+            }
+
+            // 5. Lowered valid config (M=2, T=1) rejects multi-rpad concat() wrapped payload with 1 cap scan.
+            final CairoConfiguration smallCfg = new DefaultCairoConfiguration(temp.newFolder("small_cap").getAbsolutePath()) {
+                @Override
+                public int getSqlIntervalIncrementalMergeThreshold() {
+                    return 1;
+                }
+
+                @Override
+                public int getSqlIntervalMaxIntervalsAfterMerge() {
+                    return 2;
+                }
+            };
+            final String smallSql = "SELECT count() FROM long_sequence(1) WHERE '2024-01-01'::TIMESTAMP IN "
+                    + "concat('2024-01-01T[',rpad('',90000,'00:00;0s,'),rpad('',90000,'00:00;0s,'),"
+                    + "'00:00;1s,',rpad('',2200,'12:00;1s;106751991d;3,'),'12:00;1s;106751991d;3]')";
+            try (CairoEngine smallEngine = new CairoEngine(smallCfg);
+                 SqlCompiler compiler = smallEngine.getSqlCompiler();
+                 SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(smallEngine, 1)) {
+                ctx.with(AllowAllSecurityContext.INSTANCE);
+                ctx.initNow();
+                scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+                try {
+                    final CompiledQuery cq = compiler.compile(smallSql, ctx);
+                    try (RecordCursorFactory ignored = cq.getRecordCursorFactory()) {
+                        Assert.fail("Expected M=2, T=1 cap error");
+                    }
+                } catch (SqlException e) {
+                    Assert.assertEquals("Bracket expansion produces too many intervals (max 2)", e.getFlyweightMessage().toString());
+                    Assert.assertEquals(70, e.getPosition());
+                }
+                Assert.assertEquals(1L, IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore);
+            }
+
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
     private static String repeatTickToken(String token, int count) {
         final StringBuilder sb = new StringBuilder(count * (token.length() + 1) + 2);
         sb.append('[');

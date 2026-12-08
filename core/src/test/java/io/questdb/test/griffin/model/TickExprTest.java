@@ -27597,6 +27597,483 @@ public class TickExprTest {
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
+    @Test
+    public void testPlainTimeListRepeatingCapLinearScanAndBounds() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final String wrapDay = isNano ? "106751d" : "106751991d";
+        final long now = driver.parseFloorLiteral("2025-01-15T12:00:00.000000Z");
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+
+        // 1. Default-config wrapped repeats (64-bit long day wrap, 32-bit int YEAR and MONTH wrap)
+        //    after unmerged empty repeating slots must reject at leaf 1 with linear scan count and small buffer.
+        final String emptyPrefix = "2024-01-01T[" + "00:00;0s;1s;256,".repeat(400) + "00:00;1s;2s;256,00:00;1s;2s;86,";
+        for (String repeatUnit : new String[]{wrapDay, "2097152y", "2097152M"}) {
+            final String repeatSlot = "12:00;1s;" + repeatUnit + ";1025";
+            final String expr = emptyPrefix + (repeatSlot + ",").repeat(39) + repeatSlot + "]";
+            final long scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+            out.clear();
+            sink.clear();
+            try {
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 7, out, sink, now);
+                Assert.fail("Expected cap error for wrapped repeat unit " + repeatUnit);
+            } catch (SqlException e) {
+                Assert.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+                Assert.assertEquals(7, e.getPosition());
+            }
+            final long scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+            Assert.assertTrue("repeat unit " + repeatUnit + " scanned too many entries: " + scanned, scanned > 0 && scanned <= 1_024);
+            Assert.assertEquals(0, out.size());
+        }
+
+        // 2. Negative YEAR and MONTH clamping to Long.MIN_VALUE (zero signed wraparound) stays linear and bounded.
+        for (String clampUnit : new String[]{"-100000y", "-1200000M"}) {
+            final String clampSlot = "12:00;1s;" + clampUnit + ";1025";
+            final String expr = emptyPrefix + (clampSlot + ",").repeat(199) + clampSlot + "]";
+            final LongList boundedOut = new LongList();
+            final long scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, boundedOut, sink, now);
+            final long scanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+            // Unpatched scans 200 * (400 * 256 + 342) = 20_548_400 entries; pre-merged prefix caps it at ~67k.
+            Assert.assertTrue("clamp unit " + clampUnit + " scanned too many entries: " + scanned, scanned > 0 && scanned <= 200_000);
+            Assert.assertTrue("clamp unit " + clampUnit + " capacity=" + boundedOut.capacity(), boundedOut.capacity() <= 8_192);
+            Assert.assertTrue(boundedOut.size() >= 2 && boundedOut.size() / 2 <= 1_024);
+        }
+
+        // 3. Distinct repeating empty slots fail fast at the interval cap with zero cap scans and bounded buffer.
+        final StringBuilder distinctEmpty = new StringBuilder("2024-01-01T[");
+        for (int i = 0; i < 10; i++) {
+            distinctEmpty.append(String.format("00:00:00.%06d;0s;1s;256,", i * 2));
+        }
+        distinctEmpty.append("00:00;1s]");
+        final LongList distinctOut = new LongList();
+        final long distinctScansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+        try {
+            IntervalUtils.parseTickExpr(driver, configuration, distinctEmpty, 0, distinctEmpty.length(), 9, distinctOut, sink, now);
+            Assert.fail("Expected cap error for distinct repeating empty slots");
+        } catch (SqlException e) {
+            Assert.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+            Assert.assertEquals(9, e.getPosition());
+        }
+        Assert.assertEquals(0L, IntervalUtils.getRepeatCapScanIterationCountForTesting() - distinctScansBefore);
+        Assert.assertTrue("distinctOut capacity=" + distinctOut.capacity(), distinctOut.capacity() <= 8_192);
+
+        // 4. Duplicate repeating empty slots without any over-cap repeat keep out.capacity() tiny.
+        final String repeatRamExpr = "2024-01-01T[" + "00:00;0s;1s;256,".repeat(2_000) + "00:00]";
+        final LongList ramOut = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, repeatRamExpr, 0, repeatRamExpr.length(), 0, ramOut, sink, now);
+        Assert.assertEquals(196, ramOut.size() / 2);
+        Assert.assertTrue("ramOut capacity=" + ramOut.capacity(), ramOut.capacity() <= 4_096);
+
+        // 5. Valid small-cap config (M=2, T=1) with non-repeating duplicate empty slots:
+        //    wrapped repeat fails on leaf 1 with 1 scan; clamped repeat stays linear and keeps out tiny.
+        final CairoConfiguration m2t1 = intervalLimitConfiguration(1, 2);
+        final String plainDupPrefix = "2024-01-01T[" + "00:00;0s,".repeat(10_000) + "00:00;1s,";
+        final String smallWrapped = plainDupPrefix + ("12:00;1s;" + wrapDay + ";3,").repeat(699) + "12:00;1s;" + wrapDay + ";3]";
+        final LongList smallOut = new LongList();
+        long scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+        try {
+            IntervalUtils.parseTickExpr(driver, m2t1, smallWrapped, 0, smallWrapped.length(), 3, smallOut, sink, now);
+            Assert.fail("Expected cap error under M=2, T=1");
+        } catch (SqlException e) {
+            Assert.assertEquals("Bracket expansion produces too many intervals (max 2)", e.getFlyweightMessage().toString());
+            Assert.assertEquals(3, e.getPosition());
+        }
+        Assert.assertEquals(1L, IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore);
+        Assert.assertTrue("smallOut capacity=" + smallOut.capacity(), smallOut.capacity() <= 256);
+
+        // 12:00;1s;-1000000y;3 clamps both step 1 and step 2 to Long.MIN_VALUE on MICRO and NANO,
+        // producing 2 distinct intervals (2024-01-01T12:00 and clamped Long.MIN_VALUE); with 00:00;1s
+        // that is 3 distinct intervals and exceeds M=2.
+        final String smallClampedOver = plainDupPrefix + "12:00;1s;-1000000y;3,".repeat(699) + "12:00;1s;-1000000y;3]";
+        final LongList smallClampOut = new LongList();
+        scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+        try {
+            IntervalUtils.parseTickExpr(driver, m2t1, smallClampedOver, 0, smallClampedOver.length(), 4, smallClampOut, sink, now);
+            Assert.fail("Expected cap error for 3 distinct clamped intervals under M=2, T=1");
+        } catch (SqlException e) {
+            Assert.assertEquals("Bracket expansion produces too many intervals (max 2)", e.getFlyweightMessage().toString());
+            Assert.assertEquals(4, e.getPosition());
+        }
+        Assert.assertEquals(1L, IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore);
+        Assert.assertTrue("smallClampOut capacity=" + smallClampOut.capacity(), smallClampOut.capacity() <= 256);
+
+        // When step 0 matches 00:00;1s, the clamped repeat yields exactly 2 distinct intervals (fits M=2)
+        // and still scans linearly across all 700 repeating leaves with a tiny buffer.
+        final String smallClamped = plainDupPrefix + "00:00;1s;-1000000y;3,".repeat(699) + "00:00;1s;-1000000y;3]";
+        smallClampOut.clear();
+        scansBefore = IntervalUtils.getRepeatCapScanIterationCountForTesting();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, m2t1, smallClamped, 0, smallClamped.length(), 0, smallClampOut, sink, now);
+        final long smallClampScanned = IntervalUtils.getRepeatCapScanIterationCountForTesting() - scansBefore;
+        Assert.assertEquals(2, smallClampOut.size() / 2);
+        Assert.assertTrue("smallClampScanned=" + smallClampScanned, smallClampScanned > 0 && smallClampScanned <= 1_400);
+        Assert.assertTrue("smallClampOut capacity=" + smallClampOut.capacity(), smallClampOut.capacity() <= 256);
+
+        // 6. Flat non-repeating local compaction: descending debt amortization, duplicate cap-free shrink,
+        //    slotLeaves > 1 reset, and nested inner time list under an outer slot timezone (pendingSteps.isElement == false).
+        final CairoConfiguration m16t8 = intervalLimitConfiguration(8, 16);
+        final CairoConfiguration m128t8 = intervalLimitConfiguration(8, 128);
+        final StringBuilder desc100 = new StringBuilder("2024-01-01T[");
+        for (int i = 99; i >= 0; i--) {
+            if (i < 99) {
+                desc100.append(',');
+            }
+            desc100.append(String.format("%02d:%02d;1m", (i * 2) / 60, (i * 2) % 60));
+        }
+        desc100.append(']');
+        final LongList descOut = new LongList();
+        final LongList descOracle = new LongList();
+        IntervalUtils.parseTickExpr(driver, m128t8, desc100, 0, desc100.length(), 0, descOut, sink, now);
+        IntervalUtils.parseTickExpr(driver, configuration, desc100, 0, desc100.length(), 0, descOracle, sink, now);
+        Assert.assertEquals(descOracle, descOut);
+        Assert.assertEquals(100, descOut.size() / 2);
+
+        final String resetAfterContig = "2024-01-01T[" + "00:00;0s,".repeat(500) + "12:00;1s;1s;5," + "00:00;0s,".repeat(500) + "00:00;1s]";
+        final LongList resetOut = new LongList();
+        IntervalUtils.parseTickExpr(driver, m16t8, resetAfterContig, 0, resetAfterContig.length(), 0, resetOut, sink, now);
+        Assert.assertEquals(2, resetOut.size() / 2);
+        Assert.assertTrue("resetOut capacity=" + resetOut.capacity(), resetOut.capacity() <= 512);
+
+        // Mixed per-slot TZ inside a nested inner time list under an outer slot zone must not merge local with UTC.
+        final CairoConfiguration m32t4 = intervalLimitConfiguration(4, 32);
+        final String nestedZoneExpr = "2024-01-01T[09@+05:00][:00,:02,:04,:06,:08,:00@+02:00,:02@+02:00,:04@+02:00,:06@+02:00,:10]";
+        final LongList nestedActual = new LongList();
+        final LongList nestedOracle = new LongList();
+        IntervalUtils.parseTickExpr(driver, m32t4, nestedZoneExpr, 0, nestedZoneExpr.length(), 0, nestedActual, sink, now);
+        IntervalUtils.parseTickExpr(driver, configuration, nestedZoneExpr, 0, nestedZoneExpr.length(), 0, nestedOracle, sink, now);
+        Assert.assertEquals(nestedOracle, nestedActual);
+
+        // 7. Contiguous repeat (hi - lo >= minStep - 1) and period == 0 must not trigger premature pre-merge.
+        final StringBuilder tl25 = new StringBuilder();
+        for (int i = 0; i < 25; i++) {
+            tl25.append(String.format("%02d:%02d;1m,", (i * 10) / 60, (i * 10) % 60));
+        }
+        for (String nonScanRepeat : new String[]{"12:00;1s;1s;20,", "12:00;1s;0s;20,"}) {
+            final String expr = "2025-01-01T[" + tl25 + nonScanRepeat + "00:00;24h]";
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, m16t8, expr, 0, expr.length(), 0, out, sink, now);
+            Assert.assertEquals(expr, 1, out.size() / 2);
+        }
+
+        // 8. Covering trailing slots, malformed-slot error precedence, and CompiledTickExpression IR parity.
+        out.clear();
+        sink.clear();
+        final String coverPlain = "2025-01-01T[" + tl25 + "00:00;24h]";
+        IntervalUtils.parseTickExpr(driver, m16t8, coverPlain, 0, coverPlain.length(), 0, out, sink, now);
+        Assert.assertEquals(1, out.size() / 2);
+        assertParseFailsWithCfg(driver, m16t8, "2025-01-01T[" + tl25 + "99:99]", now, 0, "Invalid date: 2025-01-01T99:99");
+
+        final StringBuilder s1281 = new StringBuilder("$todayT[");
+        for (int i = 0; i < 1_281; i++) {
+            final int sec = i * 2;
+            s1281.append(String.format("00:%02d:%02d,", sec / 60, sec % 60));
+        }
+        for (int m = 0; m <= 42; m++) {
+            if (m > 0) {
+                s1281.append(',');
+            }
+            s1281.append(String.format("00:%02d", m));
+        }
+        s1281.append(']');
+        final String defaultCoverExpr = s1281.toString();
+        final LongList compiledOut = new LongList();
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, defaultCoverExpr, 0, defaultCoverExpr.length(), 0, out, sink, now);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, defaultCoverExpr, 0, defaultCoverExpr.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, now);
+        }
+        Assert.assertEquals(1, out.size() / 2);
+        Assert.assertEquals(out, compiledOut);
+
+        final StringBuilder day10 = new StringBuilder("[$today..$today+14d]T[");
+        for (int i = 0; i < 10; i++) {
+            day10.append(String.format("09:00:%02d,", i * 2));
+        }
+        day10.append("09:00]");
+        out.clear();
+        compiledOut.clear();
+        IntervalUtils.parseTickExpr(driver, m16t8, day10, 0, day10.length(), 0, out, sink, now);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, m16t8, day10, 0, day10.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            compiled.evaluate(compiledOut, now);
+        }
+        Assert.assertEquals(15, out.size() / 2);
+        Assert.assertEquals(out, compiledOut);
+
+        assertParsedAndCompiledFailIdentically(
+                driver,
+                intervalLimitConfiguration(9, 16),
+                "[$today..$today+10d]T[09:00,14:00,16:00]",
+                now,
+                "Date range expansion produces too many intervals (max 16)",
+                sink,
+                out,
+                compiledOut
+        );
+
+        // Date-range multi-interval plain slot reports "Date range expansion".
+        assertParseFailsWithCfg(
+                driver,
+                m16t8,
+                "[$today..$today+5d]T[09:00,14:00];1s;2s;8",
+                now,
+                0,
+                "Date range expansion produces too many intervals (max 16)"
+        );
+
+        // 9. Pre-merge skips PendingSteps starting at savedIdx so invalid slot TZ does not preempt cap errors,
+        //    and preserves an ancestor's earlier deferredLo when a sibling slot merged in its own zone range.
+        final StringBuilder tenSlots = new StringBuilder("2024-01-01T[");
+        for (int i = 0; i < 10; i++) {
+            tenSlots.append(String.format("00:%02d;1s,", i * 2));
+        }
+        // With hasPendingTz, repeatingIntervalMaxCount(16, true) = 208 and each overlapping prefix interval
+        // adds bridged=3 (10 * 3 = 30): count=240 fails cap (240 - 30 > 208) before Bad/Zone resolves;
+        // count=209 still triggers Piece 1 pre-merge (209 > 208), passes cap, and resolves Bad/Zone.
+        assertParseFailsWithCfg(
+                driver,
+                m16t8,
+                tenSlots + "12:00;1s;-1000000y;240@Bad/Zone]",
+                now,
+                0,
+                "Bracket expansion produces too many intervals (max 16)"
+        );
+        assertParseFailsWithCfg(
+                driver,
+                m16t8,
+                tenSlots + "12:00;1s;-1000000y;209@Bad/Zone]",
+                now,
+                0,
+                "invalid timezone: Bad/Zone"
+        );
+        final String deferredSibling = "[2024]-01T[00:00;1s@+00:00,00:02;1s@+00:00,00:04;1s@+00:00,00:06;1s@+00:00,"
+                + "00:08;1s@+00:00,00:10;1s@+00:00,00:12;1s@+00:00,00:14;1s@+00:00,"
+                + "00:16;1s@+00:00,00:00;24h,12:00;1s;-1000000y;209]#mon";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, m16t8, deferredSibling, 0, deferredSibling.length(), 0, out, sink, now);
+        Assert.assertTrue(out.size() / 2 <= 16);
+
+        // 10. Unflushed list tick calendar on a bracket-free date range (both before and after
+        //     flushListCalendarPrefix sets hasCalendarMergedPrefix), plus remaining branch shapes:
+        //     bare/first-slot checkRepeatingIntervalCap, lo > hi repeating cap, discard-only and
+        //     pendingSteps == null validateTimeSuffix paths, bracketed slotLeaves >= T, ownMergeRangeDepth > 0,
+        //     hasOwnRepeatScope == true, and ancestor PendingSteps with lo == savedIdx && deferredLo < savedIdx.
+        final FactoryProvider calFp = new DefaultFactoryProvider() {
+            @Override
+            public TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        final CairoConfiguration calSmall = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 8;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 16;
+            }
+        };
+        final long jan21 = driver.parseFloorLiteral("2025-01-21T12:00:00.000000Z");
+        final String offHoursCal = "$today..$today+10dT01:00#XNYS;1M;30d;17";
+        final CairoConfiguration calOracleCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public FactoryProvider getFactoryProvider() {
+                return calFp;
+            }
+        };
+        assertParseFailsWithCfg(driver, calOracleCfg, offHoursCal, jan21, 0, "Expected number before unit ';'");
+        assertParseFailsWithCfg(driver, calSmall, offHoursCal, jan21, 0, "Expected number before unit ';'");
+        // Triggers flushListCalendarPrefix (hasCalendarMergedPrefix = true) mid-range with repeatCount = 2.
+        assertParseFailsWithCfg(driver, calSmall, "$today..$today+20dT01:00#XNYS;1s;2s;2", jan21, 0, "Expected number before unit ';'");
+
+        // Bare (existing == null), first-slot (existingHi == existingLo), and empty repeating (lo > hi).
+        assertParseFailsWithCfg(driver, m16t8, "2024-01-01T12:00;1s;2s;17", now, 0, "Interval expansion produces too many intervals (max 16)");
+        assertParseFailsWithCfg(driver, m16t8, "2024-01-01T[12:00;1s;2s;17]", now, 0, "Bracket expansion produces too many intervals (max 16)");
+        assertParseFailsWithCfg(driver, m16t8, "2024-01-01T[00:00;0s;1s;17]", now, 0, "Bracket expansion produces too many intervals (max 16)");
+
+        // Bracketed time-list slot with slotLeaves >= T, ownMergeRangeDepth > 0 repeat, and hasOwnRepeatScope repeat.
+        out.clear();
+        sink.clear();
+        final String slotLeavesExpr = "2024-01-01T[09:,10:][00..07]:00;1s";
+        IntervalUtils.parseTickExpr(driver, m16t8, slotLeavesExpr, 0, slotLeavesExpr.length(), 0, out, sink, now);
+        Assert.assertEquals(16, out.size() / 2);
+        out.clear();
+        sink.clear();
+        final String zonedRepeat = "2024-01-01T[09@+00:00][:00;1s;2s;3]";
+        IntervalUtils.parseTickExpr(driver, m16t8, zonedRepeat, 0, zonedRepeat.length(), 0, out, sink, now);
+        Assert.assertEquals(3, out.size() / 2);
+        out.clear();
+        sink.clear();
+        final String ownScopeRepeat = "2024-01-01T[00:00;1s,12:00;1s;2s;3]#XNYS";
+        IntervalUtils.parseTickExpr(driver, calSmall, ownScopeRepeat, 0, ownScopeRepeat.length(), 0, out, sink, now);
+        Assert.assertEquals(0, out.size());
+
+        // Empty day-range validateTimeSuffix: checks=0 uses isDiscardOnly, TICK_CHECK_ALL uses pendingSteps=null.
+        final String emptyRangeSuffix = "[$today..$today#mon]T[00:00,00:02,00:04,00:06,00:08,00:10,00:12,00:14,00:16,12:00]";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, m16t8, emptyRangeSuffix, 0, emptyRangeSuffix.length(), 0, out, sink, now, 0);
+        Assert.assertEquals(0, out.size());
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, m16t8, emptyRangeSuffix, 0, emptyRangeSuffix.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(0, out.size());
+
+        // Variable month duration transitioning from contiguous (Jan 28/29: >=30d) to non-contiguous (Jan 30: 29d < 30d).
+        final CairoConfiguration m64t4 = intervalLimitConfiguration(4, 64);
+        final String debtExpr = "2025-01-[28,27,26,25,24,29,30]T[01:00,01:02,01:04,01:06];1M;30d;65";
+        final LongList debtActual = new LongList();
+        final LongList debtOracle = new LongList();
+        IntervalUtils.parseTickExpr(driver, m64t4, debtExpr, 0, debtExpr.length(), 0, debtActual, sink, now);
+        IntervalUtils.parseTickExpr(driver, configuration, debtExpr, 0, debtExpr.length(), 0, debtOracle, sink, now);
+        Assert.assertEquals(debtOracle, debtActual);
+
+        // 11. Circuit-breaker interruption inside checkRepeatingIntervalCap() across both
+        //     parseExpandedInterval() and compileStaticElement() unwinds out cleanly.
+        final CairoConfiguration highCap = intervalLimitConfiguration(256, 2_048);
+        final StringBuilder parseScanExpr = new StringBuilder("2024-01-01T[");
+        for (int i = 0; i < 4; i++) {
+            parseScanExpr.append(String.format("00:%02d;1s;2s;256,", i * 10));
+        }
+        parseScanExpr.append("00:40;1s;2s;80,12:00;1s;2s;2049]");
+        final TrippingCircuitBreaker countBreaker = new TrippingCircuitBreaker(Integer.MAX_VALUE, true);
+        try {
+            IntervalUtils.parseTickExpr(driver, highCap, parseScanExpr, 0, parseScanExpr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL, countBreaker);
+            Assert.fail("Expected cap error on unbridged 2049 repeat");
+        } catch (SqlException e) {
+            Assert.assertEquals("Bracket expansion produces too many intervals (max 2048)", e.getFlyweightMessage().toString());
+        }
+        final int scanPollCheck = countBreaker.checkCount;
+        Assert.assertTrue("expected in-loop breaker poll, total checks=" + scanPollCheck, scanPollCheck >= 2);
+        for (boolean isCancel : new boolean[]{true, false}) {
+            out.clear();
+            out.add(111L, 222L);
+            final TrippingCircuitBreaker tripBreaker = new TrippingCircuitBreaker(scanPollCheck, isCancel);
+            try {
+                IntervalUtils.parseTickExpr(driver, highCap, parseScanExpr, 0, parseScanExpr.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL, tripBreaker);
+                Assert.fail("Expected interruption inside checkRepeatingIntervalCap");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isInterruption());
+                Assert.assertEquals(isCancel, e.isCancellation());
+            }
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(111L, out.getQuick(0));
+            Assert.assertEquals(222L, out.getQuick(1));
+        }
+
+        final StringBuilder staticScanExpr = new StringBuilder("[$today");
+        for (int i = 0; i < 4; i++) {
+            staticScanExpr.append(String.format(",2024-01-01T00:%02d;1s;2s;256", i * 10));
+        }
+        staticScanExpr.append(",2024-01-01T00:40;1s;2s;80,2024-01-01T12:00;1s;2s;2305]");
+        final TrippingCircuitBreaker staticCountBreaker = new TrippingCircuitBreaker(Integer.MAX_VALUE, true);
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, highCap, staticScanExpr, 0, staticScanExpr.length(), 0, staticCountBreaker)) {
+            Assert.fail("Expected cap error on compiled static 2305 repeat");
+        } catch (SqlException e) {
+            Assert.assertEquals("Bracket expansion produces too many intervals (max 2048)", e.getFlyweightMessage().toString());
+        }
+        final TrippingCircuitBreaker staticTripBreaker = new TrippingCircuitBreaker(staticCountBreaker.checkCount, true);
+        try (CompiledTickExpression ignored = IntervalUtils.compileTickExpr(driver, highCap, staticScanExpr, 0, staticScanExpr.length(), 0, staticTripBreaker)) {
+            Assert.fail("Expected cancellation inside compiled static checkRepeatingIntervalCap");
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isInterruption());
+            Assert.assertTrue(e.isCancellation());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testRepeatAppendCoalescingParityAcrossThreshold() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final String wrapDay = isNano ? "106751d" : "106751991d";
+        final long now = driver.parseFloorLiteral("2025-01-15T12:00:00.000000Z");
+
+        // Bracketed count = 6 runs appendRepeatInterval() under T=2 and append() under T=16.
+        final CairoConfiguration chunkedCfg = intervalLimitConfiguration(2, 64);
+        final CairoConfiguration inlineCfg = intervalLimitConfiguration(16, 64);
+        final String[] exprs = {
+                "2024-01-01T[12:00;1s;" + wrapDay + ";6]",
+                "2024-01-01T[12:00;1s;2097152y;6]",
+                "2024-01-01T[12:00;1s;25165824M;6]",
+                "2024-01-01T[12:00;1s;-100000y;6]",
+                "2024-01-01T[12:00;1s;-1200000M;6]",
+                "2024-01-01T[12:00;0s;0s;6]",
+                "2024-01-01T[12:00;1s;1s;6]",
+                "2024-01-01T[12:00;1s;2s;6]",
+                "2024-01-01T[12:00;5s;1s;6]",
+                "2024-01-01T12:00;1s;" + wrapDay + ";6"
+        };
+        final int[] expectedCounts = {6, 6, 6, -1, -1, 1, 1, 6, 1, 6};
+        final LongList chunkedOut = new LongList();
+        final LongList inlineOut = new LongList();
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < exprs.length; i++) {
+            final String expr = exprs[i];
+            chunkedOut.clear();
+            inlineOut.clear();
+            IntervalUtils.parseTickExpr(driver, chunkedCfg, expr, 0, expr.length(), 0, chunkedOut, sink, now);
+            IntervalUtils.parseTickExpr(driver, inlineCfg, expr, 0, expr.length(), 0, inlineOut, sink, now);
+            Assert.assertEquals(expr, inlineOut, chunkedOut);
+            if (expectedCounts[i] >= 0) {
+                Assert.assertEquals(expr, expectedCounts[i], chunkedOut.size() / 2);
+            }
+            for (int k = 0; k < chunkedOut.size(); k += 2) {
+                if (!expr.contains(";0s;")) {
+                    Assert.assertTrue(
+                            expr + " produced inverted interval at " + k,
+                            chunkedOut.getQuick(k) <= chunkedOut.getQuick(k + 1)
+                    );
+                }
+            }
+        }
+        // Long.MAX_VALUE hi endpoint must not overflow prevHi + 1 into Long.MIN_VALUE and coalesce wrapped lo.
+        // Under T=3, steps 0..2 share one chunk: step 1 ends at Long.MAX_VALUE and step 2 wraps negative.
+        final CairoConfiguration chunk3Cfg = intervalLimitConfiguration(3, 64);
+        final String maxWrapRepeat = isNano
+                ? "1970-01-01T[23:47:15.854775808;1s;106751d;4]"
+                : "1970-01-01T[04:00:53.775808;1s;106751991d;4]";
+        chunkedOut.clear();
+        inlineOut.clear();
+        IntervalUtils.parseTickExpr(driver, chunk3Cfg, maxWrapRepeat, 0, maxWrapRepeat.length(), 0, chunkedOut, sink, now);
+        IntervalUtils.parseTickExpr(driver, inlineCfg, maxWrapRepeat, 0, maxWrapRepeat.length(), 0, inlineOut, sink, now);
+        Assert.assertEquals(maxWrapRepeat, inlineOut, chunkedOut);
+        Assert.assertEquals(4, chunkedOut.size() / 2);
+        Assert.assertEquals(Long.MAX_VALUE, chunkedOut.getQuick(chunkedOut.size() - 1));
+        if (isNano) {
+            // Exact prevHi == Long.MAX_VALUE followed by lo == Long.MIN_VALUE == prevHi + 1.
+            final String exactMinAfterMax = "2262-04-11T[23:47:14.854775808;1s;1s;4]";
+            chunkedOut.clear();
+            inlineOut.clear();
+            IntervalUtils.parseTickExpr(driver, chunk3Cfg, exactMinAfterMax, 0, exactMinAfterMax.length(), 0, chunkedOut, sink, now);
+            IntervalUtils.parseTickExpr(driver, inlineCfg, exactMinAfterMax, 0, exactMinAfterMax.length(), 0, inlineOut, sink, now);
+            Assert.assertEquals(exactMinAfterMax, inlineOut, chunkedOut);
+            Assert.assertEquals(2, chunkedOut.size() / 2);
+            Assert.assertEquals(Long.MIN_VALUE, chunkedOut.getQuick(0));
+            Assert.assertEquals(Long.MAX_VALUE, chunkedOut.getQuick(3));
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
     private static void addPair(LongList list, long lo, long hi) {
         list.add(lo, hi);
     }

@@ -195,6 +195,7 @@ public final class IntervalUtils {
     private static final AtomicLong droppedMergeIntervalCount = new AtomicLong();
     private static final AtomicLong durationValidateCallCount = new AtomicLong();
     private static final AtomicLong finalMergeSortedIntervalCount = new AtomicLong();
+    private static final AtomicLong repeatCapScanIterationCount = new AtomicLong();
     private static final AtomicLong staticElementCompileCallCount = new AtomicLong();
     private static final AtomicLong staticOwnExtentMergeIntervalCount = new AtomicLong();
     private static final AtomicLong timeSuffixValidateCallCount = new AtomicLong();
@@ -717,6 +718,16 @@ public final class IntervalUtils {
                 + tlMergeRanges.get().getOutieCount()
                 + tlParsedSuffixes.get().getOutieCount()
                 + tlPendingSteps.get().getOutieCount();
+    }
+
+    /**
+     * Returns the cumulative number of existing intervals scanned by
+     * {@link #checkRepeatingIntervalCap} since class load. Only calls inside JUnit/Surefire
+     * ({@link ParanoiaState#TICK_EXPR_PARANOIA_MODE}) increment this counter.
+     */
+    @TestOnly
+    public static long getRepeatCapScanIterationCountForTesting() {
+        return repeatCapScanIterationCount.get();
     }
 
     /**
@@ -1593,6 +1604,7 @@ public final class IntervalUtils {
                             0,
                             0,
                             false,
+                            null,
                             position,
                             "Interval expansion"
                     );
@@ -2424,8 +2436,11 @@ public final class IntervalUtils {
             long hi
     ) {
         if (writePoint > chunkStartWritePoint) {
+            final long prevLo = out.getQuick(2 * writePoint - 2);
             final long prevHi = out.getQuick(2 * writePoint - 1);
-            if (lo <= prevHi || lo == prevHi + 1) {
+            // Require lo >= prevLo so signed timestamp or calendar wraparound does not swallow
+            // disjoint wrapped intervals. The two-clause check avoids prevHi + 1 overflow.
+            if (lo >= prevLo && (lo <= prevHi || lo == prevHi + 1)) {
                 if (hi > prevHi) {
                     out.setQuick(2 * writePoint - 1, hi);
                 }
@@ -3092,25 +3107,33 @@ public final class IntervalUtils {
             int existingLo,
             int existingHi,
             boolean hasPendingTimezone,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker,
             int errorPos,
             String expansion
     ) throws SqlException {
-        final char periodType = decodePeriodType(encodedOut, idx);
-        assert periodType != PeriodType.NONE;
-        final int count = decodePeriodCount(encodedOut, idx);
-        final int period = decodePeriod(encodedOut, idx);
-        if (count <= maxCount || period == 0) {
+        if (!isRepeatCapScanNeeded(timestampDriver, encodedOut, idx, maxCount)) {
             return;
         }
+        final char periodType = decodePeriodType(encodedOut, idx);
+        final int count = decodePeriodCount(encodedOut, idx);
+        final int period = decodePeriod(encodedOut, idx);
         final long lo = decodeIntervalLo(encodedOut, idx);
         final long hi = decodeIntervalHi(encodedOut, idx);
         final long minStep = minPeriodSpan(timestampDriver, periodType, period);
-        if (lo > hi || Long.compareUnsigned(hi - lo, minStep - 1) < 0) {
-            long maxBridged = 0;
-            if (existing != null && existingHi > existingLo) {
-                final long seriesLo = computeRepeatSeriesBound(timestampDriver, lo, hi, period, periodType, count, true, hasPendingTimezone);
-                final long seriesHi = computeRepeatSeriesBound(timestampDriver, lo, hi, period, periodType, count, false, hasPendingTimezone);
+        long maxBridged = 0;
+        if (existing != null && existingHi > existingLo) {
+            assert circuitBreaker != null;
+            final long seriesLo = computeRepeatSeriesBound(timestampDriver, lo, hi, period, periodType, count, true, hasPendingTimezone);
+            final long seriesHi = computeRepeatSeriesBound(timestampDriver, lo, hi, period, periodType, count, false, hasPendingTimezone);
+            long scanned = 0;
+            try {
                 for (int i = existingLo; i < existingHi; i += 2) {
+                    if (i > existingLo && (((i - existingLo) >>> 1) & CIRCUIT_BREAKER_PART_MASK) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                        scanned++;
+                    }
                     final long eLo = existing.getQuick(i);
                     final long eHi = existing.getQuick(i + 1);
                     if (eLo <= eHi) {
@@ -3130,11 +3153,18 @@ public final class IntervalUtils {
                         maxBridged += bridged;
                     }
                 }
-            }
-            if (count - maxBridged > maxCount) {
+            } catch (CairoException e) {
                 encodedOut.setPos(unwindPos);
-                throw tooManyIntervalsException(errorPos, expansion, intervalLimit);
+                throw e;
+            } finally {
+                if (ParanoiaState.TICK_EXPR_PARANOIA_MODE) {
+                    repeatCapScanIterationCount.addAndGet(scanned);
+                }
             }
+        }
+        if (count - maxBridged > maxCount) {
+            encodedOut.setPos(unwindPos);
+            throw tooManyIntervalsException(errorPos, expansion, intervalLimit);
         }
     }
 
@@ -4235,6 +4265,7 @@ public final class IntervalUtils {
                             0,
                             staticIntervals.size(),
                             tzMarkerPos >= 0,
+                            compileMergeRange.circuitBreaker,
                             position,
                             "Bracket expansion"
                     );
@@ -7725,6 +7756,9 @@ public final class IntervalUtils {
         boolean isComplete = level != null && level.isComplete;
 
         int slotIdx = 0;
+        int localBase = out.size();
+        int localMergedLim = localBase;
+        int localWorkDebt = 0;
         try {
             while (true) {
                 final @Nullable TimeListSlot slot;
@@ -8020,6 +8054,7 @@ public final class IntervalUtils {
                 // the timezone, per-element first, then the global fallback. A slot with its own
                 // timezone clips after the timezone, in UTC.
                 final int slotTzLo = tzLo >= 0 ? tzLo : globalTzLo;
+                boolean isMultiIntervalPlainSlot = false;
                 final PendingSteps slotSteps = isClipped || isDayFiltered || slotTzLo >= 0 ? tlPendingSteps.get().next() : null;
                 // the finally below returns the steps to the pool, also when the timezone of the
                 // range fails to convert the clip of the slot
@@ -8149,6 +8184,9 @@ public final class IntervalUtils {
                             parseExpandedInterval(timestampDriver, configuration, checks, sink, 0, dateEnd, errorPos, out,
                                     isDurationAfterCalendar, isDayFiltered, mergeRange, slotSteps != null ? slotSteps : pendingSteps,
                                     "Bracket expansion", effectiveSuffix);
+                            // Measure before applyLocalSteps() so DST fall-back 1->2 splits stay
+                            // on the single-interval path while repeating slots merge incrementally.
+                            isMultiIntervalPlainSlot = out.size() - (slotSteps != null ? slotSteps.lo : outSizeBeforeElement) > 2;
                         } finally {
                             if (clearSlotSuffixSeqAfterParse) {
                                 assert effectiveSuffix != null;
@@ -8194,22 +8232,52 @@ public final class IntervalUtils {
                     }
                 }
 
-                // A value with bracketed suffixes may add many intervals, more so when its suffix
-                // holds another time list, which no numeric bracket merges. Once the value's steps
-                // ran, its intervals are final, and the enclosing merge range unions them once it
-                // grew by the threshold since its last union, or when this slot itself processed at
-                // least threshold leaves outside a range-day time list (keeping total merges bounded
-                // by O(leaves / threshold) while flushing large slots immediately for early cap
-                // checks and compact IR). A value without bracketed suffixes adds the one interval
-                // it spells out.
-                if (expandSuffixBrackets || mergeRange.isDiscardOnly) {
-                    final int slotLeaves = mergeRange.leafCount - leafCountBeforeSlot;
+                // A slot with bracketed suffixes or a multi-interval repeating suffix may append
+                // many intervals. Once the slot's steps ran, the enclosing merge range unions them
+                // once it grew by the threshold since its last union (or when a bracketed slot
+                // processed at least threshold leaves outside a range-day time list). For flat
+                // single-interval plain slots without an outer slot's pending timezone, compact the
+                // local slice in place without enforcing the cap mid-list or moving
+                // mergeRange.mergedLim, keeping trailing covering slots, error precedence, and
+                // CompiledTickExpression IR parity while bounding out to O(distinct).
+                final int slotLeaves = mergeRange.leafCount - leafCountBeforeSlot;
+                if (expandSuffixBrackets || isMultiIntervalPlainSlot || mergeRange.isDiscardOnly) {
                     if (mergeRange.shouldMerge(configuration, out)
                             || (expandSuffixBrackets
                             && mergeRange.rangeMaxIntervals < 0
-                            && slotLeaves >= incrementalMergeThreshold(configuration)
+                            && slotLeaves >= mergeRange.cachedMergeThreshold(configuration)
                             && mergeRange.shouldFlushRangeEnd(configuration, checks, out, slotLeaves))) {
-                        mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
+                        final String expansion = !expandSuffixBrackets && mergeRange.rangeMaxIntervals >= 0
+                                ? "Date range expansion"
+                                : "Bracket expansion";
+                        mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos, expansion);
+                    }
+                    localBase = out.size();
+                    localMergedLim = localBase;
+                    localWorkDebt = 0;
+                } else if (pendingSteps == null || pendingSteps.isElement) {
+                    if (slotLeaves > 1) {
+                        // A repeating slot inside parseExpandedInterval() may have run
+                        // mergeIncrementally() and rewritten out; restart the local watermark.
+                        localBase = out.size();
+                        localMergedLim = localBase;
+                        localWorkDebt = 0;
+                    } else {
+                        assert localBase >= mergeRange.mergedLim && localMergedLim >= localBase && out.size() >= localMergedLim;
+                        final int localPending = (out.size() - localMergedLim) / 2;
+                        if (localPending >= mergeRange.cachedMergeThreshold(configuration) && localPending >= localWorkDebt) {
+                            if (out.size() > localBase + 2) {
+                                final int mergedCount = unionAppendedIntervals(out, localBase, localMergedLim);
+                                final int intervalCount = (out.size() - localBase) / 2;
+                                localWorkDebt = MergeRange.nextWorkDebt(
+                                        localWorkDebt,
+                                        Math.max(0, mergedCount - localPending),
+                                        localPending,
+                                        intervalCount
+                                );
+                            }
+                            localMergedLim = out.size();
+                        }
                     }
                 }
 
@@ -9157,6 +9225,25 @@ public final class IntervalUtils {
         }
     }
 
+    private static boolean isRepeatCapScanNeeded(
+            TimestampDriver timestampDriver,
+            LongList encodedOut,
+            int idx,
+            long maxCount
+    ) {
+        final char periodType = decodePeriodType(encodedOut, idx);
+        assert periodType != PeriodType.NONE;
+        final int count = decodePeriodCount(encodedOut, idx);
+        final int period = decodePeriod(encodedOut, idx);
+        if (count <= maxCount || period == 0) {
+            return false;
+        }
+        final long lo = decodeIntervalLo(encodedOut, idx);
+        final long hi = decodeIntervalHi(encodedOut, idx);
+        final long minStep = minPeriodSpan(timestampDriver, periodType, period);
+        return lo > hi || Long.compareUnsigned(hi - lo, minStep - 1) < 0;
+    }
+
     /**
      * Checks if a bracket contains a time list (has ':' in content).
      * Time list brackets contain full time values like [09:00,14:30] vs numeric expansion like [09,14].
@@ -9498,7 +9585,7 @@ public final class IntervalUtils {
         )) {
             mergeRange.isDurationValidated = true;
         }
-        final int idx = out.size() - 4;
+        int idx = out.size() - 4;
         final char periodType = decodePeriodType(out, idx);
         final int repeatCount = periodType != PeriodType.NONE ? decodePeriodCount(out, idx) : 1;
         final long intervalLimit = repeatCount > 1 ? effectiveIntervalLimit(configuration, checks) : -1L;
@@ -9513,6 +9600,39 @@ public final class IntervalUtils {
                 && mergeRange.ownMergeRangeDepth == 0
                 && (pendingSteps.isLocalDeferred() || pendingSteps.exchangeSchedule != null);
         if (intervalLimit >= 0) {
+            final boolean hasUnflushedListCalendar = mergeRange.ownMergeRangeDepth == 0
+                    && mergeRange.listExchangeSchedule != null
+                    && !mergeRange.hasCalendarMergedPrefix;
+            if (!hasOwnRepeatScope
+                    && !hasUnflushedListCalendar
+                    && (idx - mergeRange.mergedLim) / 2 >= mergeRange.cachedMergeThreshold(configuration)
+                    && isRepeatCapScanNeeded(timestampDriver, out, idx, maxCount)) {
+                final long w0 = out.getQuick(idx);
+                final long w1 = out.getQuick(idx + 1);
+                final long w2 = out.getQuick(idx + 2);
+                final long w3 = out.getQuick(idx + 3);
+                final int savedIdx = idx;
+                out.setPos(savedIdx);
+                // Skip PendingSteps owning no intervals before savedIdx (such as the current
+                // slot's slotSteps) so applyLocalSteps() does not resolve its timezone early.
+                PendingSteps preSteps = pendingSteps;
+                while (preSteps != null && preSteps.lo >= savedIdx) {
+                    preSteps = preSteps.parent;
+                }
+                mergeIncrementally(timestampDriver, configuration, checks, out, preSteps, mergeRange, errorPos, expansion);
+                idx = out.size();
+                for (PendingSteps s = pendingSteps; s != preSteps; s = s.parent) {
+                    s.lo = idx;
+                    if (s.deferredLo == savedIdx) {
+                        s.deferredLo = idx;
+                    }
+                }
+                // mergeIncrementally() only compacts out, so capacity already covers idx + 4.
+                out.add(w0);
+                out.add(w1);
+                out.add(w2);
+                out.add(w3);
+            }
             checkRepeatingIntervalCap(
                     timestampDriver,
                     out,
@@ -9524,6 +9644,7 @@ public final class IntervalUtils {
                     hasOwnRepeatScope ? idx : mergeRange.mergeBase,
                     idx,
                     hasPendingTz,
+                    mergeRange.circuitBreaker,
                     errorPos,
                     expansion
             );
@@ -10849,9 +10970,14 @@ public final class IntervalUtils {
 
     static int append(LongList list, int writePoint, long lo, long hi) {
         if (writePoint > 0) {
-            long prevHi = list.getQuick(2 * writePoint - 1) + 1;
-            if (prevHi >= lo) {
-                list.setQuick(2 * writePoint - 1, hi);
+            final long prevLo = list.getQuick(2 * writePoint - 2);
+            final long prevHi = list.getQuick(2 * writePoint - 1);
+            // Match appendRepeatInterval() so count <= T and count > T stay identical on wraparound
+            // and Long.MAX_VALUE endpoints.
+            if (lo >= prevLo && (lo <= prevHi || lo == prevHi + 1)) {
+                if (hi > prevHi) {
+                    list.setQuick(2 * writePoint - 1, hi);
+                }
                 return writePoint;
             }
         }
@@ -12276,7 +12402,7 @@ public final class IntervalUtils {
         }
 
         boolean shouldMerge(CairoConfiguration configuration, LongList out) {
-            final int threshold = incrementalMergeThreshold(configuration);
+            final int threshold = cachedMergeThreshold(configuration);
             final int pending = (out.size() - mergedLim) / 2;
             if (isDiscardOnly) {
                 return pending >= threshold;
