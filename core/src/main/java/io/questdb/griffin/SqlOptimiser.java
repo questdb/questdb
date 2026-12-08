@@ -1157,7 +1157,10 @@ public class SqlOptimiser implements Mutable {
         }
         if (constNode.type == FUNCTION) {
             if (isCastKeyword(constNode.token)) {
-                assert constNode.paramCount == 2 && constNode.rhs != null && constNode.rhs.type == CONSTANT;
+                assert constNode.paramCount == 2 && constNode.rhs != null;
+                if (constNode.rhs.type != CONSTANT) {
+                    return false;
+                }
                 final int type = ColumnType.typeOf(constNode.rhs.token);
                 return ColumnType.isSymbolOrStringOrVarchar(type) || ColumnType.isChar(type);
             }

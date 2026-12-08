@@ -1553,6 +1553,192 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testMalformedCastTargetNotCopiedAcrossTextKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createSymbolVarcharTables();
+            execute("CREATE TABLE r_sym (sym SYMBOL INDEX)");
+            execute("INSERT INTO r_sym VALUES ('42'), ('s2'), ('042'), ('x')");
+            execute("CREATE TABLE l_str (s STRING)");
+            execute("INSERT INTO l_str VALUES ('42'), ('7')");
+            execute("CREATE TABLE l_num (sym SYMBOL)");
+            execute("INSERT INTO l_num VALUES ('42'), ('042'), ('s1')");
+            execute("CREATE TABLE r_num (vk VARCHAR)");
+            execute("INSERT INTO r_num VALUES ('42'), ('042')");
+
+            final String expected = """
+                    sym\tvk
+                    42\t42
+                    """;
+
+            // Non-CONSTANT RHS expressions in CAST(... AS <rhs>) bypass ExpressionParser's
+            // thisWasCast loop and leave rhs.type as OPERATION or FUNCTION. isTextConstant()
+            // must return false instead of asserting, so FunctionParser compiles them without
+            // copying numeric casts onto r.vk (which holds 's2' and would fail to cast to INT).
+            for (String expr : new String[]{
+                    "cast('42' as (1 + 1))",
+                    "cast('42' as (-1))",
+                    "cast('42' as cast('a' as varchar))",
+                    "cast('42' as ('42'))",
+                    "'42'::(1 + 1)"
+            }) {
+                assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = " + expr)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("filter: vk", "=vk")
+                        .returns(expected);
+            }
+
+            // Reversed predicate operand order.
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE cast('42' as (1 + 1)) = l.sym")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: vk", "=vk")
+                    .returns(expected);
+
+            // SYMBOL = SYMBOL join falls through isCanonicalIntConstant() to isTextConstant().
+            assertQuery("SELECT l.sym, r_sym.sym FROM l JOIN r_sym ON l.sym = r_sym.sym WHERE l.sym = cast('42' as (1 + 1))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("Index forward scan on: sym")
+                    .returns("""
+                            sym\tsym1
+                            42\t42
+                            """);
+
+            // STRING = VARCHAR join with non-numeric row 's2' in r.vk.
+            assertQuery("SELECT l_str.s, r.vk FROM l_str JOIN r ON l_str.s = r.vk WHERE l_str.s = cast('42' as (1 + 1))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("filter: vk", "=vk")
+                    .returns("""
+                            s\tvk
+                            42\t42
+                            """);
+
+            // Filter on slave VARCHAR column: r_num.vk = 42 matches '042' via INT cast, so
+            // it must not copy onto l_num.sym (which compares as text '42' and would drop '042').
+            assertQuery("SELECT l_num.sym, r_num.vk FROM l_num JOIN r_num ON l_num.sym = r_num.vk WHERE r_num.vk = cast('42' as (1 + 1)) ORDER BY l_num.sym")
+                    .noLeakCheck()
+                    .withPlanNotContaining("filter: sym", "=sym")
+                    .returns("""
+                            sym\tvk
+                            042\t042
+                            42\t42
+                            """);
+
+            // Positive controls: valid text casts have rhs.type == CONSTANT and still copy across the join.
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as STRING)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: vk='42'")
+                    .returns(expected);
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = '42'::VARCHAR")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: vk='42'")
+                    .returns(expected);
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 'x'::CHAR")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: vk='x'")
+                    .returns("sym\tvk\n");
+        });
+    }
+
+    @Test
+    public void testMalformedCastTargetReportsFunctionParserErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            createSymbolVarcharTables();
+            execute("CREATE TABLE r_sym (sym SYMBOL INDEX)");
+            execute("INSERT INTO r_sym VALUES ('42'), ('s2'), ('042')");
+            execute("CREATE TABLE l_str (s STRING)");
+            execute("INSERT INTO l_str VALUES ('42'), ('s1')");
+
+            // FUNCTION targets in CAST(... AS <rhs>) must reach FunctionParser instead of tripping
+            // AssertionError in SqlOptimiser.isTextConstant().
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as now())",
+                    63,
+                    "there is no matching function `cast` with the argument types: (STRING, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = CAST('42' AS NOW())",
+                    63,
+                    "there is no matching function `cast` with the argument types: (STRING, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as current_user())",
+                    63,
+                    "there is no matching function `cast` with the argument types: (STRING, STRING)"
+            );
+
+            // Reversed operand order, filter on slave, SYMBOL = SYMBOL, and STRING = VARCHAR joins.
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE cast('42' as now()) = l.sym",
+                    55,
+                    "there is no matching function `cast` with the argument types: (STRING, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE r.vk = cast('42' as now())",
+                    62,
+                    "there is no matching function `cast` with the argument types: (STRING, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r_sym.sym FROM l JOIN r_sym ON l.sym = r_sym.sym WHERE l.sym = cast('42' as now())",
+                    77,
+                    "there is no matching function `cast` with the argument types: (STRING, TIMESTAMP)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT l_str.s, r.vk FROM l_str JOIN r ON l_str.s = r.vk WHERE l_str.s = cast('42' as now())",
+                    73,
+                    "there is no matching function `cast` with the argument types: (STRING, TIMESTAMP)"
+            );
+
+            // BIND_VARIABLE target: unbound and bound INT both fail in FunctionParser (non-constant type arg).
+            bindVariableService.clear();
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as ($1))",
+                    63,
+                    "there is no matching function `cast` with the argument types: (STRING, unknown)"
+            );
+            bindVariableService.setInt(0, 1);
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as ($1))",
+                    63,
+                    "there is no matching function `cast` with the argument types: (STRING, INT)"
+            );
+            bindVariableService.clear();
+
+            // Parenthesized CONSTANT null and malformed :: targets.
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as (null))",
+                    63,
+                    "there is no matching function `cast` with the argument types: (STRING, NULL)"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = '42'::now()",
+                    69,
+                    "invalid constant: now"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = '42'::\"\"",
+                    69,
+                    "invalid constant: "
+            );
+
+            // After every failure above, tables and engine still execute valid queries cleanly.
+            assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as STRING)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("filter: vk='42'")
+                    .returns("""
+                            sym\tvk
+                            42\t42
+                            """);
+        });
+    }
+
     // l.sym = 42 holds for one l row, which joins with one r row; r.vk = 's2' fails to convert to INT, and
     // r.vk = '042' converts to 42. The r rows precede the l rows, for the ASOF and LT JOIN to find them.
     private static void createSymbolVarcharTables() throws Exception {
