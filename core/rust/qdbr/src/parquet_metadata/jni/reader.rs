@@ -721,9 +721,7 @@ mod tests {
         assert!(r2, "rg 2 [200..299] does not contain 50, skip");
     }
 
-    fn build_dedup_sorted_meta(
-        row_groups: &[(i64, i64, i64, Option<(&[u8], &[u8])>)],
-    ) -> Vec<u8> {
+    fn build_dedup_sorted_meta(row_groups: &[(i64, i64, i64, Option<(&[u8], &[u8])>)]) -> Vec<u8> {
         let mut writer = ParquetMetaWriter::new();
         writer
             .designated_timestamp(0)
@@ -752,10 +750,7 @@ mod tests {
             let mut chunk = ColumnChunkRaw::zeroed();
             chunk.codec = Codec::Uncompressed as u8;
             chunk.num_values = 10;
-            chunk.stat_flags = StatFlags::new()
-                .with_min(true, true)
-                .with_max(true, true)
-                .0;
+            chunk.stat_flags = StatFlags::new().with_min(true, true).with_max(true, true).0;
             chunk.stat_sizes = encode_stat_sizes(8, 8);
             chunk.min_stat = min_ts as u64;
             chunk.max_stat = max_ts as u64;
@@ -787,18 +782,18 @@ mod tests {
         assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 3, 4, 7).unwrap());
         assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 0, 4, 7).unwrap());
         assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 0, 2, 8).unwrap());
-        assert!(
-            !is_row_group_range_dedup_key_ordered_impl(&reader, 0, 2, DEDUP_SORT_VERSION_UNSET)
-                .unwrap()
-        );
+        assert!(!is_row_group_range_dedup_key_ordered_impl(
+            &reader,
+            0,
+            2,
+            DEDUP_SORT_VERSION_UNSET
+        )
+        .unwrap());
     }
 
     #[test]
     fn dedup_key_ordered_range_rejects_missing_keys_on_tied_boundary() {
-        let bytes = build_dedup_sorted_meta(&[
-            (3, 3, 7, Some((&[1], &[5]))),
-            (3, 3, 7, None),
-        ]);
+        let bytes = build_dedup_sorted_meta(&[(3, 3, 7, Some((&[1], &[5]))), (3, 3, 7, None)]);
         let reader = ParquetMetaReader::from_file_size(&bytes, bytes.len() as u64).unwrap();
         assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 0, 0, 7).unwrap());
         assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 1, 1, 7).unwrap());
