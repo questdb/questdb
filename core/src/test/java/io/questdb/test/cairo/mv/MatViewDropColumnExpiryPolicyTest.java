@@ -24,20 +24,33 @@
 
 package io.questdb.test.cairo.mv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.RowExpiryCleanupJob;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * ALTER MATERIALIZED VIEW ... DROP COLUMN of a column that the view's EXPIRE ROWS policy reads. Every read of a
@@ -70,6 +83,954 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
             2024-01-01T01:00:00.000000Z\ta\t4.5\t40.0
             """;
     private static final String SAMPLED_VIEW_SQL = "SELECT ts, sym, last(price) AS price, last(amount) AS amount FROM base SAMPLE BY 1h";
+
+    @BeforeClass
+    public static void registerExpiryTestFunctions() {
+        SqlCompilerImpl.addExpiryRowOnlyFunctionForTesting("test_fault");
+    }
+
+    @AfterClass
+    public static void unregisterExpiryTestFunctions() {
+        SqlCompilerImpl.removeExpiryRowOnlyFunctionForTesting("test_fault");
+    }
+
+    @Test
+    public void testCleanupCompactionAfterDropColumnAllCopierTypes() throws Exception {
+        // Exercises every copier backend (auto default, forced single-method, forced chunked,
+        // forced looping, and auto with chunking disabled) across multiple non-active partially
+        // expired partitions (reusing the compiled factory and copier) after dropping a column
+        // preceding live columns.
+        final int[][] modes = {
+                {0, 1}, // default auto (single-method for small schema)
+                {1, 1}, // forced single-method
+                {2, 1}, // forced chunked
+                {3, 1}, // forced looping
+                {0, 0}, // auto with cairo.sql.copier.chunked=false
+        };
+        for (int[] mode : modes) {
+            final int copierType = mode[0];
+            final boolean isChunkedEnabled = mode[1] != 0;
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, copierType);
+                setProperty(PropertyKey.CAIRO_SQL_COPIER_CHUNKED, String.valueOf(isChunkedEnabled));
+                try {
+                    execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, drop_me DOUBLE, a INT, c INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("""
+                            INSERT INTO base VALUES
+                            ('2024-01-01T01:00:00.000000Z', 'k1', 1.5, 0, 111),
+                            ('2024-01-01T02:00:00.000000Z', 'k2', 2.5, 42, 777),
+                            ('2024-01-02T01:00:00.000000Z', 'k3', 3.5, 0, 222),
+                            ('2024-01-02T02:00:00.000000Z', 'k4', 4.5, 99, 888),
+                            ('2024-01-03T01:00:00.000000Z', 'k5', 5.5, 0, 333),
+                            ('2024-01-03T02:00:00.000000Z', 'k6', 6.5, 17, 999)
+                            """);
+                    drainWalQueue();
+                    execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+                    drainWalAndMatViewQueues();
+
+                    execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop_me");
+                    drainWalAndMatViewQueues();
+
+                    final TableToken viewToken = engine.verifyTableName("mv");
+                    final String predicate = getExpiryPredicate(engine, viewToken);
+                    try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                        Assert.assertTrue(
+                                "cleanup must compact both non-active partitions [copierType=" + copierType
+                                        + ", chunked=" + isChunkedEnabled + "]",
+                                job.cleanupTable(viewToken, predicate)
+                        );
+                    }
+                    drainWalAndMatViewQueues();
+                    assertWalApplied(viewToken);
+                    assertViewValid("mv");
+
+                    // Non-active partitions 01-01 and 01-02 compacted from 2 rows to 1; active 01-03 untouched (2 rows).
+                    assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                            .noLeakCheck().expectSize().returns("""
+                                    name\tnumRows
+                                    2024-01-01\t1
+                                    2024-01-02\t1
+                                    2024-01-03\t2
+                                    """);
+                    final String expectedVisible = """
+                            ts\tk\ta\tc
+                            2024-01-01T02:00:00.000000Z\tk2\t42\t777
+                            2024-01-02T02:00:00.000000Z\tk4\t99\t888
+                            2024-01-03T02:00:00.000000Z\tk6\t17\t999
+                            """;
+                    assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().returns(expectedVisible);
+                    assertMatchesBaseOracle(
+                            "SELECT ts, k, a, c FROM base WHERE NOT (a = 0) ORDER BY ts",
+                            "SELECT ts, k, a, c FROM mv ORDER BY ts"
+                    );
+
+                    // Drop expire to verify physical disk state directly without the read-time filter.
+                    execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+                    drainWalAndMatViewQueues();
+                    assertWalApplied(viewToken);
+                    assertViewValid("mv");
+                    assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                            ts\tk\ta\tc
+                            2024-01-01T02:00:00.000000Z\tk2\t42\t777
+                            2024-01-02T02:00:00.000000Z\tk4\t99\t888
+                            2024-01-03T01:00:00.000000Z\tk5\t0\t333
+                            2024-01-03T02:00:00.000000Z\tk6\t17\t999
+                            """);
+                    execute("DROP MATERIALIZED VIEW mv");
+                    execute("DROP TABLE base");
+                } finally {
+                    setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, 0);
+                    setProperty(PropertyKey.CAIRO_SQL_COPIER_CHUNKED, "true");
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testCleanupCompactionAfterDropColumnAllTypesAndValues() throws Exception {
+        // Every QuestDB column type positioned AFTER a dropped column, covering boundary values
+        // (NULLs, 0, negatives, INT/LONG min+1 & max, DOUBLE/FLOAT -0.0, +/-Infinity, smallest
+        // positive, empty vs NULL strings, multi-byte and 4-byte UTF-8, indexed and non-indexed
+        // SYMBOL, pre-1970 and future timestamps/dates, all DECIMAL widths, GEOHASH widths,
+        // DOUBLE[], BINARY, UUID, IPv4, LONG256, all-NULL column, single-surviving-row partition).
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE base (
+                        drop_me DOUBLE,
+                        a INT,
+                        b BOOLEAN,
+                        by BYTE,
+                        sh SHORT,
+                        ch CHAR,
+                        i INT,
+                        l LONG,
+                        fl FLOAT,
+                        d DOUBLE,
+                        dt DATE,
+                        ts2 TIMESTAMP,
+                        sym SYMBOL,
+                        sym_idx SYMBOL INDEX,
+                        str STRING,
+                        vch VARCHAR,
+                        bin BINARY,
+                        u UUID,
+                        ip IPv4,
+                        l256 LONG256,
+                        g1 GEOHASH(1c),
+                        g3 GEOHASH(3c),
+                        g6 GEOHASH(6c),
+                        g10 GEOHASH(10c),
+                        dec8 DECIMAL(2, 1),
+                        dec16 DECIMAL(4, 2),
+                        dec32 DECIMAL(9, 2),
+                        dec64 DECIMAL(18, 4),
+                        dec128 DECIMAL(38, 6),
+                        dec256 DECIMAL(76, 10),
+                        arr DOUBLE[],
+                        all_null LONG,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO base VALUES
+                    (
+                        1.0, 0, false, 0::byte, 0::short, 'x', 0, 0L, 0.0f, 0.0,
+                        '1969-12-31T00:00:00.000Z'::date, '1969-12-31T00:00:00.000000Z'::timestamp,
+                        'drop_sym', 'idx_drop', 'drop_str', 'drop_vch', from_base64('AAAA'),
+                        '00000000-0000-0000-0000-000000000000'::uuid, '10.0.0.1'::ipv4, 0x01,
+                        'u', 'u33', 'u33dc0', 'u33dc07x12',
+                        1.1m, 12.34m, 123456.78m, 1234567890.1234m, 123456789012345.123456m, 12345678901234567890.1234567890m,
+                        ARRAY[0.0], null, '1970-01-01T01:00:00.000000Z'
+                    ),
+                    (
+                        2.0, 1, true, -128::byte, -32768::short, 'A', -2147483647, -9223372036854775807L,
+                        -0.0f, -0.0, '1969-12-31T23:59:59.999Z'::date, '1969-12-31T23:59:59.999999Z'::timestamp,
+                        'alpha', 'idx_a', '', '', from_base64('AQIDBAUG'),
+                        '11111111-2222-3333-4444-555555555555'::uuid, '192.168.1.42'::ipv4,
+                        0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20,
+                        'u', 'u33', 'u33dc0', 'u33dc07x12',
+                        -9.9m, -99.99m, -9999999.99m, -99999999999999.9999m, -12345678901234567890.123456m, -987654321098765432109876543210.1234567890m,
+                        ARRAY[1.5, -2.5, null, 3.0], null, '1970-01-01T02:00:00.000000Z'
+                    ),
+                    (
+                        3.0, 2, false, 127::byte, 32767::short, 'Z', 2147483647, 9223372036854775807L,
+                        (1.0 / 0.0)::float, 1.0 / 0.0, '2035-06-15T12:34:56.789Z'::date, '2035-06-15T12:34:56.654321Z'::timestamp,
+                        null, null, 'Ärger 🚀', 'Ärger 🚀', from_base64('3q2+7w=='),
+                        null, null, null,
+                        null, null, null, null,
+                        null, null, null, null, null, null,
+                        null, null, '1970-01-01T03:00:00.000000Z'
+                    ),
+                    (
+                        4.0, 3, true, 0::byte, 0::short, null, null, null,
+                        (-1.0 / 0.0)::float, -1.0 / 0.0, null, null,
+                        'beta', 'idx_b', null, null, null,
+                        'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'::uuid, '255.255.255.254'::ipv4, 0xff,
+                        's', 's00', 's00000', 's000000000',
+                        0.0m, 0.00m, 0.00m, 0.0000m, 0.000000m, 0.0000000000m,
+                        ARRAY[-0.0, 4.9E-324], null, '1970-01-01T04:00:00.000000Z'
+                    ),
+                    (
+                        5.0, 0, false, 1::byte, 2::short, 'q', 10, 20L, 1.4E-45f, 4.9E-324,
+                        null, null, 'drop2', 'idx_drop', 'x', 'x', null,
+                        null, null, null, null, null, null, null,
+                        null, null, null, null, null, null,
+                        null, null, '2024-01-01T01:00:00.000000Z'
+                    ),
+                    (
+                        6.0, 4, true, -1::byte, -2::short, 'm', -5, -10L, 1.4E-45f, 4.9E-324,
+                        '2024-01-01T00:00:00.000Z'::date, '2024-01-01T00:00:00.000001Z'::timestamp,
+                        'single', 'idx_a', 'only_survivor', 'only_survivor', from_base64('YWxwaGE='),
+                        '12345678-1234-1234-1234-1234567890ab'::uuid, '127.0.0.1'::ipv4, 0xabcdef,
+                        'e', 'ezs', 'ezs42e', 'ezs42e44yx',
+                        9.9m, 99.99m, 9999999.99m, 99999999999999.9999m, 12345678901234567890.123456m, 987654321098765432109876543210.1234567890m,
+                        ARRAY[42.25], null, '2024-01-01T02:00:00.000000Z'
+                    ),
+                    (
+                        7.0, 0, false, 3::byte, 4::short, 'z', 7, 8L, 1.5f, 2.5,
+                        '2035-06-15T00:00:00.000Z'::date, '2035-06-15T00:00:00.000000Z'::timestamp,
+                        'active_exp', 'idx_a', 'exp', 'exp', null,
+                        null, null, null, null, null, null, null,
+                        null, null, null, null, null, null,
+                        null, null, '2035-06-15T01:00:00.000000Z'
+                    ),
+                    (
+                        8.0, 5, true, 5::byte, 6::short, 'k', 77, 88L, -3.5f, -42.25,
+                        '2035-06-15T02:00:00.000Z'::date, '2035-06-15T02:00:00.000000Z'::timestamp,
+                        'active_keep', 'idx_b', 'keep', 'keep', from_base64('YmV0YQ=='),
+                        'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, '8.8.8.8'::ipv4, 0x1234,
+                        'w', 'w21', 'w21z74', 'w21z74ek12',
+                        5.5m, 55.55m, 555.55m, 555.5555m, 555.555555m, 555.5555555555m,
+                        ARRAY[-1.0, 2.0], null, '2035-06-15T02:00:00.000000Z'
+                    )
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT indexed FROM table_columns('mv') WHERE \"column\" = 'sym_idx'")
+                    .noLeakCheck().noRandomAccess().returns("indexed\ntrue\n");
+
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop_me");
+            drainWalAndMatViewQueues();
+
+            final TableToken viewToken = engine.verifyTableName("mv");
+            final String predicate = getExpiryPredicate(engine, viewToken);
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+            }
+            drainWalAndMatViewQueues();
+            assertWalApplied(viewToken);
+            assertViewValid("mv");
+
+            // 1970-01-01: 4 -> 3 rows; 2024-01-01: 2 -> 1 (single surviving row); 2035-06-15: active (2 rows).
+            assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                    .noLeakCheck().expectSize().returns("""
+                            name\tnumRows
+                            1970-01-01\t3
+                            2024-01-01\t1
+                            2035-06-15\t2
+                            """);
+
+            final String liveCols = "a, b, by, sh, ch, i, l, fl, d, dt, ts2, sym, sym_idx, str, vch, bin, u, ip, l256, "
+                    + "g1, g3, g6, g10, dec8, dec16, dec32, dec64, dec128, dec256, arr, all_null, ts";
+            assertMatchesBaseOracle(
+                    "SELECT " + liveCols + " FROM base WHERE NOT (a = 0) ORDER BY ts",
+                    "SELECT " + liveCols + " FROM mv ORDER BY ts"
+            );
+            // Indexed SYMBOL lookup after compaction with policy active.
+            assertMatchesBaseOracle(
+                    "SELECT a, sym_idx, str, ts FROM base WHERE sym_idx = 'idx_a' AND NOT (a = 0) ORDER BY ts",
+                    "SELECT a, sym_idx, str, ts FROM mv WHERE sym_idx = 'idx_a' ORDER BY ts"
+            );
+
+            // Drop expire to verify physical disk state directly across every column and value class.
+            execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+            drainWalAndMatViewQueues();
+            assertWalApplied(viewToken);
+            assertViewValid("mv");
+            assertMatchesBaseOracle(
+                    "SELECT " + liveCols + " FROM base WHERE NOT (a = 0) OR ts >= '2035-06-15T00:00:00.000000Z' ORDER BY ts",
+                    "SELECT " + liveCols + " FROM mv ORDER BY ts"
+            );
+            assertQuery("SELECT a, sym_idx, str, ts FROM mv WHERE sym_idx = 'idx_a' ORDER BY ts")
+                    .timestamp("ts").noLeakCheck().returns("""
+                            a\tsym_idx\tstr\tts
+                            1\tidx_a\t\t1970-01-01T02:00:00.000000Z
+                            4\tidx_a\tonly_survivor\t2024-01-01T02:00:00.000000Z
+                            0\tidx_a\texp\t2035-06-15T01:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCleanupCompactionAfterDropColumnLayouts() throws Exception {
+        // 1. Drop before designated timestamp ts, with indexed SYMBOL after ts.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (drop_me DOUBLE, ts TIMESTAMP, a INT, sym SYMBOL INDEX, c INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    (1.0, '2024-01-01T01:00:00.000000Z', 0, 's1', 10),
+                    (2.0, '2024-01-01T02:00:00.000000Z', 5, 's2', 20),
+                    (3.0, '2024-01-02T01:00:00.000000Z', 7, 's2', 30)
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT indexed FROM table_columns('mv') WHERE \"column\" = 'sym'")
+                    .noLeakCheck().noRandomAccess().returns("indexed\ntrue\n");
+
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop_me");
+            drainWalAndMatViewQueues();
+
+            final TableToken viewToken = engine.verifyTableName("mv");
+            final String predicate = getExpiryPredicate(engine, viewToken);
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+            }
+            drainWalAndMatViewQueues();
+            assertWalApplied(viewToken);
+            assertViewValid("mv");
+            assertMatchesBaseOracle(
+                    "SELECT ts, a, sym, c FROM base WHERE NOT (a = 0) ORDER BY ts",
+                    "SELECT ts, a, sym, c FROM mv ORDER BY ts"
+            );
+            assertMatchesBaseOracle(
+                    "SELECT ts, a, sym, c FROM base WHERE sym = 's2' AND NOT (a = 0) ORDER BY ts",
+                    "SELECT ts, a, sym, c FROM mv WHERE sym = 's2' ORDER BY ts"
+            );
+            execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, a, sym, c FROM mv WHERE sym = 's2' ORDER BY ts")
+                    .timestamp("ts").noLeakCheck().returns("""
+                            ts\ta\tsym\tc
+                            2024-01-01T02:00:00.000000Z\t5\ts2\t20
+                            2024-01-02T01:00:00.000000Z\t7\ts2\t30
+                            """);
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("DROP TABLE base");
+        });
+
+        // 2. Multiple non-contiguous drops + DROP + ADD (column tops) + DROP x + ADD x <new_type>.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (d1 INT, a INT, d2 DOUBLE, b LONG, d3 VARCHAR, x INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    (1, 0, 1.5, 100L, 'u', 11, 1000, '2024-01-01T01:00:00.000000Z'),
+                    (2, 10, 2.5, 200L, 'v', 22, 2000, '2024-01-01T02:00:00.000000Z'),
+                    (3, 0, 3.5, 300L, 'w', 33, 3000, '2024-01-02T01:00:00.000000Z'),
+                    (4, 20, 4.5, 400L, 'y', 44, 4000, '2024-01-02T02:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            drainWalAndMatViewQueues();
+
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN d1");
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN d2");
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN d3");
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN x");
+            drainWalAndMatViewQueues();
+
+            execute("ALTER TABLE base ADD COLUMN added LONG");
+            execute("ALTER TABLE base ALTER COLUMN x TYPE VARCHAR");
+            drainWalQueue();
+            execute("ALTER MATERIALIZED VIEW mv ADD COLUMN x VARCHAR");
+            execute("ALTER MATERIALIZED VIEW mv ADD COLUMN added LONG");
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base (d1, a, d2, b, d3, x, c, ts, added) VALUES
+                    (5, 30, 5.5, 500L, 'z', 'retyped', 5000, '2024-01-02T03:00:00.000000Z', 777L),
+                    (6, 40, 6.5, 600L, 'q', 'active', 6000, '2024-01-03T01:00:00.000000Z', 888L)
+                    """);
+            drainWalAndMatViewQueues();
+
+            final TableToken viewToken = engine.verifyTableName("mv");
+            final String predicate = getExpiryPredicate(engine, viewToken);
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+            }
+            drainWalAndMatViewQueues();
+            assertWalApplied(viewToken);
+            assertViewValid("mv");
+            assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                    .noLeakCheck().expectSize().returns("""
+                            name\tnumRows
+                            2024-01-01\t1
+                            2024-01-02\t2
+                            2024-01-03\t1
+                            """);
+            execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+            drainWalAndMatViewQueues();
+            assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    a\tb\tc\tts\tx\tadded
+                    10\t200\t2000\t2024-01-01T02:00:00.000000Z\t\tnull
+                    20\t400\t4000\t2024-01-02T02:00:00.000000Z\t\tnull
+                    30\t500\t5000\t2024-01-02T03:00:00.000000Z\tretyped\t777
+                    40\t600\t6000\t2024-01-03T01:00:00.000000Z\tactive\t888
+                    """);
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("DROP TABLE base");
+        });
+
+        // 3. O3 physical splits and Parquet-converted non-active partition after DROP COLUMN.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            execute("CREATE TABLE base (drop_me DOUBLE, a INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Seed 2024-01-01 while it is the last partition so an O3 insert splits it into two physical partitions.
+            execute("""
+                    INSERT INTO base VALUES
+                    (1.0, 0, 10, '2024-01-01T01:00:00.000000Z'),
+                    (1.5, 1, 15, '2024-01-01T02:00:00.000000Z'),
+                    (2.0, 0, 20, '2024-01-01T18:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            drainWalAndMatViewQueues();
+
+            // O3 insert inside 2024-01-01 (prefix > suffix) splits it physically on the view,
+            // then days 01-02 and 01-03 make 01-01 a non-active split logical partition.
+            execute("""
+                    INSERT INTO base VALUES
+                    (6.0, 4, 60, '2024-01-01T12:00:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base VALUES
+                    (3.0, 0, 30, '2024-01-02T01:00:00.000000Z'),
+                    (4.0, 2, 40, '2024-01-02T02:00:00.000000Z'),
+                    (5.0, 3, 50, '2024-01-03T01:00:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() > 1 has_split FROM table_partitions('mv') WHERE name LIKE '2024-01-01%'")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("has_split\ntrue\n");
+
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop_me");
+            drainWalAndMatViewQueues();
+
+            // Convert non-active day 2024-01-02 to Parquet before cleanup.
+            try (TableWriter writer = getWriter("mv")) {
+                Assert.assertTrue(writer.convertPartitionNativeToParquet(
+                        MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"), null, 0.01));
+            }
+            assertQuery("SELECT isParquet FROM table_partitions('mv') WHERE name = '2024-01-02'")
+                    .noLeakCheck().noRandomAccess().returns("isParquet\ntrue\n");
+
+            final TableToken viewToken = engine.verifyTableName("mv");
+            final String predicate = getExpiryPredicate(engine, viewToken);
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+            }
+            drainWalAndMatViewQueues();
+            assertWalApplied(viewToken);
+            assertViewValid("mv");
+            assertMatchesBaseOracle(
+                    "SELECT a, c, ts FROM base WHERE NOT (a = 0) ORDER BY ts",
+                    "SELECT a, c, ts FROM mv ORDER BY ts"
+            );
+            execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+            drainWalAndMatViewQueues();
+            assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    a\tc\tts
+                    1\t15\t2024-01-01T02:00:00.000000Z
+                    4\t60\t2024-01-01T12:00:00.000000Z
+                    2\t40\t2024-01-02T02:00:00.000000Z
+                    3\t50\t2024-01-03T01:00:00.000000Z
+                    """);
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("DROP TABLE base");
+        });
+
+        // 4. Single-live-column boundary: DROP COLUMN removes every column before ts, leaving only
+        // ts at sparse index > 0 (fromColCount == 1, zero non-timestamp columns copied), tested
+        // across all copier backends.
+        final int[][] modes = {
+                {0, 1},
+                {1, 1},
+                {2, 1},
+                {3, 1},
+                {0, 0},
+        };
+        for (int[] mode : modes) {
+            final int copierType = mode[0];
+            final boolean isChunkedEnabled = mode[1] != 0;
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, copierType);
+                setProperty(PropertyKey.CAIRO_SQL_COPIER_CHUNKED, String.valueOf(isChunkedEnabled));
+                try {
+                    execute("CREATE TABLE base (drop1 INT, drop2 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("""
+                            INSERT INTO base VALUES
+                            (1, 1.5, '2024-01-01T06:00:00.000000Z'),
+                            (2, 2.5, '2024-01-01T18:00:00.000000Z'),
+                            (3, 3.5, '2024-01-02T06:00:00.000000Z')
+                            """);
+                    drainWalQueue();
+                    // Threshold straddles non-active day 2024-01-01 -> ACTION_REPLACE with 1 survivor.
+                    execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY "
+                            + "EXPIRE ROWS WHEN ts < '2024-01-01T12:00:00.000000Z'");
+                    drainWalAndMatViewQueues();
+
+                    execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop1");
+                    execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop2");
+                    drainWalAndMatViewQueues();
+
+                    final TableToken viewToken = engine.verifyTableName("mv");
+                    final String predicate = getExpiryPredicate(engine, viewToken);
+                    try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                        Assert.assertTrue(
+                                "single-column compaction must succeed [copierType=" + copierType
+                                        + ", chunked=" + isChunkedEnabled + "]",
+                                job.cleanupTable(viewToken, predicate)
+                        );
+                    }
+                    drainWalAndMatViewQueues();
+                    assertWalApplied(viewToken);
+                    assertViewValid("mv");
+                    assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                            .noLeakCheck().expectSize().returns("""
+                                    name\tnumRows
+                                    2024-01-01\t1
+                                    2024-01-02\t1
+                                    """);
+                    assertMatchesBaseOracle(
+                            "SELECT ts FROM base WHERE NOT (ts < '2024-01-01T12:00:00.000000Z') ORDER BY ts",
+                            "SELECT ts FROM mv ORDER BY ts"
+                    );
+                    execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+                    drainWalAndMatViewQueues();
+                    assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                            ts
+                            2024-01-01T18:00:00.000000Z
+                            2024-01-02T06:00:00.000000Z
+                            """);
+                    execute("DROP MATERIALIZED VIEW mv");
+                    execute("DROP TABLE base");
+                } finally {
+                    setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, 0);
+                    setProperty(PropertyKey.CAIRO_SQL_COPIER_CHUNKED, "true");
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testCleanupCompactionAfterDropColumnSurvivesRestart() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (drop_me DOUBLE, a INT, c LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    (1.0, 0, 100L, '2024-01-01T01:00:00.000000Z'),
+                    (2.0, 11, 200L, '2024-01-01T02:00:00.000000Z'),
+                    (3.0, 0, 300L, '2024-01-02T01:00:00.000000Z'),
+                    (4.0, 22, 400L, '2024-01-02T02:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop_me");
+            drainWalAndMatViewQueues();
+
+            final TableToken viewToken = engine.verifyTableName("mv");
+            final String predicate = getExpiryPredicate(engine, viewToken);
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+            }
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+
+            try (
+                    CairoEngine restarted = new CairoEngine(configuration);
+                    SqlExecutionContext restartedCtx = TestUtils.createSqlExecutionCtx(restarted)
+            ) {
+                restarted.load();
+                restarted.buildViewGraphs();
+                final TableToken restartedToken = restarted.verifyTableName("mv");
+                assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                        .withEngine(restarted).withContext(restartedCtx).noLeakCheck().expectSize().returns("""
+                                name\tnumRows
+                                2024-01-01\t1
+                                2024-01-02\t2
+                                """);
+                // Insert a newer partition on the restarted engine so 2024-01-02 becomes non-active,
+                // then compact again on the restarted engine's sparse metadata.
+                restarted.execute("INSERT INTO base VALUES (5.0, 33, 500L, '2024-01-03T01:00:00.000000Z')", restartedCtx);
+                drainWalAndMatViewQueues(restarted);
+                try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(restarted)) {
+                    Assert.assertTrue(job.cleanupTable(restartedToken, getExpiryPredicate(restarted, restartedToken)));
+                }
+                drainWalAndMatViewQueues(restarted);
+
+                assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                        .withEngine(restarted).withContext(restartedCtx).noLeakCheck().expectSize().returns("""
+                                name\tnumRows
+                                2024-01-01\t1
+                                2024-01-02\t1
+                                2024-01-03\t1
+                                """);
+                restarted.execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE", restartedCtx);
+                drainWalAndMatViewQueues(restarted);
+                assertQuery("mv ORDER BY ts")
+                        .withEngine(restarted).withContext(restartedCtx).timestamp("ts").noLeakCheck().expectSize().returns("""
+                                a\tc\tts
+                                11\t200\t2024-01-01T02:00:00.000000Z
+                                22\t400\t2024-01-02T02:00:00.000000Z
+                                33\t500\t2024-01-03T01:00:00.000000Z
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testCleanupCompactionAfterDropColumnTimestampNs() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (drop_me DOUBLE, a INT, v LONG, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    (1.0, 0, 100L, '2024-01-01T01:00:00.111222333Z'),
+                    (2.0, 5, 200L, '2024-01-01T02:00:00.123456789Z'),
+                    (3.0, 0, 300L, '2024-01-02T01:00:00.444555666Z'),
+                    (4.0, 9, 400L, '2024-01-02T02:00:00.987654321Z')
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop_me");
+            drainWalAndMatViewQueues();
+
+            final TableToken viewToken = engine.verifyTableName("mv");
+            final String predicate = getExpiryPredicate(engine, viewToken);
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+            }
+            drainWalAndMatViewQueues();
+            assertWalApplied(viewToken);
+            assertViewValid("mv");
+            assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                    .noLeakCheck().expectSize().returns("""
+                            name\tnumRows
+                            2024-01-01\t1
+                            2024-01-02\t2
+                            """);
+            assertMatchesBaseOracle(
+                    "SELECT a, v, ts FROM base WHERE NOT (a = 0) ORDER BY ts",
+                    "SELECT a, v, ts FROM mv ORDER BY ts"
+            );
+            execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+            drainWalAndMatViewQueues();
+            assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    a\tv\tts
+                    5\t200\t2024-01-01T02:00:00.123456789Z
+                    0\t300\t2024-01-02T01:00:00.444555666Z
+                    9\t400\t2024-01-02T02:00:00.987654321Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testCleanupCompactionAfterDropColumnWideView() throws Exception {
+        // 500 INT columns plus a and drop_me exceed DEFAULT_HUGE_METHOD_LIMIT (8000 bytes), so
+        // RecordToRowCopierUtils auto-selects generateChunkedCopier with zero debug flags.
+        assertMemoryLeak(() -> {
+            final int wideCols = 500;
+            final StringBuilder createSql = new StringBuilder("CREATE TABLE base (drop_me DOUBLE, a INT");
+            final StringBuilder liveSelect = new StringBuilder("a");
+            for (int i = 0; i < wideCols; i++) {
+                createSql.append(", c").append(i).append(" INT");
+                liveSelect.append(", c").append(i);
+            }
+            createSql.append(", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            liveSelect.append(", ts");
+            execute(createSql.toString());
+
+            final StringBuilder insertSql = new StringBuilder("INSERT INTO base VALUES ");
+            for (int row = 0; row < 3; row++) {
+                if (row > 0) {
+                    insertSql.append(", ");
+                }
+                insertSql.append('(').append(row + 0.5).append(", ").append(row == 0 ? 0 : row * 10);
+                for (int i = 0; i < wideCols; i++) {
+                    insertSql.append(", ").append(row * 1000 + i);
+                }
+                final String ts = switch (row) {
+                    case 0 -> "'2024-01-01T01:00:00.000000Z'";
+                    case 1 -> "'2024-01-01T02:00:00.000000Z'";
+                    default -> "'2024-01-02T01:00:00.000000Z'";
+                };
+                insertSql.append(", ").append(ts).append(')');
+            }
+            execute(insertSql.toString());
+            drainWalQueue();
+
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN drop_me");
+            drainWalAndMatViewQueues();
+
+            final TableToken viewToken = engine.verifyTableName("mv");
+            final String predicate = getExpiryPredicate(engine, viewToken);
+            try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+            }
+            drainWalAndMatViewQueues();
+            assertWalApplied(viewToken);
+            assertViewValid("mv");
+            assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                    .noLeakCheck().expectSize().returns("""
+                            name\tnumRows
+                            2024-01-01\t1
+                            2024-01-02\t1
+                            """);
+            assertMatchesBaseOracle(
+                    "SELECT " + liveSelect + " FROM base WHERE NOT (a = 0) ORDER BY ts",
+                    "SELECT " + liveSelect + " FROM mv ORDER BY ts"
+            );
+
+            // Drop expire and verify every column (especially first, middle, and last) on disk.
+            execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");
+            drainWalAndMatViewQueues();
+            assertMatchesBaseOracle(
+                    "SELECT " + liveSelect + " FROM base WHERE NOT (a = 0) ORDER BY ts",
+                    "SELECT " + liveSelect + " FROM mv ORDER BY ts"
+            );
+            assertQuery("SELECT a, c0, c250, c499, ts FROM mv ORDER BY ts")
+                    .timestamp("ts").noLeakCheck().expectSize().returns("""
+                            a\tc0\tc250\tc499\tts
+                            10\t1000\t1250\t1499\t2024-01-01T02:00:00.000000Z
+                            20\t2000\t2250\t2499\t2024-01-02T01:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCleanupDefersOnConcurrentSchemaChange() throws Exception {
+        // Four concurrent unapplied structural-ALTER interleavings injected at getWalWriter:
+        // 1. DROP COLUMN extra -> fromColCount != compressColumnCount(writerMeta) -> defer
+        // 2. DROP COLUMN extra + ADD COLUMN extra2 DOUBLE -> writerIdx < 0 -> defer
+        // 3. DROP COLUMN extra + ADD COLUMN extra LONG -> columnType mismatch -> defer
+        // 4. DROP COLUMN extra + ADD COLUMN extra DOUBLE -> new sparse slot, buildSurvivorColumnFilter
+        //    returns true, replacePartition copies without error, commitWithFence rejects and rolls back.
+        final String[][] cases = {
+                {"drop_only", "deferred expired-rows compaction; table schema changed concurrently",
+                        "ALTER MATERIALIZED VIEW mv DROP COLUMN extra"},
+                {"drop_and_add_different_name", "deferred expired-rows compaction; table schema changed concurrently",
+                        "ALTER MATERIALIZED VIEW mv DROP COLUMN extra",
+                        "ALTER MATERIALIZED VIEW mv ADD COLUMN extra2 DOUBLE"},
+                {"drop_and_add_different_type", "deferred expired-rows compaction; table schema changed concurrently",
+                        "ALTER MATERIALIZED VIEW mv DROP COLUMN extra",
+                        "ALTER MATERIALIZED VIEW mv ADD COLUMN extra LONG"},
+                {"drop_and_add_same_type", "deferred expired-rows compaction; table changed concurrently",
+                        "ALTER MATERIALIZED VIEW mv DROP COLUMN extra",
+                        "ALTER MATERIALIZED VIEW mv ADD COLUMN extra DOUBLE"},
+        };
+        assertMemoryLeak(() -> {
+            // Create one base table and policied view per subcase on the primary engine before opening
+            // hookEngine, because the primary engine owns the table-registry lock.
+            for (int c = 0; c < cases.length; c++) {
+                final String baseName = "base_" + c;
+                final String viewName = "mv_" + c;
+                execute("CREATE TABLE " + baseName + " (extra DOUBLE, a INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO " + baseName + " VALUES "
+                        + "(1.5, 0, 10, '2024-01-01T01:00:00.000000Z'), "
+                        + "(2.5, 42, 777, '2024-01-01T02:00:00.000000Z'), "
+                        + "(3.5, 99, 888, '2024-01-02T01:00:00.000000Z')");
+                drainWalQueue();
+                execute("CREATE MATERIALIZED VIEW " + viewName + " AS (SELECT * FROM " + baseName
+                        + ") PARTITION BY DAY EXPIRE ROWS WHEN a = 0");
+            }
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+
+            final AtomicBoolean shouldInjectAlter = new AtomicBoolean(false);
+            final String[] targetView = {null};
+            final String[][] pendingAlters = {null};
+            try (
+                    CairoEngine hookEngine = new CairoEngine(configuration) {
+                        @Override
+                        public WalWriter getWalWriter(TableToken tableToken) {
+                            if (tableToken.getTableName().equals(targetView[0]) && shouldInjectAlter.compareAndSet(true, false)) {
+                                final String[] alters = pendingAlters[0];
+                                try (SqlExecutionContext alterCtx = TestUtils.createSqlExecutionCtx(this)) {
+                                    for (int i = 2; i < alters.length; i++) {
+                                        this.execute(alters[i].replace(" mv ", " " + targetView[0] + " "), alterCtx);
+                                    }
+                                } catch (SqlException e) {
+                                    throw new RuntimeException(e);
+                                }
+                            }
+                            return super.getWalWriter(tableToken);
+                        }
+                    };
+                    SqlExecutionContext hookCtx = TestUtils.createSqlExecutionCtx(hookEngine);
+                    RowExpiryCleanupJob job = new RowExpiryCleanupJob(hookEngine)
+            ) {
+                hookEngine.load();
+                hookEngine.buildViewGraphs();
+
+                for (int c = 0; c < cases.length; c++) {
+                    final String[] testCase = cases[c];
+                    final String caseName = testCase[0];
+                    final String expectedDeferralLog = testCase[1];
+                    final int alterCount = testCase.length - 2;
+                    final String viewName = "mv_" + c;
+
+                    final TableToken viewToken = hookEngine.verifyTableName(viewName);
+                    final String predicate = getExpiryPredicate(hookEngine, viewToken);
+                    final long seqTxnBefore = hookEngine.getTableSequencerAPI().lastTxn(viewToken);
+
+                    targetView[0] = viewName;
+                    pendingAlters[0] = testCase;
+                    shouldInjectAlter.set(true);
+                    final LogCapture logCapture = new LogCapture();
+                    logCapture.start();
+                    try {
+                        Assert.assertFalse("sweep must defer on " + caseName, job.cleanupTable(viewToken, predicate));
+                    } finally {
+                        logCapture.drain();
+                        logCapture.stop();
+                    }
+                    Assert.assertFalse("getWalWriter hook must have fired for " + caseName, shouldInjectAlter.get());
+                    Assert.assertEquals(
+                            "only injected ALTER txns may land in the sequencer for " + caseName,
+                            seqTxnBefore + alterCount,
+                            hookEngine.getTableSequencerAPI().lastTxn(viewToken)
+                    );
+                    logCapture.assertNotLogged("row-expiry partition cleanup failed");
+                    logCapture.assertNotLogged("row-expiry cleanup failed");
+                    logCapture.assertLogged(expectedDeferralLog);
+
+                    // Drain the injected ALTERs, then verify a follow-up sweep compacts cleanly.
+                    drainWalAndMatViewQueues(hookEngine);
+                    Assert.assertTrue("follow-up sweep must compact after drain for " + caseName,
+                            job.cleanupTable(viewToken, predicate));
+                    drainWalAndMatViewQueues(hookEngine);
+
+                    Assert.assertFalse(hookEngine.getTableSequencerAPI().isSuspended(viewToken));
+                    assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = '" + viewName + "'")
+                            .withEngine(hookEngine).withContext(hookCtx).noLeakCheck().noRandomAccess()
+                            .returns("view_status\tinvalidation_reason\nvalid\t\n");
+                    assertQuery("SELECT name, numRows FROM table_partitions('" + viewName + "') ORDER BY name")
+                            .withEngine(hookEngine).withContext(hookCtx).noLeakCheck().expectSize().returns("""
+                                    name\tnumRows
+                                    2024-01-01\t1
+                                    2024-01-02\t1
+                                    """);
+                    hookEngine.execute("ALTER MATERIALIZED VIEW " + viewName + " DROP EXPIRE", hookCtx);
+                    drainWalAndMatViewQueues(hookEngine);
+                    assertQuery("SELECT a, c, ts FROM " + viewName + " ORDER BY ts")
+                            .withEngine(hookEngine).withContext(hookCtx).timestamp("ts").noLeakCheck().expectSize().returns("""
+                                    a\tc\tts
+                                    42\t777\t2024-01-01T02:00:00.000000Z
+                                    99\t888\t2024-01-02T01:00:00.000000Z
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCleanupRebuildsCopierAfterPartitionError() throws Exception {
+        // Partition 0 fails mid-replacePartition AFTER selectFactory and survivorCopier are assigned.
+        // Before partition 1 calls getWalWriter, an unapplied DROP COLUMN is sequenced. Partition 1
+        // must rebuild selectFactory against the fresh WalWriter (not reuse the stale copier, which
+        // would hit NPE on the nulled deleted column), defer cleanly via buildSurvivorColumnFilter
+        // with zero partition-1 error, and compact both partitions cleanly on a follow-up sweep.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_ENABLED, "false");
+            execute("CREATE TABLE base (extra DOUBLE, v DOUBLE, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    (1.0, -1.0, 10, '2024-01-01T00:00:00.000000Z'),
+                    (2.0, 5.0, 20, '2024-01-01T01:00:00.000000Z'),
+                    (3.0, 6.0, 30, '2024-01-01T02:00:00.000000Z'),
+                    (4.0, -2.0, 40, '2024-01-02T00:00:00.000000Z'),
+                    (5.0, 7.0, 50, '2024-01-02T01:00:00.000000Z'),
+                    (6.0, 9.0, 60, '2024-01-03T00:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY EXPIRE ROWS WHEN test_fault() AND v < 0");
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+
+            final AtomicInteger getWalWriterCalls = new AtomicInteger();
+            final AtomicBoolean isDropInjected = new AtomicBoolean();
+            final LogCapture logCapture = new LogCapture();
+            try (
+                    CairoEngine hookEngine = new CairoEngine(configuration) {
+                        @Override
+                        public WalWriter getWalWriter(TableToken tableToken) {
+                            if ("mv".equals(tableToken.getTableName())
+                                    && getWalWriterCalls.incrementAndGet() == 2
+                                    && isDropInjected.compareAndSet(false, true)) {
+                                try (SqlExecutionContext alterCtx = TestUtils.createSqlExecutionCtx(this)) {
+                                    this.execute("ALTER MATERIALIZED VIEW mv DROP COLUMN extra", alterCtx);
+                                } catch (SqlException e) {
+                                    throw new RuntimeException(e);
+                                }
+                            }
+                            return super.getWalWriter(tableToken);
+                        }
+                    };
+                    SqlExecutionContext hookCtx = TestUtils.createSqlExecutionCtx(hookEngine);
+                    RowExpiryCleanupJob job = new RowExpiryCleanupJob(hookEngine)
+            ) {
+                hookEngine.load();
+                hookEngine.buildViewGraphs();
+                final TableToken viewToken = hookEngine.verifyTableName("mv");
+                final String predicate = getExpiryPredicate(hookEngine, viewToken);
+
+                // d1 count scan = 3 calls, d1 survivor select = expired row (#4), survivor #1 appended (#5),
+                // survivor #2 throws (#6) mid-replacePartition after selectFactory is assigned.
+                TestFaultFunctionFactory.armToFailAfter(5);
+                logCapture.start();
+                try {
+                    Assert.assertFalse(job.cleanupTable(viewToken, predicate));
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                    logCapture.drain();
+                    logCapture.stop();
+                }
+
+                Assert.assertEquals("injected fault must fire once on partition 0", 1, TestFaultFunctionFactory.faultsTriggered());
+                Assert.assertTrue("DROP COLUMN must be injected before partition 1 acquires WalWriter", isDropInjected.get());
+                Assert.assertEquals(
+                        "only partition 0 may log a cleanup failure; partition 1 must defer cleanly",
+                        1,
+                        logCapture.countOccurrences("row-expiry partition cleanup failed")
+                );
+                logCapture.assertLogged("deferred expired-rows compaction; table schema changed concurrently");
+
+                // Drain the injected DROP COLUMN, then compact both non-active partitions cleanly.
+                drainWalAndMatViewQueues(hookEngine);
+                Assert.assertTrue(job.cleanupTable(viewToken, predicate));
+                drainWalAndMatViewQueues(hookEngine);
+
+                Assert.assertFalse(hookEngine.getTableSequencerAPI().isSuspended(viewToken));
+                assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")
+                        .withEngine(hookEngine).withContext(hookCtx).noLeakCheck().expectSize().returns("""
+                                name\tnumRows
+                                2024-01-01\t2
+                                2024-01-02\t1
+                                2024-01-03\t1
+                                """);
+                hookEngine.execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE", hookCtx);
+                drainWalAndMatViewQueues(hookEngine);
+                assertQuery("mv ORDER BY ts")
+                        .withEngine(hookEngine).withContext(hookCtx).timestamp("ts").noLeakCheck().expectSize().returns("""
+                                v\tc\tts
+                                5.0\t20\t2024-01-01T01:00:00.000000Z
+                                6.0\t30\t2024-01-01T02:00:00.000000Z
+                                7.0\t50\t2024-01-02T01:00:00.000000Z
+                                9.0\t60\t2024-01-03T00:00:00.000000Z
+                                """);
+            } finally {
+                logCapture.stop();
+            }
+        });
+    }
 
     @Test
     public void testCompiledDropColumnRunAgainAfterPolicyChange() throws Exception {
@@ -905,6 +1866,18 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
         final int position = policy.startsWith("WHEN ") ? sql.indexOf(policy) + "WHEN ".length() : sql.indexOf(policy);
         assertExceptionNoLeakCheck(sql, position, message);
         Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(viewToken));
+    }
+
+    private void assertMatchesBaseOracle(String expectedBaseSql, String actualViewSql) throws Exception {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            TestUtils.assertSqlCursors(compiler, sqlExecutionContext, expectedBaseSql, actualViewSql, LOG);
+        }
+    }
+
+    private static String getExpiryPredicate(CairoEngine targetEngine, TableToken viewToken) {
+        try (TableMetadata metadata = targetEngine.getTableMetadata(viewToken)) {
+            return metadata.getExpiryPredicate();
+        }
     }
 
     private void assertViewValid(String viewName) throws Exception {
