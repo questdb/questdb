@@ -76,6 +76,39 @@ public class SqlWindowGenerationOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFunctionAllocationFailureReachesTheCallerAsOutOfMemory() throws Exception {
+        // A partitioned window function allocates its map when its factory builds it, so the compile
+        // meets the RSS ceiling inside the function factory, whose out-of-memory error must reach the
+        // caller as such rather than as a failed function factory.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE wt (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO wt VALUES
+                        ('a', 1, '2024-01-01'),
+                        ('a', 3, '2024-01-02'),
+                        ('b', 2, '2024-01-03'),
+                        ('a', 2, '2024-01-04')
+                    """);
+            final String sql = "SELECT s, v, avg(v) OVER (PARTITION BY s ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) a FROM wt";
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.assertCompileOomSweep(compiler, sqlExecutionContext, sql);
+            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            s\tv\ta
+                            a\t1\t1.0
+                            a\t3\t2.0
+                            b\t2\t2.0
+                            a\t2\t2.5
+                            """);
+        });
+    }
+
+    @Test
     public void testInstantiationFailureFreesFunctionsOfEarlierSortGroups() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE wt (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

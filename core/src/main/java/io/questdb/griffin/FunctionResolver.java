@@ -1001,10 +1001,12 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             Misc.freeObjList(args, e);
             throw e;
         } catch (Throwable e) {
-            if (e instanceof CairoException ce && ce.isAuthorizationError()) {
+            if (e instanceof CairoException ce && (ce.isAuthorizationError() || ce.isOutOfMemory())) {
                 // A factory that authorizes the caller, e.g. a table-name function in a view the caller
                 // may see but not read, failed the caller, not itself: keep the authorization error, which
-                // the protocols report as such, and do not log it as an internal error.
+                // the protocols report as such, and do not log it as an internal error. Likewise a factory
+                // that allocates met a memory limit, not a fault of its own: keep the out-of-memory error,
+                // which WAL apply, live view refresh and the protocols treat as memory pressure.
                 Misc.freeObjList(args, ce);
                 throw ce;
             }
