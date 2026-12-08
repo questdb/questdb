@@ -57,7 +57,9 @@ import java.util.regex.Pattern;
  */
 public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
     private static final String PAUSE_LINE = "live view refresh paused, its WAL is suspended [view=lv";
+    private static final String REDERIVE_LINE = "live view re-derived from the applied base after base WAL loss";
     private static final String RESTART_REBUILD_RETRY_LINE = "live view restart rebuild hit a retryable fault, retrying [view=lv";
+    private static final String RUNTIME_RESTORE_LINE = "live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure";
     private static final LogCapture capture = new LogCapture();
 
     @After
@@ -148,7 +150,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 Assert.assertEquals("a recovered fault is charged to the duration budget only", 0, instance.getFlushRetryCount());
                 Assert.assertNotEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
                 capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
+                capture.assertLogged(RUNTIME_RESTORE_LINE);
                 capture.assertLogged("live view refresh failed, window state recovered, retrying [view=lv");
                 capture.assertNotLogged(PAUSE_LINE);
 
@@ -665,6 +667,8 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 capture.drain();
                 final int pausesBefore = capture.countOccurrences(PAUSE_LINE);
                 final int recompilesBefore = capture.countOccurrences("live view re-derive found the base metadata changed, recompiling once [view=lv");
+                final int rederivesBefore = capture.countOccurrences(REDERIVE_LINE);
+                final int restoresBefore = capture.countOccurrences(RUNTIME_RESTORE_LINE);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final AtomicBoolean isFailureArmed = new AtomicBoolean();
                     if (isDrifted) {
@@ -697,7 +701,8 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                     }
                     Assert.assertTrue(label + ": the re-derive must have met the armed failure", isFailureArmed.get());
                     capture.drain();
-                    capture.assertNotLogged("live view re-derived from the applied base after base WAL loss");
+                    Assert.assertEquals(label, rederivesBefore, capture.countOccurrences(REDERIVE_LINE));
+                    Assert.assertEquals(label, restoresBefore, capture.countOccurrences(RUNTIME_RESTORE_LINE));
                     Assert.assertEquals(label, recompilesBefore + (isDrifted ? 1 : 0),
                             capture.countOccurrences("live view re-derive found the base metadata changed, recompiling once [view=lv"));
                     if (!isRefused) {
@@ -711,6 +716,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                         Assert.assertFalse(label, instance.isCheckpointRecoveryBlocked());
                         Assert.assertEquals(label, pausesBefore + 1, capture.countOccurrences(PAUSE_LINE));
                         capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+                        Assert.assertTrue(label, instance.isWindowStateDirty());
                         Assert.assertFalse(label, drivePass(job));
 
                         hooks(job).setSimulateBaseApplyDuringRederive(null);
@@ -722,6 +728,12 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                         }
                         driveRefreshToQuiescence(job);
                         Assert.assertFalse(label, instance.isInvalid());
+                        Assert.assertFalse(label, instance.isWindowStateDirty());
+                        capture.drain();
+                        Assert.assertEquals(label + ": recovery after RESUME WAL must restore from the surviving checkpoint timeline",
+                                restoresBefore + 1, capture.countOccurrences(RUNTIME_RESTORE_LINE));
+                        Assert.assertEquals(label + ": after RESUME WAL the view must re-derive once from the applied base",
+                                rederivesBefore + 1, capture.countOccurrences(REDERIVE_LINE));
                         assertViewMatchesRecompute();
                     }
                 }
