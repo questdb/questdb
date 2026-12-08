@@ -184,30 +184,20 @@ public class IDGeneratorFactory {
         }
 
         @Override
-        public void raiseTo(long id) {
-            // base only grows, so an id it has reached needs nothing
-            if (base.get() < id) {
-                raiseTo0(id);
+        public synchronized void raiseTo(long id) {
+            if (id > end) {
+                final long newEnd = Math.max(id, Unsafe.getLong(uniqueIdMem));
+                persist(newEnd);
+                end = newEnd;
+                base.set(newEnd);
+            } else if (base.get() < id) {
+                base.set(id);
             }
         }
 
         private void persist(long newEnd) {
             Unsafe.putLong(uniqueIdMem, newEnd);
             configuration.getFilesFacade().msync(uniqueIdMem, uniqueIdMemSize, configuration.getCommitMode() == CommitMode.ASYNC);
-        }
-
-        private synchronized void raiseTo0(long id) {
-            if (id > end) {
-                // Past the reserved batch: reserve up to the id, or further when another writer of the file
-                // (see getNextId) has claimed more, so that neither the next batch nor a reopen reissues them.
-                final long newEnd = Math.max(id, Unsafe.getLong(uniqueIdMem));
-                persist(newEnd);
-                end = newEnd;
-                base.set(newEnd);
-            } else if (base.get() < id) {
-                // Inside the reserved batch, which the file already covers: skip the ids up to it.
-                base.set(id);
-            }
         }
     }
 }

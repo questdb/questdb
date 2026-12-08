@@ -135,6 +135,11 @@ public class UpdateOperation extends AbstractOperation {
     }
 
     @Override
+    public boolean isSharedAsync() {
+        return true;
+    }
+
+    @Override
     public boolean isStructural() {
         return false;
     }

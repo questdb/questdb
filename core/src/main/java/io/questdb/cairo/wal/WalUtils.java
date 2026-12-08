@@ -416,7 +416,11 @@ public class WalUtils {
      * Validate equivalent of "^\d+$" regex: a WAL segment directory or a sequencer part file.
      */
     public static boolean matchesNumberPattern(Utf8Sequence name) {
-        for (int i = 0, n = name.size(); i < n; i++) {
+        final int n = name.size();
+        if (n == 0) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
             final byte b = name.byteAt(i);
             if (b < '0' || b > '9') {
                 return false;

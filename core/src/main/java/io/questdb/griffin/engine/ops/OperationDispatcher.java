@@ -97,20 +97,13 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             @Nullable SCSequence eventSubSeq,
             boolean closeOnDone
     ) {
-        // storing execution context for UPDATE, DROP INDEX execution
-        // writer thread will call `apply()` when thread is ready to do so
-        // `apply()` will use context stored in the operation
-        operation.withContext(sqlExecutionContext);
-        // With closeOnDone the caller hands the operation over, so this method closes it on every
-        // exit, a failed apply included, unless a future took it. A caller that sees an exception
-        // compiles the statement again, and nothing else would close the plan the operation holds.
         boolean isHandedToFuture = false;
         boolean enqueued = false;
+        boolean keepSecurityContext = false;
         boolean prepared = false;
         boolean applied = false;
         try {
-            // Authorize before prepareWriter/beforeApply so an unauthorized cached operation never
-            // triggers preparation side effects or reaches the async-enqueue fallback.
+            operation.withContext(sqlExecutionContext);
             operation.authorize();
             final TableToken tableToken = operation.getTableToken();
             // When a table is hard-suspended with write-denial on, it rejects WAL writes. Route eligible
@@ -196,6 +189,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                             closeOnDone
                     );
                     enqueued = true;
+                    keepSecurityContext = future.getStatus() != OperationFuture.QUERY_COMPLETE && operation.isSharedAsync();
                     return future;
                 } finally {
                     lock.unlock();
@@ -209,7 +203,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                     // Do not mask the primary failure.
                 }
             }
-            if (!enqueued) {
+            if (!keepSecurityContext) {
                 operation.clearSecurityContext();
             }
             if (!isHandedToFuture && closeOnDone) {

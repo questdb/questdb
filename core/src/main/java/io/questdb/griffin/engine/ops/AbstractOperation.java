@@ -159,6 +159,10 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
         return false;
     }
 
+    public boolean isSharedAsync() {
+        return false;
+    }
+
     @Override
     public void serialize(TableWriterTask task) {
         task.of(cmdType, tableId, tableToken);
