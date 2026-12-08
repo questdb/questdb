@@ -3552,11 +3552,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     exposedType = ColumnType.TIMESTAMP_NANO;
                 }
                 // The join cursor serves the symbol table of a SYMBOL key column from the master
-                // key column, see AbstractSymbolWrapOverCursor. The master key therefore decides
-                // whether the table is static: a slave table column joined to a cast(... AS SYMBOL)
-                // master key has no static symbol table to hand to SymbolColumn.
+                // key column, see AbstractSymbolWrapOverCursor. A slave table column joined to a
+                // cast(... AS SYMBOL) master key therefore has no static symbol table to hand to
+                // SymbolColumn, and the column stops being static. A static master key does not
+                // make a column static, though. The join returns a NULL key for a master row
+                // without a match, which the master's symbol table does not report, and a WINDOW
+                // JOIN keyed on a static column asks the symbol table whether to match NULL keys.
                 final boolean isExposedSymbol = ColumnType.tagOf(exposedType) == ColumnType.SYMBOL;
                 final boolean isExposedStatic = isExposedSymbol
+                        && m.isSymbolTableStatic()
                         && masterMetadata.isSymbolTableStatic(masterKeyColIdx);
                 if (exposedType != m.getColumnType() || (isExposedSymbol && isExposedStatic != m.isSymbolTableStatic())) {
                     final TableColumnMetadata exposedMeta = new TableColumnMetadata(

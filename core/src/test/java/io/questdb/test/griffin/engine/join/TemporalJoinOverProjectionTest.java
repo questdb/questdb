@@ -45,8 +45,7 @@ import org.junit.Test;
  * {@link #allowFunctionMemoization()}.
  * <p>
  * Symbol key: the full-fat ASOF and LT joins serve the slave's SYMBOL key column from the master
- * key's symbol table, so the master key decides whether the join's metadata may declare the column
- * static.
+ * key's symbol table, so the join's metadata declares the column static only when both keys are.
  * <p>
  * The data is small enough to check by hand: one fill per second from 00:00:01 and one quote
  * every 500ms from 00:00:00 with bid 101, 102, ...
@@ -274,6 +273,11 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                             B\t2
                             S\t2
                             """);
+
+            // the cast has no static symbol table, and the master key's table does not make up for it
+            for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
+                assertSlaveKeyMetadata(recast + "SELECT f.ts, side2, bid FROM fills f " + join + " recast ON (f.side = recast.side2)", 0, false);
+            }
         });
     }
 
@@ -425,7 +429,7 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                     SELECT
                         dateadd('T', 250, timestamp) qts,
                         bid * 2 c_double,
-                        bid::float c_float,
+                        bid::float4 c_float,
                         bid::long c_long,
                         bid::int c_int,
                         bid::short c_short,
@@ -445,6 +449,31 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                     """;
             // the reference reads the same rows from a table, which involves no memoizer
             execute("CREATE TABLE shifted_table AS (" + projection + ") TIMESTAMP(qts) PARTITION BY DAY");
+            // the type of a column selects its memoizer class, and a cast such as ::float gives a DOUBLE
+            assertQuery("SELECT \"column\", type FROM table_columns('shifted_table')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype
+                            qts\tTIMESTAMP
+                            c_double\tDOUBLE
+                            c_float\tFLOAT
+                            c_long\tLONG
+                            c_int\tINT
+                            c_short\tSHORT
+                            c_byte\tBYTE
+                            c_char\tCHAR
+                            c_bool\tBOOLEAN
+                            c_date\tDATE
+                            c_ipv4\tIPv4
+                            c_uuid\tUUID
+                            c_long256\tLONG256
+                            c_decimal\tDECIMAL(10,2)
+                            c_str\tSTRING
+                            c_varchar\tVARCHAR
+                            c_symbol\tSYMBOL
+                            c_array\tDOUBLE[]
+                            """);
             // every column twice, which raises its reference count to two
             final String columns = """
                     ts, qts, qts qts_2, c_double, c_double c_double_2, c_float, c_float c_float_2, c_long, c_long c_long_2,
@@ -551,6 +580,99 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                             2026-12-01T00:00:04.000000Z\t2026-12-01T00:00:04.250000Z\t-250000
                             2026-12-01T00:00:04.000000Z\t2026-12-01T00:00:04.750000Z\t-750000
                             """);
+        });
+    }
+
+    @Test
+    public void testWindowJoinKeyedOnNonStaticSymbolSlaveKeyOfFullFatJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // orders' symbol table holds no NULL, while a join row without a match has a NULL side2
+            execute("CREATE TABLE orders (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO orders VALUES
+                    ('S', 0, '2026-12-01T00:00:00.500000Z'),
+                    ('B', 1, '2026-12-01T00:00:01.500000Z'),
+                    ('S', 2, '2026-12-01T00:00:02.500000Z'),
+                    ('X', 3, '2026-12-01T00:00:03.500000Z'),
+                    ('B', 4, '2026-12-01T00:00:04.500000Z')
+                    """);
+            // every mark is in the window of every order
+            execute("CREATE TABLE marks (sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO marks VALUES
+                    ('B', 10, '2026-12-01T00:00:00.000000Z'),
+                    (NULL, 20, '2026-12-01T00:00:00.000000Z'),
+                    ('S', 30, '2026-12-01T00:00:00.000000Z'),
+                    ('X', 40, '2026-12-01T00:00:00.000000Z'),
+                    (NULL, 5, '2026-12-01T00:00:01.000000Z')
+                    """);
+
+            final String windowJoin = """
+                    SELECT x.v, x.side2, sum(m.x) sx, count() c
+                    FROM %s x WINDOW JOIN marks m ON (x.side2 = m.sym) RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING
+                    """;
+            // fills hold B at :01 and :03 and S at :02 and :04, so orders 0 and 3 match no fill and
+            // order 4 matches a fill 1.5s old. A NULL key takes the two marks with a NULL symbol.
+            final String expected = """
+                    v\tside2\tsx\tc
+                    0\t\t25\t2
+                    1\tB\t10\t1
+                    2\tS\t30\t1
+                    3\t\t25\t2
+                    4\tB\t10\t1
+                    """;
+            final String expectedWithTolerance = """
+                    v\tside2\tsx\tc
+                    0\t\t25\t2
+                    1\tB\t10\t1
+                    2\tS\t30\t1
+                    3\t\t25\t2
+                    4\t\t25\t2
+                    """;
+
+            // the reference reads the rows of the joins without TOLERANCE from a table, whose symbol table holds the NULL
+            execute("CREATE TABLE joined_rows (ts TIMESTAMP, v INT, side2 SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO joined_rows VALUES
+                    ('2026-12-01T00:00:00.500000Z', 0, NULL),
+                    ('2026-12-01T00:00:01.500000Z', 1, 'B'),
+                    ('2026-12-01T00:00:02.500000Z', 2, 'S'),
+                    ('2026-12-01T00:00:03.500000Z', 3, NULL),
+                    ('2026-12-01T00:00:04.500000Z', 4, 'B')
+                    """);
+            assertQuery(String.format(windowJoin, "joined_rows"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expected);
+
+            // Neither slave has random access, which selects the full-fat join, and neither key has a
+            // static symbol table: one is a cast and the other comes from a UNION ALL.
+            final String[] slaves = {
+                    "((SELECT fills.ts, fills.side::string::symbol side2, quotes.bid FROM fills LT JOIN quotes) TIMESTAMP(ts))",
+                    """
+                    ((SELECT ts, side side2 FROM fills WHERE ts < '2026-12-01T00:00:02.500000Z'
+                    UNION ALL
+                    SELECT ts, side side2 FROM fills WHERE ts > '2026-12-01T00:00:02.500000Z') TIMESTAMP(ts))""",
+            };
+            // the join, its TOLERANCE, the result and the name of the full-fat join in the plan
+            final String[][] joinCases = {
+                    {"ASOF JOIN", "", expected, "AsOf Join\n"},
+                    {"LT JOIN", "", expected, "Lt Join\n"},
+                    {"ASOF JOIN", " TOLERANCE 600T", expectedWithTolerance, "AsOf Join\n"},
+                    {"LT JOIN", " TOLERANCE 600T", expectedWithTolerance, "Lt Join\n"},
+            };
+            for (String slave : slaves) {
+                for (String[] joinCase : joinCases) {
+                    final String joined = "SELECT o.ts ts, v, side2 FROM orders o " + joinCase[0] + " slave ON (o.sym = slave.side2)" + joinCase[1];
+                    assertQuery("WITH slave AS " + slave + ", joined AS (" + joined + ")\n" + String.format(windowJoin, "joined"))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining(joinCase[3])
+                            .returns(joinCase[2]);
+                }
+            }
         });
     }
 
