@@ -756,7 +756,7 @@ public class TableVisibilityTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testVisibleViewSubQueryReadsInvisibleTableNameFunctions() throws Exception {
+    public void testVisibleViewSubQueryReadsInvisibleObjects() throws Exception {
         assertMemoryLeak(() -> {
             createObjects();
             execute("CREATE TABLE visible_names (ts TIMESTAMP, name SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");

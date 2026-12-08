@@ -3597,6 +3597,38 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testViewReadingViewWithRewrittenSetOperationLendsNoMarkedColumnToReadsSettingItsVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // The optimiser rewrites the first branch of the set operation of v_set, a SELECT DISTINCT into a GROUP BY or
+            // the SELECT of a SAMPLE BY, and moves the branches after it onto models of its own, which expand no view. A
+            // read of the view that sets @s of v_set still reads every branch of v_set as one that sets its variable, so
+            // the view lends it no d, which only the reads that keep p whole scan, see
+            // testViewReadingViewMadeOverridableLaterLendsNoMarkedColumnToReadsSettingItsVariable(): a value of @s that
+            // reads d reads it with the permission of the reader, directly and through a view between the two.
+            final String tail = " UNION ALL SELECT x.ts, x.a, p.mx FROM x CROSS JOIN (SELECT max(@s) mx, min(d) mn FROM y) p";
+            final String[][] shapes = {
+                    {"SELECT DISTINCT x.ts, x.a, x.b mx FROM x" + tail, "SELECT ts, a, mx FROM v_set", "{v_set=[], x=[a, b, ts], y=[?d, c]}"},
+                    {"SELECT DISTINCT x.ts, x.a, x.b mx FROM x UNION ALL SELECT ts, a, b FROM x" + tail, "SELECT ts, a, mx FROM v_set", "{v_set=[], x=[a, b, ts], y=[?d, c]}"},
+                    {"SELECT DISTINCT x.ts, x.a, x.b mx FROM x" + tail, "SELECT ts, a, mx FROM v_mid", "{v_mid=[], v_set=[], x=[a, b, ts], y=[?d, c]}"},
+                    {
+                            "SELECT a, max(b) mx FROM x SAMPLE BY 1h UNION ALL SELECT x.a, p.mx FROM x CROSS JOIN (SELECT max(@s) mx, min(d) mn FROM y) p",
+                            "SELECT a, mx FROM v_set",
+                            "{v_set=[], x=[a, b, ts], y=[?d, c]}"
+                    }
+            };
+            for (String[] shape : shapes) {
+                execute("CREATE OR REPLACE VIEW v_set AS (DECLARE OVERRIDABLE @s := c " + shape[0] + ")");
+                execute("CREATE OR REPLACE VIEW v_mid AS (SELECT * FROM v_set)");
+                drainWalAndViewQueues();
+                final String columns = shape[1].substring("SELECT ".length(), shape[1].indexOf(" FROM"));
+                assertReads(false, shape[1], shape[2], "SELECT " + columns + " FROM v");
+                assertReadDenied(shape[1], "DECLARE @s := d SELECT " + columns + " FROM v", "permission denied [table=y, columns=d]");
+            }
+        });
+    }
+
+    @Test
     public void testViewReadingWholeRowsReadsColumnAddedLater() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

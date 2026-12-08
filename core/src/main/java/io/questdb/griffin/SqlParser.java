@@ -2801,11 +2801,11 @@ public class SqlParser {
         return EXPIRE_BOUNDARY_NONE;
     }
 
-    // Flags the reads of the views the parser is expanding, see flagViewReads(), when the declarations in effect where
-    // one of them is read give a value to one of the variables, which the innermost of them declares OVERRIDABLE. A
-    // view declares few variables, while the declarations in effect where it is read hold those of the statement and of
-    // every view around the read, so this looks each variable up in the declarations, rather than each declaration up
-    // in the variables.
+    // Flags the read of the innermost view the parser is expanding, see flagInnermostViewRead(), when the declarations in
+    // effect where one of the views is read give a value to one of the variables, which the innermost view declares
+    // OVERRIDABLE. A view declares few variables, while the declarations in effect where it is read hold those of the
+    // statement and of every view around the read, so this looks each variable up in the declarations, rather than each
+    // declaration up in the variables.
     private void flagOverridableVariablesSet(LowerCaseCharSequenceHashSet variableNames) {
         if (variableNames.size() == 0) {
             return;
@@ -2819,11 +2819,12 @@ public class SqlParser {
         }
     }
 
-    // Flags the reads of the views the parser is expanding, see flagViewReads(), when a read takes, under the name, the
-    // value decl: a value whose parse set a variable of a view the value reads, see parseDeclare(), or one that the
-    // declarations in effect where one of the views is read hold, which the body of the innermost of them reads under
-    // a variable the view declares OVERRIDABLE, or under a name the view does not declare, which its body takes from
-    // where it is read unchecked, see QueryModel.copyDeclsFrom(). The read takes the value in an expression, see
+    // Flags reads of the views the parser is expanding when a read takes, under the name, the value decl. A value whose
+    // parse set a variable of a view the value reads, see parseDeclare(), flags the reads of all of them, see
+    // flagViewReads(). One that the declarations in effect where one of the views is read hold, which the body of the
+    // innermost of them reads under a variable the view declares OVERRIDABLE, or under a name the view does not declare,
+    // which its body takes from where it is read unchecked, see QueryModel.copyDeclsFrom(), flags the read of the
+    // innermost view, see flagInnermostViewRead(). The read takes the value in an expression, see
     // RewriteDeclaredVariablesInExpressionVisitor, or in place of a table, such as one named like the variable, see
     // parseFromClause() and parseSelectFrom().
     private void flagDeclaredValueRead(CharSequence name, @Nullable ExpressionNode decl) {

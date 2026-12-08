@@ -252,21 +252,38 @@ public class QueryModel implements IQueryModel {
      * outermost one reads: a value that sets a variable of a view changes what that view reads, not what a scan outside
      * it reads. Of the outermost view, it counts the values that reach the view itself, not those its own body gives
      * the views it reads: the body of the view is its definition, which the view's dependencies were recorded with.
+     * <p>
+     * A model keeps the overridden name of viewNameExpr when it reads through it already, currentViewNameExpr. The
+     * optimiser wraps a model in models of its own and moves to the wrapper what the model holds, such as the branches
+     * of its set operation after it when it rewrites a SELECT DISTINCT into a GROUP BY, or the SELECT of a SAMPLE BY.
+     * The wrapper expands no view, so viewNameExpr reaches such a branch through the wrapper as it is, while the branch
+     * still reads the view whose read sets one of its variables.
      */
     public static @Nullable ExpressionNode readViewNameExpr(
+            @Nullable ExpressionNode currentViewNameExpr,
             @Nullable ExpressionNode originatingViewNameExpr,
             @Nullable ExpressionNode viewNameExpr
     ) {
-        if (viewNameExpr == null || originatingViewNameExpr == null) {
-            return viewNameExpr;
+        if (viewNameExpr == null) {
+            return null;
         }
         final SqlExecutionContext.TableFunctionView view = viewNameExpr.tableFunctionView;
-        final SqlExecutionContext.TableFunctionView originatingView = originatingViewNameExpr.tableFunctionView;
-        if (view == null || view.isReadOverridden() || originatingView == null || !originatingView.isReadOverridden()) {
+        if (view == null || view.isReadOverridden()) {
             return viewNameExpr;
         }
-        assert view.overriddenViewNameExpr() != null : "the parser gives the name of every view it expands an overridden twin";
-        return view.overriddenViewNameExpr();
+        final ExpressionNode overriddenViewNameExpr = view.overriddenViewNameExpr();
+        if (currentViewNameExpr != null && currentViewNameExpr == overriddenViewNameExpr) {
+            return currentViewNameExpr;
+        }
+        if (originatingViewNameExpr == null) {
+            return viewNameExpr;
+        }
+        final SqlExecutionContext.TableFunctionView originatingView = originatingViewNameExpr.tableFunctionView;
+        if (originatingView == null || !originatingView.isReadOverridden()) {
+            return viewNameExpr;
+        }
+        assert overriddenViewNameExpr != null : "the parser gives the name of every view it expands an overridden twin";
+        return overriddenViewNameExpr;
     }
 
     @Override
@@ -2228,8 +2245,8 @@ public class QueryModel implements IQueryModel {
 
     @Override
     public void setViewNameExpr(ExpressionNode viewNameExpr) {
-        // the read of a view this model expands may set one of its variables, see readViewNameExpr()
-        this.viewNameExpr = readViewNameExpr(originatingViewNameExpr, viewNameExpr);
+        // the read of a view this model expands, or one around it, may set one of its variables, see readViewNameExpr()
+        this.viewNameExpr = readViewNameExpr(this.viewNameExpr, originatingViewNameExpr, viewNameExpr);
         if (this.viewNameExpr != null) {
             if (nestedModel != null) {
                 nestedModel.setViewNameExpr(this.viewNameExpr);
