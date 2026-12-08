@@ -32,7 +32,8 @@ use crate::parquet_meta_err;
 use crate::reader::ParquetMetaReader;
 use crate::row_group::RowGroupBlockBuilder;
 use crate::types::{
-    ColumnFlags, FooterFeatureFlags, SeqTxn, BLOCK_ALIGNMENT_SHIFT, COLUMN_CHUNK_SIZE, FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF,
+    ColumnFlags, FooterFeatureFlags, SeqTxn, BLOCK_ALIGNMENT_SHIFT, COLUMN_CHUNK_SIZE,
+    FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF,
     HEADER_PARQUET_META_FILE_SIZE_OFF,
 };
 
@@ -1419,7 +1420,10 @@ mod tests {
             let mut rg = RowGroupBlockBuilder::new(2);
             rg.set_num_rows(4096);
             rg.set_dedup_sort_version(5);
-            rg.set_dedup_sort_keys(vec![i as u8; key_len], vec![(i as u8).wrapping_add(1); key_len]);
+            rg.set_dedup_sort_keys(
+                vec![i as u8; key_len],
+                vec![(i as u8).wrapping_add(1); key_len],
+            );
             w.add_row_group(rg);
         }
         let (first, first_size) = w.finish().unwrap();

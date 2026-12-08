@@ -356,7 +356,8 @@ impl<'a> ParquetMetaReader<'a> {
                 footer_offset
             ));
         }
-        let first_len = u32::from_le_bytes(self.data[offset..offset + 4].try_into().unwrap()) as usize;
+        let first_len =
+            u32::from_le_bytes(self.data[offset..offset + 4].try_into().unwrap()) as usize;
         let last_len =
             u32::from_le_bytes(self.data[offset + 4..offset + 8].try_into().unwrap()) as usize;
         if first_len == 0 || last_len == 0 {
@@ -1322,7 +1323,10 @@ mod tests {
         let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
         let footer_start = reader.footer_offset() as usize;
         let key_off_field = footer_start + FOOTER_FIXED_SIZE + ROW_GROUP_ENTRY_SIZE;
-        let key_abs = reader.footer().row_group_dedup_sort_key_offset_in_pm(0).unwrap() as usize;
+        let key_abs = reader
+            .footer()
+            .row_group_dedup_sort_key_offset_in_pm(0)
+            .unwrap() as usize;
 
         // 1. Offset pointing inside the fixed file header (< HEADER_FIXED_SIZE).
         let mut bad_hdr = bytes.clone();
@@ -1332,7 +1336,8 @@ mod tests {
 
         // 2. Offset pointing at or past footer_offset.
         let mut bad_past = bytes.clone();
-        let past_shifted = ((footer_start as u64) >> crate::types::BLOCK_ALIGNMENT_SHIFT) as u32 + 1;
+        let past_shifted =
+            ((footer_start as u64) >> crate::types::BLOCK_ALIGNMENT_SHIFT) as u32 + 1;
         bad_past[key_off_field..key_off_field + 4].copy_from_slice(&past_shifted.to_le_bytes());
         let r = ParquetMetaReader::from_file_size(&bad_past, size).unwrap();
         assert!(r.row_group_dedup_sort_keys(0).is_err());

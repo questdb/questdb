@@ -868,11 +868,7 @@ impl FooterBuilder {
         }
         if writes_dedup_sort_versions {
             for index in 0..self.row_group_offsets.len() {
-                let offset = self
-                    .dedup_sort_key_offsets
-                    .get(index)
-                    .copied()
-                    .unwrap_or(0);
+                let offset = self.dedup_sort_key_offsets.get(index).copied().unwrap_or(0);
                 buf.extend_from_slice(&offset.to_le_bytes());
             }
             for version in &self.dedup_sort_versions {
