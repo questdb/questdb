@@ -1313,6 +1313,78 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     @Test
+    public void testAnUnlocalizedRepairOverACompleteBaseReportsNoLostRows() throws Exception {
+        // The base removed nothing, so the rebuild from the view's boundary recomputes every row from
+        // the rows it came from, and the repair reports no lost rows.
+        assertMemoryLeak(() -> {
+            seedUnlocalizedView();
+            repairUnlocalizedView("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            capture.assertNotLogged("live view out-of-order repair recomputed the view over a base that lost rows");
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairOfAViewWithNoRowsReportsNoLostRows() throws Exception {
+        // The first commit the view drains holds a row below another of its rows, so the view repairs
+        // before its table holds a row, and has no row the base can have lost.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL, amount DOUBLE) "
+                    + "TIMESTAMP(created_at) PARTITION BY DAY WAL");
+            createUnlocalizedView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+            }
+            repairUnlocalizedView("""
+                    INSERT INTO tx (created_at, account_id, amount) VALUES
+                        ('2026-01-01T09:10:00.000000Z', 'acct-1', 2.0),
+                        ('2026-01-01T09:00:00.000000Z', 'acct-1', 1.0)""");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertLostRowsRebuilds(0);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairOverALostMiddleDayReportsTheDay() throws Exception {
+        // The base drops its middle day, and a row late against the last day's newest one has the repair
+        // rebuild the view from its boundary over the base that holds the first day and the last. The
+        // rebuild replaces the view from the first day up, so the view drops the middle day's rows and
+        // recomputes the last day's without them: it equals its SELECT over the base. The repair reports
+        // the middle day's first row as the earliest one the base lost.
+        assertMemoryLeak(() -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+            repairUnlocalizedView("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            capture.assertLogged("live view out-of-order repair recomputed the view over a base that lost rows the view keeps, "
+                    + "values those rows fed may have changed [view=lv, lostRowTs=2026-01-02T09:00:00.000000Z, "
+                    + "baseMinTs=2026-01-01T09:00:00.000000Z, replaceLowTs=2026-01-01T09:00:00.000000Z]");
+            assertLostRowsRebuilds(1);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairOverALostOldestDayReportsTheDay() throws Exception {
+        // The repair keeps the oldest day's rows and recomputes every row above them without them, and
+        // reports the view's earliest row as the earliest one the base lost.
+        assertMemoryLeak(() -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-01", UNLOCALIZED_ROWS);
+            repairUnlocalizedView("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
+            assertViewRows(UNLOCALIZED_CORRECTED_ROWS);
+            capture.assertLogged("live view out-of-order repair recomputed the view over a base that lost rows the view keeps, "
+                    + "values those rows fed may have changed [view=lv, lostRowTs=2026-01-01T09:00:00.000000Z, "
+                    + "baseMinTs=2026-01-02T09:00:00.000000Z, replaceLowTs=2026-01-02T09:00:00.000000Z]");
+            assertLostRowsRebuilds(1);
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
     public void testARestartDuringAFilteredResumeWithNoCaptureRestoresOverTheDayTheBaseLost() throws Exception {
         // A resume that declines the checkpoint chain truncates the timeline instead of
         // re-versioning the roots above its anchor. Its own row loop never consults the circuit
@@ -5361,6 +5433,40 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         capture.assertNotLogged("live view restart rebuilding from applied base");
         capture.assertNotLogged("live view recomputed window state from applied base");
         assertLiveViewsReportsNoRecovery(instance);
+    }
+
+    private void assertLostRowsRebuilds(long expected) throws Exception {
+        assertQuery("SELECT o3_lost_rows_rebuild_count FROM live_views() WHERE view_name = 'lv'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("o3_lost_rows_rebuild_count\n" + expected + "\n");
+    }
+
+    private void assertUnlocalizedViewMatchesItsSelectOverTheBase() throws Exception {
+        TestUtils.assertSqlCursors(
+                engine,
+                sqlExecutionContext,
+                "(SELECT created_at, account_id, "
+                        + "sum(amount) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_sum, "
+                        + "count(account_id) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_count "
+                        + "FROM tx) ORDER BY created_at, account_id",
+                "(" + VIEW_ROWS_QUERY + ") ORDER BY created_at, account_id",
+                LOG,
+                true
+        );
+    }
+
+    // Commits a row late against the unlocalized view's newest one and refreshes the view, whose repair
+    // rebuilds it from its boundary: the view has no root below the row.
+    private void repairUnlocalizedView(String lateRow) throws Exception {
+        execute(lateRow);
+        drainWalQueue();
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            driveRefreshToQuiescence(job);
+        }
+        capture.drain();
+        capture.assertLogged("live view O3 head-miss replay completed [view=lv");
+        capture.assertLogged("localized=false");
     }
 
     private void assertViewRows(String expected) throws Exception {
