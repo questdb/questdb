@@ -5429,7 +5429,7 @@ public class CastTest extends AbstractCairoTest {
                 .sizeMayVary()
                 .returns("h\\n0x2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90\\n");
 
-        assertQuery("SELECT 'abc'::LONG256 x")
+        assertQuery("SELECT 'xyz'::LONG256 x")
                 .noLeakCheck()
                 .expectSize()
                 .sizeMayVary()
