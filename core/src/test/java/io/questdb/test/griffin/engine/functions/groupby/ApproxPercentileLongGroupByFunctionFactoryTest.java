@@ -24,7 +24,6 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
-import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -399,9 +398,13 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
 
     @Test
     public void testSharedReferenceThroughLateral() throws Exception {
-        // A GROUP BY on the outer side of a JOIN LATERAL is read through a shared projection copy
-        // that calls initSharedFrom() without init(). Both non-packed (precision <= 2) and packed
-        // (precision > 2) scalar functions must return the requested percentile.
+        // The LATERAL body reads the outer aggregate through a shared copy of the group-by function.
+        // Keyed GROUP BY factories never call init() on that copy, so it reads the percentile its
+        // primary validated. The keyed queries exercise that for the non-packed (precision 2) and
+        // packed (precision 3) functions; the non-keyed query runs the factories that do call
+        // init() on the copy. Of these, only the keyed precision-2 queries returned wrong rows
+        // before the copies read their primary's percentile: the packed function evaluated a
+        // constant percentile on every read.
         // All values stay below 200 so GroupByHistogram(precision=2) keeps unit magnitude 1.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE items (k SYMBOL, lval LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -417,11 +420,19 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
                     (90.0, 0.2, '2024-01-01T00:00:01Z'),
                     (110.0, 0.3, '2024-01-01T00:00:02Z')
                     """);
-            for (String parallelGroupBy : new String[]{"true", "false"}) {
-                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, parallelGroupBy);
+            for (boolean isParallelGroupBy : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelGroupByEnabled(isParallelGroupBy);
                 for (int precision : new int[]{2, 3}) {
-                    assertQuery("SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(lval, 0.5, " + precision + ") p FROM items GROUP BY k) o "
-                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate")
+                    // Only the non-packed function supports parallel GROUP BY.
+                    final boolean isParallel = isParallelGroupBy && precision <= 2;
+                    final String keyedSql = """
+                            SELECT o.k, o.p, sub.rate
+                            FROM (SELECT k, approx_percentile(lval, 0.5, %d) p FROM items GROUP BY k) o
+                            JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                            ORDER BY o.k, sub.rate
+                            """.formatted(precision);
+                    assertGroupByMode(keyedSql, isParallel);
+                    assertQuery(keyedSql)
                             .noLeakCheck()
                             .expectSize()
                             .returns("""
@@ -430,8 +441,12 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
                                     B\t100.0\t0.1
                                     B\t100.0\t0.2
                                     """);
-                    assertQuery("SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_median(lval, " + precision + ") p FROM items GROUP BY k) o "
-                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate")
+                    assertQuery("""
+                            SELECT o.k, o.p, sub.rate
+                            FROM (SELECT k, approx_median(lval, %d) p FROM items GROUP BY k) o
+                            JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                            ORDER BY o.k, sub.rate
+                            """.formatted(precision))
                             .noLeakCheck()
                             .expectSize()
                             .returns("""
@@ -440,22 +455,59 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
                                     B\t100.0\t0.1
                                     B\t100.0\t0.2
                                     """);
-                    assertQuery("SELECT o.p, sub.rate FROM (SELECT approx_percentile(lval, 0.5, " + precision + ") p FROM items) o "
-                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY sub.rate")
+                    final String notKeyedSql = """
+                            SELECT o.p, sub.rate
+                            FROM (SELECT approx_percentile(lval, 0.5, %d) p FROM items) o
+                            JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                            ORDER BY sub.rate
+                            """.formatted(precision);
+                    assertGroupByMode(notKeyedSql, isParallel);
+                    assertQuery(notKeyedSql)
                             .noLeakCheck()
                             .expectSize()
                             .returns("""
                                     p\trate
                                     30.0\t0.1
                                     """);
-                    assertQuery("SELECT o.k, o.p, sub.x FROM (SELECT k, approx_percentile(lval, 0.9, " + precision + ") p FROM items GROUP BY k) o "
-                            + "JOIN LATERAL (SELECT o.p AS x FROM rates LIMIT 1) sub ORDER BY o.k")
+                    assertQuery("""
+                            SELECT o.k, o.p, sub.x
+                            FROM (SELECT k, approx_percentile(lval, 0.9, %d) p FROM items GROUP BY k) o
+                            JOIN LATERAL (SELECT o.p AS x FROM rates LIMIT 1) sub
+                            ORDER BY o.k
+                            """.formatted(precision))
                             .noLeakCheck()
                             .expectSize()
                             .returns("""
                                     k\tp\tx
                                     A\t30.0\t30.0
                                     B\t120.0\t120.0
+                                    """);
+                    // Three aggregates precede p, so its map value slot is not 0. Slot 0, which a
+                    // copy would read if it did not take its primary's slot, holds the histogram
+                    // of q: such a copy would return 35 and 125 for p, which match no outer row.
+                    final String multiAggregateSql = """
+                            SELECT o.k, o.q, o.c, o.s, o.p, sub.x
+                            FROM (
+                                SELECT
+                                    k,
+                                    approx_percentile(lval + 5, 0.9, %1$d) q,
+                                    count() c,
+                                    sum(lval) s,
+                                    approx_percentile(lval, 0.9, %1$d) p
+                                FROM items
+                                GROUP BY k
+                            ) o
+                            JOIN LATERAL (SELECT o.p AS x FROM rates LIMIT 1) sub
+                            ORDER BY o.k
+                            """.formatted(precision);
+                    assertGroupByMode(multiAggregateSql, isParallel);
+                    assertQuery(multiAggregateSql)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    k\tq\tc\ts\tp\tx
+                                    A\t35.0\t3\t60\t30.0\t30.0
+                                    B\t125.0\t3\t300\t120.0\t120.0
                                     """);
                 }
             }
@@ -464,6 +516,8 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
 
     @Test
     public void testSharedReferenceThroughLateralWithBindVariable() throws Exception {
+        // One compiled factory runs with a sequence of bind values: the shared copy must follow
+        // the percentile its primary reads on each execution, at both precisions.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE items (k SYMBOL, lval LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE rates (min_val DOUBLE, rate DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -478,39 +532,52 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
                     (90.0, 0.2, '2024-01-01T00:00:01Z'),
                     (110.0, 0.3, '2024-01-01T00:00:02Z')
                     """);
-            for (String parallelGroupBy : new String[]{"true", "false"}) {
-                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, parallelGroupBy);
+            final String minRows = """
+                    k\tp\trate
+                    B\t80.0\t0.1
+                    """;
+            final String medianRows = """
+                    k\tp\trate
+                    A\t20.0\t0.1
+                    B\t100.0\t0.1
+                    B\t100.0\t0.2
+                    """;
+            final String p90Rows = """
+                    k\tp\trate
+                    A\t30.0\t0.1
+                    B\t120.0\t0.1
+                    B\t120.0\t0.2
+                    B\t120.0\t0.3
+                    """;
+            for (boolean isParallelGroupBy : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelGroupByEnabled(isParallelGroupBy);
                 for (int precision : new int[]{2, 3}) {
+                    final String sql = """
+                            SELECT o.k, o.p, sub.rate
+                            FROM (SELECT k, approx_percentile(lval, $1, %d) p FROM items GROUP BY k) o
+                            JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                            ORDER BY o.k, sub.rate
+                            """.formatted(precision);
                     bindVariableService.setDouble(0, 0.5);
-                    final String sql = "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(lval, $1, " + precision + ") p FROM items GROUP BY k) o "
-                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate";
+                    // Only the non-packed function supports parallel GROUP BY.
+                    assertGroupByMode(sql, isParallelGroupBy && precision <= 2);
                     try (RecordCursorFactory factory = select(sql)) {
-                        assertQueryResult(factory, """
-                                k\tp\trate
-                                A\t20.0\t0.1
-                                B\t100.0\t0.1
-                                B\t100.0\t0.2
-                                """);
+                        assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(medianRows);
                         bindVariableService.setDouble(0, 0.0);
-                        assertQueryResult(factory, """
-                                k\tp\trate
-                                B\t80.0\t0.1
-                                """);
+                        assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(minRows);
                         bindVariableService.setDouble(0, 0.9);
-                        assertQueryResult(factory, """
-                                k\tp\trate
-                                A\t30.0\t0.1
-                                B\t120.0\t0.1
-                                B\t120.0\t0.2
-                                B\t120.0\t0.3
-                                """);
+                        assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(p90Rows);
                         for (double invalid : new double[]{1.5, -0.1, Double.NaN}) {
                             bindVariableService.setDouble(0, invalid);
                             try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                                 Assert.fail("Expected SqlException for percentile=" + invalid);
                             } catch (SqlException e) {
+                                Assert.assertEquals(sql.indexOf("approx_percentile"), e.getPosition());
                                 TestUtils.assertContains(e.getFlyweightMessage(), "percentile must be between 0.0 and 1.0");
                             }
+                            // The rejected value must leave the factory usable.
+                            bindVariableService.setDouble(0, 0.9);
+                            assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(p90Rows);
                         }
                     }
                 }
@@ -558,13 +625,11 @@ public class ApproxPercentileLongGroupByFunctionFactoryTest extends AbstractCair
         });
     }
 
-    private void assertQueryResult(RecordCursorFactory factory, String expected) throws SqlException {
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            println(factory.getMetadata(), cursor);
-            TestUtils.assertEquals(expected, sink);
-            cursor.toTop();
-            println(factory.getMetadata(), cursor);
-            TestUtils.assertEquals(expected, sink);
+    private void assertGroupByMode(String sql, boolean isParallel) throws Exception {
+        if (isParallel) {
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Async Group By");
+        } else {
+            assertQuery(sql).noLeakCheck().assertsPlanNotContaining("Async Group By");
         }
     }
 }

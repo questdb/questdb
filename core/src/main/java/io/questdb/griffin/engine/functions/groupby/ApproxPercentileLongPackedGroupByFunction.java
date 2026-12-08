@@ -107,8 +107,8 @@ public class ApproxPercentileLongPackedGroupByFunction extends DoubleFunction im
         if (histogram.getTotalCount() == 0) {
             return Double.NaN;
         }
-        // Read primary.percentile when shared: GroupByUtils initializes shared copies (e.g.
-        // JOIN LATERAL outer references) via initSharedFrom() without calling init().
+        // A shared copy reads the percentile its primary validated in init(): keyed GROUP BY
+        // factories never call init() on the copies that serve JOIN LATERAL outer references.
         final double p = primary != null ? primary.percentile : percentile;
         return histogram.getValueAtPercentile(p * 100);
     }

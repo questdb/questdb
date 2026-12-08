@@ -24,7 +24,6 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
-import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -399,11 +398,15 @@ public class ApproxPercentileDoubleGroupByFunctionFactoryTest extends AbstractCa
 
     @Test
     public void testSharedReferenceThroughLateral() throws Exception {
-        // A GROUP BY on the outer side of a JOIN LATERAL is read through a shared projection copy
-        // that calls initSharedFrom() without init(). Both non-packed (precision <= 2) and packed
-        // (precision > 2) scalar functions must return the requested percentile.
-        // Comparing against the non-LATERAL CROSS JOIN evaluates the same primary approx_percentile
-        // without relying on hardcoded HdrHistogram bucket quantization at precision 2.
+        // The LATERAL body reads the outer aggregate through a shared copy of the group-by function.
+        // Keyed GROUP BY factories never call init() on that copy, so it reads the percentile its
+        // primary validated. The keyed queries exercise that for the non-packed (precision 2) and
+        // packed (precision 3) functions; the non-keyed query runs the factories that do call
+        // init() on the copy. Of these, only the keyed precision-2 queries returned wrong rows
+        // before the copies read their primary's percentile: the packed function evaluated a
+        // constant percentile on every read.
+        // The CROSS JOIN reference evaluates the primary approx_percentile, so the expected rows
+        // do not depend on HdrHistogram's bucket quantization at precision 2.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE items (k SYMBOL, dval DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE rates (min_val DOUBLE, rate DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -418,51 +421,92 @@ public class ApproxPercentileDoubleGroupByFunctionFactoryTest extends AbstractCa
                     (150.0, 0.2, '2024-01-01T00:00:01Z'),
                     (250.0, 0.3, '2024-01-01T00:00:02Z')
                     """);
-            for (String parallelGroupBy : new String[]{"true", "false"}) {
-                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, parallelGroupBy);
-                for (int precision : new int[]{2, 3}) {
-                    assertSqlCursors(
-                            "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(dval, 0.5, " + precision + ") p FROM items GROUP BY k) o "
-                                    + "CROSS JOIN rates sub WHERE sub.min_val <= o.p ORDER BY o.k, sub.rate",
-                            "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(dval, 0.5, " + precision + ") p FROM items GROUP BY k) o "
-                                    + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate"
-                    );
-                    assertSqlCursors(
-                            "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_median(dval, " + precision + ") p FROM items GROUP BY k) o "
-                                    + "CROSS JOIN rates sub WHERE sub.min_val <= o.p ORDER BY o.k, sub.rate",
-                            "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_median(dval, " + precision + ") p FROM items GROUP BY k) o "
-                                    + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate"
-                    );
-                    assertSqlCursors(
-                            "SELECT o.p, sub.rate FROM (SELECT approx_percentile(dval, 0.5, " + precision + ") p FROM items) o "
-                                    + "CROSS JOIN rates sub WHERE sub.min_val <= o.p ORDER BY sub.rate",
-                            "SELECT o.p, sub.rate FROM (SELECT approx_percentile(dval, 0.5, " + precision + ") p FROM items) o "
-                                    + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY sub.rate"
-                    );
-                    assertSqlCursors(
-                            "SELECT o.k, o.p, o.p AS x FROM (SELECT k, approx_percentile(dval, 0.9, " + precision + ") p FROM items GROUP BY k) o "
-                                    + "CROSS JOIN (SELECT rate FROM rates LIMIT 1) sub ORDER BY o.k",
-                            "SELECT o.k, o.p, sub.x FROM (SELECT k, approx_percentile(dval, 0.9, " + precision + ") p FROM items GROUP BY k) o "
-                                    + "JOIN LATERAL (SELECT o.p AS x FROM rates LIMIT 1) sub ORDER BY o.k"
-                    );
-                }
-                // Run QueryAssertion's cursor battery on LATERAL directly as well.
-                assertQuery("SELECT o.k, floor(o.p) p, sub.rate FROM (SELECT k, approx_percentile(dval, 0.5, 3) p FROM items GROUP BY k) o "
-                        + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate")
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("""
-                                k\tp\trate
-                                A\t20.0\t0.1
-                                B\t200.0\t0.1
-                                B\t200.0\t0.2
-                                """);
+            for (int precision : new int[]{2, 3}) {
+                assertSqlCursors(
+                        """
+                                SELECT o.k, o.p, sub.rate
+                                FROM (SELECT k, approx_percentile(dval, 0.5, %d) p FROM items GROUP BY k) o
+                                CROSS JOIN rates sub
+                                WHERE sub.min_val <= o.p
+                                ORDER BY o.k, sub.rate
+                                """.formatted(precision),
+                        """
+                                SELECT o.k, o.p, sub.rate
+                                FROM (SELECT k, approx_percentile(dval, 0.5, %d) p FROM items GROUP BY k) o
+                                JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                                ORDER BY o.k, sub.rate
+                                """.formatted(precision)
+                );
+                assertSqlCursors(
+                        """
+                                SELECT o.k, o.p, sub.rate
+                                FROM (SELECT k, approx_median(dval, %d) p FROM items GROUP BY k) o
+                                CROSS JOIN rates sub
+                                WHERE sub.min_val <= o.p
+                                ORDER BY o.k, sub.rate
+                                """.formatted(precision),
+                        """
+                                SELECT o.k, o.p, sub.rate
+                                FROM (SELECT k, approx_median(dval, %d) p FROM items GROUP BY k) o
+                                JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                                ORDER BY o.k, sub.rate
+                                """.formatted(precision)
+                );
+                assertSqlCursors(
+                        """
+                                SELECT o.p, sub.rate
+                                FROM (SELECT approx_percentile(dval, 0.5, %d) p FROM items) o
+                                CROSS JOIN rates sub
+                                WHERE sub.min_val <= o.p
+                                ORDER BY sub.rate
+                                """.formatted(precision),
+                        """
+                                SELECT o.p, sub.rate
+                                FROM (SELECT approx_percentile(dval, 0.5, %d) p FROM items) o
+                                JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                                ORDER BY sub.rate
+                                """.formatted(precision)
+                );
+                assertSqlCursors(
+                        """
+                                SELECT o.k, o.p, o.p AS x
+                                FROM (SELECT k, approx_percentile(dval, 0.9, %d) p FROM items GROUP BY k) o
+                                CROSS JOIN (SELECT rate FROM rates LIMIT 1) sub
+                                ORDER BY o.k
+                                """.formatted(precision),
+                        """
+                                SELECT o.k, o.p, sub.x
+                                FROM (SELECT k, approx_percentile(dval, 0.9, %d) p FROM items GROUP BY k) o
+                                JOIN LATERAL (SELECT o.p AS x FROM rates LIMIT 1) sub
+                                ORDER BY o.k
+                                """.formatted(precision)
+                );
             }
+            // Run the builder's cursor checks on LATERAL directly as well. DOUBLE approx_percentile
+            // does not support parallel GROUP BY, so there is a single execution mode to cover.
+            assertQuery("""
+                    SELECT o.k, floor(o.p) p, sub.rate
+                    FROM (SELECT k, approx_percentile(dval, 0.5, 3) p FROM items GROUP BY k) o
+                    JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                    ORDER BY o.k, sub.rate
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("Async Group By")
+                    .returns("""
+                            k\tp\trate
+                            A\t20.0\t0.1
+                            B\t200.0\t0.1
+                            B\t200.0\t0.2
+                            """);
         });
     }
 
     @Test
     public void testSharedReferenceThroughLateralWithBindVariable() throws Exception {
+        // One compiled factory runs with a sequence of bind values: the shared copy must follow
+        // the percentile its primary reads on each execution, at both precisions. The CROSS JOIN
+        // reference, compiled for each value, evaluates the primary approx_percentile.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE items (k SYMBOL, dval DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE rates (min_val DOUBLE, rate DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -477,27 +521,42 @@ public class ApproxPercentileDoubleGroupByFunctionFactoryTest extends AbstractCa
                     (150.0, 0.2, '2024-01-01T00:00:01Z'),
                     (250.0, 0.3, '2024-01-01T00:00:02Z')
                     """);
-            for (String parallelGroupBy : new String[]{"true", "false"}) {
-                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, parallelGroupBy);
-                for (int precision : new int[]{2, 3}) {
-                    bindVariableService.setDouble(0, 0.5);
-                    final String lateralSql = "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(dval, $1, " + precision + ") p FROM items GROUP BY k) o "
-                            + "JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub ORDER BY o.k, sub.rate";
-                    final String refSql = "SELECT o.k, o.p, sub.rate FROM (SELECT k, approx_percentile(dval, $1, " + precision + ") p FROM items GROUP BY k) o "
-                            + "CROSS JOIN rates sub WHERE sub.min_val <= o.p ORDER BY o.k, sub.rate";
-                    try (RecordCursorFactory factory = select(lateralSql)) {
-                        for (double p : new double[]{0.5, 0.0, 0.9}) {
-                            bindVariableService.setDouble(0, p);
-                            assertMatchesReference(factory, refSql);
+            for (int precision : new int[]{2, 3}) {
+                final String lateralSql = """
+                        SELECT o.k, o.p, sub.rate
+                        FROM (SELECT k, approx_percentile(dval, $1, %d) p FROM items GROUP BY k) o
+                        JOIN LATERAL (SELECT rate FROM rates WHERE min_val <= o.p) sub
+                        ORDER BY o.k, sub.rate
+                        """.formatted(precision);
+                final String refSql = """
+                        SELECT o.k, o.p, sub.rate
+                        FROM (SELECT k, approx_percentile(dval, $1, %d) p FROM items GROUP BY k) o
+                        CROSS JOIN rates sub
+                        WHERE sub.min_val <= o.p
+                        ORDER BY o.k, sub.rate
+                        """.formatted(precision);
+                bindVariableService.setDouble(0, 0.5);
+                // DOUBLE approx_percentile does not support parallel GROUP BY, so there is a single
+                // execution mode to cover.
+                assertQuery(lateralSql).noLeakCheck().assertsPlanNotContaining("Async Group By");
+                try (RecordCursorFactory factory = select(lateralSql)) {
+                    for (double percentile : new double[]{0.5, 0.0, 0.9}) {
+                        bindVariableService.setDouble(0, percentile);
+                        printSql(refSql);
+                        assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(sink.toString());
+                    }
+                    for (double invalid : new double[]{1.5, -0.1, Double.NaN}) {
+                        bindVariableService.setDouble(0, invalid);
+                        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                            Assert.fail("Expected SqlException for percentile=" + invalid);
+                        } catch (SqlException e) {
+                            Assert.assertEquals(lateralSql.indexOf("approx_percentile"), e.getPosition());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "percentile must be between 0.0 and 1.0");
                         }
-                        for (double invalid : new double[]{1.5, -0.1, Double.NaN}) {
-                            bindVariableService.setDouble(0, invalid);
-                            try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                                Assert.fail("Expected SqlException for percentile=" + invalid);
-                            } catch (SqlException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "percentile must be between 0.0 and 1.0");
-                            }
-                        }
+                        // The rejected value must leave the factory usable.
+                        bindVariableService.setDouble(0, 0.9);
+                        printSql(refSql);
+                        assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(sink.toString());
                     }
                 }
             }
@@ -542,23 +601,5 @@ public class ApproxPercentileDoubleGroupByFunctionFactoryTest extends AbstractCa
             } catch (CairoException ignore) {
             }
         });
-    }
-
-    private void assertMatchesReference(RecordCursorFactory actualFactory, String refSql) throws SqlException {
-        final String expected;
-        try (
-                RecordCursorFactory refFactory = select(refSql);
-                RecordCursor refCursor = refFactory.getCursor(sqlExecutionContext)
-        ) {
-            println(refFactory.getMetadata(), refCursor);
-            expected = sink.toString();
-        }
-        try (RecordCursor cursor = actualFactory.getCursor(sqlExecutionContext)) {
-            println(actualFactory.getMetadata(), cursor);
-            TestUtils.assertEquals(expected, sink);
-            cursor.toTop();
-            println(actualFactory.getMetadata(), cursor);
-            TestUtils.assertEquals(expected, sink);
-        }
     }
 }
