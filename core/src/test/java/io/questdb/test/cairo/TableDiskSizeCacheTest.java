@@ -47,12 +47,14 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import io.questdb.std.str.DirectUtf8StringList;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -62,6 +64,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -115,14 +118,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> {
             createThreeDayTable(true, false);
             engine.releaseAllWriters();
-            // 2024-01-02 holds Delta data
-            updateTxn(writer -> {
-                writer.setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestampByIndex(1));
-                writer.setPartitionHasDelta(1, true);
-            });
-            try (Path path = new Path()) {
-                growFile(deltaDir(path, "2024-01-02").concat("0").concat("0"), 8192);
-            }
             final AtomicInteger concurrentCalls = new AtomicInteger();
             final TestUtils.LeakProneCode concurrentCall = () -> {
                 try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
@@ -133,7 +128,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             final String[] steps = {
                     "table listing",
                     "partition time read",
-                    "_delta time read",
                     "walk of a directory _txn does not list",
                     "walk of a partition inside its window",
                     "walk of the last partition",
@@ -142,7 +136,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             final Runnable[] hooks = {
                     () -> ff.onListing(Files.SEPARATOR + token("x").getDirName(), concurrentCall),
                     () -> ff.onLastModified(Files.SEPARATOR + "2024-01-01", concurrentCall),
-                    () -> ff.onLastModified(Files.SEPARATOR + "2024-01-02" + Files.SEPARATOR + TableUtils.DELTA_DIR_NAME, concurrentCall),
                     () -> ff.onDirSize(Files.SEPARATOR + WalUtils.SEQ_DIR, concurrentCall),
                     () -> ff.onDirSize(Files.SEPARATOR + "2024-01-01", concurrentCall),
                     () -> ff.onDirSize(Files.SEPARATOR + "2024-01-03", concurrentCall),
@@ -546,37 +539,17 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         final CacheFilesFacade ff = new CacheFilesFacade();
         assertMemoryLeak(ff, () -> {
             createPlainDailyTable();
-            // 2024-01-02 holds Delta data, 2024-01-03 has a _delta directory without the _txn flag
-            updateTxn(writer -> {
-                writer.setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestampByIndex(1));
-                writer.setPartitionHasDelta(1, true);
-            });
-            try (Path path = new Path()) {
-                growFile(deltaDir(path, "2024-01-02").concat("0").concat("0"), 8192);
-                growFile(deltaDir(path, "2024-01-03").concat("0").concat("0"), 8192);
-            }
             settle("x");
             assertSettled(ff);
 
             updateTxn(writer -> Assert.assertTrue(writer.setPartitionSeqTxn(2, 13)));
             assertSettled(ff, "2024-01-03");
 
-
             try (Path path = new Path()) {
                 final File partitionDir = new File(tableDir(path, "x").concat("2024-01-04").toString());
                 Assert.assertTrue(partitionDir.setLastModified(partitionDir.lastModified() + 1_000));
             }
             assertSettled(ff, "2024-01-04");
-
-            try (Path path = new Path()) {
-                growFile(deltaDir(path, "2024-01-02").concat("0").concat("0"), 4096);
-                final File deltaDir = new File(deltaDir(path, "2024-01-02").toString());
-                Assert.assertTrue(deltaDir.setLastModified(deltaDir.lastModified() + 1_000));
-            }
-            ff.deltaStatCount = 0;
-            assertSettled(ff, "2024-01-02");
-            // one _delta stat per call, for the one partition _txn flags
-            Assert.assertEquals(3, ff.deltaStatCount);
 
             // 2024-01-04 is the newest partition between two calls, and its files change in place meanwhile
             execute("ALTER TABLE x DROP PARTITION LIST '2024-01-05'");
@@ -627,6 +600,149 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         run(ff, scenario, cacheState, 0, step);
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testSkipsStatAndRevisionsForNonSealedDirectories() throws Exception {
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        final ObjList<String> observedRevisionDirs = new ObjList<>();
+        assertMemoryLeak(ff, () -> {
+            createDailyTable("w", true);
+            execute("CREATE TABLE np (ts TIMESTAMP, v LONG) TIMESTAMP(ts)");
+            execute("INSERT INTO np SELECT timestamp_sequence('2024-01-01', 1_000_000L), x FROM long_sequence(10)");
+            engine.releaseAllWriters();
+
+            final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+
+                @Override
+                public MillisecondClock getMillisecondClock() {
+                    return () -> defaultMicrosecondClock.getTicks() / 1000L;
+                }
+            };
+            try (
+                    CairoEngine customEngine = new CairoEngine(customConfig) {
+                        @Override
+                        protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
+                            return new TableDiskSizeCache(this) {
+                                @Override
+                                protected boolean observeDirRevisions(
+                                        @NotNull TableToken tableToken,
+                                        @NotNull TxReader txReader,
+                                        @NotNull DirectUtf8StringList dirNames,
+                                        @NotNull DirectLongList dirRevisions
+                                ) {
+                                    for (int i = 0, n = dirNames.size(); i < n; i++) {
+                                        observedRevisionDirs.add(dirNames.getQuick(i).toString());
+                                    }
+                                    return false;
+                                }
+                            };
+                        }
+                    };
+                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(customEngine)
+            ) {
+                ff.clearStats();
+                observedRevisionDirs.clear();
+                assertDiskSize(customEngine, ctx, "w");
+                Assert.assertEquals(4, ff.statCount());
+                Assert.assertEquals(0, ff.countStats(WalUtils.SEQ_DIR));
+                Assert.assertEquals(0, ff.countStats(WalUtils.WAL_NAME_BASE));
+                Assert.assertEquals(0, ff.countStats("2024-01-05"));
+                Assert.assertEquals(4, observedRevisionDirs.size());
+                for (int i = 0, n = observedRevisionDirs.size(); i < n; i++) {
+                    final String dir = observedRevisionDirs.getQuick(i);
+                    Assert.assertFalse("newest partition must not be passed to observeDirRevisions", dir.startsWith("2024-01-05"));
+                    Assert.assertFalse("seq must not be passed to observeDirRevisions", dir.equals(WalUtils.SEQ_DIR));
+                    Assert.assertFalse("wal dir must not be passed to observeDirRevisions", dir.startsWith(WalUtils.WAL_NAME_BASE));
+                }
+
+                ff.clearStats();
+                observedRevisionDirs.clear();
+                assertDiskSize(customEngine, ctx, "np");
+                Assert.assertEquals(0, ff.statCount());
+                Assert.assertEquals(0, observedRevisionDirs.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSubclassDirRevisionsInvalidateOnlyChangedPartition() throws Exception {
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        final AtomicLong partition2Rev = new AtomicLong();
+        assertMemoryLeak(ff, () -> {
+            createPlainDailyTable();
+            engine.releaseAllWriters();
+            final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+
+                @Override
+                public MillisecondClock getMillisecondClock() {
+                    return () -> defaultMicrosecondClock.getTicks() / 1000L;
+                }
+            };
+            try (
+                    CairoEngine customEngine = new CairoEngine(customConfig) {
+                        @Override
+                        protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
+                            return new TableDiskSizeCache(this) {
+                                @Override
+                                protected boolean observeDirRevisions(
+                                        @NotNull TableToken tableToken,
+                                        @NotNull TxReader txReader,
+                                        @NotNull DirectUtf8StringList dirNames,
+                                        @NotNull DirectLongList dirRevisions
+                                ) {
+                                    final int n = dirNames.size();
+                                    dirRevisions.clear();
+                                    if (dirRevisions.getCapacity() < n) {
+                                        dirRevisions.setCapacity(n);
+                                    }
+                                    for (int i = 0; i < n; i++) {
+                                        final long rev = Utf8s.equalsAscii("2024-01-02", dirNames.getQuick(i))
+                                                ? partition2Rev.get()
+                                                : 0;
+                                        dirRevisions.add(rev);
+                                    }
+                                    return true;
+                                }
+                            };
+                        }
+                    };
+                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(customEngine)
+            ) {
+                assertDiskSize(customEngine, ctx, "x");
+                advanceClock(WINDOW_MICROS);
+                assertDiskSize(customEngine, ctx, "x");
+                ff.clearWalks();
+                assertDiskSize(customEngine, ctx, "x");
+                assertSealedWalks(ff);
+
+                try (Path path = new Path()) {
+                    growFile(tableDir(path, "x").concat("2024-01-02").concat("sub").concat("0"), 4096);
+                }
+                partition2Rev.incrementAndGet();
+
+                ff.clearWalks();
+                assertDiskSize(customEngine, ctx, "x");
+                assertSealedWalks(ff, "2024-01-02");
+
+                advanceClock(WINDOW_MICROS);
+                ff.clearWalks();
+                assertDiskSize(customEngine, ctx, "x");
+                assertSealedWalks(ff, "2024-01-02");
+
+                ff.clearWalks();
+                assertDiskSize(customEngine, ctx, "x");
+                assertSealedWalks(ff);
             }
         });
     }
@@ -811,10 +927,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
         }
         execute("INSERT INTO x VALUES ('2024-01-02T23:00:00.000000Z', 100, 'b')");
         drainWalQueueIf(isWal);
-    }
-
-    private static Path deltaDir(Path path, String partition) {
-        return tableDir(path, "x").concat(partition).concat(TableUtils.DELTA_DIR_NAME);
     }
 
     private static void drainWalQueueIf(boolean isWal) {
@@ -1134,13 +1246,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     // Records walks, can fail the next walk of a directory, and can cancel a call after its listing.
     private static class CacheFilesFacade extends TestFilesFacadeImpl {
         private final ConcurrentHashMap<Long, String> fdPaths = new ConcurrentHashMap<>();
+        private final ObjList<String> stattedDirs = new ObjList<>();
         private final ObjList<String> walkedDirs = new ObjList<>();
         private volatile TestUtils.LeakProneCode action;
         private volatile Thread actionThread;
         private volatile Thread cancelledThread;
         private volatile boolean countsCallSteps;
         private volatile boolean countsOperationSteps;
-        private int deltaStatCount;
         private volatile String dirSizeSuffix;
         private volatile Throwable error;
         private volatile String failedWalkSuffix;
@@ -1218,11 +1330,12 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
         @Override
         public long getLastModified(LPSZ path) {
-            if (Utf8s.endsWithAscii(path, Files.SEPARATOR + TableUtils.DELTA_DIR_NAME)) {
-                deltaStatCount++;
+            final String pathStr = Utf8s.stringFromUtf8Bytes(path);
+            synchronized (stattedDirs) {
+                stattedDirs.add(pathStr);
             }
             if (countsCallSteps) {
-                callStep(Utf8s.stringFromUtf8Bytes(path));
+                callStep(pathStr);
             }
             final String suffix = lastModifiedSuffix;
             if (suffix != null && Utf8s.endsWithAscii(path, suffix)) {
@@ -1320,9 +1433,28 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             }
         }
 
+        private void clearStats() {
+            synchronized (stattedDirs) {
+                stattedDirs.clear();
+            }
+        }
+
         private void clearWalks() {
             synchronized (walkedDirs) {
                 walkedDirs.clear();
+            }
+        }
+
+        private int countStats(String dirNamePrefix) {
+            synchronized (stattedDirs) {
+                int count = 0;
+                for (int i = 0, n = stattedDirs.size(); i < n; i++) {
+                    final String dir = stattedDirs.getQuick(i);
+                    if (dir.substring(dir.lastIndexOf(Files.SEPARATOR) + 1).startsWith(dirNamePrefix)) {
+                        count++;
+                    }
+                }
+                return count;
             }
         }
 
@@ -1480,6 +1612,12 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                 fdPaths.put(fd, Utf8s.stringFromUtf8Bytes(name));
             }
             return fd;
+        }
+
+        private int statCount() {
+            synchronized (stattedDirs) {
+                return stattedDirs.size();
+            }
         }
 
         private int walkCount() {

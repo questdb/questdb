@@ -71,6 +71,10 @@ public class DirectUtf8StringList implements Mutable, QuietCloseable, Reopenable
         Misc.free(offsets);
     }
 
+    public long dataPtr() {
+        return sink.ptr();
+    }
+
     /**
      * Returns a view of the element at the specified index.
      * The returned view is reused, so copy the content if needed.
@@ -80,6 +84,10 @@ public class DirectUtf8StringList implements Mutable, QuietCloseable, Reopenable
         long hi = offsets.get(index);
         view.of(sink.ptr() + lo, sink.ptr() + hi, asciiFlags.get(index));
         return view;
+    }
+
+    public long offsetsPtr() {
+        return offsets.getAddress();
     }
 
     @Override
