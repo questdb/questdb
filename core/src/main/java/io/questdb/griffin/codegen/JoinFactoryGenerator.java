@@ -885,7 +885,7 @@ final class JoinFactoryGenerator {
             metadata.copyColumnMetadataFrom(masterAlias, masterMetadata);
             metadata.copyColumnMetadataFrom(slaveAlias, slaveMetadata);
         } catch (Throwable th) {
-            Misc.free(metadata);
+            Misc.free(metadata, th);
             throw th;
         }
 
@@ -1128,8 +1128,15 @@ final class JoinFactoryGenerator {
             final OuterCrossJoinRecordCursorFactory.SlaveRows stepSlaveRows = slaveRows;
             slaveRows = null;
             if (i + 1 < n && ordered.getQuick(i + 1).getJoinType() == JoinKind.OUTER_CROSS) {
-                slaveRows = new OuterCrossJoinRecordCursorFactory.SlaveRows(ordered.getQuick(i + 1).getBindingAlias());
-                master = new RuntimeConstGateRecordCursorFactory(master, slaveRows);
+                try {
+                    final CharSequence nextAlias = ordered.getQuick(i + 1).getBindingAlias();
+                    slaveRows = new OuterCrossJoinRecordCursorFactory.SlaveRows(nextAlias);
+                    master = new RuntimeConstGateRecordCursorFactory(master, slaveRows);
+                } catch (Throwable th) {
+                    Misc.free(slave, th);
+                    Misc.free(master, th);
+                    throw th;
+                }
             }
             master = switch (step.getJoinType()) {
                 case ASOF, LT ->

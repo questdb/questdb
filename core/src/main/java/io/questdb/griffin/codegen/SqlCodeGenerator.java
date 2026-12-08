@@ -217,10 +217,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     @Override
     public void close() {
-        final Throwable failure = Misc.freeObjListBestEffort(null, generationFrames);
+        Throwable failure = Misc.freeObjListBestEffort(null, generationFrames);
         generationFrames.clear();
+        generationDepth = 0;
         usedFrameCount = 0;
-        Misc.free(jitIRMem);
+        failure = Misc.freeBestEffort(failure, jitIRMem);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -286,7 +287,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int type = output.getColumnType(i);
-            metadata.add(new TableColumnMetadata(SqlUtil.toColumnName(output.getColumnName(i)), type, IndexType.NONE, 0, ColumnType.isSymbol(type), null));
+            metadata.add(new TableColumnMetadata(
+                    SqlUtil.toColumnName(output.getColumnName(i)),
+                    type,
+                    IndexType.NONE,
+                    0,
+                    output.isSymbolTableStatic(i),
+                    null
+            ));
         }
         return new EmptyTableRecordCursorFactory(metadata);
     }
@@ -333,6 +341,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         for (int i = 0, n = factory.getMetadata().getColumnCount(); i < n; i++) {
             if (!isAgreed(PhysicalProperties.supportsLongTopK(plan, i), factory.recordCursorSupportsLongTopK(i))) {
                 return "derived long top-K support differs from the factory's";
+            }
+            if (ColumnType.isSymbol(factory.getMetadata().getColumnType(i))
+                    && plan.getOutput().isSymbolTableStatic(i) != factory.getMetadata().isSymbolTableStatic(i)) {
+                return "derived static symbol table differs from the factory's";
             }
         }
         if (!isAgreed(PhysicalProperties.supportsTimeFrameCursor(plan), factory.supportsTimeFrameCursor())) {
@@ -531,7 +543,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final int placementLo = frame.placementMark();
         final RecordCursorFactory base;
         switch (plan) {
-            case FilterPlan filter when residual != null && PlanToFactoryRules.fusedScan(filter) instanceof ScanPlan scan -> {
+            case FilterPlan filter
+                    when residual != null && PlanToFactoryRules.fusedScan(filter) instanceof ScanPlan scan -> {
                 return scanGenerator.generateFiltered(frame, scan, residual, null, executionContext);
             }
             case FilterPlan filter when filter.getAlgorithm() == FilterPlan.Algorithm.WINDOW_KEEP_FLAG -> {
@@ -631,7 +644,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             case WindowPlan window -> windowGenerator.generateWindow(frame, window, null, false, executionContext);
             case ProjectPlan project when PlanToFactoryRules.generatedWindow(project) instanceof WindowPlan window ->
                     windowGenerator.generateWindow(frame, window, project, false, executionContext);
-            case ProjectPlan project when PlanToFactoryRules.generatedWindowJoin(project) instanceof WindowJoinPlan windowJoin ->
+            case ProjectPlan project
+                    when PlanToFactoryRules.generatedWindowJoin(project) instanceof WindowJoinPlan windowJoin ->
                     joinGenerator.generateWindowJoin(frame, windowJoin, project, executionContext);
             case LatestByPlan latest when PlanToFactoryRules.latestByScan(latest) instanceof ScanPlan scan ->
                     scanGenerator.generateLatestBy(frame, latest, scan, executionContext);

@@ -202,6 +202,58 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFunctionSymbolTableMismatchFails() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sym_t (ts TIMESTAMP, a SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("SELECT first(a) g FROM sym_t", sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final AggregatePlan agg = find(plan, AggregatePlan.class);
+                Assert.assertNotNull(agg);
+                Assert.assertTrue(agg.getOutput().isSymbolTableStatic(0));
+                agg.getOutput().setSymbolTableStatic(0, false);
+                assertFails(plan, PlanVerifier.FUNCTION_SYMBOL_TABLE, "AggregatePlan");
+            }
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("SELECT lag(a) OVER (ORDER BY x) g FROM sym_t", sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final WindowPlan win = find(plan, WindowPlan.class);
+                Assert.assertNotNull(win);
+                final int colIndex = win.getOutput().getColumnCount() - 1;
+                Assert.assertTrue(win.getOutput().isSymbolTableStatic(colIndex));
+                win.getOutput().setSymbolTableStatic(colIndex, false);
+                assertFails(plan, PlanVerifier.FUNCTION_SYMBOL_TABLE, "WindowPlan");
+            }
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT m.ts, first(s.a) g FROM sym_t m WINDOW JOIN sym_t s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final WindowJoinPlan wj = find(plan, WindowJoinPlan.class);
+                Assert.assertNotNull(wj);
+                final int colIndex = wj.getOutput().getColumnCount() - 1;
+                Assert.assertTrue(wj.getOutput().isSymbolTableStatic(colIndex));
+                wj.getOutput().setSymbolTableStatic(colIndex, false);
+                assertFails(plan, PlanVerifier.FUNCTION_SYMBOL_TABLE, "WindowJoinPlan");
+            }
+        });
+    }
+
+    @Test
+    public void testFunctionSourceShapeMismatchFails() {
+        final FunctionSourcePlan source = new FunctionSourcePlan().of(0);
+        source.getOutput().add(1, "x", ColumnType.LONG, true);
+        assertFails(source, PlanVerifier.SCAN_SHAPE, "FunctionSourcePlan");
+    }
+
+    @Test
     public void testAggregateVectorisedWithoutVectorShape() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE grouped (s STRING, sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -738,6 +790,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
     public void testFillTimestamp() {
         final FunctionSourcePlan source = source();
         source.getOutput().add(3, "ts", ColumnType.TIMESTAMP, true);
+        source.getSourceColumnIndexes().add(2);
         final FillPlan fill = FillPlan.FACTORY.newInstance().of(source, 5);
         fill.setTimestampColumnId(3);
         fill.getOutput().copyFrom(source.getOutput());
@@ -1577,6 +1630,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
         final FilterPlan filter = filter(source(), column(2, ColumnType.BOOLEAN));
         final FunctionSourcePlan replacement = source(5, 2);
         replacement.getOutput().add(3, "ts", ColumnType.TIMESTAMP, true);
+        replacement.getSourceColumnIndexes().add(2);
         replacement.getOutput().setTimestampIndex(2);
         filter.replaceInput(0, replacement);
         Assert.assertEquals(3, filter.getOutput().getColumnCount());
@@ -1841,6 +1895,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
         final FunctionSourcePlan left = source();
         final FunctionSourcePlan right = source(5, 6);
         right.getOutput().remove(1);
+        right.getSourceColumnIndexes().setPos(1);
         final SetOperationPlan union = SetOperationPlan.FACTORY.newInstance().of(left, right, SetOperationKind.UNION_ALL, 0, 0, false);
         union.getOutput().copyFrom(left.getOutput());
         assertFails(union, PlanVerifier.SET_OPERATION_SHAPE, "SetOperationPlan");
@@ -1989,6 +2044,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
     public void testSortTimestamp() {
         final FunctionSourcePlan source = source();
         source.getOutput().add(3, "ts", ColumnType.TIMESTAMP, true);
+        source.getSourceColumnIndexes().add(2);
         final SortPlan sort = SortPlan.FACTORY.newInstance().of(source, 2);
         sort.getColumnIds().add(3);
         sort.getDirections().add(SortDirection.ASCENDING);
@@ -2534,6 +2590,8 @@ public class PlanVerifierTest extends AbstractCairoTest {
         final FunctionSourcePlan source = FunctionSourcePlan.FACTORY.newInstance().of(0);
         source.getOutput().add(columnIds.length > 0 ? columnIds[0] : 1, "a", ColumnType.INT, true);
         source.getOutput().add(columnIds.length > 1 ? columnIds[1] : 2, "b", ColumnType.BOOLEAN, true);
+        source.getSourceColumnIndexes().add(0);
+        source.getSourceColumnIndexes().add(1);
         return source;
     }
 

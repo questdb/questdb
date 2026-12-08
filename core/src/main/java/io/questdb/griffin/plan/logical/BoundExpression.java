@@ -27,6 +27,7 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.Mutable;
 
@@ -91,6 +92,11 @@ public abstract sealed class BoundExpression implements Mutable
      */
     public static final int SELF_CONTAINED_STATE = 16384;
     public static final int STABLE_WITHIN_EXECUTION = 8;
+    /**
+     * The window or aggregate function of the call returns the keys of a static symbol table, see
+     * {@link SymbolFunction#isSymbolTableStatic}, which the factory computing its column reports for that column.
+     */
+    public static final int STATIC_SYMBOL_TABLE = 65536;
     /**
      * The aggregate function of the call requires the designated timestamp of its input as its second argument.
      */
@@ -169,12 +175,18 @@ public abstract sealed class BoundExpression implements Mutable
                 | (aggregate.isAscendingTimestampRequired() ? ASCENDING_TIMESTAMP : 0)
                 | (aggregate.isTimestampArgumentRequired() ? TIMESTAMP_ARGUMENT : 0)
                 | (aggregate.isStateSelfContained() ? SELF_CONTAINED_STATE : 0)
-                | (aggregate.isScalar() ? SCALAR_STATE : 0);
+                | (aggregate.isScalar() ? SCALAR_STATE : 0)
+                | staticSymbolTableFlag(aggregate);
+    }
+
+    private static int staticSymbolTableFlag(Function function) {
+        return function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic() ? STATIC_SYMBOL_TABLE : 0;
     }
 
     private static int windowFlags(WindowFunction window) {
         return (window.getPassCount() != WindowFunction.ZERO_PASS ? MULTI_PASS : 0)
-                | (window.isRowSelecting() ? ROW_SELECTING : 0);
+                | (window.isRowSelecting() ? ROW_SELECTING : 0)
+                | staticSymbolTableFlag(window);
     }
 
 }

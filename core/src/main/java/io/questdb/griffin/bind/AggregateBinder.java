@@ -87,6 +87,8 @@ final class AggregateBinder implements Mutable {
 
     @Override
     public void clear() {
+        aggregateNodeStack.clear();
+        columnIds.clear();
         columnSpellings.clear();
         groupingSetForm.clear();
         groupingSetForms.clear();
@@ -1875,7 +1877,12 @@ final class AggregateBinder implements Mutable {
         for (int i = 0, n = scope.aggregateNodes.size(); i < n; i++) {
             final ExpressionNode expression = scope.aggregateNodes.getQuick(i);
             final FunctionExpression bound = aggregate.getAggregates().getQuick(i);
-            aggregate.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName(aggregateOutputName(expression, model, aggregateScope)), bound.getDataType(), false);
+            aggregate.getOutput().addFunctionColumn(
+                    ctx.planNodes.nextColumnId(),
+                    ctx.createOutputName(aggregateOutputName(expression, model, aggregateScope)),
+                    bound,
+                    false
+            );
         }
         if (groupingSets != null && SampleByBinder.isFillPlanned(source) && !SampleByBinder.isEveryFillNone(source)) {
             rejectDuplicateGroupingSets(source, (AggregatePlan) aggregate);
@@ -2040,23 +2047,33 @@ final class AggregateBinder implements Mutable {
         }
         final int base = aggregateNodeStack.size();
         ExpressionNode node = expression;
-        while (aggregateNodeStack.size() > base || node != null) {
-            if (node == null) {
-                node = aggregateNodeStack.popLast();
-            } else if (node.paramCount < 3) {
-                if (node.rhs != null && !collectAggregateNode(node.rhs, isDeduplicationAllowed, true, executionContext)) {
-                    aggregateNodeStack.add(node.rhs);
-                }
-                node = node.lhs == null || collectAggregateNode(node.lhs, isDeduplicationAllowed, true, executionContext) ? null : node.lhs;
-            } else {
-                for (int i = 0, n = node.args.size(); i < n; i++) {
-                    final ExpressionNode argument = node.args.getQuick(i);
-                    if (!collectAggregateNode(argument, isDeduplicationAllowed, true, executionContext)) {
-                        aggregateNodeStack.add(argument);
+        try {
+            while (aggregateNodeStack.size() > base || node != null) {
+                if (node == null) {
+                    node = aggregateNodeStack.popLast();
+                } else if (node.paramCount < 3) {
+                    if (node.rhs != null
+                            && !collectAggregateNode(node.rhs, isDeduplicationAllowed, true, executionContext)) {
+                        aggregateNodeStack.add(node.rhs);
                     }
+                    node = node.lhs == null
+                            || collectAggregateNode(node.lhs, isDeduplicationAllowed, true, executionContext)
+                            ? null : node.lhs;
+                } else {
+                    for (int i = 0, n = node.args.size(); i < n; i++) {
+                        final ExpressionNode argument = node.args.getQuick(i);
+                        if (!collectAggregateNode(argument, isDeduplicationAllowed, true, executionContext)) {
+                            aggregateNodeStack.add(argument);
+                        }
+                    }
+                    node = null;
                 }
-                node = null;
             }
+        } finally {
+            for (int i = aggregateNodeStack.size() - 1; i >= base; i--) {
+                aggregateNodeStack.setQuick(i, null);
+            }
+            aggregateNodeStack.setPos(base);
         }
     }
 

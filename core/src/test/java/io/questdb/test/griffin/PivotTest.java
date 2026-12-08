@@ -311,6 +311,39 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotNonDirectSymbolMeasurePreservesStaticSymbolTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, grp SYMBOL, k SYMBOL, a SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-05-12T00:00:01.000000Z', 'g1', 'x', 'aa', 1),
+                    ('2026-05-12T00:00:01.500000Z', 'g1', 'y', 'bb', 2),
+                    ('2026-05-12T00:00:02.000000Z', 'g2', 'x', 'cc', 3)
+                    """);
+            // Non-direct PIVOT (mixing a symbol aggregate with a compound expression measure) routes through addPivotMeasureProjection
+            // while preserving static SYMBOL on the GROUP BY key and verifying all intermediate OutputSchema staticness under PLAN_PARANOIA_MODE.
+            String sql = """
+                    SELECT * FROM (
+                        t PIVOT (first(a) AS sym, sum(v) + 1 AS total FOR k IN ('x', 'y') GROUP BY grp)
+                    ) ORDER BY grp
+                    """;
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertTrue(factory.getMetadata().isSymbolTableStatic(0));
+                Assert.assertFalse(factory.getMetadata().isSymbolTableStatic(1));
+                Assert.assertFalse(factory.getMetadata().isSymbolTableStatic(3));
+            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tx_sym\tx_total\ty_sym\ty_total
+                            g1\taa\t2\tbb\t3
+                            g2\tcc\t4\t\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testBasicPivot() throws Exception {
         assertQuery("""
                 SELECT *

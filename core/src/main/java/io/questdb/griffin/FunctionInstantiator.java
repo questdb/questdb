@@ -734,7 +734,7 @@ public final class FunctionInstantiator implements Mutable {
             return leaf;
         }
         if (expression instanceof OuterColumnExpression outer && BindableColumn.isBindableType(outer.getDataType())) {
-            return BindableColumn.newInstance(outer.getColumnId(), outer.getDataType(), false);
+            return BindableColumn.newInstance(outer.getColumnId(), outer.getDataType(), outer.isSymbolTableStatic());
         }
         if (expression instanceof ConstantExpression constant) {
             final PreparedFunctions.Entry entry = prepared.findOwned(constant, -1);

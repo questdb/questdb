@@ -186,7 +186,9 @@ final class Decorrelation implements OptimiserPass {
         mapping.clear();
         ctx.endStep(0);
         tmpColumnIds.clear();
-        return decorrelate(plan);
+        final LogicalPlan result = decorrelate(plan);
+        SymbolTablePropagation.syncTree(result, planNodes);
+        return result;
     }
 
     @Override
@@ -281,6 +283,10 @@ final class Decorrelation implements OptimiserPass {
             if (mapping.mappedIndex(columnId, lo, hi) < 0) {
                 project.getExpressions().add(planNodes.columns.next().of(columnId, input.getColumnType(i), position));
                 project.getOutput().add(context.newColumnId(), input.getColumnName(i), input.getColumnType(i), input.getMetadata(i), input.isVisible(i));
+                project.getOutput().setSymbolTableStatic(
+                        project.getOutput().getColumnCount() - 1,
+                        input.isSymbolTableStatic(i)
+                );
             }
         }
         for (int k = 0, m = domains.outerIds().size(); k < m; k++) {
@@ -449,9 +455,14 @@ final class Decorrelation implements OptimiserPass {
             final OutputSchema output = operation.getOutput();
             final OutputSchema leftOutput = operation.getLeft().getOutput();
             SetOperationCasts.recordCasts(operation);
+            final boolean isStaticAllowed = !operation.getOperation().isUnion() && !operation.isCastRequired();
             for (int i = output.getColumnCount(), k = 0, n = leftOutput.getColumnCount(); i < n; i++, k++) {
                 final int columnId = context.newColumnId();
                 output.add(columnId, leftOutput.getColumnName(i), operation.getCastTypes().getQuick(i), false);
+                output.setSymbolTableStatic(
+                        output.getColumnCount() - 1,
+                        isStaticAllowed && leftOutput.isSymbolTableStatic(i)
+                );
                 mapping.push(domains.outerIds().getQuick(k), columnId);
             }
             return operation;
@@ -675,10 +686,12 @@ final class Decorrelation implements OptimiserPass {
             }
             if (exposed < 0) {
                 final OutputSchema input = project.getChild().getOutput();
-                final int type = input.getColumnType(input.getColumnIndexById(columnId));
+                final int inputIndex = input.getColumnIndexById(columnId);
+                final int type = input.getColumnType(inputIndex);
                 project.getExpressions().add(planNodes.columns.next().of(columnId, type, project.getPosition()));
                 exposed = context.newColumnId();
-                output.add(exposed, liftedName(output, input.getColumnName(input.getColumnIndexById(columnId))), type, false);
+                output.add(exposed, liftedName(output, input.getColumnName(inputIndex)), type, false);
+                output.setSymbolTableStatic(output.getColumnCount() - 1, input.isSymbolTableStatic(inputIndex));
             }
             substitution.put(columnId, exposed);
         }

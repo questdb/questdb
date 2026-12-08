@@ -63,6 +63,7 @@ public final class JoinPlan extends LogicalPlan {
                 if (output.getColumnIndexById(source.getColumnId(c)) < 0) {
                     output.add(source.getColumnId(c), source.getColumnName(c), source.getColumnType(c), source.getMetadata(c), false,
                             input.getBindingAlias());
+                    output.setSymbolTableStatic(output.getColumnCount() - 1, source.isSymbolTableStatic(c));
                 }
             }
         }

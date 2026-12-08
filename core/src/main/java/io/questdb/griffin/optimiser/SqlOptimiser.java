@@ -176,6 +176,9 @@ public final class SqlOptimiser implements Mutable {
     public void clear() {
         clearPasses();
         context.clear();
+        if (verifier != null) {
+            verifier.clear();
+        }
     }
 
     @TestOnly

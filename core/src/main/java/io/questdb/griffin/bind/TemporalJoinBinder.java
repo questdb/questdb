@@ -395,7 +395,8 @@ final class TemporalJoinBinder {
     }
 
     private void bindWindowJoinBound(
-            WindowJoinBoundSetter setter,
+            WindowJoinStep step,
+            boolean isLo,
             int kind,
             int kindPosition,
             int positiveKind,
@@ -407,27 +408,46 @@ final class TemporalJoinBinder {
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (kind == WindowJoinContext.CURRENT) {
-            setter.set(0, null, 0, (char) 0, kindPosition);
+            setWindowJoinBound(step, isLo, 0, null, 0, (char) 0, kindPosition);
             return;
         }
         final long value = windowJoinBoundValue(expression, executionContext);
         if (value == -1) {
-            setter.set(0, windowJoinBoundExpression(expression, master, slaveAlias, executionContext), kind == positiveKind ? 1 : -1, timeUnit, position);
+            final BoundExpression boundExpr = windowJoinBoundExpression(expression, master, slaveAlias, executionContext);
+            setWindowJoinBound(step, isLo, 0, boundExpr, kind == positiveKind ? 1 : -1, timeUnit, position);
             return;
         }
         final long bound = kind == positiveKind ? value : value == Long.MAX_VALUE ? Long.MIN_VALUE : -value;
         if (bound == Long.MIN_VALUE || bound == Long.MAX_VALUE) {
             throw SqlException.position(kindPosition).put("unbounded preceding/following is not supported in WINDOW joins");
         }
-        setter.set(bound, null, 0, timeUnit, position);
+        setWindowJoinBound(step, isLo, bound, null, 0, timeUnit, position);
+    }
+
+    private static void setWindowJoinBound(
+            WindowJoinStep step,
+            boolean isLo,
+            long value,
+            BoundExpression expression,
+            int sign,
+            char timeUnit,
+            int position
+    ) {
+        if (isLo) {
+            step.setLo(value, expression, sign, timeUnit, position);
+        } else {
+            step.setHi(value, expression, sign, timeUnit, position);
+        }
     }
 
     private void bindWindowJoinBounds(WindowJoinStep step, WindowJoinContext syntax, OutputSchema master,
                                       SqlExecutionContext executionContext) throws SqlException {
-        bindWindowJoinBound(step::setLo, syntax.getLoKind(), syntax.getLoKindPos(), WindowJoinContext.PRECEDING, syntax.getLoExpr(),
-                syntax.getLoExprTimeUnit(), syntax.getLoExprPos(), master, step.getSlaveAlias(), executionContext);
-        bindWindowJoinBound(step::setHi, syntax.getHiKind(), syntax.getHiKindPos(), WindowJoinContext.FOLLOWING, syntax.getHiExpr(),
-                syntax.getHiExprTimeUnit(), syntax.getHiExprPos(), master, step.getSlaveAlias(), executionContext);
+        bindWindowJoinBound(step, true, syntax.getLoKind(), syntax.getLoKindPos(), WindowJoinContext.PRECEDING,
+                syntax.getLoExpr(), syntax.getLoExprTimeUnit(), syntax.getLoExprPos(),
+                master, step.getSlaveAlias(), executionContext);
+        bindWindowJoinBound(step, false, syntax.getHiKind(), syntax.getHiKindPos(), WindowJoinContext.FOLLOWING,
+                syntax.getHiExpr(), syntax.getHiExprTimeUnit(), syntax.getHiExprPos(),
+                master, step.getSlaveAlias(), executionContext);
     }
 
     /**
@@ -795,7 +815,7 @@ final class TemporalJoinBinder {
         final int columnId = ctx.planNodes.nextColumnId();
         target.getAggregates().add(aggregate);
         target.getAggregateColumnIds().add(columnId);
-        plan.getOutput().add(columnId, ctx.createOutputName(name), aggregate.getDataType(), false);
+        plan.getOutput().addFunctionColumn(columnId, ctx.createOutputName(name), aggregate, false);
         return ctx.planNodes.columns.next().of(columnId, aggregate.getDataType(), position);
     }
 
@@ -1221,11 +1241,6 @@ final class TemporalJoinBinder {
         scope.copyFrom(plan.getOutput());
         scope.addColumnsFrom(target.getSlave().getOutput(), target.getSlaveAlias());
         return scope;
-    }
-
-    @FunctionalInterface
-    private interface WindowJoinBoundSetter {
-        void set(long value, BoundExpression expression, int sign, char timeUnit, int position);
     }
 
     /**

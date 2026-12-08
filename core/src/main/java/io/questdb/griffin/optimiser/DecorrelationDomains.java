@@ -167,6 +167,7 @@ final class DecorrelationDomains implements Mutable {
             for (int c = 0, n = source.getColumnCount(); c < n; c++) {
                 output.add(source.getColumnId(c), source.getColumnName(c), source.getColumnType(c), source.getMetadata(c),
                         source.isVisible(c), input.getBindingAlias());
+                output.setSymbolTableStatic(output.getColumnCount() - 1, source.isSymbolTableStatic(c));
             }
         }
         output.setTimestampColumnId(LogicalPlans.joinTimestampColumnId(prefix, prefix.getOrderedInputs().size()));
@@ -190,6 +191,10 @@ final class DecorrelationDomains implements Mutable {
             domain.getGroupingExpressions().add(planNodes.columns.next().of(inputOutput.getColumnId(index), type, position));
             final int columnId = context.newColumnId();
             domain.getOutput().add(columnId, ctx.outerRefName(outerId), type, false);
+            domain.getOutput().setSymbolTableStatic(
+                    domain.getOutput().getColumnCount() - 1,
+                    inputOutput.isSymbolTableStatic(index)
+            );
             mapping.push(outerId, columnId);
         }
         Producer producer = producers.getQuiet(producerCount);
@@ -214,6 +219,10 @@ final class DecorrelationDomains implements Mutable {
             final int index = producer.outerIds.indexOf(outerId, 0, producer.outerIds.size());
             final int columnId = context.newColumnId();
             read.getOutput().add(columnId, ctx.outerRefName(outerId), producerOutput.getColumnType(index), false);
+            read.getOutput().setSymbolTableStatic(
+                    read.getOutput().getColumnCount() - 1,
+                    producerOutput.isSymbolTableStatic(index)
+            );
             read.getTargetColumnIds().add(producerOutput.getColumnId(index));
             mapping.push(outerId, columnId);
         }
@@ -284,7 +293,7 @@ final class DecorrelationDomains implements Mutable {
      * Records the start of the decorrelation of the next step, whose domains read no domain of the step before.
      */
     void beginStep() {
-        producerCount = 0;
+        retireProducers(0);
     }
 
     /**
@@ -477,6 +486,9 @@ final class DecorrelationDomains implements Mutable {
      * before the step's later consumers read, so those build their own, see {@link #buildDomain}.
      */
     void retireProducers(int mark) {
+        for (int i = mark; i < producerCount; i++) {
+            producers.getQuick(i).clear();
+        }
         producerCount = mark;
     }
 
@@ -502,6 +514,11 @@ final class DecorrelationDomains implements Mutable {
                 }
             }
             return true;
+        }
+
+        void clear() {
+            this.domain = null;
+            this.outerIds.clear();
         }
 
         void of(AggregatePlan domain, int source, IntList outerIds) {

@@ -25,14 +25,41 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class OutputSchemaTest {
     private static final String[] QUALIFIERS = {null, "a", "B", "zz"};
+
+    @Test
+    public void testAddFunctionColumnAndAddMissingColumnsFrom() {
+        final FunctionExpression staticCall = new FunctionExpression().of(
+                null, new ObjList<>(), new IntList(), ColumnType.SYMBOL, BoundExpression.STATIC_SYMBOL_TABLE, 0
+        );
+        final FunctionExpression dynamicCall = new FunctionExpression().of(
+                null, new ObjList<>(), new IntList(), ColumnType.SYMBOL, 0, 0
+        );
+        final OutputSchema source = new OutputSchema();
+        source.addFunctionColumn(1, "s_static", staticCall, true);
+        source.addFunctionColumn(2, "s_dynamic", dynamicCall, false);
+        Assert.assertTrue(source.isSymbolTableStatic(0));
+        Assert.assertTrue(source.isVisible(0));
+        Assert.assertFalse(source.isSymbolTableStatic(1));
+        Assert.assertFalse(source.isVisible(1));
+
+        final OutputSchema target = new OutputSchema();
+        target.addMissingColumnsFrom(source);
+        Assert.assertEquals(2, target.getColumnCount());
+        Assert.assertTrue(target.isSymbolTableStatic(0));
+        Assert.assertFalse(target.isVisible(0));
+        Assert.assertFalse(target.isSymbolTableStatic(1));
+    }
 
     @Test
     public void testAddColumnFromKeepsEveryAttribute() {

@@ -1851,7 +1851,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         final int type = outer.getColumnType(index);
         ctx.scope().outerColumnIds.add(columnId);
         frame.preparation.isRebuildRequired = true;
-        push(ctx.planNodes.outerColumns.next().of(columnId, type, node.position), leafMark());
+        push(
+                ctx.planNodes.outerColumns.next().of(columnId, type, node.position, outer.isSymbolTableStatic(index)),
+                leafMark()
+        );
         return FunctionInstantiator.createColumnLeaf(node.position, columnId, index, type, outer);
     }
 
@@ -2424,8 +2427,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             final BoundExpression repositioned = switch (argument) {
                 case ColumnExpression column ->
                         ctx.planNodes.columns.next().of(column.getColumnId(), column.getDataType(), position, false, true);
-                case OuterColumnExpression outer ->
-                        ctx.planNodes.outerColumns.next().of(outer.getColumnId(), outer.getDataType(), position);
+                case OuterColumnExpression outer -> ctx.planNodes.outerColumns.next().of(
+                        outer.getColumnId(), outer.getDataType(), position, outer.isSymbolTableStatic()
+                );
                 case BindVariableExpression parameter ->
                         ctx.planNodes.parameters.next().of(parameter.getName(), parameter.getDataType(), parameter.getFunctionFlags(), position, false);
                 case FunctionExpression call -> ctx.planNodes.functions.next().of(call, position);

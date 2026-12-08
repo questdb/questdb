@@ -165,6 +165,16 @@ public final class OutputSchema implements Mutable {
     }
 
     /**
+     * Appends the column a window or aggregate {@code function} computes, of the type of the call and with the
+     * static symbol table its function reports, see {@link FunctionExpression#isSymbolTableStatic}, as the factory
+     * that computes the column reports it.
+     */
+    public void addFunctionColumn(int columnId, CharSequence name, FunctionExpression function, boolean isVisible) {
+        add(columnId, name, function.getDataType(), isVisible);
+        setSymbolTableStatic(getColumnCount() - 1, function.isSymbolTableStatic());
+    }
+
+    /**
      * Appends, hidden, every column of {@code source} the schema lacks, with its name, type, metadata and qualifier.
      */
     public void addMissingColumnsFrom(OutputSchema source) {
@@ -172,6 +182,7 @@ public final class OutputSchema implements Mutable {
             if (getColumnIndexById(source.getColumnId(i)) < 0) {
                 add(source.getColumnId(i), source.getColumnName(i), source.getColumnType(i), source.getMetadata(i), false,
                         source.getColumnQualifier(i));
+                setSymbolTableStatic(getColumnCount() - 1, source.isSymbolTableStatic(i));
             }
         }
     }

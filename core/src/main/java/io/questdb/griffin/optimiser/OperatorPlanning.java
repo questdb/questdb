@@ -127,6 +127,7 @@ final class OperatorPlanning implements Mutable {
     private final ObjList<JoinInput> generatedInputs = new ObjList<>();
     private final HashJoinAggregationPlanning hashJoinPlanning;
     private final IntHashSet keyColumnIds = new IntHashSet();
+    private final PlanNodePools planNodes;
     private final OrderProof proof = new OrderProof();
     private final IntList undecidedInputIndexes = new IntList();
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
@@ -139,6 +140,7 @@ final class OperatorPlanning implements Mutable {
     OperatorPlanning(CairoConfiguration configuration, OptimiserContext context, PlanNodePools planNodes) {
         this.configuration = configuration;
         this.context = context;
+        this.planNodes = planNodes;
         this.hashJoinPlanning = new HashJoinAggregationPlanning(context, planNodes);
     }
 
@@ -1283,8 +1285,11 @@ final class OperatorPlanning implements Mutable {
                 validateConsumedTimestamp(step.getInput());
             }
         }
+        SymbolTablePropagation.syncJoinStepOutput(null, ordered.getQuick(0));
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
+            final OutputSchema masterOutput = ordered.getQuick(i - 1).getOutput();
+            SymbolTablePropagation.syncJoinStepOutput(masterOutput, step);
             final LogicalPlan slave = step.getInput();
             if (step.getJoinType().isRelational()) {
                 planRelationalStep(join, i, step);
@@ -1304,6 +1309,9 @@ final class OperatorPlanning implements Mutable {
                         step.setAlgorithm(JoinInput.Algorithm.SPLICE);
                     }
                 }
+            }
+            if (step.getAlgorithm() == JoinInput.Algorithm.FULL_FAT_TEMPORAL) {
+                SymbolTablePropagation.applyFullFatTemporalKeys(masterOutput, step);
             }
             copyStepInputs(join, i);
             // The random access SPLICE needs and the tables the time-frame scan maps symbol keys by include the copies.
@@ -1326,6 +1334,14 @@ final class OperatorPlanning implements Mutable {
             step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
             step.setJoinedRowFilter(joinedRowFilter(step));
+        }
+        final OutputSchema lastOutput = ordered.getLast().getOutput();
+        final OutputSchema joinOutput = join.getOutput();
+        for (int i = 0, n = joinOutput.getColumnCount(); i < n; i++) {
+            final int index = lastOutput.getColumnIndexById(joinOutput.getColumnId(i));
+            if (index >= 0) {
+                joinOutput.setSymbolTableStatic(i, lastOutput.isSymbolTableStatic(index));
+            }
         }
     }
 
@@ -2470,6 +2486,9 @@ final class OperatorPlanning implements Mutable {
      * designated timestamp order the node requires.
      */
     void planOperators(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
+        if (!(plan instanceof JoinPlan)) {
+            SymbolTablePropagation.syncNode(plan, planNodes);
+        }
         switch (plan) {
             case FilterPlan filter -> planFilter(filter);
             case DistinctPlan distinct -> planDistinct(distinct);

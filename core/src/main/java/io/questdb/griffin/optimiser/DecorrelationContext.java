@@ -202,6 +202,7 @@ final class DecorrelationContext implements Mutable {
             if (index < 0) {
                 output.add(input.getColumnId(i), input.getColumnName(i), input.getColumnType(i), input.getMetadata(i), false,
                         input.getColumnQualifier(i));
+                output.setSymbolTableStatic(output.getColumnCount() - 1, input.isSymbolTableStatic(i));
             } else {
                 output.addColumnFrom(copy, index);
             }
@@ -360,10 +361,14 @@ final class DecorrelationContext implements Mutable {
             throws SqlException {
         final ObjList<BoundExpression> arguments = context.getCallArguments();
         final int base = arguments.size();
-        arguments.add(condition);
-        arguments.add(then);
-        arguments.add(otherwise);
-        return context.bindCall("case", position, base, input);
+        try {
+            arguments.add(condition);
+            arguments.add(then);
+            arguments.add(otherwise);
+            return context.bindCall("case", position, base, input);
+        } finally {
+            arguments.setPos(base);
+        }
     }
 
     void collectColumnIds(BoundExpression expression, IntList sink) {
@@ -430,10 +435,15 @@ final class DecorrelationContext implements Mutable {
      * Appends a hidden column of the projection that reads {@code columnId} of the input; returns its id.
      */
     int exposeColumn(ProjectPlan project, OutputSchema input, int columnId, CharSequence name, int position) {
-        final int type = input.getColumnType(input.getColumnIndexById(columnId));
+        final int index = input.getColumnIndexById(columnId);
+        final int type = input.getColumnType(index);
         project.getExpressions().add(planNodes.columns.next().of(columnId, type, position));
         final int exposedId = context.newColumnId();
         project.getOutput().add(exposedId, name, type, false);
+        project.getOutput().setSymbolTableStatic(
+                project.getOutput().getColumnCount() - 1,
+                input.isSymbolTableStatic(index)
+        );
         return exposedId;
     }
 
@@ -451,6 +461,7 @@ final class DecorrelationContext implements Mutable {
             project.getExpressions().add(planNodes.columns.next().of(columnId, type, position));
             final int forwardedId = context.newColumnId();
             output.add(forwardedId, source.getColumnName(i), type, source.getMetadata(i), source.isVisible(i), source.getColumnQualifier(i));
+            output.setSymbolTableStatic(output.getColumnCount() - 1, source.isSymbolTableStatic(i));
             if (remap != null) {
                 remap.put(columnId, forwardedId);
             }

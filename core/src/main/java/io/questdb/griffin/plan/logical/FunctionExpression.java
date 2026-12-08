@@ -268,6 +268,14 @@ public final class FunctionExpression extends BoundExpression {
         return isSetOperation;
     }
 
+    /**
+     * Whether the window or aggregate function of the call returns the keys of a static symbol table, as the
+     * function built for the call reports it, see {@link BoundExpression#STATIC_SYMBOL_TABLE}.
+     */
+    public boolean isSymbolTableStatic() {
+        return (getFunctionFlags() & STATIC_SYMBOL_TABLE) != 0;
+    }
+
     public boolean isWindow() {
         return overload.getFactory().isWindow();
     }
@@ -289,6 +297,16 @@ public final class FunctionExpression extends BoundExpression {
     public FunctionExpression of(FunctionExpression expression, int position) {
         of(expression.overload, expression.arguments, expression.argumentPositions,
                 expression.getDataType(), expression.getFunctionFlags(), position);
+        copyFacts(expression);
+        timestampArgumentIndex = expression.timestampArgumentIndex;
+        orderArgumentIndex = expression.orderArgumentIndex;
+        isOrderIdentity = expression.isOrderIdentity;
+        return this;
+    }
+
+    public FunctionExpression ofWithFlags(FunctionExpression expression, int functionFlags) {
+        of(expression.overload, expression.arguments, expression.argumentPositions,
+                expression.getDataType(), functionFlags, expression.getPosition());
         copyFacts(expression);
         timestampArgumentIndex = expression.timestampArgumentIndex;
         orderArgumentIndex = expression.orderArgumentIndex;

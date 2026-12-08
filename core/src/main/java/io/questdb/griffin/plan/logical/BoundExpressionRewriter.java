@@ -585,8 +585,9 @@ public final class BoundExpressionRewriter implements Mutable {
             case ColumnExpression column ->
                     columns.next().of(column.getColumnId(), column.getDataType(), column.getPosition(),
                             column.isDirectReference(), column.isCast());
-            case OuterColumnExpression outer ->
-                    outerColumns.next().of(outer.getColumnId(), outer.getDataType(), outer.getPosition());
+            case OuterColumnExpression outer -> outerColumns.next().of(
+                    outer.getColumnId(), outer.getDataType(), outer.getPosition(), outer.isSymbolTableStatic()
+            );
             case ConstantExpression constant ->
                     constants.next().of(constant, constant.getSource() == null ? null : (FunctionExpression) copy(constant.getSource()));
             case BindVariableExpression parameter -> {

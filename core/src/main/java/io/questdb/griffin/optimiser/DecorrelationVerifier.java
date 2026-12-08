@@ -131,10 +131,14 @@ final class DecorrelationVerifier {
         return TreeWalk.CONTINUE;
     }
 
-    private void clear() {
+    void clear() {
         counts.clear();
+        facts.pairs.clear();
         reachedSteps.clear();
         recordedSteps.clear();
+        carriers = null;
+        root = null;
+        pass = null;
     }
 
     private TreeWalk recordSteps(LogicalPlan plan) {
@@ -235,10 +239,6 @@ final class DecorrelationVerifier {
             }
         } finally {
             clear();
-            facts.pairs.clear();
-            this.carriers = null;
-            this.root = null;
-            this.pass = null;
         }
     }
 
@@ -268,9 +268,9 @@ final class DecorrelationVerifier {
                 case FunctionExpression call when call.isEquality() && isColumnReference(call.argumentAt(0)) && isColumnReference(call.argumentAt(1)) -> {
                     final boolean isLeftOuter = call.argumentAt(0) instanceof OuterColumnExpression;
                     final boolean isRightOuter = call.argumentAt(1) instanceof OuterColumnExpression;
-                    if (isLeftOuter != isRightOuter) {
+                    if (isLeftOuter || isRightOuter) {
                         outerPairCount++;
-                    } else if (!isLeftOuter) {
+                    } else {
                         addPair(((ColumnExpression) call.argumentAt(0)).getColumnId(), ((ColumnExpression) call.argumentAt(1)).getColumnId());
                     }
                     return;

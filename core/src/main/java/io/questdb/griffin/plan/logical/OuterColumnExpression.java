@@ -33,11 +33,13 @@ import io.questdb.std.ObjectFactory;
 public final class OuterColumnExpression extends BoundExpression {
     public static final ObjectFactory<OuterColumnExpression> FACTORY = OuterColumnExpression::new;
     private int columnId = -1;
+    private boolean isSymbolTableStatic;
 
     @Override
     public void clear() {
         super.clear();
         columnId = -1;
+        isSymbolTableStatic = false;
     }
 
     /**
@@ -47,12 +49,21 @@ public final class OuterColumnExpression extends BoundExpression {
         return columnId;
     }
 
+    public boolean isSymbolTableStatic() {
+        return isSymbolTableStatic;
+    }
+
     public OuterColumnExpression of(int columnId, int dataType, int position) {
+        return of(columnId, dataType, position, false);
+    }
+
+    public OuterColumnExpression of(int columnId, int dataType, int position, boolean isSymbolTableStatic) {
         if (columnId < 0) {
             throw new IllegalArgumentException("negative logical column ID");
         }
         configure(dataType, position);
         this.columnId = columnId;
+        this.isSymbolTableStatic = isSymbolTableStatic;
         return this;
     }
 }

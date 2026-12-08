@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -51,6 +52,7 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     private final SymbolFunction arg;
     private final GroupByLongLongHashMap mapA;
     private final GroupByLongLongHashMap mapB;
+    private NullIncludingSymbolTable staticSymbolTable;
     private int valueIndex;
 
     public ModeSymbolGroupByFunction(@NotNull CairoConfiguration configuration, @NotNull SymbolFunction arg) {
@@ -65,6 +67,12 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     public void clear() {
         mapA.resetPtr();
         mapB.resetPtr();
+    }
+
+    @Override
+    public void close() {
+        UnaryFunction.super.close();
+        staticSymbolTable = null;
     }
 
     @Override
@@ -130,7 +138,15 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        return arg.getStaticSymbolTable();
+        final StaticSymbolTable table = arg.getStaticSymbolTable();
+        if (table == null) {
+            return null;
+        }
+        // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
+        if (staticSymbolTable == null || staticSymbolTable.getDelegate() != table) {
+            staticSymbolTable = new NullIncludingSymbolTable(table, false);
+        }
+        return staticSymbolTable;
     }
 
     @Override
@@ -203,7 +219,11 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
         // Delegate, the way valueOf() below does - the values are the argument's, not this
         // function's. Returning "this" handed the caller something it can free, and freeing it
         // closed the argument this function is still reading through.
-        return arg.newSymbolTable();
+        final SymbolTable table = arg.newSymbolTable();
+        if (arg.isSymbolTableStatic() && table instanceof StaticSymbolTable staticTable) {
+            return new NullIncludingSymbolTable(staticTable, true);
+        }
+        return table;
     }
 
     @Override

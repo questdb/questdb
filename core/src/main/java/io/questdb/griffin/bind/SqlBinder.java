@@ -263,6 +263,7 @@ public final class SqlBinder implements Mutable {
         expiryReadBinder.clear();
         expiryPolicyBinder.clear();
         aggregateBinder.clear();
+        windowBinder.clear();
         pivotBinder.clear();
         joinBinder.clear();
         temporalJoinBinder.clear();

@@ -59,13 +59,14 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
-final class WindowBinder {
+final class WindowBinder implements Mutable {
     private static final int MAX_WINDOW_NESTING_DEPTH = 8;
 
     /**
@@ -86,6 +87,8 @@ final class WindowBinder {
     private final VirtualRecord bindPartitionRecord = new VirtualRecord(new ObjList<>());
     private final BindContext ctx;
     private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
+    private final StringSink signatureExpressionSink = new StringSink();
+    private final StringSink signatureSink = new StringSink();
     // the windows of the block no call reads, each at the index of its name, and null for one a call reads
     private final ObjList<WindowSpec> unreadWindowSpecs = new ObjList<>();
     private final ObjList<WindowExpression> unreadWindowSyntaxes = new ObjList<>();
@@ -98,23 +101,32 @@ final class WindowBinder {
         this.windowGroupMembers = temporaries.newIntList();
     }
 
+    @Override
+    public void clear() {
+        signatureExpressionSink.clear();
+        signatureSink.clear();
+        unreadWindowSpecs.clear();
+        unreadWindowSyntaxes.clear();
+        windowInheritancePositions.clear();
+        windowLevelCount = 0;
+    }
+
     /**
      * The expressions as written, with their directions when given, in the form live-view checkpoints carry.
      */
-    private static String signature(ObjList<ExpressionNode> expressions, IntList directions) {
-        final StringSink sink = new StringSink();
-        final StringSink expressionSink = new StringSink();
-        sink.put(expressions.size()).putAscii(':');
+    private String signature(ObjList<ExpressionNode> expressions, IntList directions) {
+        signatureSink.clear();
+        signatureSink.put(expressions.size()).putAscii(':');
         for (int i = 0, n = expressions.size(); i < n; i++) {
-            expressionSink.clear();
-            expressions.getQuick(i).toSink(expressionSink);
-            sink.put(expressionSink.length()).putAscii(':').put(expressionSink);
+            signatureExpressionSink.clear();
+            expressions.getQuick(i).toSink(signatureExpressionSink);
+            signatureSink.put(signatureExpressionSink.length()).putAscii(':').put(signatureExpressionSink);
             if (directions != null) {
-                sink.putAscii(':').put(directions.getQuick(i));
+                signatureSink.putAscii(':').put(directions.getQuick(i));
             }
-            sink.putAscii(';');
+            signatureSink.putAscii(';');
         }
-        return sink.toString();
+        return signatureSink.toString();
     }
 
     private static void validateWindowNesting(ExpressionNode expression, int depth) throws SqlException {
@@ -1216,7 +1228,7 @@ final class WindowBinder {
                 window.getFunctions().add(function);
                 window.getSpecs().add(spec);
                 window.getFunctionColumnIds().add(id);
-                window.getOutput().add(id, bindScope.windowNames.getQuick(i), function.getDataType(), false);
+                window.getOutput().addFunctionColumn(id, bindScope.windowNames.getQuick(i), function, false);
                 bindScope.windowColumnIds.setQuick(i, id);
             }
             if (window.getFunctions().size() > 0) {

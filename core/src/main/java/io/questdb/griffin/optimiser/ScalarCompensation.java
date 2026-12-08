@@ -800,6 +800,13 @@ final class ScalarCompensation implements Mutable {
             final BoundExpression value = empty != null ? empty : planNodes.columns.next().of(output.getColumnId(i), output.getColumnType(i), position);
             compensated.getExpressions().add(value);
             compensated.getOutput().add(columnId, output.getColumnName(i), value.getDataType(), output.getMetadata(i), output.isVisible(i));
+            if (empty == null) {
+                final int joinIndex = join.getOutput().getColumnIndexById(output.getColumnId(i));
+                compensated.getOutput().setSymbolTableStatic(
+                        i,
+                        joinIndex >= 0 && join.getOutput().isSymbolTableStatic(joinIndex)
+                );
+            }
         }
         final int mappedEnd = domainBase + domainBase - base;
         for (int i = domainBase, n = mapping.mark(); i < n; i++) {
@@ -940,11 +947,17 @@ final class ScalarCompensation implements Mutable {
                 project.getExpressions().add(value);
                 final int remappedId = context.newColumnId();
                 project.getOutput().add(remappedId, name, value.getDataType(), true);
+                final boolean isStatic = value instanceof ColumnExpression col
+                        && output.isSymbolTableStatic(output.getColumnIndexById(col.getColumnId()));
+                project.getOutput().setSymbolTableStatic(project.getOutput().getColumnCount() - 1, isStatic);
                 consumerRemap.put(compensatedIds.getQuick(i), remappedId);
             } else {
                 final int index = output.getColumnIndexById(compensatedIds.getQuick(i));
                 project.getExpressions().setQuick(index, value);
                 project.getOutput().setColumnType(index, value.getDataType());
+                final boolean isStatic = value instanceof ColumnExpression col
+                        && output.isSymbolTableStatic(output.getColumnIndexById(col.getColumnId()));
+                project.getOutput().setSymbolTableStatic(index, isStatic);
             }
         }
         project.getOutput().setTimestampIndex(output.getTimestampIndex());
@@ -1030,6 +1043,10 @@ final class ScalarCompensation implements Mutable {
                     project.getExpressions().add(planNodes.columns.next().of(columnId, type, project.getPosition()));
                     final int carrierId = context.newColumnId();
                     project.getOutput().add(carrierId, ctx.sequencedName(CARRIER_PREFIX, project.getOutput()), type, false);
+                    project.getOutput().setSymbolTableStatic(
+                            project.getOutput().getColumnCount() - 1,
+                            aggregate.getOutput().isSymbolTableStatic(aggregateIndex)
+                    );
                     carrierColumnIds.add(columnId);
                     carrierColumnIds.add(carrierId);
                 }

@@ -117,6 +117,7 @@ public final class PlanVerifier {
     public static final String FILL_TIMESTAMP = "fill does not designate its bucket timestamp";
     public static final String FILTER_ALGORITHM = "filter algorithm contradicts the filter the generator builds";
     public static final String FUNCTION_OVERLOAD = "function call has no overload";
+    public static final String FUNCTION_SYMBOL_TABLE = "window or aggregate column records a static symbol table other than its call's";
     public static final String HORIZON_ALGORITHM = "horizon join algorithm contradicts its consumer or inputs";
     public static final String HORIZON_CONSUMER = "horizon join consumer contradicts whether an aggregate reads it directly";
     public static final String HORIZON_JOIN_SHAPE = "horizon join output does not start with the master columns";
@@ -275,6 +276,11 @@ public final class PlanVerifier {
         decorrelation.record(root);
     }
 
+    public void clear() {
+        clearWalkState();
+        decorrelation.clear();
+    }
+
     /**
      * Fails when the plan is not at {@code stage}, the stage {@code pass} requires, see {@link LogicalPlan#getStage}.
      */
@@ -296,7 +302,7 @@ public final class PlanVerifier {
         this.root = root;
         this.pass = pass;
         this.stage = stage;
-        clear();
+        clearWalkState();
         try {
             plan(root);
             for (int i = 0, n = domainReads.size(); i < n; i++) {
@@ -310,7 +316,7 @@ public final class PlanVerifier {
                 }
             }
         } finally {
-            clear();
+            clearWalkState();
             this.root = null;
             this.pass = null;
             this.stage = null;
@@ -442,7 +448,7 @@ public final class PlanVerifier {
         }
     }
 
-    private void clear() {
+    private void clearWalkState() {
         columnIds.clear();
         domainReads.clear();
         joinScope.clear();
@@ -564,8 +570,12 @@ public final class PlanVerifier {
         }
         for (int i = 0, n = producerIds.size(); i < n; i++) {
             final int index = producerOutput.getColumnIndexById(producerIds.getQuick(i));
-            if (index < 0 || index >= read.getProducer().getGroupingExpressions().size() || producerOutput.getColumnType(index) != output.getColumnType(i)
-                    || !Chars.equals(producerOutput.getColumnName(index), output.getColumnName(i)) || producerIds.indexOf(producerIds.getQuick(i), 0, i) > -1) {
+            if (index < 0 || index >= read.getProducer().getGroupingExpressions().size()
+                    || producerOutput.getColumnType(index) != output.getColumnType(i)
+                    || ColumnType.isSymbol(output.getColumnType(i))
+                    && producerOutput.isSymbolTableStatic(index) != output.isSymbolTableStatic(i)
+                    || !Chars.equals(producerOutput.getColumnName(index), output.getColumnName(i))
+                    || producerIds.indexOf(producerIds.getQuick(i), 0, i) > -1) {
                 fail(DOMAIN_READ_COLUMNS, output.getColumnId(i));
             }
         }
@@ -592,7 +602,9 @@ public final class PlanVerifier {
         }
         for (int i = 0, n = sourceIds.size(); i < n; i++) {
             final int index = sourceOutput.getColumnIndexById(sourceIds.getQuick(i));
-            if (index < 0 || sourceOutput.getColumnType(index) != output.getColumnType(i)) {
+            if (index < 0 || sourceOutput.getColumnType(index) != output.getColumnType(i)
+                    || ColumnType.isSymbol(output.getColumnType(i))
+                    && sourceOutput.isSymbolTableStatic(index) != output.isSymbolTableStatic(i)) {
                 fail(SOURCE_READ_COLUMNS, output.getColumnId(i));
             }
         }
@@ -676,6 +688,14 @@ public final class PlanVerifier {
             if (key.getDataType() != output.getColumnType(i)) {
                 fail(AGGREGATE_TYPE, output.getColumnId(i));
             }
+            if (ColumnType.isSymbol(output.getColumnType(i))) {
+                final boolean isStatic = key instanceof ColumnExpression column
+                        && input.getColumnIndexById(column.getColumnId()) >= 0
+                        && input.isSymbolTableStatic(input.getColumnIndexById(column.getColumnId()));
+                if (output.isSymbolTableStatic(i) != isStatic) {
+                    fail(AGGREGATE_TYPE, output.getColumnId(i));
+                }
+            }
         }
         site = "aggregates";
         for (int i = 0, n = values.size(); i < n; i++) {
@@ -686,6 +706,9 @@ public final class PlanVerifier {
             }
             if (value.getDataType() != output.getColumnType(keyCount + i)) {
                 fail(AGGREGATE_TYPE, output.getColumnId(keyCount + i));
+            }
+            if (value.isSymbolTableStatic() != output.isSymbolTableStatic(keyCount + i)) {
+                fail(FUNCTION_SYMBOL_TABLE, output.getColumnId(keyCount + i));
             }
         }
         final int bucketKeyIndex = aggregate.getBucketKeyIndex();
@@ -1085,7 +1108,10 @@ public final class PlanVerifier {
         schema(plan.getOutput());
         switch (plan) {
             case ScanPlan scan -> scan(scan);
-            case FunctionSourcePlan _ -> {
+            case FunctionSourcePlan source -> {
+                if (source.getSourceColumnIndexes().size() != source.getOutput().getColumnCount()) {
+                    fail(SCAN_SHAPE);
+                }
             }
             case FilterPlan filter -> {
                 forwards(filter, OUTPUT_TIMESTAMP);
@@ -1147,8 +1173,18 @@ public final class PlanVerifier {
         for (int i = 0, n = expressions.size(); i < n; i++) {
             final BoundExpression expression = expressions.getQuick(i);
             expression(input, output, hasUpdateConversions ? 0 : i, expression);
-            if (!hasUpdateConversions && expression.getDataType() != output.getColumnType(i)) {
-                fail(PROJECT_TYPE, output.getColumnId(i));
+            if (!hasUpdateConversions) {
+                if (expression.getDataType() != output.getColumnType(i)) {
+                    fail(PROJECT_TYPE, output.getColumnId(i));
+                }
+                if (ColumnType.isSymbol(output.getColumnType(i))) {
+                    final boolean isStatic = expression instanceof ColumnExpression column
+                            && input.getColumnIndexById(column.getColumnId()) >= 0
+                            && input.isSymbolTableStatic(input.getColumnIndexById(column.getColumnId()));
+                    if (output.isSymbolTableStatic(i) != isStatic) {
+                        fail(PROJECT_TYPE, output.getColumnId(i));
+                    }
+                }
             }
         }
         requestedColumn(project.getRequestedOrderColumnId(), output);
@@ -1350,7 +1386,9 @@ public final class PlanVerifier {
         }
         for (int i = 0; i < inputColumns; i++) {
             final int index = input.getColumnIndexById(output.getColumnId(i));
-            if (index < 0 || input.getColumnType(index) != output.getColumnType(i)) {
+            if (index < 0 || input.getColumnType(index) != output.getColumnType(i)
+                    || ColumnType.isSymbol(output.getColumnType(i))
+                    && input.isSymbolTableStatic(index) != output.isSymbolTableStatic(i)) {
                 fail(WINDOW_OUTPUT, output.getColumnId(i));
             }
         }
@@ -1358,6 +1396,9 @@ public final class PlanVerifier {
             final int columnId = window.getFunctionColumnIds().getQuick(i);
             if (output.getColumnId(inputColumns + i) != columnId || output.getColumnType(inputColumns + i) != functions.getQuick(i).getDataType()) {
                 fail(WINDOW_OUTPUT, columnId);
+            }
+            if (output.isSymbolTableStatic(inputColumns + i) != functions.getQuick(i).isSymbolTableStatic()) {
+                fail(FUNCTION_SYMBOL_TABLE, columnId);
             }
         }
         requestedOrder(window.getQueryOrder(), output);
@@ -1369,7 +1410,10 @@ public final class PlanVerifier {
         final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
         int outputIndex = master.getColumnCount();
         for (int i = 0; i < outputIndex; i++) {
-            if (i >= output.getColumnCount() || output.getColumnId(i) != master.getColumnId(i) || output.getColumnType(i) != master.getColumnType(i)) {
+            if (i >= output.getColumnCount() || output.getColumnId(i) != master.getColumnId(i)
+                    || output.getColumnType(i) != master.getColumnType(i)
+                    || ColumnType.isSymbol(output.getColumnType(i))
+                    && output.isSymbolTableStatic(i) != master.isSymbolTableStatic(i)) {
                 fail(WINDOW_JOIN_SHAPE, master.getColumnId(i));
             }
         }
@@ -1424,6 +1468,9 @@ public final class PlanVerifier {
                 if (outputIndex >= output.getColumnCount() || output.getColumnId(outputIndex) != columnId
                         || output.getColumnType(outputIndex) != call.getDataType()) {
                     fail(WINDOW_JOIN_SHAPE, columnId);
+                }
+                if (output.isSymbolTableStatic(outputIndex) != call.isSymbolTableStatic()) {
+                    fail(FUNCTION_SYMBOL_TABLE, columnId);
                 }
                 outputIndex++;
             }

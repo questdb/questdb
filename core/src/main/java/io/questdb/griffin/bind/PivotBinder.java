@@ -116,6 +116,8 @@ final class PivotBinder implements Mutable {
     public void clear() {
         forColumnsPool.clear();
         inKeys.clear();
+        pivotValues.clear();
+        pivotValueSink.clear();
         windowJoinPivotAggregatePool.clear();
     }
 
@@ -240,7 +242,6 @@ final class PivotBinder implements Mutable {
         final int index = scope.pivotKeyIndexes.getQuick(key);
         addPivotProjection(project, ctx.planNodes.columns.next().of(keys.getColumnId(index), keys.getColumnType(index), position),
                 keys.getMetadata(index), scope.pivotKeyAliases.getQuick(key));
-        project.getOutput().setSymbolTableStatic(project.getOutput().getColumnCount() - 1, keys.isSymbolTableStatic(index));
     }
 
     private void addPivotMeasureProjection(ProjectPlan project, QueryColumn measure, QueryModel input, AggregatePlan grouped,
@@ -252,6 +253,16 @@ final class PivotBinder implements Mutable {
     private void addPivotProjection(ProjectPlan project, BoundExpression expression, OutputSchema metadata, CharSequence name) {
         project.getExpressions().add(expression);
         project.getOutput().add(ctx.planNodes.nextColumnId(), name, expression.getDataType(), metadata, true);
+        if (expression instanceof ColumnExpression column) {
+            final OutputSchema input = project.getChild().getOutput();
+            final int index = input.getColumnIndexById(column.getColumnId());
+            if (index >= 0) {
+                project.getOutput().setSymbolTableStatic(
+                        project.getOutput().getColumnCount() - 1,
+                        input.isSymbolTableStatic(index)
+                );
+            }
+        }
     }
 
     /**
@@ -359,7 +370,7 @@ final class PivotBinder implements Mutable {
             final int columnId = ctx.planNodes.nextColumnId();
             final CharSequence name = SqlUtil.createColumnAlias(ctx.characterStore, "merged", -1, scope.aliases, scope.aliasSequences, false);
             scope.aliases.add(name);
-            output.add(columnId, name, merged.getDataType(), false);
+            output.addFunctionColumn(columnId, name, merged, false);
             aggregate.merged = ctx.planNodes.columns.next().of(columnId, merged.getDataType(), aggregate.position);
         }
     }
@@ -535,7 +546,7 @@ final class PivotBinder implements Mutable {
         window.getFunctions().add(function);
         window.getSpecs().add(spec);
         window.getFunctionColumnIds().add(columnId);
-        window.getOutput().add(columnId, entry.toImmutable(), function.getDataType(), true);
+        window.getOutput().addFunctionColumn(columnId, entry.toImmutable(), function, true);
         columns.windowNodes.add(node);
         columns.windowColumns.add(ctx.planNodes.columns.next().of(columnId, function.getDataType(), node.position));
     }
@@ -1046,7 +1057,12 @@ final class PivotBinder implements Mutable {
         for (int i = 0, n = scope.aggregateNodes.size(); i < n; i++) {
             final CharSequence name = isDirect ? SqlUtil.toColumnName(measures.getQuick(i).getAlias())
                     : ctx.createOutputName(pivotAggregateName(scope.aggregateNodes.getQuick(i), measures));
-            grouped.getOutput().add(ctx.planNodes.nextColumnId(), name, grouped.getAggregates().getQuick(i).getDataType(), isDirect);
+            grouped.getOutput().addFunctionColumn(
+                    ctx.planNodes.nextColumnId(),
+                    name,
+                    grouped.getAggregates().getQuick(i),
+                    isDirect
+            );
         }
         if (windowJoin != null) {
             addWindowJoinPivotMerges(grouped, source.getOutput(), isDirect, executionContext);
@@ -1131,7 +1147,12 @@ final class PivotBinder implements Mutable {
                 }
                 final int index = pivoted.getOutput().getColumnCount() - groupBy.size();
                 final CharSequence columnName = name.toImmutable();
-                pivoted.getOutput().add(ctx.planNodes.nextColumnId(), columnName, pivoted.getAggregates().getQuick(index).getDataType(), true);
+                pivoted.getOutput().addFunctionColumn(
+                        ctx.planNodes.nextColumnId(),
+                        columnName,
+                        pivoted.getAggregates().getQuick(index),
+                        true
+                );
                 if (SqlUtil.protectColumnAlias(ctx.characterStore, columnName) != columnName) {
                     pivoted.getOutput().protectName(pivoted.getOutput().getColumnCount() - 1);
                 }

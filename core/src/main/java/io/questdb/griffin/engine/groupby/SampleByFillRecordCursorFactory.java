@@ -44,16 +44,19 @@ import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
@@ -487,6 +490,8 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         // Non-keyed FILL_PREV slot cache. Null for keyed runs and for non-keyed
         // runs with no fixed-size PREV source.
         private final SimpleMapValue nonKeyedPrevCache;
+        // Cached NullIncludingSymbolTable wrappers per output column whose gap rows can synthesize NULL.
+        private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>();
         private final IntList outputColToKeyPos = new IntList();
         // Per output column: MapValue slot for the cached fixed-size PREV value,
         // or -1 if not slot-eligible (variable-width sources fall back to PREV_SLOT).
@@ -614,6 +619,7 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
             baseCursor = null;
             baseRecord = null;
             prevRecord = null;
+            nullSymbolTables.clear();
             Throwable failure = Misc.freeBestEffort(null, recordChain);
             if (recordChain != null) {
                 recordChain.setMemoryTracker(null);
@@ -633,7 +639,20 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
 
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
-            return sourceCursor.getSymbolTable(columnIndex);
+            final SymbolTable st = sourceCursor.getSymbolTable(columnIndex);
+            if (canSynthesizeNull(columnIndex)) {
+                final StaticSymbolTable staticTable = st instanceof StaticSymbolTable s ? s
+                        : st instanceof SymbolFunction sf ? sf.getStaticSymbolTable() : null;
+                if (staticTable != null && !staticTable.containsNullValue()) {
+                    NullIncludingSymbolTable wrapped = nullSymbolTables.getQuiet(columnIndex);
+                    if (wrapped == null || wrapped.getDelegate() != staticTable) {
+                        wrapped = new NullIncludingSymbolTable(staticTable, false);
+                        nullSymbolTables.extendAndSet(columnIndex, wrapped);
+                    }
+                    return wrapped;
+                }
+            }
+            return st;
         }
 
         @Override
@@ -759,7 +778,25 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return sourceCursor.newSymbolTable(columnIndex);
+            final SymbolTable st = sourceCursor.newSymbolTable(columnIndex);
+            if (canSynthesizeNull(columnIndex)
+                    && st instanceof StaticSymbolTable staticTable
+                    && !staticTable.containsNullValue()) {
+                return new NullIncludingSymbolTable(staticTable, true);
+            }
+            return st;
+        }
+
+        private boolean canSynthesizeNull(int columnIndex) {
+            final int code = fillDispatchCode[columnIndex];
+            if (code == DISPATCH_KEY_SLOT || code == DISPATCH_TIMESTAMP_FILL) {
+                return false;
+            }
+            if (code == DISPATCH_CONSTANT) {
+                final Function f = dispatchConstant.getQuick(columnIndex);
+                return f == null || f.isNullConstant();
+            }
+            return true;
         }
 
         @Override

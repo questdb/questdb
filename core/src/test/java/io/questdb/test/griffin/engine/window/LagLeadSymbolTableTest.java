@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
@@ -124,6 +125,378 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                                 2\tcc
                                 3\tdd
                                 4\t
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFillNullAggregateGeneratedNullMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (ts TIMESTAMP, a SYMBOL NOCACHE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO src VALUES
+                    ('2026-05-12T00:00:01.000000Z', 'aa'),
+                    ('2026-05-12T00:00:03.000000Z', 'bb')
+                    """);
+            execute("CREATE TABLE prices (ts TIMESTAMP, g SYMBOL, price LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices VALUES
+                    ('2026-05-12T00:00:00.000000Z', NULL, 7),
+                    ('2026-05-12T00:00:00.100000Z', 'aa', 11),
+                    ('2026-05-12T00:00:00.200000Z', 'bb', 13)
+                    """);
+            execute("CREATE TABLE probe (ts TIMESTAMP, id INT, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO probe VALUES
+                    ('2026-05-12T00:00:05.000000Z', 1, 'aa'),
+                    ('2026-05-12T00:00:06.000000Z', 2, NULL),
+                    ('2026-05-12T00:00:07.000000Z', 3, 'bb'),
+                    ('2026-05-12T00:00:08.000000Z', 4, 'absent')
+                    """);
+            for (String fn : List.of("first", "last", "first_not_null", "last_not_null", "mode")) {
+                String sampled = "SELECT ts, " + fn + "(a) g FROM src SAMPLE BY 1s FILL(NULL)";
+                String windowJoinActual = "SELECT w.ts, sum(p.price) total FROM (" + sampled + ") w " +
+                        "WINDOW JOIN prices p ON (w.g = p.g) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                String windowJoinOracle = "SELECT w.ts, sum(p.price) total FROM (" + sampled + ") w " +
+                        "WINDOW JOIN prices p ON (w.g::VARCHAR = p.g::VARCHAR) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                assertSqlCursors(windowJoinOracle, windowJoinActual);
+                assertQuery(windowJoinActual)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Window Fast Join")
+                        .returns("""
+                                ts\ttotal
+                                2026-05-12T00:00:01.000000Z\t11
+                                2026-05-12T00:00:02.000000Z\t7
+                                2026-05-12T00:00:03.000000Z\t13
+                                """);
+
+                String asofActual = "SELECT p.id, w.ts FROM probe p ASOF JOIN (" + sampled + ") w ON (p.g = w.g)";
+                String asofOracle = "SELECT p.id, w.ts FROM (SELECT ts, id, g::VARCHAR g FROM probe) p " +
+                        "ASOF JOIN (SELECT ts, g::VARCHAR g FROM (" + sampled + ")) w ON (p.g = w.g)";
+                assertSqlCursors(asofOracle, asofActual);
+                assertQuery(asofActual)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                id\tts
+                                1\t2026-05-12T00:00:01.000000Z
+                                2\t2026-05-12T00:00:02.000000Z
+                                3\t2026-05-12T00:00:03.000000Z
+                                4\t
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testEmptyWindowJoinAggregateGeneratedNullMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master_t (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO master_t VALUES
+                    ('2026-05-12T00:00:01.000000Z', 1),
+                    ('2026-05-12T00:00:10.000000Z', 2),
+                    ('2026-05-12T00:00:20.000000Z', 3)
+                    """);
+            execute("CREATE TABLE slave_t (ts TIMESTAMP, a SYMBOL NOCACHE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO slave_t VALUES
+                    ('2026-05-12T00:00:01.000000Z', 'aa'),
+                    ('2026-05-12T00:00:20.000000Z', 'bb')
+                    """);
+            execute("CREATE TABLE prices (ts TIMESTAMP, g SYMBOL, price LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices VALUES
+                    ('2026-05-12T00:00:00.000000Z', NULL, 7),
+                    ('2026-05-12T00:00:00.100000Z', 'aa', 11),
+                    ('2026-05-12T00:00:00.200000Z', 'bb', 13)
+                    """);
+            execute("CREATE TABLE probe (ts TIMESTAMP, id INT, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO probe VALUES
+                    ('2026-05-12T00:00:25.000000Z', 1, 'aa'),
+                    ('2026-05-12T00:00:26.000000Z', 2, NULL),
+                    ('2026-05-12T00:00:27.000000Z', 3, 'bb'),
+                    ('2026-05-12T00:00:28.000000Z', 4, 'absent')
+                    """);
+            for (String fn : List.of("first", "last", "first_not_null", "last_not_null", "mode")) {
+                String inner = "SELECT m.ts, m.id, " + fn + "(s.a) g FROM master_t m " +
+                        "WINDOW JOIN slave_t s RANGE BETWEEN 1 SECOND PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                String windowJoinActual = "SELECT w.id, sum(p.price) total FROM (" + inner + ") w " +
+                        "WINDOW JOIN prices p ON (w.g = p.g) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                String windowJoinOracle = "SELECT w.id, sum(p.price) total FROM (" + inner + ") w " +
+                        "WINDOW JOIN prices p ON (w.g::VARCHAR = p.g::VARCHAR) " +
+                        "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+                assertSqlCursors(windowJoinOracle, windowJoinActual);
+                assertQuery(windowJoinActual)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Window Fast Join")
+                        .returns("""
+                                id\ttotal
+                                1\t11
+                                2\t7
+                                3\t13
+                                """);
+
+                String asofActual = "SELECT p.id, w.id w_id FROM probe p ASOF JOIN (" + inner + ") w ON (p.g = w.g)";
+                String asofOracle = "SELECT p.id, w.id w_id FROM (SELECT ts, id, g::VARCHAR g FROM probe) p " +
+                        "ASOF JOIN (SELECT ts, id, g::VARCHAR g FROM (" + inner + ")) w ON (p.g = w.g)";
+                assertSqlCursors(asofOracle, asofActual);
+                assertQuery(asofActual)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                id\tw_id
+                                1\t1
+                                2\t2
+                                3\t3
+                                4\tnull
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testAggregateDynamicArgumentsStayDynamic() throws Exception {
+        assertMemoryLeak(() -> {
+            createSourceTable();
+            for (String fn : List.of("first", "last", "first_not_null", "last_not_null", "mode")) {
+                String sql = "SELECT grp, " + fn + "(a::STRING::SYMBOL) g FROM src GROUP BY grp ORDER BY grp";
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertFalse(factory.getMetadata().isSymbolTableStatic(1));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNestedFirstOverLagAndLagOverFirst() throws Exception {
+        assertMemoryLeak(() -> {
+            createSourceTable();
+            execute("CREATE TABLE prices (ts TIMESTAMP, g SYMBOL, price LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices VALUES
+                    ('2026-05-12T00:00:00.000000Z', NULL, 7),
+                    ('2026-05-12T00:00:00.100000Z', 'aa', 11),
+                    ('2026-05-12T00:00:00.200000Z', 'bb', 13),
+                    ('2026-05-12T00:00:00.300000Z', 'cc', 17),
+                    ('2026-05-12T00:00:00.400000Z', 'dd', 19)
+                    """);
+            String firstOfLag = "SELECT ts, first(g) g FROM (SELECT ts, lag(a) OVER (ORDER BY rn) g FROM src ORDER BY ts) SAMPLE BY 2s FILL(NULL)";
+            try (RecordCursorFactory factory = select(firstOfLag)) {
+                Assert.assertTrue(factory.getMetadata().isSymbolTableStatic(1));
+            }
+            String actual1 = "SELECT w.ts, sum(p.price) total FROM (" + firstOfLag + ") w " +
+                    "WINDOW JOIN prices p ON (w.g = p.g) " +
+                    "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+            String oracle1 = "SELECT w.ts, sum(p.price) total FROM (" + firstOfLag + ") w " +
+                    "WINDOW JOIN prices p ON (w.g::VARCHAR = p.g::VARCHAR) " +
+                    "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+            assertSqlCursors(oracle1, actual1);
+
+            String lagOfFirst = "SELECT ts, lag(g) OVER (ORDER BY ts) g FROM (SELECT ts, first(a) g FROM src SAMPLE BY 1s FILL(NULL)) ORDER BY ts";
+            try (RecordCursorFactory factory = select(lagOfFirst)) {
+                Assert.assertTrue(factory.getMetadata().isSymbolTableStatic(1));
+            }
+            String actual2 = "SELECT w.ts, sum(p.price) total FROM (" + lagOfFirst + ") w " +
+                    "WINDOW JOIN prices p ON (w.g = p.g) " +
+                    "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+            String oracle2 = "SELECT w.ts, sum(p.price) total FROM (" + lagOfFirst + ") w " +
+                    "WINDOW JOIN prices p ON (w.g::VARCHAR = p.g::VARCHAR) " +
+                    "RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING";
+            assertSqlCursors(oracle2, actual2);
+        });
+    }
+
+    @Test
+    public void testCorrelatedFullOuterJoinAndUnionWithSymbolAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE outer_t (id INT, s SYMBOL NOCACHE)");
+            execute("INSERT INTO outer_t VALUES (1, 'aa'), (2, 'bb'), (3, 'cc')");
+            execute("CREATE TABLE left_t (id INT, k INT)");
+            execute("INSERT INTO left_t VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE right_t (id INT, k INT)");
+            execute("INSERT INTO right_t VALUES (2, 20), (3, 30)");
+
+            // FULL OUTER JOIN introduces a CASE carrier (dynamic SYMBOL), flipping first(s) from static to dynamic.
+            String fullJoinFirst = """
+                    SELECT o.id, lat.g
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT first(sub.s) g FROM (
+                            SELECT o.s s
+                            FROM left_t l FULL OUTER JOIN right_t r ON l.id = r.id
+                            WHERE coalesce(l.id, r.id) = o.id
+                        ) sub
+                    ) lat
+                    ORDER BY o.id
+                    """;
+            String fullJoinOracle = """
+                    SELECT o.id, lat.g
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT first(sub.s::VARCHAR) g FROM (
+                            SELECT o.s s
+                            FROM left_t l FULL OUTER JOIN right_t r ON l.id = r.id
+                            WHERE coalesce(l.id, r.id) = o.id
+                        ) sub
+                    ) lat
+                    ORDER BY o.id
+                    """;
+            String fullJoinFirstAsVarchar = "SELECT id, g::VARCHAR g FROM (" + fullJoinFirst + ")";
+            assertSqlCursors(fullJoinOracle, fullJoinFirstAsVarchar);
+            assertQuery(fullJoinFirst)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tg
+                            1\taa
+                            2\tbb
+                            3\tcc
+                            """);
+
+            // FULL OUTER JOIN with lag(s) OVER (...)
+            String fullJoinLag = """
+                    SELECT o.id, lat.g
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT lag(sub.s, 0) OVER (ORDER BY sub.k) g FROM (
+                            SELECT o.s s, coalesce(l.id, r.id) k
+                            FROM left_t l FULL OUTER JOIN right_t r ON l.id = r.id
+                            WHERE coalesce(l.id, r.id) = o.id
+                        ) sub
+                    ) lat
+                    ORDER BY o.id
+                    """;
+            assertQuery(fullJoinLag)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tg
+                            1\taa
+                            2\tbb
+                            3\tcc
+                            """);
+
+            // UNION inside correlated LATERAL also carries outer_t.s as dynamic SYMBOL.
+            String unionFirst = """
+                    SELECT o.id, lat.g
+                    FROM outer_t o
+                    CROSS JOIN LATERAL (
+                        SELECT first(sub.s) g FROM (
+                            SELECT id, o.s s FROM left_t WHERE id = o.id
+                            UNION
+                            SELECT id, o.s s FROM right_t WHERE id = o.id
+                        ) sub
+                    ) lat
+                    ORDER BY o.id
+                    """;
+            assertQuery(unionFirst)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tg
+                            1\taa
+                            2\tbb
+                            3\tcc
+                            """);
+        });
+    }
+
+    @Test
+    public void testFullFatTemporalJoinFeedingWindowJoinAndAggregate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m_str (ts TIMESTAMP, k STRING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO m_str VALUES
+                    ('2026-05-12T00:00:01.000000Z', 'aa'),
+                    ('2026-05-12T00:00:02.000000Z', 'bb')
+                    """);
+            execute("CREATE TABLE m_sym (ts TIMESTAMP, k SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO m_sym VALUES
+                    ('2026-05-12T00:00:01.000000Z', 'aa'),
+                    ('2026-05-12T00:00:02.000000Z', 'bb')
+                    """);
+            execute("CREATE TABLE s_sym (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO s_sym VALUES
+                    ('2026-05-12T00:00:01.000000Z', 'aa', 10),
+                    ('2026-05-12T00:00:02.000000Z', 'bb', 20)
+                    """);
+            execute("CREATE TABLE prices (ts TIMESTAMP, k SYMBOL, price LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO prices VALUES
+                    ('2026-05-12T00:00:00.000000Z', 'aa', 100),
+                    ('2026-05-12T00:00:00.000000Z', 'bb', 200)
+                    """);
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.setFullFatJoins(true);
+                // Master STRING joined full-fat ASOF to slave static SYMBOL: slave key becomes dynamic SYMBOL.
+                String strToSym = """
+                        SELECT w.ts, sum(p.price) total FROM (
+                            SELECT m.ts, s.k FROM m_str m ASOF JOIN s_sym s ON (m.k = s.k)
+                        ) w
+                        WINDOW JOIN prices p ON (w.k = p.k)
+                        RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING
+                        """;
+                assertQuery(strToSym)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ttotal
+                                2026-05-12T00:00:01.000000Z\t100
+                                2026-05-12T00:00:02.000000Z\t200
+                                """);
+
+                // Master dynamic SYMBOL joined full-fat ASOF to slave static SYMBOL, then aggregated with first(k).
+                String dynToStatic = """
+                        SELECT first(k) g FROM (
+                            SELECT m.ts, s.k
+                            FROM (SELECT ts, k::STRING::SYMBOL k FROM m_sym) m
+                            ASOF JOIN s_sym s ON (m.k = s.k)
+                        )
+                        """;
+                assertQuery(dynToStatic)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                g
+                                aa
+                                """);
+
+                // Master static SYMBOL joined full-fat ASOF to slave dynamic SYMBOL, then feeding WINDOW JOIN.
+                String staticToDyn = """
+                        SELECT w.ts, sum(p.price) total FROM (
+                            SELECT m.ts, s.k
+                            FROM m_sym m
+                            ASOF JOIN (SELECT ts, k::STRING::SYMBOL k, v FROM s_sym) s ON (m.k = s.k)
+                        ) w
+                        WINDOW JOIN prices p ON (w.k = p.k)
+                        RANGE BETWEEN 1 DAY PRECEDING AND 0 FOLLOWING EXCLUDE PREVAILING
+                        """;
+                assertQuery(staticToDyn)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ttotal
+                                2026-05-12T00:00:01.000000Z\t100
+                                2026-05-12T00:00:02.000000Z\t200
                                 """);
             }
         });

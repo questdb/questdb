@@ -203,6 +203,7 @@ public final class PlanFactRecorder implements PlanExpressionVisitor, Expression
                     add(COLUMN, 2, null);
                 } else {
                     add(OUTER_COLUMN, columnId, null);
+                    add(OUTER_COLUMN, outer.isSymbolTableStatic() ? 1 : 0, null);
                 }
             }
             case FunctionExpression call -> {
