@@ -25,20 +25,27 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -1749,6 +1756,35 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReversePageFrameNegativeLimitCircuitBreakerCleanup() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 20);
+        assertMemoryLeak(() -> {
+            execute("create table t as (" +
+                    "  select x, (to_timestamp('2024-01-01', 'yyyy-MM-dd') + (x - 1) * 60_000_000L) ts, ('s' || x)::varchar s" +
+                    "  from long_sequence(300)" +
+                    ") timestamp(ts) partition by hour wal");
+            drainWalQueue();
+
+            final String[] queries = {
+                    "select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T04:25:00' limit -180, -30",
+                    "select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T04:25:00' order by ts desc limit -180, -30"
+            };
+
+            for (String query : queries) {
+                assertReverseLimitCircuitBreakerSweep(query);
+            }
+
+            execute("alter table t convert partition to parquet list " +
+                    "'2024-01-01T00', '2024-01-01T01', '2024-01-01T02', '2024-01-01T03'");
+            drainWalQueue();
+
+            for (String query : queries) {
+                assertReverseLimitCircuitBreakerSweep(query);
+            }
+        });
+    }
+
+    @Test
     public void testReversePageFrameNegativeLimitIntervalAndEdgeCases() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table t as (" +
@@ -2294,6 +2330,80 @@ public class LimitTest extends AbstractCairoTest {
         });
     }
 
+    private void assertReverseLimitCircuitBreakerSweep(String query) throws Exception {
+        final StringSink expected = new StringSink();
+        TestUtils.printSql(engine, sqlExecutionContext, query, expected);
+
+        final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
+        final TripOnCheckCircuitBreaker breaker = new TripOnCheckCircuitBreaker();
+        try {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+
+            int openFailures = 0;
+            int iterFailures = 0;
+            try (RecordCursorFactory factory = select(query)) {
+                final RecordCursorFactory limitFactory = factory.getBaseFactory();
+                boolean completed = false;
+                for (long tripAt = 1; !completed; tripAt++) {
+                    breaker.arm(tripAt);
+                    RecordCursor cursor = null;
+                    try {
+                        cursor = limitFactory.getCursor(sqlExecutionContext);
+                        Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                        final io.questdb.cairo.sql.Record rec = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            rec.getLong(0);
+                        }
+                        completed = true;
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isInterruption());
+                        if (cursor == null) {
+                            openFailures++;
+                        } else {
+                            iterFailures++;
+                        }
+                    } finally {
+                        Misc.free(cursor);
+                    }
+                    // Assert while factory is still open so factory.close() cannot hide a leaked reader.
+                    Assert.assertEquals("leaked reader while factory open at tripAt=" + tripAt, 0, engine.getBusyReaderCount());
+                }
+                Assert.assertTrue("expected getCursor() to trip at least once", openFailures > 0);
+                Assert.assertTrue("expected cursor iteration to trip at least once", iterFailures > 0);
+
+                breaker.arm(Long.MAX_VALUE);
+                final StringSink actual = new StringSink();
+                try (RecordCursor cursor = limitFactory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                    final RecordMetadata metadata = limitFactory.getMetadata();
+                    CursorPrinter.println(metadata, actual);
+                    final io.questdb.cairo.sql.Record rec = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        TestUtils.println(rec, metadata, actual);
+                    }
+                }
+                TestUtils.assertEquals(expected, actual);
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            }
+
+            // Fresh factory: trip on the first open before reverseCursor has ever succeeded.
+            for (long tripAt = 1; tripAt <= openFailures; tripAt++) {
+                try (RecordCursorFactory factory = select(query)) {
+                    final RecordCursorFactory limitFactory = factory.getBaseFactory();
+                    breaker.arm(tripAt);
+                    try (RecordCursor cursor = limitFactory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected interruption during getCursor() at tripAt=" + tripAt + ", got " + cursor);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isInterruption());
+                    }
+                    Assert.assertEquals("leaked reader on fresh factory at tripAt=" + tripAt, 0, engine.getBusyReaderCount());
+                }
+            }
+        } finally {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
+        }
+    }
+
     private void testLimitMinusOne() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table t1 (ts timestamp, id symbol)");
@@ -2331,5 +2441,64 @@ public class LimitTest extends AbstractCairoTest {
     @FunctionalInterface
     private interface LimitPathAssertion {
         void run(String queryPrefix, String planFragment, String firstThreeRows) throws Exception;
+    }
+
+    private static final class TripOnCheckCircuitBreaker extends CountingSqlExecutionCircuitBreaker {
+        private long checks;
+        private long tripAt;
+
+        private TripOnCheckCircuitBreaker() {
+            super(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+        }
+
+        @Override
+        public boolean checkIfTripped() {
+            return shouldTrip();
+        }
+
+        @Override
+        public boolean checkIfTrippedNoThrottle() {
+            return shouldTrip();
+        }
+
+        @Override
+        public int getState() {
+            return shouldTrip() ? STATE_TIMEOUT : STATE_OK;
+        }
+
+        @Override
+        public int getState(long millis, long fd) {
+            return shouldTrip() ? STATE_TIMEOUT : STATE_OK;
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTripped() {
+            if (shouldTrip()) {
+                throw CairoException.queryTimedOut(-1, 1, 0);
+            }
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            if (shouldTrip()) {
+                throw CairoException.queryTimedOut(-1, 1, 0);
+            }
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+            if (shouldTrip()) {
+                throw CairoException.queryTimedOut(-1, 1, 0);
+            }
+        }
+
+        private void arm(long tripAt) {
+            this.checks = 0;
+            this.tripAt = tripAt;
+        }
+
+        private boolean shouldTrip() {
+            return ++checks >= tripAt;
+        }
     }
 }

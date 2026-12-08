@@ -24,6 +24,9 @@
 
 package io.questdb.test.cairo.wal;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -33,6 +36,21 @@ import org.junit.Test;
  * stays open and goes on deduplicating the commits that follow it, so it must compare only the keys that are left.
  */
 public class DedupDropKeyColumnTest extends AbstractCairoTest {
+
+    @Test
+    public void testDropKeyClearsKeyOrderNativeClassic() throws Exception {
+        assertDropKeyClearsKeyOrder(false, false);
+    }
+
+    @Test
+    public void testDropKeyClearsKeyOrderNativeMergeAppend() throws Exception {
+        assertDropKeyClearsKeyOrder(true, false);
+    }
+
+    @Test
+    public void testDropKeyClearsKeyOrderParquet() throws Exception {
+        assertDropKeyClearsKeyOrder(false, true);
+    }
 
     @Test
     public void testDropOneOfTwoKeysInOneCommit() throws Exception {
@@ -92,6 +110,74 @@ public class DedupDropKeyColumnTest extends AbstractCairoTest {
     @Test
     public void testDropOnlyKeyO3Parquet() throws Exception {
         assertDropOnlyKeyO3(true);
+    }
+
+    private void assertDropKeyClearsKeyOrder(boolean mergeAppend, boolean isParquet) throws Exception {
+        for (boolean skip : new boolean[]{false, true}) {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(mergeAppend));
+            assertMemoryLeak(() -> {
+                final String mode = skip ? "SKIP" : "UPSERT";
+                execute("CREATE TABLE t (ts TIMESTAMP, k INT, j INT, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP " + mode + " KEYS(ts, k, j)");
+                // Sorted by (ts, k, j) places j=2 before j=1; dropping k leaves both partitions out of order on j.
+                execute("""
+                        INSERT INTO t VALUES
+                        ('2024-01-01', 1, 2, 1),
+                        ('2024-01-01', 2, 1, 2),
+                        ('2024-01-02', 1, 2, 10),
+                        ('2024-01-02', 2, 1, 20)
+                        """);
+                drainWalQueue();
+                if (isParquet) {
+                    execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                    drainWalQueue();
+                }
+
+                final TableToken token = engine.verifyTableName("t");
+                final long dedupVersionBefore;
+                try (TableReader reader = getReader(token)) {
+                    dedupVersionBefore = reader.getMetadata().getDedupVersion();
+                    if (!isParquet) {
+                        Assert.assertTrue(reader.getTxFile().isPartitionDedupSorted(0));
+                    }
+                    Assert.assertTrue(reader.getTxFile().isPartitionDedupSorted(1));
+                }
+
+                execute("ALTER TABLE t DROP COLUMN k");
+                drainWalQueue();
+
+                try (TableReader reader = getReader(token)) {
+                    Assert.assertTrue(reader.getMetadata().getDedupVersion() > dedupVersionBefore);
+                    if (!isParquet) {
+                        Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(0));
+                    }
+                    Assert.assertFalse(reader.getTxFile().isPartitionDedupSorted(1));
+                }
+
+                execute("INSERT INTO t(ts, j, v) VALUES ('2024-01-02', 1, 90)");
+                drainWalQueue();
+                execute("INSERT INTO t(ts, j, v) VALUES ('2024-01-01', 1, 9)");
+                drainWalQueue();
+
+                final String expected = skip
+                        ? """
+                        ts\tj\tv
+                        2024-01-01T00:00:00.000000Z\t1\t2
+                        2024-01-01T00:00:00.000000Z\t2\t1
+                        2024-01-02T00:00:00.000000Z\t1\t20
+                        2024-01-02T00:00:00.000000Z\t2\t10
+                        """
+                        : """
+                        ts\tj\tv
+                        2024-01-01T00:00:00.000000Z\t1\t9
+                        2024-01-01T00:00:00.000000Z\t2\t1
+                        2024-01-02T00:00:00.000000Z\t1\t90
+                        2024-01-02T00:00:00.000000Z\t2\t10
+                        """;
+                assertRows(expected, "j");
+                execute("DROP TABLE t");
+                drainWalQueue();
+            });
+        }
     }
 
     private void assertDropOneOfTwoKeysO3(boolean isParquet) throws Exception {
