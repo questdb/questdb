@@ -2159,6 +2159,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * @return true when the marker is durable and the caller owes it a clear
      */
     private boolean writeCheckpointRepairMarker(LiveViewInstance instance, long floorTs) {
+        return writeCheckpointRepairMarker(instance, floorTs, false);
+    }
+
+    private boolean writeCheckpointRepairMarker(LiveViewInstance instance, long floorTs, boolean isRestorableRequired) {
         try {
             path.of(engine.getConfiguration().getDbRoot())
                     .concat(instance.getLiveViewToken())
@@ -2176,6 +2180,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 baseGeneration = superblock.generation;
             }
             final long lvSeqTxn = readPreCommitRepairMarkerLvSeqTxn(instance, path);
+            if (isRestorableRequired && lvSeqTxn == Numbers.LONG_NULL) {
+                // A live repair marker already stands over this timeline, so it is not
+                // restorable even if the replacement commit fails. Leave the existing
+                // marker intact and let the caller retire ahead of the commit.
+                return false;
+            }
             LiveViewCheckpointRepairMarker.write(
                     engine.getConfiguration(),
                     path,
@@ -3829,9 +3839,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      *   removes the timeline, the view's WAL or table has moved past the recorded
      *   seqTxn, so the marker reads as live and forces a rebuild rather than
      *   restoring stale roots;</li>
-     *   <li>if writing the marker fails, no valid timeline stands on disk, or a
-     *   prior retire is pending, this method retires ahead of the commit so no
-     *   stale root can outlive the replacement.</li>
+     *   <li>if writing the marker fails, no valid timeline stands on disk, a live
+     *   repair marker already stands over the timeline, or a prior retire is
+     *   pending, this method retires ahead of the commit so no stale root can
+     *   outlive the replacement and overwrites no existing live marker.</li>
      * </ul>
      */
     private void commitLiveViewWithRetiringReplaceRangeFenced(
@@ -3842,7 +3853,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long replaceHighTs
     ) {
         final boolean isGuardedByMarker = !instance.isCheckpointTimelineRetirePending()
-                && writeCheckpointRepairMarker(instance, replaceLowTs);
+                && writeCheckpointRepairMarker(instance, replaceLowTs, true);
         if (!isGuardedByMarker) {
             retireCheckpointTimeline(instance);
         }
