@@ -28,9 +28,11 @@ package io.questdb.cairo;
  * Listener for DDL (Data Definition Language) events. The enterprise implementation
  * uses these callbacks to maintain permission metadata in sync with schema changes.
  * <p>
- * All callbacks fire only when the DDL actually takes effect. No-op statements
+ * The callbacks that report a change fire only when the DDL actually takes effect. No-op statements
  * (e.g. {@code DROP TABLE IF EXISTS} for a non-existent table, or
- * {@code ADD COLUMN} for a duplicate column caught by ILP) do not trigger callbacks.
+ * {@code ADD COLUMN} for a duplicate column caught by ILP) do not trigger them. The pair of calls
+ * around a {@code DROP} statement, see {@link #onTableOrViewOrMatViewDropStarted(CharSequence)},
+ * fires whether the statement drops anything or not.
  */
 public interface DdlListener {
 
@@ -77,6 +79,31 @@ public interface DdlListener {
      *                        instead of temporary tables.
      */
     void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind);
+
+    /**
+     * Called once a {@code DROP} statement is done with the name that
+     * {@link #onTableOrViewOrMatViewDropStarted(CharSequence)} received: it has dropped the object and called
+     * {@link #onTableOrViewOrMatViewDropped(TableToken)}, or it has failed, or found nothing to drop.
+     *
+     * @param name the name that {@link #onTableOrViewOrMatViewDropStarted(CharSequence)} received
+     */
+    default void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+    }
+
+    /**
+     * Called before a {@code DROP} statement drops the table, view or materialized view of the name, and
+     * always followed by {@link #onTableOrViewOrMatViewDropFinished(CharSequence)}, unless it throws.
+     * {@code DROP ALL} calls the pair around the drop of each object.
+     * <p>
+     * The drop frees the name before it calls {@link #onTableOrViewOrMatViewDropped(TableToken)}, so another
+     * session can create an object under the name in between, which
+     * {@link #onTableOrViewOrMatViewCreated(SecurityContext, TableToken, int)} reports first. A listener that
+     * keeps its state by name can hold such a creation back until the pair ends.
+     *
+     * @param name the name of the table, view or materialized view, as the statement spells it
+     */
+    default void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+    }
 
     /**
      * Called when a table, view or materialized view is dropped.

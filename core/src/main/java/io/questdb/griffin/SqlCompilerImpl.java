@@ -33,6 +33,7 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.DefaultLifecycleManager;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
@@ -6696,18 +6697,24 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         // throw lands in dropAllTablesFailures below, so the rest still drop.
                         engine.checkTableDroppable(tableToken);
                     }
-                    if (tableToken.isLiveView()) {
-                        // A live view carries state the generic drop does not know about:
-                        // the registry entry, the dependents graph edge and the durable
-                        // _lv.drop sentinel. It also has to fence the refresh worker before
-                        // the table teardown. dropLiveView does all of that and calls
-                        // dropTableOrViewOrMatView itself.
-                        engine.dropLiveView(tableName, securityContext);
-                    } else {
-                        engine.dropTableOrViewOrMatView(path, tableToken);
+                    final DdlListener ddlListener = engine.getDdlListener(tableName);
+                    ddlListener.onTableOrViewOrMatViewDropStarted(tableName);
+                    try {
+                        if (tableToken.isLiveView()) {
+                            // A live view carries state the generic drop does not know about:
+                            // the registry entry, the dependents graph edge and the durable
+                            // _lv.drop sentinel. It also has to fence the refresh worker before
+                            // the table teardown. dropLiveView does all of that and calls
+                            // dropTableOrViewOrMatView itself.
+                            engine.dropLiveView(tableName, securityContext);
+                        } else {
+                            engine.dropTableOrViewOrMatView(path, tableToken);
+                        }
+                        hasDroppedAny = true;
+                        op.onTableOrViewOrMatViewDropped(ddlListener, tableToken);
+                    } finally {
+                        ddlListener.onTableOrViewOrMatViewDropFinished(tableName);
                     }
-                    hasDroppedAny = true;
-                    op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                 } catch (Exception e) {
                     LOG.error().$("Error while dropping table, view or materialized view [").$(tableName).$(", error=").$(e).I$();
                     dropAllTablesFailures.put(tableName, e.getMessage());

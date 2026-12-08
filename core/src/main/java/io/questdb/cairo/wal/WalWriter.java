@@ -3939,7 +3939,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         markColumnRemoved(index, type);
 
                         try {
-                            ddlListener.onColumnDropped(metadata.getTableToken(), columnName);
+                            // Only the writer that made the change calls the listener, as in addColumn(): one that
+                            // replays it from the sequencer, see applyMetadataChangeLog(), has no security context,
+                            // and the column may have been added again since.
+                            if (securityContext != null) {
+                                ddlListener.onColumnDropped(metadata.getTableToken(), columnName);
+                            }
                         } finally {
                             path.trimTo(pathSize);
                         }
@@ -4004,7 +4009,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         // as part of rolling to a new segment
 
                         try {
-                            ddlListener.onColumnRenamed(metadata.getTableToken(), columnName, newColumnName);
+                            // not on a replay, see removeColumn()
+                            if (securityContext != null) {
+                                ddlListener.onColumnRenamed(metadata.getTableToken(), columnName, newColumnName);
+                            }
                         } finally {
                             path.trimTo(pathSize);
                         }

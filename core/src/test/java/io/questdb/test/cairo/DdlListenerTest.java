@@ -32,8 +32,10 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.metrics.QueryTracingJob;
 import io.questdb.std.Chars;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.After;
 import org.junit.Assert;
@@ -123,6 +125,136 @@ public class DdlListenerTest extends AbstractCairoTest {
             for (int callbackCounter : callbackCounters) {
                 Assert.assertEquals(1, callbackCounter);
             }
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfDropStatementsBeforeAndAfter() throws Exception {
+        // The drop frees the name before it calls onTableOrViewOrMatViewDropped(), so a listener that keeps state by
+        // name hears of each DROP statement before it drops anything, and once it is done, whether it dropped an object,
+        // failed, or found nothing to drop. DROP ALL does so around the drop of each object.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("started ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            });
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE tab_nw (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE VIEW v AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m)");
+            drainWalQueue();
+
+            execute("DROP VIEW V");
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("DROP TABLE TAB_NW");
+            execute("DROP TABLE IF EXISTS missing");
+            assertException("DROP TABLE missing", 11, "table does not exist [table=missing]");
+            // refused as it compiles, so it drops nothing
+            assertException("DROP VIEW tab", 10, "view name expected, got table name");
+            execute("DROP TABLE tab");
+            drainWalQueue();
+            assertEquals(
+                    """
+                            started V
+                            dropped v
+                            finished V
+                            started mv
+                            dropped mv
+                            finished mv
+                            started TAB_NW
+                            dropped tab_nw
+                            finished TAB_NW
+                            started missing
+                            finished missing
+                            started missing
+                            finished missing
+                            started tab
+                            dropped tab
+                            finished tab
+                            """,
+                    calls
+            );
+
+            calls.clear();
+            execute("CREATE TABLE tab1 (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("DROP ALL");
+            drainWalQueue();
+            assertEquals(
+                    """
+                            started tab1
+                            dropped tab1
+                            finished tab1
+                            """,
+                    calls
+            );
+        });
+    }
+
+    @Test
+    public void testDdlListenerNotCalledWhenWalWriterReplaysColumnChanges() throws Exception {
+        // A WAL writer that lags behind changes to the columns of its table replays them from the sequencer when it
+        // commits next. Only the writer that made each change calls the listener: the column may have been added again
+        // since, here in another case, and the listener would drop or move what it holds for that column.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onColumnAdded(SecurityContext securityContext, TableToken tableToken, CharSequence columnName) {
+                    calls.put("added ").put(columnName).put('\n');
+                }
+
+                @Override
+                public void onColumnDropped(TableToken tableToken, CharSequence columnName) {
+                    calls.put("dropped ").put(columnName).put('\n');
+                }
+
+                @Override
+                public void onColumnRenamed(TableToken tableToken, CharSequence oldColumnName, CharSequence newColumnName) {
+                    calls.put("renamed ").put(oldColumnName).put(" to ").put(newColumnName).put('\n');
+                }
+            });
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (WalWriter walWriter = getWalWriter("tab")) {
+                final TableWriter.Row row = walWriter.newRow(0);
+                row.putInt(1, 42);
+                row.append();
+                execute("ALTER TABLE tab DROP COLUMN y");
+                execute("ALTER TABLE tab ADD COLUMN Y INT");
+                execute("ALTER TABLE tab RENAME COLUMN z TO v");
+                execute("ALTER TABLE tab ADD COLUMN z INT");
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            added Y
+                            renamed z to v
+                            added z
+                            """,
+                    calls
+            );
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv\tY\tz
+                    1970-01-01T00:00:00.000000Z\t42\tnull\tnull\tnull
+                    """);
         });
     }
 
