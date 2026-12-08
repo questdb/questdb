@@ -2041,6 +2041,15 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPartialAttachListAscendingOrderFailurePublishesUnion() throws Exception {
+        // Attaches partitions in ascending order: 2024-01-01 and 2024-01-03 commit before 2024-01-02 fails
+        // non-tolerably, exercising upper-bound unioning in TableWriter.recordCommittedChangedPartitionTimestamps().
+        assertPartialAttachListOrderFailurePublishesUnion(
+                "ALTER TABLE base ATTACH PARTITION LIST '2024-01-01', '2024-01-03', '2024-01-02'"
+        );
+    }
+
+    @Test
     public void testPartialAttachListNonTolerableFailurePublishesAttachedRange() throws Exception {
         final AtomicBoolean failPartition2Attach = new AtomicBoolean(false);
         final FilesFacade ff = new TestFilesFacadeImpl() {
@@ -2102,67 +2111,11 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
 
     @Test
     public void testPartialAttachListReverseOrderFailurePublishesUnion() throws Exception {
-        final AtomicBoolean failPartition2Attach = new AtomicBoolean(false);
-        final FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public int hardLink(LPSZ src, LPSZ dst) {
-                if (failPartition2Attach.get() && Utf8s.containsAscii(src, "2024-01-02")) {
-                    return -1;
-                }
-                return super.hardLink(src, dst);
-            }
-
-            @Override
-            public int rename(LPSZ from, LPSZ to) {
-                if (failPartition2Attach.get() && Utf8s.containsAscii(from, "2024-01-02")) {
-                    return -1;
-                }
-                return super.rename(from, to);
-            }
-        };
-        assertMemoryLeak(ff, () -> {
-            createBase();
-            execute("""
-                    INSERT INTO base VALUES
-                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
-                    ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
-                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
-                    ('d', 4.0, '2024-01-04T00:10:00.000000Z')
-                    """);
-            drainWalQueue();
-            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-01', '2024-01-02', '2024-01-03'");
-            drainWalQueue();
-            makeAttachable("2024-01-01");
-            makeAttachable("2024-01-02");
-            makeAttachable("2024-01-03");
-            createView("price_1h", "IMMEDIATE");
-            drainWalAndMatViewQueues();
-
-            // Attach partitions in reverse order: 2024-01-03 and 2024-01-01 commit
-            // before 2024-01-02 fails non-tolerably, exercising reverse-order unioning
-            // inside TableWriter.recordCommittedChangedPartitionTimestamps().
-            failPartition2Attach.set(true);
-            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-03', '2024-01-01', '2024-01-02'");
-            drainWalAndMatViewQueues();
-
-            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("suspended\ntrue\n");
-
-            failPartition2Attach.set(false);
-            execute("ALTER TABLE base RESUME WAL");
-            drainWalAndMatViewQueues();
-
-            assertViewRows("""
-                    ts\tsym\tprice
-                    2024-01-01T00:00:00.000000Z\ta\t1.0
-                    2024-01-03T00:00:00.000000Z\tc\t3.0
-                    2024-01-04T00:00:00.000000Z\td\t4.0
-                    """);
-            assertSqlCursors(VIEW_SQL + " ORDER BY ts, sym", "price_1h ORDER BY ts, sym");
-            assertViewValidAndCaughtUp("price_1h");
-        });
+        // Attaches partitions in reverse order: 2024-01-03 and 2024-01-01 commit before 2024-01-02 fails
+        // non-tolerably, exercising lower-bound unioning in TableWriter.recordCommittedChangedPartitionTimestamps().
+        assertPartialAttachListOrderFailurePublishesUnion(
+                "ALTER TABLE base ATTACH PARTITION LIST '2024-01-03', '2024-01-01', '2024-01-02'"
+        );
     }
 
     @Test
@@ -3467,6 +3420,67 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
 
     private void assertChildRows(String expected) throws Exception {
         assertQuery("child ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(expected);
+    }
+
+    private void assertPartialAttachListOrderFailurePublishesUnion(String attachPartitionListSql) throws Exception {
+        final AtomicBoolean failPartition2Attach = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int hardLink(LPSZ src, LPSZ dst) {
+                if (failPartition2Attach.get() && Utf8s.containsAscii(src, "2024-01-02")) {
+                    return -1;
+                }
+                return super.hardLink(src, dst);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (failPartition2Attach.get() && Utf8s.containsAscii(from, "2024-01-02")) {
+                    return -1;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
+                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+                    ('d', 4.0, '2024-01-04T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-01', '2024-01-02', '2024-01-03'");
+            drainWalQueue();
+            makeAttachable("2024-01-01");
+            makeAttachable("2024-01-02");
+            makeAttachable("2024-01-03");
+            createView("price_1h", "IMMEDIATE");
+            drainWalAndMatViewQueues();
+
+            failPartition2Attach.set(true);
+            execute(attachPartitionListSql);
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 'base'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\ntrue\n");
+
+            failPartition2Attach.set(false);
+            execute("ALTER TABLE base RESUME WAL");
+            drainWalAndMatViewQueues();
+
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertSqlCursors(VIEW_SQL + " ORDER BY ts, sym", "price_1h ORDER BY ts, sym");
+            assertViewValidAndCaughtUp("price_1h");
+        });
     }
 
     // Removes the given partition of the base. The view keeps its rows there and stays valid, and its later
