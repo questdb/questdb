@@ -218,6 +218,37 @@ public interface TableDefinitionExtension {
     }
 
     /**
+     * Populates the extension's definition files in a rebased table's staging directory ({@code dstDir})
+     * and its freshly created sequencer directory ({@code dstSeqDir}) from the source table directory
+     * ({@code srcDir}). {@link io.questdb.cairo.wal.WalUtils#cloneTableDirForRebase} excludes every
+     * filename returned by {@link #getDefinitionFileNames()} from its verbatim root-file copy and
+     * delegates both table-directory and sequencer-directory population to this method after creating
+     * {@code txn_seq/}. Implementations must leave {@code srcDir}, {@code dstDir}, and {@code dstSeqDir}
+     * at their entry lengths.
+     * <p>
+     * The default copies each existing definition file from {@code srcDir} into both {@code dstDir}
+     * and {@code dstSeqDir}, suitable for extensions whose definition files do not depend on the
+     * sequencer transaction number.
+     */
+    default void rebaseDefinitionFiles(
+            FilesFacade ff,
+            Path srcDir,
+            Path dstDir,
+            Path dstSeqDir,
+            TableToken tableToken
+    ) {
+        final int srcLen = srcDir.size();
+        final int dstLen = dstDir.size();
+        final int dstSeqLen = dstSeqDir.size();
+        final ReadOnlyObjList<String> fileNames = getDefinitionFileNames();
+        for (int i = 0, n = fileNames.size(); i < n; i++) {
+            final String fileName = fileNames.getQuick(i);
+            copyDefinitionFile(ff, srcDir, srcLen, dstDir, dstLen, tableToken, fileName);
+            copyDefinitionFile(ff, srcDir, srcLen, dstSeqDir, dstSeqLen, tableToken, fileName);
+        }
+    }
+
+    /**
      * Writes the definition files of a table being created into the directory that {@code path} holds up
      * to {@code dirLen}: the engine calls it for the table directory, before {@code _txn} is written, and
      * for the sequencer directory. Leaves {@code path} at {@code dirLen}.

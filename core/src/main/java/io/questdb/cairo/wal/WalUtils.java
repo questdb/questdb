@@ -168,6 +168,7 @@ public class WalUtils {
         final int dirMode = configuration.getMkDirMode();
         final int srcLen = srcDir.size();
         final int dstLen = dstDir.size();
+        final ReadOnlyObjList<String> definitionFileNames = definitionExtension.getDefinitionFileNames();
         final long pFind = ff.findFirst(srcDir.$());
         if (pFind < 1) {
             throw CairoException.critical(ff.errno()).put("could not list table dir for rebase [path=").put(srcDir).put(']');
@@ -182,7 +183,7 @@ public class WalUtils {
                 nameSink.clear();
                 Utf8s.utf8ToUtf16Z(pName, nameSink);
                 if (type == Files.DT_FILE) {
-                    if (isRebaseClonedRootFile(nameSink)) {
+                    if (isRebaseClonedRootFile(nameSink, definitionFileNames)) {
                         srcDir.trimTo(srcLen).concat(pName);
                         dstDir.trimTo(dstLen).concat(pName);
                         if (ff.copy(srcDir.$(), dstDir.$()) < 0) {
@@ -240,7 +241,13 @@ public class WalUtils {
             }
         }
         dstDir.trimTo(dstLen);
-        copyDefinitionFilesToSequencer(ff, definitionExtension, srcDir, srcLen, dstDir, dstLen);
+        try (Path dstSeqDir = new Path()) {
+            dstSeqDir.of(dstDir).concat(SEQ_DIR);
+            definitionExtension.rebaseDefinitionFiles(ff, srcDir, dstDir, dstSeqDir, newToken);
+        } finally {
+            srcDir.trimTo(srcLen);
+            dstDir.trimTo(dstLen);
+        }
 
         // The clone is a new table, with _txn and _meta just reset, so it needs its own epoch anchor;
         // isRebaseClonedRootFile leaves the source's save point out of the copy. Publish generation zero here, in
@@ -670,41 +677,10 @@ public class WalUtils {
         }
     }
 
-    // The rebased table is a new table: the sequencer copy of the extension's definition records the
-    // definition a table is created with, and this one is created with the definition the source has now,
-    // which the clone copied into its table dir. createSequencerFiles cannot write it, it has no definition
-    // to write it from. Copies from the source table dir, which holds the same files as the clone's.
-    private static void copyDefinitionFilesToSequencer(
-            FilesFacade ff,
-            TableDefinitionExtension definitionExtension,
-            Path srcDir,
-            int srcLen,
-            Path dstDir,
-            int dstLen
-    ) {
-        final ReadOnlyObjList<String> fileNames = definitionExtension.getDefinitionFileNames();
-        try {
-            for (int i = 0, n = fileNames.size(); i < n; i++) {
-                final String fileName = fileNames.getQuick(i);
-                srcDir.trimTo(srcLen).concat(fileName);
-                if (ff.exists(srcDir.$())) {
-                    dstDir.trimTo(dstLen).concat(SEQ_DIR).concat(fileName);
-                    if (ff.copy(srcDir.$(), dstDir.$()) < 0) {
-                        throw CairoException.critical(ff.errno()).put("could not copy table definition file for rebase [from=")
-                                .put(srcDir).put(", to=").put(dstDir).put(']');
-                    }
-                }
-            }
-        } finally {
-            srcDir.trimTo(srcLen);
-            dstDir.trimTo(dstLen);
-        }
-    }
-
     // Whether a top-level file is copied into a rebase clone: every file except the source's work and rebase
-    // files and its save point files, since the clone resets _txn and _meta and needs its own generation-zero
-    // save point (cloneTableDirForRebase), not a copy of the source's.
-    private static boolean isRebaseClonedRootFile(CharSequence name) {
+    // files, its save point files (the clone resets _txn and _meta and needs its own generation-zero save point),
+    // and extension definition files (populated by TableDefinitionExtension.rebaseDefinitionFiles after txn_seq/ exists).
+    private static boolean isRebaseClonedRootFile(CharSequence name, ReadOnlyObjList<String> definitionFileNames) {
         if (Chars.equals(name, TableUtils.TODO_FILE_NAME)
                 || Chars.equals(name, CONVERT_FILE_NAME)
                 || Chars.equals(name, REBASE_NEW_FILE_NAME)
@@ -712,6 +688,11 @@ public class WalUtils {
                 || Chars.equals(name, TableUtils.TXN_SCOREBOARD_FILE_NAME)
                 || Chars.startsWith(name, DurableEpochManifest.FILE_NAME)) {
             return false;
+        }
+        for (int i = 0, n = definitionFileNames.size(); i < n; i++) {
+            if (Chars.equals(name, definitionFileNames.getQuick(i))) {
+                return false;
+            }
         }
         return !Chars.endsWith(name, WAL_PENDING_FS_MARKER);
     }

@@ -173,6 +173,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     // ApplyWal2TableJob sets it when it applies the mat view's TRUNCATE, and drainBaseWal
     // re-derives it when that invalidation never became durable.
     public static final String BASE_MAT_VIEW_REBUILT_REASON = "base materialized view was rebuilt";
+    // The invalidation reason of a live view whose base table applied a custom truncate WAL event.
+    public static final String BASE_TABLE_TRUNCATED_REASON = "base table was truncated";
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(LiveViewRefreshJob.class);
@@ -2853,7 +2855,23 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             .concat(baseToken)
                             .concat(WAL_NAME_BASE).put(walId).slash().put(segmentId);
                     final WalEventCursor eventCursor = WalTxnDetails.openWalEFile(walPath, eventReader, segmentTxn, txn);
-                    if (!WalTxnType.isDataType(eventCursor.getType())) {
+                    final byte eventType = eventCursor.getType();
+                    if (!WalTxnType.isDataType(eventType)) {
+                        final boolean isCustomTruncate = eventType != WalTxnType.TRUNCATE
+                                && engine.getWalTxnTypeHandler().isTruncate(eventType);
+                        if ((eventType == WalTxnType.TRUNCATE && baseToken.isMatView()) || isCustomTruncate) {
+                            if (!instance.isInvalid() && !instance.hasPendingInvalidationReason()) {
+                                LOG.critical().$("live view stopped at an applied base truncate, invalidating [view=")
+                                        .$(instance.getLiveViewToken())
+                                        .$(", base=").$(baseToken)
+                                        .$(", truncateSeqTxn=").$(txn)
+                                        .I$();
+                                instance.setPendingInvalidationReason(
+                                        baseToken.isMatView() ? BASE_MAT_VIEW_REBUILT_REASON : BASE_TABLE_TRUNCATED_REASON
+                                );
+                            }
+                            return;
+                        }
                         // TRUNCATE / DROP PARTITION / UPDATE commit with walId>0 and a
                         // min ts, but no dedup-replaceable rows. Excluding them keeps a
                         // base row removal frozen (o3HeadMissReplay clamps to replayMinTs)
@@ -3314,46 +3332,48 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         .concat(WAL_NAME_BASE).put(walId).slash().put(segmentId);
                 WalEventCursor eventCursor = WalTxnDetails.openWalEFile(walPath, eventReader, segmentTxn, txn);
 
-                if (!WalTxnType.isDataType(eventCursor.getType())) {
-                    if (eventCursor.getType() == WalTxnType.TRUNCATE && baseToken.isMatView()) {
-                        // A mat view's TRUNCATE is never data retirement - it is the rebuild half
-                        // of a full refresh, and the commits above it re-materialise rows this view
-                        // already consumed. ApplyWal2TableJob's TRUNCATE arm invalidates the view
-                        // for exactly that reason, but it is a different worker: this drain walks
-                        // the base's raw sequencer log with no apply gate (unlike drainAppliedBase),
-                        // so walking past the TRUNCATE here would emit those rows a second time -
-                        // over accumulators still holding pre-rebuild state - while the view still
-                        // reports ACTIVE, all before the apply job ever reaches this seqTxn.
+                final byte eventType = eventCursor.getType();
+                if (!WalTxnType.isDataType(eventType)) {
+                    final boolean isCustomTruncate = eventType != WalTxnType.TRUNCATE
+                            && engine.getWalTxnTypeHandler().isTruncate(eventType);
+                    if ((eventType == WalTxnType.TRUNCATE && baseToken.isMatView()) || isCustomTruncate) {
+                        // A mat view's TRUNCATE (or a custom truncate event on any base table) is never
+                        // data retirement - it is the rebuild half of a full refresh/reseed, and commits
+                        // above it re-materialise rows this view already consumed. ApplyWal2TableJob's
+                        // TRUNCATE arm invalidates the view for mat views, but it is a different worker:
+                        // this drain walks the base's raw sequencer log with no apply gate (unlike
+                        // drainAppliedBase), so walking past the truncate here would emit those rows a
+                        // second time - over accumulators still holding pre-rebuild state - while the
+                        // view still reports ACTIVE, all before the apply job ever reaches this seqTxn.
                         //
                         // Stop the walk instead of skipping the commit. Rows drained from commits
-                        // BELOW the TRUNCATE stay valid and are committed by the normal exit path;
+                        // BELOW the truncate stay valid and are committed by the normal exit path;
                         // lastProcessedSeqTxn simply never crosses it. The view keeps serving its
                         // pre-rebuild rows until the apply job applies this same seqTxn and
                         // invalidates it. Until then each cycle re-drains to here and stops, which
                         // is the same benign no-progress hold the apply-lag gate takes.
                         //
                         // Give advanceTo back. It was claimed above before this commit's type was
-                        // known, so leaving it would commit the TRUNCATE as consumed and the next
+                        // known, so leaving it would commit the truncate as consumed and the next
                         // drain would resume ABOVE it - the exact crossing the paragraph above
                         // says never happens, and the rows it would then re-emit are the ones this
                         // arm exists to refuse.
                         advanceTo = advanceToBeforeCommit;
-                        // The apply job invalidates the view BEFORE it applies this TRUNCATE, so a
-                        // TRUNCATE the mat view has applied under a view that is still valid is an
-                        // invalidation that never became durable: its _lv.s write failed, and a
-                        // restart loaded the view valid again. The apply job never revisits an
-                        // applied seqTxn, so this stop would hold the view here for good, busy on
-                        // every pass. Re-derive the invalidation instead; refreshInstance runs it
-                        // outside the refresh latch and persists it.
+                        // If the base has already applied this truncate while the view is still valid
+                        // (either a custom truncate or a mat view TRUNCATE whose invalidation failed to
+                        // persist to _lv.s before a restart), re-derive the invalidation here;
+                        // refreshInstance runs it outside the refresh latch and persists it.
                         if (!instance.isInvalid()
                                 && !instance.hasPendingInvalidationReason()
-                                && isMatViewTruncateApplied(baseToken, txn)) {
-                            LOG.critical().$("live view stopped at a materialized view TRUNCATE its base already applied, invalidating [view=")
+                                && isBaseTruncateApplied(baseToken, txn)) {
+                            LOG.critical().$("live view stopped at a base truncate its base already applied, invalidating [view=")
                                     .$(instance.getLiveViewToken())
                                     .$(", base=").$(baseToken)
                                     .$(", truncateSeqTxn=").$(txn)
                                     .I$();
-                            instance.setPendingInvalidationReason(BASE_MAT_VIEW_REBUILT_REASON);
+                            instance.setPendingInvalidationReason(
+                                    baseToken.isMatView() ? BASE_MAT_VIEW_REBUILT_REASON : BASE_TABLE_TRUNCATED_REASON
+                            );
                         }
                         break;
                     }
@@ -4985,20 +5005,20 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
-     * Whether the materialized view {@code baseToken} has applied {@code truncateSeqTxn}. The
+     * Whether the base table or materialized view {@code baseToken} has applied {@code truncateSeqTxn}. The
      * tracker's writer txn can trail the durable {@code _txn}, and it reads -1 until an apply
-     * warms it - the state a restart leaves a mat view in that has nothing new to apply - so a
+     * warms it - the state a restart leaves a table in that has nothing new to apply - so a
      * miss is confirmed against the table. A read that fails answers false: the caller then keeps
      * the stop it takes anyway and asks again on its next pass.
      */
-    private boolean isMatViewTruncateApplied(TableToken baseToken, long truncateSeqTxn) {
+    private boolean isBaseTruncateApplied(TableToken baseToken, long truncateSeqTxn) {
         if (engine.getTableSequencerAPI().getTxnTracker(baseToken).getWriterTxn() >= truncateSeqTxn) {
             return true;
         }
         try (TableReader reader = engine.getReader(baseToken)) {
             return reader.getSeqTxn() >= truncateSeqTxn;
         } catch (CairoException e) {
-            LOG.info().$("could not read the applied seqTxn of a live view's base materialized view [base=")
+            LOG.info().$("could not read the applied seqTxn of a live view's base table [base=")
                     .$(baseToken)
                     .$(", truncateSeqTxn=").$(truncateSeqTxn)
                     .$(", msg=").$safe(e.getFlyweightMessage())

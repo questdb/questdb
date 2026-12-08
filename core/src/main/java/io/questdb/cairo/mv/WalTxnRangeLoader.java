@@ -31,6 +31,7 @@ import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalTxnType;
+import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.DirectLongList;
@@ -89,7 +90,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
             // from the transaction log when it's in V2 format.
             tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken);
             int rootLen = tempPath.size();
-            loadTransactionDetailsFromWalE(tempPath, rootLen, transactionLogCursor, intervals, txnLo, txnHi);
+            loadTransactionDetailsFromWalE(tempPath, rootLen, transactionLogCursor, engine.getWalTxnTypeHandler(), intervals, txnLo, txnHi);
         }
     }
 
@@ -97,6 +98,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
             Path tempPath,
             int rootLen,
             TransactionLogCursor transactionLogCursor,
+            WalTxnTypeHandler walTxnTypeHandler,
             LongList intervals,
             long txnLo,
             long txnHi
@@ -146,15 +148,17 @@ public class WalTxnRangeLoader implements QuietCloseable {
                             lastSegmentTxn = segmentTxn;
                         }
 
-                        if (!WalTxnType.isDataType(walEventCursor.getType())) {
-                            // Skip non-inserts for interval computation, but flag a TRUNCATE: it carries
-                            // no data interval yet is an invalidating barrier for an incremental mat-view
-                            // refresh. The caller must not advance the refresh base txn past a truncate.
-                            // Scoped to TRUNCATE only for now: DROP/DETACH PARTITION and rows-affected
-                            // UPDATE also delete base rows and likewise commit as non-data SQL txns the
-                            // interval scan skips, so they share the same gap-skip loss class. Treating any
-                            // invalidating non-data txn in the gap as a barrier is a tracked follow-up.
-                            if (walEventCursor.getType() == WalTxnType.TRUNCATE) {
+                        final byte walTxnType = walEventCursor.getType();
+                        if (!WalTxnType.isDataType(walTxnType)) {
+                            // Skip non-inserts for interval computation, but flag a TRUNCATE (or custom
+                            // truncate event): it carries no data interval yet is an invalidating barrier
+                            // for an incremental mat-view refresh. The caller must not advance the refresh
+                            // base txn past a truncate. Scoped to TRUNCATE/custom truncate only for now:
+                            // DROP/DETACH PARTITION and rows-affected UPDATE also delete base rows and
+                            // likewise commit as non-data SQL txns the interval scan skips, so they share
+                            // the same gap-skip loss class. Treating any invalidating non-data txn in the
+                            // gap as a barrier is a tracked follow-up.
+                            if (walTxnType == WalTxnType.TRUNCATE || walTxnTypeHandler.isTruncate(walTxnType)) {
                                 hasTruncate = true;
                             }
                             continue;

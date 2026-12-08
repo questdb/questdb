@@ -28,4 +28,14 @@ import io.questdb.cairo.TableWriter;
 
 public interface WalTxnTypeHandler {
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
+
+    /**
+     * Returns whether a downstream/custom WAL transaction type (for example in
+     * {@link WalTxnType#isDownstreamType(byte)}) acts as a table-truncation barrier for
+     * incremental view maintenance. Built-in {@link WalTxnType#TRUNCATE} is handled directly
+     * by the engine and does not rely on this hook.
+     */
+    default boolean isTruncate(byte walTxnType) {
+        return false;
+    }
 }

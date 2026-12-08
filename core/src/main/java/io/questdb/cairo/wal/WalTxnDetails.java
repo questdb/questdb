@@ -27,6 +27,8 @@ package io.questdb.cairo.wal;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MapWriter;
+import io.questdb.cairo.TableDefinitionExtension;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterSegmentCopyInfo;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
@@ -46,6 +48,7 @@ import io.questdb.std.Vect;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.wal.WalTxnType.NONE;
@@ -325,6 +328,32 @@ public class WalTxnDetails implements QuietCloseable {
             boolean isCommitDedupMode,
             @Nullable WalBlockBudget budget
     ) {
+        return calculateInsertTransactionBlock(
+                seqTxn,
+                pressureControl,
+                maxBlockRecordCount,
+                inOrderMinTimestamp,
+                isCommitDedupMode,
+                budget,
+                TableDefinitionExtension.NONE,
+                null
+        );
+    }
+
+    /**
+     * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean, WalBlockBudget)},
+     * and also ends the block at remote data epoch/order/duplicate boundaries using {@code definitionExtension}.
+     */
+    public int calculateInsertTransactionBlock(
+            long seqTxn,
+            TableWriterPressureControl pressureControl,
+            long maxBlockRecordCount,
+            long inOrderMinTimestamp,
+            boolean isCommitDedupMode,
+            @Nullable WalBlockBudget budget,
+            @NotNull TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken
+    ) {
         int blockSize = 1;
         isLastBlockCutByRowLimit = false;
         long lastSeqTxn = getLastSeqTxn();
@@ -349,9 +378,35 @@ public class WalTxnDetails implements QuietCloseable {
         // txns before it. Once false, it stays false for the rest of the block.
         boolean isSortFree = !isCommitDedupMode && getTxnInOrder(seqTxn);
         final long firstWalSegment = getWalSegment(seqTxn);
+        boolean hasRemoteEpoch = getWalTxnType(seqTxn) == WalTxnType.REMOTE_DATA;
+        long blockRemoteEpoch = hasRemoteEpoch ? getMatViewRefreshTimestamp(seqTxn) : 0;
+        long blockMaxSourceTxn = hasRemoteEpoch ? getMatViewRefreshTxn(seqTxn) : -1;
 
         if (getCommitToTimestamp(seqTxn) != FORCE_FULL_COMMIT && getDedupMode(seqTxn) != WAL_DEDUP_MODE_REPLACE_RANGE) {
             for (long nextTxn = seqTxn + 1; nextTxn <= lastSeqTxn; nextTxn++) {
+                final boolean isNextRemoteData = getWalTxnType(nextTxn) == WalTxnType.REMOTE_DATA;
+                long nextRemoteEpoch = 0;
+                long nextRemoteSourceTxn = -1;
+                if (isNextRemoteData) {
+                    nextRemoteEpoch = getMatViewRefreshTimestamp(nextTxn);
+                    nextRemoteSourceTxn = getMatViewRefreshTxn(nextTxn);
+                    if (hasRemoteEpoch && nextRemoteEpoch != blockRemoteEpoch) {
+                        break;
+                    }
+                    if (nextRemoteSourceTxn >= 0) {
+                        if (blockMaxSourceTxn >= 0 && nextRemoteSourceTxn <= blockMaxSourceTxn) {
+                            break;
+                        }
+                        if (blockMaxSourceTxn <= 0
+                                && tableToken != null
+                                && definitionExtension.isRemoteSourceTxnAlreadyApplied(tableToken, nextRemoteEpoch, nextRemoteSourceTxn)) {
+                            break;
+                        }
+                    } else if (blockMaxSourceTxn >= 0) {
+                        break;
+                    }
+                }
+
                 long nextBlockMinTs = Math.min(blockMinTs, getMinTimestamp(nextTxn));
                 long nextBlockMaxTs = Math.max(blockMaxTs, getMaxTimestamp(nextTxn));
                 isSortFree = isSortFree
@@ -404,6 +459,13 @@ public class WalTxnDetails implements QuietCloseable {
                 if (getDedupMode(nextTxn) == WAL_DEDUP_MODE_REPLACE_RANGE) {
                     // If there is a deduplication mode, we need to commit the transaction one by one
                     break;
+                }
+                if (isNextRemoteData) {
+                    hasRemoteEpoch = true;
+                    blockRemoteEpoch = nextRemoteEpoch;
+                    if (nextRemoteSourceTxn >= 0) {
+                        blockMaxSourceTxn = nextRemoteSourceTxn;
+                    }
                 }
                 blockSize++;
             }

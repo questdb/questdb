@@ -233,8 +233,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     break;
                 }
 
-                // If the future transaction is a replace range operation
-                if (dedupModeOf(futureTypeAndFlags) == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
+                // If the future transaction is a replace range operation.
+                // Exclude REMOTE_DATA: a future REMOTE_DATA replace-range txn may itself be
+                // skipped as an already-applied duplicate, so letting it skip earlier txns
+                // would silently drop data.
+                if (futureType != REMOTE_DATA && dedupModeOf(futureTypeAndFlags) == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
                     long futureRangeTsLo = walTxnDetails.getReplaceRangeTsLow(futureSeqTxn);
                     long futureRangeTsHi = walTxnDetails.getReplaceRangeTsHi(futureSeqTxn);
 
@@ -921,30 +924,33 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             case LIVE_VIEW_DATA:
             case REMOTE_DATA:
                 TableToken tableToken = writer.getTableToken();
-                if (walTxnType == REMOTE_DATA
+                final boolean isDuplicateRemoteTxn = walTxnType == REMOTE_DATA
                         && engine.getTableDefinitionExtension().isRemoteSourceTxnAlreadyApplied(
                         tableToken,
                         txnDetails.getMatViewRefreshTimestamp(seqTxn),
                         txnDetails.getMatViewRefreshTxn(seqTxn)
-                )) {
-                    if (writer.trySkipWalTransactions(seqTxn, 1)) {
-                        lastCommittedRows = 0;
-                        return 1;
-                    }
-                }
+                );
                 walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, txnDetails.getMinTimestamp(seqTxn), txnDetails.getMaxTimestamp(seqTxn));
-                long skipTxnCount = 0;
-                // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
-                if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
-                    skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
-                    if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
-                        skipTxnCount = 0;
-                    }
-                }
-                // Ask TableWriter to skip applying transactions entirely when possible
                 boolean skipped = false;
-                if (skipTxnCount > 0) {
-                    skipped = writer.trySkipWalTransactions(seqTxn, skipTxnCount);
+                if (isDuplicateRemoteTxn) {
+                    if (writer.hasWalLag()) {
+                        writer.commitWalLag(pressureControl);
+                    }
+                    skipped = writer.trySkipWalTransactions(seqTxn, 1);
+                    assert skipped;
+                } else {
+                    long skipTxnCount = 0;
+                    // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
+                    if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
+                        skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
+                        if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
+                            skipTxnCount = 0;
+                        }
+                    }
+                    // Ask TableWriter to skip applying transactions entirely when possible
+                    if (skipTxnCount > 0) {
+                        skipped = writer.trySkipWalTransactions(seqTxn, skipTxnCount);
+                    }
                 }
 
                 // Cannot skip, possibly there are rows in LAG that need to be committed
@@ -971,7 +977,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     long commitPhRowCount = s == lastCommittedSeqTxn ? totalPhysicalRowCount : 0;
                     metrics.addApplyRowsWritten(walRowCount, commitPhRowCount, latency);
                     walTelemetryFacade.store(WAL_TXN_DATA_APPLIED, writer.getTableToken(), walId, s, walRowCount, commitPhRowCount, latency, txnDetails.getMinTimestamp(s), txnDetails.getMaxTimestamp(s));
-                    lastCommittedRows += walRowCount;
+                    if (!isDuplicateRemoteTxn) {
+                        lastCommittedRows += walRowCount;
+                    }
                     if (s > pendingFloorSeqTxn) {
                         pendingRowsProcessed += walRowCount;
                     }
@@ -1024,16 +1032,34 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // LV state, so doRun drops LV notifications and this global apply job never advances
                 // LV state itself; LV WAL is never replicated either.
 
-                for (long s = lastCommittedSeqTxn; s >= seqTxn; s--) {
-                    if (txnDetails.getWalTxnType(s) == REMOTE_DATA && txnDetails.getMatViewRefreshTxn(s) >= 0) {
+                if (!skipped) {
+                    long bestLocalSeqTxn = -1;
+                    long bestSourceEpoch = Long.MIN_VALUE;
+                    long bestSourceTxn = -1;
+                    final long durableEndSeqTxn = Math.min(lastCommittedSeqTxn, writer.getSeqTxn());
+                    for (long s = seqTxn; s <= durableEndSeqTxn; s++) {
+                        if (txnDetails.getWalTxnType(s) == REMOTE_DATA) {
+                            final long sourceTxn = txnDetails.getMatViewRefreshTxn(s);
+                            if (sourceTxn >= 0) {
+                                final long sourceEpoch = txnDetails.getMatViewRefreshTimestamp(s);
+                                if (bestLocalSeqTxn < 0
+                                        || sourceEpoch > bestSourceEpoch
+                                        || (sourceEpoch == bestSourceEpoch && sourceTxn >= bestSourceTxn)) {
+                                    bestLocalSeqTxn = s;
+                                    bestSourceEpoch = sourceEpoch;
+                                    bestSourceTxn = sourceTxn;
+                                }
+                            }
+                        }
+                    }
+                    if (bestLocalSeqTxn >= 0) {
                         engine.getTableDefinitionExtension().onRemoteSourceTxnApplied(
                                 writer.getTableToken(),
-                                s,
-                                txnDetails.getMatViewRefreshTimestamp(s),
-                                txnDetails.getMatViewRefreshTxn(s),
+                                bestLocalSeqTxn,
+                                bestSourceEpoch,
+                                bestSourceTxn,
                                 writer.getFlushCommitMode()
                         );
-                        break;
                     }
                 }
 

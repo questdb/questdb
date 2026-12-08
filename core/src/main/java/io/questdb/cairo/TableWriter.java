@@ -2379,6 +2379,147 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         checkDebugInvariants("walCommit");
     }
 
+    public void commitWalLag(TableWriterPressureControl pressureControl) {
+        if (!hasWalLag()) {
+            return;
+        }
+        checkDistressed();
+        if (hasO3() || columnVersionWriter.hasChanges()) {
+            distressed = true;
+            throw CairoException.critical(0).put("cannot process WAL while in transaction");
+        }
+        assert this.dedupMode == WalUtils.WAL_DEDUP_MODE_DEFAULT;
+
+        physicallyWrittenRowsSinceLastCommit.reset();
+        o3MergeCopiedRows.reset();
+        o3MergeTouchedRows.reset();
+        o3RewriteCopiedRows.reset();
+        o3RewriteTouchedRows.reset();
+        dedupRowsRemovedSinceLastCommit.reset();
+        hasTtlEvictedPartitionsSinceLastCommit = false;
+        o3ErrorCount.set(0);
+
+        final long wallClockMicros = configuration.getMicrosecondClock().getTicks();
+        final long initialCommittedRowCount = txWriter.getRowCount();
+        final long lagEndSeqTxn = txWriter.getSeqTxn() + txWriter.getLagTxnCount();
+        final long walLagRowCount = txWriter.getLagRowCount();
+
+        if (walLagRowCount == 0) {
+            if (txWriter.getRowCount() == 0 && txWriter.getPartitionCount() == 1 && txWriter.getPartitionSize(0) == 0) {
+                txWriter.setMaxTimestamp(Long.MIN_VALUE);
+                lastPartitionTimestamp = Long.MIN_VALUE;
+                closeActivePartition(false);
+                partitionTimestampHi = Long.MIN_VALUE;
+                final long partitionTimestamp = txWriter.getPartitionTimestampByIndex(0);
+                final long partitionNameTxn = txWriter.getPartitionNameTxnByRawIndex(0);
+                removeAttachedPartitionsTracked(partitionTimestamp);
+                safeDeletePartitionDir(partitionTimestamp, partitionNameTxn);
+                txWriter.finishPartitionSizeUpdate();
+            }
+            finishO3Append(0);
+        } else {
+            txWriter.beginPartitionSizeUpdate();
+            try {
+                walApplySeqTxn = lagEndSeqTxn;
+                if (isLastPartitionClosed()) {
+                    openPartition(txWriter.getLastPartitionTimestamp(), txWriter.getTransientRowCount() + walLagRowCount);
+                }
+                lastPartitionTimestamp = txWriter.getPartitionTimestampByTimestamp(partitionTimestampHi);
+                initDeltaPartitions(txWriter.getLagMinTimestamp(), txWriter.getLagMaxTimestamp());
+                final long initialPartitionTimestampHi = partitionTimestampHi;
+                try {
+                    final boolean noLag = isLastPartitionAppendBlocked()
+                            || (txWriter.getRowCount() == 0 && metadata.getTableFormat() == TableUtils.TABLE_FORMAT_PARQUET)
+                            || isMergeAppendTable()
+                            || isLastPartitionReadOnly()
+                            || timestampRangeOverlapsDeltaActivePartition(txWriter.getLagMinTimestamp(), txWriter.getLagMaxTimestamp());
+                    if (noLag || applyFromWalLagToLastPartition(Long.MAX_VALUE, false) == Long.MIN_VALUE) {
+                        final long timestampMemorySize = walLagRowCount << 4;
+                        o3TimestampMem.jumpTo(timestampMemorySize);
+                        o3TimestampMemCpy.jumpTo(timestampMemorySize);
+
+                        final int timestampIndex = metadata.getTimestampIndex();
+                        final MemoryMA timestampColumn = columns.get(getPrimaryColumnIndex(timestampIndex));
+                        final long tsLagOffset = txWriter.getTransientRowCount() << 3;
+                        final long tsLagSize = walLagRowCount << 3;
+                        long timestampAddr = o3TimestampMem.getAddress();
+                        long totalUncommitted = walLagRowCount;
+
+                        final long tsLagBufferAddr = mapAppendColumnBuffer(timestampColumn, tsLagOffset, tsLagSize, false);
+                        try {
+                            final long rowCount = Vect.radixSortABLongIndexAsc(
+                                    Math.abs(tsLagBufferAddr),
+                                    walLagRowCount,
+                                    timestampAddr,
+                                    0,
+                                    timestampAddr,
+                                    o3TimestampMemCpy.addressOf(0),
+                                    txWriter.getLagMinTimestamp(),
+                                    txWriter.getLagMaxTimestamp()
+                            );
+                            assert rowCount == totalUncommitted : "radix sort error, result: " + rowCount + " expected " + totalUncommitted;
+                        } finally {
+                            mapAppendColumnBufferRelease(tsLagBufferAddr, tsLagOffset, tsLagSize);
+                        }
+
+                        o3Columns = o3MemColumns1;
+                        if (isCommitDedupMode()) {
+                            o3TimestampMemCpy.jumpTo(totalUncommitted * TIMESTAMP_MERGE_ENTRY_BYTES);
+                            o3TimestampMem.jumpTo(totalUncommitted * TIMESTAMP_MERGE_ENTRY_BYTES);
+                            final long dedupTimestampAddr = o3TimestampMem.getAddress();
+                            final long deduplicatedRowCount = deduplicateSortedIndex(
+                                    totalUncommitted,
+                                    timestampAddr,
+                                    dedupTimestampAddr,
+                                    o3TimestampMemCpy.addressOf(0),
+                                    walLagRowCount
+                            );
+                            if (deduplicatedRowCount > 0) {
+                                timestampAddr = dedupTimestampAddr;
+                                totalUncommitted = deduplicatedRowCount;
+                            }
+                        }
+
+                        dispatchColumnTasks(timestampAddr, totalUncommitted, walLagRowCount, 0, 0, cthMergeWalColumnWithLag);
+                        swapO3ColumnsExcept(timestampIndex);
+                        o3Columns = o3MemColumns1;
+                        processWalCommitFinishApply(0, timestampAddr, 0, totalUncommitted, pressureControl, true, initialPartitionTimestampHi);
+                    }
+                } finally {
+                    finishO3Append(0);
+                    o3Columns = o3MemColumns1;
+                }
+            } catch (CairoException e) {
+                if (e.isOutOfMemory()) {
+                    distressed = true;
+                }
+                throw e;
+            } finally {
+                walApplySeqTxn = -1;
+                if (memColumnShifted) {
+                    clearMemColumnShifts();
+                }
+            }
+        }
+
+        assert txWriter.getLagRowCount() == 0;
+        txWriter.setSeqTxn(lagEndSeqTxn);
+        txWriter.setLagTxnCount(0);
+        txWriter.setLagOrdered(true);
+        txWriter.setLagMinTimestamp(Long.MAX_VALUE);
+        txWriter.setLagMaxTimestamp(Long.MIN_VALUE);
+
+        commit00(effectiveCommitMode);
+        if (compositeFrameCache != null) {
+            compositeFrameCache.certify(txWriter, txWriter.getTxn(), !hasIndexedColumn());
+        }
+        lastWalCommitTimestampMicros = wallClockMicros;
+        housekeep(wallClockMicros);
+        shrinkO3Mem();
+        tableWriterMetrics().addCommittedRows(txWriter.getRowCount() - initialCommittedRowCount);
+        checkDebugInvariants("commitWalLag");
+    }
+
     /**
      * Swaps in a Parquet partition compacted off a {@link TableReader} snapshot, holding this writer only for the
      * metadata-only swap.
@@ -4308,6 +4449,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      */
     public boolean hasTtlEvictedPartitionsSinceLastCommit() {
         return hasTtlEvictedPartitionsSinceLastCommit;
+    }
+
+    public boolean hasWalLag() {
+        return txWriter.getLagRowCount() > 0 || txWriter.getLagTxnCount() > 0;
     }
 
     @Override
@@ -6291,6 +6436,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // Apply symbol changes for symbol columns to keep the
             // symbol indexes same as if the transactions were applied.
             int addedSymbols = 0;
+            long skippedRows = 0;
             for (long seqTxn = seqTxnLo, n = seqTxnLo + skipTxnCount; seqTxn < n; seqTxn++) {
 
                 long segLo = walTxnDetails.getSegmentRowLo(seqTxn);
@@ -6299,6 +6445,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // Some very rare commits can be empty, where the rows are cancelled
                 // even with symbol changes, skip them
                 if (segHi > segLo) {
+                    skippedRows += segHi - segLo;
                     SymbolMapDiffCursor symbolMapDiffCursor = walTxnDetails.getWalSymbolDiffCursor(seqTxn);
                     if (symbolMapDiffCursor != null) {
                         SymbolMapDiff symbolMapDiff;
@@ -6343,6 +6490,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .I$();
 
             commitSeqTxn(seqTxnLo + skipTxnCount - 1);
+            walTxnDetails.setIncrementRowsCommitted(skippedRows);
             return true;
         }
         return false;
@@ -8038,7 +8186,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 getWalMaxBlockRows(),
                 inOrderMinTimestamp,
                 isCommitDedupMode(),
-                maxBlockBytes > 0 ? walBlockBudget.of(maxBlockBytes) : null
+                maxBlockBytes > 0 ? walBlockBudget.of(maxBlockBytes) : null,
+                engine.getTableDefinitionExtension(),
+                tableToken
         );
         // Cap a multi-transaction block before the first future transaction that may touch a
         // delta-active partition, so that transaction starts its own size-1 apply.
@@ -9924,7 +10074,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             final int shl = ColumnType.pow2SizeOf(columnType);
             destMem.jumpTo(mergeCount << shl);
-            final long srcMapped = mappedMem.addressOf(mappedRowLo << shl) - (mappedRowLo << shl);
+            final long srcMapped = mappedRowHi > mappedRowLo ? mappedMem.addressOf(mappedRowLo << shl) - (mappedRowLo << shl) : 0;
             long lagMemOffset = lagRows > 0 ? (txWriter.getTransientRowCount() - getColumnTop(columnIndex)) << shl : 0;
             long lagAddr = mapAppendColumnBuffer(lagMem, lagMemOffset, lagRows << shl, false);
             try {
@@ -9939,7 +10089,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             .put(", lagRows=").put(lagRows)
                             .put(']');
                 }
-                if (srcMapped == 0) {
+                if (srcMapped == 0 && mappedRowHi > mappedRowLo) {
                     throw CairoException.critical(0)
                             .put("cannot sort WAL data, rows are missing [table").put(tableToken.getTableName())
                             .put(", column=").put(getColumnNameSafe(columnIndex))
@@ -10020,10 +10170,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
 
-            final long srcMappedDataAddr = o3dataMem.addressOf(0);
-            final long srcMappedAuxAddr = o3auxMem.addressOf(0);
+            final long srcMappedDataAddr = mappedRowHi > mappedRowLo ? o3dataMem.addressOf(0) : 0;
+            final long srcMappedAuxAddr = mappedRowHi > mappedRowLo ? o3auxMem.addressOf(0) : 0;
 
-            final long src1DataSize = columnTypeDriver.getDataVectorSize(srcMappedAuxAddr, mappedRowLo, mappedRowHi - 1);
+            final long src1DataSize = mappedRowHi > mappedRowLo
+                    ? columnTypeDriver.getDataVectorSize(srcMappedAuxAddr, mappedRowLo, mappedRowHi - 1)
+                    : 0;
             assert o3dataMem.size() >= src1DataSize;
             final long lagAuxOffset = lagRows > 0 ? columnTypeDriver.getAuxVectorOffset(txWriter.getTransientRowCount() - getColumnTop(columnIndex)) : 0;
             final long lagAuxSize = columnTypeDriver.getAuxVectorSize(lagRows);
@@ -16964,6 +17116,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         byte dedupMode = walTxnDetails.getDedupMode(seqTxn);
         long replaceRangeTsLo = walTxnDetails.getReplaceRangeTsLow(seqTxn);
         long replaceRangeTsHi = walTxnDetails.getReplaceRangeTsHi(seqTxn);
+        if (walTxnDetails.getWalTxnType(seqTxn) == WalTxnType.REMOTE_DATA && walTxnDetails.getMatViewRefreshTxn(seqTxn) >= 0) {
+            commitToTimestamp = WalTxnDetails.FORCE_FULL_COMMIT;
+        }
 
         LogRecord logLine = LOG.info();
         logLine.$("processing WAL [path=").$substr(pathRootSize, walPath)
