@@ -64,15 +64,21 @@ import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class MatViewsFunctionFactory implements FunctionFactory {
     private static final Log LOG = LogFactory.getLog(MatViewsFunctionFactory.class);
+    @TestOnly
+    private static volatile Runnable onBucketSamplerCreatedForTesting;
 
     public static String getIntervalUnit(char unit) {
         return switch (unit) {
@@ -84,6 +90,16 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             case 'M' -> "MONTH";
             default -> null;
         };
+    }
+
+    /**
+     * Test seam: runs whenever {@code ViewsListCursor} invokes
+     * {@link MatViewBackfillValidator#createBucketSampler(MatViewDefinition)}.
+     * Persistent: fires on every sampler allocation until reset to {@code null}.
+     */
+    @TestOnly
+    public static void setOnBucketSamplerCreatedForTesting(@Nullable Runnable listener) {
+        onBucketSamplerCreatedForTesting = listener;
     }
 
     @Override
@@ -194,7 +210,20 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             private final BlockFileReader viewStateFileReader;
             private final MatViewStateReader viewStateReader = new MatViewStateReader();
             private final ObjList<TableToken> viewTokens = new ObjList<>();
-            // Sampler reused across rows when the sampling interval/unit AND
+            // max(base_ts) memoized per base table keyed by (base token, base writer txn) so
+            // interleaved views sharing a base table open the base reader at most once per
+            // distinct base table per pass. Lazily allocated on first REFRESH LIMIT view.
+            // baseMaxTsSlots maps baseTableToken -> even index into baseMaxTsEntries, where
+            // [slot] = lastAppliedBaseTxn and [slot + 1] = baseMaxTs (Long.MIN_VALUE means
+            // empty or unreadable base).
+            private LongList baseMaxTsEntries;
+            private ObjIntHashMap<TableToken> baseMaxTsSlots;
+            // Period grid sampler reused across rows of views with the same PERIOD LENGTH; backfill_max_ts sets its
+            // start from each view's definition. Its grid is in microseconds whatever the base table's driver.
+            private int cachedPeriodLength;
+            private char cachedPeriodLengthUnit;
+            private TimestampSampler cachedPeriodSampler;
+            // Sampler reused across rows when the sampling interval/unit, timezone, offset, AND
             // the base timestamp driver all match the previous view. Driver
             // must be in the key because TimestampSampler is driver-bound:
             // a MICROS sampler returned for view A would mis-round NANOS
@@ -205,17 +234,6 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             private long cachedSamplerInterval = Long.MIN_VALUE;
             private TimeZoneRules cachedSamplerTzRules;
             private char cachedSamplerUnit;
-            // max(base_ts) memoized across rows keyed by (base token, base writer txn) so
-            // many views sharing a base table open the base reader once per cursor pass
-            // instead of once per row. Long.MIN_VALUE means empty/unreadable base.
-            private long cachedBaseMaxTs = Long.MIN_VALUE;
-            private TableToken cachedBaseMaxTsToken;
-            private long cachedBaseMaxTsTxn = Long.MIN_VALUE;
-            // Period grid sampler reused across rows of views with the same PERIOD LENGTH; backfill_max_ts sets its
-            // start from each view's definition. Its grid is in microseconds whatever the base table's driver.
-            private int cachedPeriodLength;
-            private char cachedPeriodLengthUnit;
-            private TimestampSampler cachedPeriodSampler;
             private SqlExecutionCircuitBreaker circuitBreaker;
             private SqlExecutionContext executionContext;
             private SecurityContext securityContext;
@@ -231,6 +249,7 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             public void close() {
                 Misc.free(path);
                 Misc.free(viewStateFileReader);
+                clearBaseMaxTsCache();
             }
 
             @Override
@@ -343,39 +362,51 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         // column. LONG_NULL stays LONG_NULL. The helper takes the loaded
                         // mat-view state (may be null when the engine has not hydrated
                         // it) so its bound clamps to the last refresh tick's anchor.
-                        // Reuse the sampler across rows whose sampling matches.
-                        // Driver identity is part of the key because samplers are
-                        // driver-bound -- see field comment for the MICROS/NANOS
-                        // mis-rounding hazard.
-                        // Time zone + fixed offset are part of the key: createBucketSampler bakes the
-                        // tz-aware grid in, so two views with the same (driver, interval, unit) but
-                        // different alignment must not share a sampler.
-                        if (cachedSampler == null
-                                || cachedSamplerDriver != viewDefinition.getBaseTableTimestampDriver()
-                                || cachedSamplerInterval != viewDefinition.getSamplingInterval()
-                                || cachedSamplerUnit != viewDefinition.getSamplingIntervalUnit()
-                                || cachedSamplerTzRules != viewDefinition.getTzRules()
-                                || cachedSamplerFixedOffset != viewDefinition.getFixedOffset()) {
-                            cachedSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
-                            cachedSamplerDriver = viewDefinition.getBaseTableTimestampDriver();
-                            cachedSamplerInterval = viewDefinition.getSamplingInterval();
-                            cachedSamplerUnit = viewDefinition.getSamplingIntervalUnit();
-                            cachedSamplerTzRules = viewDefinition.getTzRules();
-                            cachedSamplerFixedOffset = viewDefinition.getFixedOffset();
+                        // Only needed when a frozen-zone cutoff could exist; skip sampler
+                        // allocation, reader open, and cache allocation entirely when there
+                        // is no REFRESH LIMIT or the escape hatch is on.
+                        boolean isFrozenZonePossible = refreshLimitHoursOrMonths != 0
+                                && !configuration.isMatViewRefreshLimitWallClockEnabled();
+                        if (isFrozenZonePossible) {
+                            // Reuse the sampler across rows whose sampling matches.
+                            // Driver identity is part of the key because samplers are
+                            // driver-bound -- see field comment for the MICROS/NANOS
+                            // mis-rounding hazard.
+                            // Time zone + fixed offset are part of the key: createBucketSampler bakes the
+                            // tz-aware grid in, so two views with the same (driver, interval, unit) but
+                            // different alignment must not share a sampler.
+                            if (cachedSampler == null
+                                    || cachedSamplerDriver != viewDefinition.getBaseTableTimestampDriver()
+                                    || cachedSamplerInterval != viewDefinition.getSamplingInterval()
+                                    || cachedSamplerUnit != viewDefinition.getSamplingIntervalUnit()
+                                    || cachedSamplerTzRules != viewDefinition.getTzRules()
+                                    || cachedSamplerFixedOffset != viewDefinition.getFixedOffset()) {
+                                cachedSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+                                final Runnable listener = onBucketSamplerCreatedForTesting;
+                                if (listener != null) {
+                                    listener.run();
+                                }
+                                cachedSamplerDriver = viewDefinition.getBaseTableTimestampDriver();
+                                cachedSamplerInterval = viewDefinition.getSamplingInterval();
+                                cachedSamplerUnit = viewDefinition.getSamplingIntervalUnit();
+                                cachedSamplerTzRules = viewDefinition.getTzRules();
+                                cachedSamplerFixedOffset = viewDefinition.getFixedOffset();
+                            }
+                            isFrozenZonePossible = cachedSampler != null;
                         }
                         // Resolve max(base_ts) once per (base token, txn) and reuse it for
                         // every view on that base table, so the cursor opens at most one base
                         // reader per distinct base table per pass rather than one per row.
-                        // Only needed when a frozen-zone cutoff could exist; skip the reader
-                        // open (and the cache) entirely when there is no REFRESH LIMIT or the
-                        // escape-hatch is on.
-                        final boolean isFrozenZonePossible = cachedSampler != null
-                                && refreshLimitHoursOrMonths != 0
-                                && !configuration.isMatViewRefreshLimitWallClockEnabled();
                         long baseMaxTs = Long.MIN_VALUE;
                         if (isFrozenZonePossible && baseTableToken != null) {
-                            if (baseTableToken == cachedBaseMaxTsToken && lastAppliedBaseTxn == cachedBaseMaxTsTxn) {
-                                baseMaxTs = cachedBaseMaxTs;
+                            if (baseMaxTsSlots == null) {
+                                baseMaxTsSlots = new ObjIntHashMap<>(16, 0.5, -1);
+                                baseMaxTsEntries = new LongList(32);
+                            }
+                            final int keyIdx = baseMaxTsSlots.keyIndex(baseTableToken);
+                            final int slot = keyIdx < 0 ? baseMaxTsSlots.valueAt(keyIdx) : -1;
+                            if (slot >= 0 && baseMaxTsEntries.getQuick(slot) == lastAppliedBaseTxn) {
+                                baseMaxTs = baseMaxTsEntries.getQuick(slot + 1);
                             } else {
                                 try (TableReader baseReader = engine.getReader(baseTableToken)) {
                                     baseMaxTs = baseReader.getMaxTimestamp();
@@ -389,9 +420,14 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                                             .$(", reason=").$safe(e.getMessage())
                                             .I$();
                                 }
-                                cachedBaseMaxTsToken = baseTableToken;
-                                cachedBaseMaxTsTxn = lastAppliedBaseTxn;
-                                cachedBaseMaxTs = baseMaxTs;
+                                if (slot >= 0) {
+                                    baseMaxTsEntries.setQuick(slot, lastAppliedBaseTxn);
+                                    baseMaxTsEntries.setQuick(slot + 1, baseMaxTs);
+                                } else {
+                                    final int newSlot = baseMaxTsEntries.size();
+                                    baseMaxTsEntries.add(lastAppliedBaseTxn, baseMaxTs);
+                                    baseMaxTsSlots.putAt(keyIdx, baseTableToken, newSlot);
+                                }
                             }
                         }
                         TimestampSampler periodSampler = null;
@@ -466,9 +502,14 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                 // The cache key already captures freshness (the base writer txn is re-read live
                 // each pass), so this is not required for correctness today, but resetting here
                 // removes the dependency on that reasoning if the key ever changes.
-                cachedBaseMaxTsToken = null;
-                cachedBaseMaxTsTxn = Long.MIN_VALUE;
-                cachedBaseMaxTs = Long.MIN_VALUE;
+                clearBaseMaxTsCache();
+            }
+
+            private void clearBaseMaxTsCache() {
+                if (baseMaxTsSlots != null) {
+                    baseMaxTsSlots.clear();
+                    baseMaxTsEntries.clear();
+                }
             }
 
             /**
