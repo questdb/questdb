@@ -87,7 +87,6 @@ import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
-import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Mutable;
@@ -226,11 +225,11 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
-     * Returns the names of the tables the bound SELECT of a view definition reads every column of, which
-     * {@link #markWildcardReads} found, see {@link WildcardReads}. A view records {@code *} as the columns of each.
+     * Returns the scans through which the bound SELECT of a view definition reads every column of their tables, which
+     * {@link #markWildcardReads} found, see {@link WildcardReads}.
      */
-    public LowerCaseCharSequenceHashSet getEveryColumnReadTables() {
-        return wildcardReads.getEveryColumnReadTables();
+    public ObjList<ScanPlan> getEveryColumnReadTables() {
+        return wildcardReads.getEveryColumnReadScans();
     }
 
     /**
@@ -277,6 +276,7 @@ public final class SqlBinder implements Mutable {
         lateralBinder.clear();
         hintScopes.clear();
         updateBinder.clear();
+        wildcardReads.clear();
         consumedSubqueryDepth = 0;
         modelDepth = 0;
         predicateSource = null;
@@ -512,7 +512,7 @@ public final class SqlBinder implements Mutable {
         if (expression.isAnd()) {
             final BoundExpression left = bindFilterConjunct(expression.lhs, output, source, alias, true, executionContext);
             final BoundExpression right = bindFilterConjunct(expression.rhs, output, source, alias, true, executionContext);
-            return ctx.expressionRewriter.combineConjunction(left, right, expression.position);
+            return combineConjunction(left, right, expression.position);
         }
         final IntHashSet nativeTimestampIds = ctx.scope().joinNativeTimestampIds;
         nativeTimestampIds.clear();
@@ -531,6 +531,17 @@ public final class SqlBinder implements Mutable {
             throw BindContext.nonBooleanConjunct(predicate.getDataType(), predicate.getPosition(), true);
         }
         return predicate;
+    }
+
+    private BoundExpression combineConjunction(@Nullable BoundExpression left, @Nullable BoundExpression right, int position) throws SqlException {
+        final BoundExpression combined = ctx.expressionRewriter.combineConjunction(left, right, position);
+        if (left != null && combined != left && !(combined instanceof FunctionExpression)) {
+            ctx.functionBinder.recordFoldedReferences(left);
+        }
+        if (right != null && combined != right && !(combined instanceof FunctionExpression)) {
+            ctx.functionBinder.recordFoldedReferences(right);
+        }
+        return combined;
     }
 
     private int latestColumnId(OutputSchema output, QueryModel source) {
@@ -1701,7 +1712,7 @@ public final class SqlBinder implements Mutable {
                 predicate = null;
             }
         }
-        predicate = ctx.expressionRewriter.combineConjunction(conjuncts, predicate, where == null ? 0 : where.position);
+        predicate = combineConjunction(conjuncts, predicate, where == null ? 0 : where.position);
         return predicate == null ? sourcePlan : ctx.planNodes.filters.next().of(sourcePlan, predicate, predicate.getPosition());
     }
 
@@ -1714,7 +1725,7 @@ public final class SqlBinder implements Mutable {
         BoundExpression conjunction = null;
         for (int i = 0, n = conjuncts == null ? 0 : conjuncts.getConjunctCount(); i < n; i++) {
             final BoundExpression conjunct = conjuncts.bindConjunct(i, output, alias, executionContext);
-            conjunction = ctx.expressionRewriter.combineConjunction(conjunction, conjunct, conjunct.getPosition());
+            conjunction = combineConjunction(conjunction, conjunct, conjunct.getPosition());
         }
         return conjunction;
     }

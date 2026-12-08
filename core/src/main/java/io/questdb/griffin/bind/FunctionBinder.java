@@ -1015,7 +1015,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     Function captureImplicitConversion(int index, Function function, int position, FunctionFactoryDescriptor overload) throws SqlException {
         if (function.isConstant()) {
             final Function folded = resolver.functionToConstant(function, position);
-            final RequirementFact administrativeFact = RequirementFact.firstAdministrative(arguments.getQuick(index));
+            final BoundExpression argument = arguments.getQuick(index);
+            recordFoldedReferences(argument);
+            final RequirementFact administrativeFact = RequirementFact.firstAdministrative(argument);
             arguments.setQuick(index, constant(folded, position).withAdministrativeFact(administrativeFact));
             return folded;
         }
@@ -1217,6 +1219,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
                 }
             }
             if (folded != null) {
+                for (int i = 0, n = arguments.size(); i < n; i++) {
+                    recordFoldedReferences(arguments.getQuick(i));
+                }
                 Misc.freeObjList(args);
                 dropLeaves(callLeafMark(), leafMark());
                 push(ctx.planNodes.constants.next().ofBoolean(folded.getBool(null), position).markLiteral()
@@ -2141,6 +2146,10 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      */
     LongList getFoldedReferences() {
         return foldedReferences;
+    }
+
+    void recordFoldedReferences(BoundExpression expression) {
+        expression.walk(foldedReferenceRecorder);
     }
 
     /**

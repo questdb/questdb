@@ -39,11 +39,12 @@ import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntHashSet;
-import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.ObjList;
 
 /**
- * Finds the tables a bound statement reads every column of, whatever columns the table has, see
- * {@link #getEveryColumnReadTables()}. A view lends every column of such a table to its readers, a column the table
+ * Finds the scans through which a bound statement reads every column of their tables, whatever columns each table has,
+ * see {@link #getEveryColumnReadScans()}. A view lends every column of such a table to its readers (or only to
+ * non-overridden reads when the scan reads through a view that lends {@code *} only to those reads), a column the table
  * gains after the view is created included, as the view's text selects it when a reader expands the view again.
  * <p>
  * A table is read whole when a wildcard of a SELECT list selects every column of a scan of it, directly or through the
@@ -62,8 +63,8 @@ import io.questdb.std.LowerCaseCharSequenceHashSet;
  * keeps the ids of its input columns, such as a filter, a sort or a join, passes what is kept on unchanged.
  */
 final class WildcardReads implements PlanVisitor {
-    // the names of the tables the statement reads every column of
-    private final LowerCaseCharSequenceHashSet everyColumnReadTables = new LowerCaseCharSequenceHashSet();
+    // the scans through which the statement reads every column of their tables
+    private final ObjList<ScanPlan> everyColumnReadScans = new ObjList<>();
     // the column ids whose values the plan keeps whole
     private final IntHashSet keptColumnIds = new IntHashSet();
     // keeps the input column an output column passes on, see keepInput()
@@ -136,7 +137,7 @@ final class WildcardReads implements PlanVisitor {
                         return TreeWalk.CONTINUE;
                     }
                 }
-                everyColumnReadTables.add(scan.getTableToken().getTableName());
+                everyColumnReadScans.add(scan);
             }
             default -> {
             }
@@ -144,17 +145,21 @@ final class WildcardReads implements PlanVisitor {
         return TreeWalk.CONTINUE;
     }
 
+    void clear() {
+        everyColumnReadScans.clear();
+        keptColumnIds.clear();
+        wildcardReadIds.clear();
+    }
+
     /**
-     * The names of the tables the statement {@link #mark} last read reads every column of.
+     * The scans through which the statement {@link #mark} last read reads every column of their tables.
      */
-    LowerCaseCharSequenceHashSet getEveryColumnReadTables() {
-        return everyColumnReadTables;
+    ObjList<ScanPlan> getEveryColumnReadScans() {
+        return everyColumnReadScans;
     }
 
     void mark(LogicalPlan root, IntHashSet wildcardColumnIds) {
-        everyColumnReadTables.clear();
-        keptColumnIds.clear();
-        wildcardReadIds.clear();
+        clear();
         final OutputSchema output = root.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             keptColumnIds.add(output.getColumnId(i));

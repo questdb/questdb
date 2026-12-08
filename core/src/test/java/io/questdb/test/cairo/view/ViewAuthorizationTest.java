@@ -44,6 +44,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -388,6 +389,285 @@ public class ViewAuthorizationTest extends AbstractViewTest {
         });
     }
 
+    @Test
+    public void testTableReadAuthorizerReentrancyPreservesOuterColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a INT, k INT, secret INT)");
+            execute("INSERT INTO t VALUES (1, 10, 999)");
+            execute("CREATE TABLE acl_sim (id INT)");
+            execute("INSERT INTO acl_sim VALUES (42)");
+            execute("CREATE VIEW v_acl AS (SELECT id FROM acl_sim)");
+            execute("CREATE VIEW v_in AS (DECLARE OVERRIDABLE @c := 0 SELECT a, k, @c AS c FROM t)");
+            execute("CREATE VIEW v_mid AS (SELECT a, k, c FROM v_in)");
+            execute("CREATE VIEW v_top AS (SELECT a, c FROM v_mid)");
+            drainWalAndViewQueues();
+
+            // 1. Re-entrant SELECT inside authorizeSelect(ViewDefinition) must not clear the outer
+            //    view read's column list and skip authorizeSelect(t, [secret]).
+            final ReentrantAclSecurityContext viewAuthCtx = new ReentrantAclSecurityContext(
+                    ReentrantAclSecurityContext.Hook.AUTHORIZE_VIEW,
+                    "SELECT id FROM acl_sim",
+                    false
+            );
+            try (SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(viewAuthCtx)) {
+                assertQuery("DECLARE @c := secret SELECT * FROM v_in")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=t, column=secret]");
+                assertTrue("re-entrant authorizeSelect(ViewDefinition) hook did not run", viewAuthCtx.hookRan);
+            }
+
+            // 2a. Re-entrant SELECT (reading another view) inside isSelectAuthorized(ViewDefinition)
+            //     when denied must not clear outer columnNames or lentColumns, so secret stays denied.
+            final ReentrantAclSecurityContext lenderDenyCtx = new ReentrantAclSecurityContext(
+                    ReentrantAclSecurityContext.Hook.IS_LENDER_AUTHORIZED,
+                    "SELECT id FROM v_acl",
+                    false
+            );
+            try (SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(lenderDenyCtx)) {
+                assertQuery("DECLARE @c := secret SELECT * FROM v_top")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=t, column=secret]");
+            }
+
+            // 2b. Re-entrant SELECT (reading another view) inside isSelectAuthorized(ViewDefinition)
+            //     when granted must preserve outer lentColumns so v_mid still lends k to the read.
+            final ReentrantAclSecurityContext lenderAllowCtx = new ReentrantAclSecurityContext(
+                    ReentrantAclSecurityContext.Hook.IS_LENDER_AUTHORIZED,
+                    "SELECT id FROM v_acl",
+                    true
+            );
+            try (SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(lenderAllowCtx)) {
+                assertQuery("DECLARE @c := k SELECT * FROM v_top")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tc
+                                1\t10
+                                """);
+                assertTrue("re-entrant isSelectAuthorized(ViewDefinition) hook did not run", lenderAllowCtx.hookRan);
+            }
+
+            // 3. Re-entrant SELECT inside authorizeSelect(TableToken, columnNames) must not clear
+            //    the outer column-scoped read's columnNames before the outer check inspects them.
+            final ReentrantAclSecurityContext tableAuthCtx = new ReentrantAclSecurityContext(
+                    ReentrantAclSecurityContext.Hook.AUTHORIZE_TABLE_COLUMNS,
+                    "SELECT id FROM acl_sim",
+                    false
+            );
+            try (SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(tableAuthCtx)) {
+                assertQuery("SELECT a FROM t")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a
+                                1
+                                """);
+                assertTrue("re-entrant authorizeSelect(TableToken, columnNames) hook did not run", tableAuthCtx.hookRan);
+                assertEquals("[a]", tableAuthCtx.lastObservedTableColumns);
+            }
+
+            // Subsequent normal query still works cleanly with no leaked state.
+            assertQuery("SELECT a, secret FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tsecret
+                            1\t999
+                            """);
+        });
+    }
+
+    @Test
+    public void testWildcardViewWrappingDoesNotLaunderInnerViewPermissions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a INT, secret INT)");
+            execute("INSERT INTO t VALUES (1, 999)");
+
+            // Producer A1: inner view v1 declares OVERRIDABLE @c, v2 wraps v1, then admin widens v1 to SELECT *.
+            execute("CREATE VIEW v1 AS (DECLARE OVERRIDABLE @c := 0 SELECT a, @c AS c FROM t)");
+            execute("CREATE VIEW v2 AS (SELECT * FROM v1)");
+            drainWalAndViewQueues();
+            execute("ALTER VIEW v1 AS (DECLARE OVERRIDABLE @c := 0 SELECT *, @c AS c FROM t)");
+            drainWalAndViewQueues();
+
+            // Wrap v2 as a caller holding SELECT on v2 only (no SELECT on t or v1).
+            try (SqlExecutionContext v2Only = allowViewsOnlyContext("v2", "v3_star", "v4_star", "v3_distinct", "v3_sub_distinct")) {
+                execute("CREATE VIEW v3_star AS (SELECT * FROM v2)", v2Only);
+                // Producer A4 (SELECT DISTINCT * over v2) and outer explicit projection over DISTINCT *.
+                execute("CREATE VIEW v3_distinct AS (SELECT DISTINCT * FROM v2)", v2Only);
+                execute("CREATE VIEW v3_sub_distinct AS (SELECT a FROM (SELECT DISTINCT * FROM v2))", v2Only);
+                drainWalAndViewQueues();
+                execute("CREATE VIEW v4_star AS (SELECT * FROM v3_star)", v2Only);
+                drainWalAndViewQueues();
+            }
+
+            for (String viewName : new String[]{"v3_star", "v4_star", "v3_distinct", "v3_sub_distinct"}) {
+                final LowerCaseCharSequenceHashSet deps = getViewDefinition(viewName).getDependencies().get("t");
+                assertNotNull(viewName, deps);
+                assertFalse(viewName + " must not persist unmarked '*': " + deps, deps.contains("*"));
+                assertTrue(viewName + " must persist 'a': " + deps, deps.contains("a"));
+                assertTrue(viewName + " must persist '?*': " + deps, deps.contains(ViewDefinition.OTHER_READ_WILDCARD));
+            }
+
+            try (SqlExecutionContext v3Only = allowViewsOnlyContext("v3_star", "v4_star", "v3_distinct", "v3_sub_distinct")) {
+                // Non-overridden reads succeed on the authority of the outer view.
+                assertQuery("SELECT * FROM v3_star")
+                        .withContext(v3Only)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tsecret\tc
+                                1\t999\t0
+                                """);
+                // Overridden read of lent column 'a' alone succeeds.
+                assertQuery("DECLARE @c := 1 SELECT a, c FROM v3_star")
+                        .withContext(v3Only)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tc
+                                1\t1
+                                """);
+                // Overridden reads touching 'secret' must fail, just as they fail on v2.
+                for (String viewName : new String[]{"v3_star", "v4_star", "v3_distinct", "v3_sub_distinct"}) {
+                    assertQuery("DECLARE @c := 1 SELECT * FROM " + viewName)
+                            .withContext(v3Only)
+                            .noLeakCheck()
+                            .failsWith("permission denied [table=t, column=secret]");
+                }
+            }
+
+            // Producer A3b: admin narrows v1 back to SELECT a; overridden read of v3_star must still deny secret.
+            execute("ALTER VIEW v1 AS (DECLARE OVERRIDABLE @c := 0 SELECT a, @c AS c FROM t)");
+            drainWalAndViewQueues();
+            try (SqlExecutionContext v3Only = allowViewsOnlyContext("v3_star")) {
+                assertQuery("DECLARE @c := secret SELECT * FROM v3_star")
+                        .withContext(v3Only)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=t, column=secret]");
+            }
+
+            // Producer A2 & A4 (outer explicit projection over wildcard inner view with OVERRIDABLE in v2).
+            execute("CREATE VIEW a2_v1 AS (SELECT a FROM t)");
+            execute("CREATE VIEW a2_v2 AS (DECLARE OVERRIDABLE @c := 0 SELECT *, @c AS c FROM a2_v1)");
+            execute("CREATE VIEW a2_v2_dist AS (DECLARE OVERRIDABLE @c := 0 SELECT DISTINCT *, @c AS c FROM a2_v1)");
+            drainWalAndViewQueues();
+            execute("ALTER VIEW a2_v1 AS (SELECT * FROM t)");
+            drainWalAndViewQueues();
+            try (SqlExecutionContext ctx = allowViewsOnlyContext("a2_v2", "a2_v2_dist", "a2_v3_star", "a2_v3_proj")) {
+                execute("CREATE VIEW a2_v3_star AS (SELECT * FROM a2_v2)", ctx);
+                execute("CREATE VIEW a2_v3_proj AS (SELECT a FROM a2_v2_dist)", ctx);
+                drainWalAndViewQueues();
+                for (String viewName : new String[]{"a2_v3_star", "a2_v3_proj"}) {
+                    final LowerCaseCharSequenceHashSet deps = getViewDefinition(viewName).getDependencies().get("t");
+                    assertNotNull(viewName, deps);
+                    assertFalse(viewName + " must not persist unmarked '*': " + deps, deps.contains("*"));
+                    assertTrue(viewName + " must persist 'a': " + deps, deps.contains("a"));
+                    assertTrue(viewName + " must persist '?*': " + deps, deps.contains(ViewDefinition.OTHER_READ_WILDCARD));
+                }
+                assertQuery("SELECT * FROM a2_v3_star")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tsecret\tc
+                                1\t999\t0
+                                """);
+                assertQuery("DECLARE @c := 1 SELECT * FROM a2_v3_star")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=t, column=secret]");
+                assertQuery("DECLARE @c := 1 SELECT * FROM a2_v3_proj")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=t, column=secret]");
+            }
+
+            // Adding a column later is still covered by '?*' for non-overridden reads, while overridden reads deny it.
+            execute("ALTER TABLE t ADD COLUMN extra INT");
+            drainWalAndViewQueues();
+            try (SqlExecutionContext ctx = allowViewsOnlyContext("a2_v3_star")) {
+                assertQuery("SELECT * FROM a2_v3_star")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tsecret\textra\tc
+                                1\t999\tnull\t0
+                                """);
+                assertQuery("DECLARE @c := 1 SELECT * FROM a2_v3_star")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=t, column=secret]");
+            }
+        });
+    }
+
+    @Test
+    public void testWildcardViewWrappingPreservesPersistedMarkedColumnsAndDirectScans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a INT, secret INT)");
+            execute("INSERT INTO t VALUES (1, 999)");
+
+            // Producer B1: inner view has persisted '?secret' (and plain 'a'), without '*' or '?*'.
+            execute("CREATE VIEW b1_v1 AS (DECLARE OVERRIDABLE @c := 0 SELECT *, @c AS c FROM t)");
+            drainWalAndViewQueues();
+            final LowerCaseCharSequenceHashSet b1Deps = getViewDefinition("b1_v1").getDependencies().get("t");
+            assertNotNull(b1Deps);
+            b1Deps.clear();
+            b1Deps.add("a");
+            b1Deps.add(ViewDefinition.OTHER_READ_COLUMN_PREFIX + "secret");
+
+            try (SqlExecutionContext ctx = allowViewsOnlyContext("b1_v1", "b1_v2_star")) {
+                execute("CREATE VIEW b1_v2_star AS (SELECT * FROM b1_v1)", ctx);
+                drainWalAndViewQueues();
+                final LowerCaseCharSequenceHashSet deps = getViewDefinition("b1_v2_star").getDependencies().get("t");
+                assertNotNull(deps);
+                assertFalse("must not persist unmarked '*': " + deps, deps.contains("*"));
+                assertFalse("must not persist '?*': " + deps, deps.contains(ViewDefinition.OTHER_READ_WILDCARD));
+                assertTrue("must persist 'a': " + deps, deps.contains("a"));
+                assertTrue("must persist '?secret': " + deps, deps.contains("?secret"));
+                assertQuery("SELECT * FROM b1_v2_star")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tsecret\tc
+                                1\t999\t0
+                                """);
+                assertQuery("DECLARE @c := 1 SELECT * FROM b1_v2_star")
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=t, column=secret]");
+            }
+
+            // Mixed view wildcard + direct column scan of the same table 't' must not become unmarked '*'.
+            execute("CREATE VIEW mix_v1 AS (SELECT a FROM t)");
+            execute("CREATE VIEW mix_v2 AS (DECLARE OVERRIDABLE @c := 0 SELECT *, @c AS c FROM mix_v1)");
+            drainWalAndViewQueues();
+            execute("ALTER VIEW mix_v1 AS (SELECT * FROM t)");
+            drainWalAndViewQueues();
+            execute("CREATE VIEW mix_v3 AS (SELECT m.a, m.secret, m.c FROM mix_v2 m JOIN (SELECT a FROM t) d ON (a))");
+            drainWalAndViewQueues();
+            final LowerCaseCharSequenceHashSet mixDeps = getViewDefinition("mix_v3").getDependencies().get("t");
+            assertNotNull(mixDeps);
+            assertFalse("mixed scan must not persist unmarked '*': " + mixDeps, mixDeps.contains("*"));
+            assertTrue("mixed scan must persist 'a': " + mixDeps, mixDeps.contains("a"));
+
+            // Direct SELECT * FROM t alongside a view scan legitimately records unmarked '*'.
+            execute("CREATE VIEW direct_star AS (SELECT a, secret FROM mix_v2 UNION ALL SELECT * FROM t)");
+            drainWalAndViewQueues();
+            final LowerCaseCharSequenceHashSet directDeps = getViewDefinition("direct_star").getDependencies().get("t");
+            assertNotNull(directDeps);
+            assertEquals(1, directDeps.size());
+            assertTrue("direct wildcard must persist '*': " + directDeps, directDeps.contains("*"));
+        });
+    }
+
     private static void assertDenied(String sql, SqlExecutionContext context, String message) throws Exception {
         try {
             execute(sql, context);
@@ -396,6 +676,43 @@ public class ViewAuthorizationTest extends AbstractViewTest {
             assertTrue(sql, e.isAuthorizationError());
             TestUtils.assertEquals(message, e.getFlyweightMessage());
         }
+    }
+
+    private static SqlExecutionContext allowViewsOnlyContext(String... allowedViews) {
+        final LowerCaseCharSequenceHashSet allowed = new LowerCaseCharSequenceHashSet();
+        for (String view : allowedViews) {
+            allowed.add(view);
+        }
+        return new SqlExecutionContextImpl(engine, 1).with(
+                new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                        if ("t".equals(tableToken.getTableName())) {
+                            final String col = columnNames.size() > 0 ? columnNames.getQuick(0).toString() : "*";
+                            throw CairoException.authorization()
+                                    .put("permission denied [table=").put(tableToken.getTableName())
+                                    .put(", column=").put(col).put(']');
+                        }
+                    }
+
+                    @Override
+                    public void authorizeSelect(ViewDefinition viewDefinition) {
+                        if (allowed.excludes(viewDefinition.getViewToken().getTableName())) {
+                            throw CairoException.authorization()
+                                    .put("permission denied [view=").put(viewDefinition.getViewToken().getTableName()).put(']');
+                        }
+                    }
+
+                    @Override
+                    public boolean isSelectAuthorized(ViewDefinition viewDefinition) {
+                        return allowed.contains(viewDefinition.getViewToken().getTableName());
+                    }
+                },
+                bindVariableService,
+                null,
+                -1,
+                null
+        );
     }
 
     private static SqlExecutionContext denyAlterViewContext() {
@@ -463,6 +780,77 @@ public class ViewAuthorizationTest extends AbstractViewTest {
         @Override
         public void authorizeAlterView(TableToken tableToken) {
             throw CairoException.authorization().put("permission denied [view=").put(tableToken.getTableName()).put(']');
+        }
+    }
+
+    private static final class ReentrantAclSecurityContext extends AllowAllSecurityContext {
+        private final Hook hook;
+        private final String innerSql;
+        private final boolean isLenderAuthorized;
+        boolean hookRan;
+        String lastObservedTableColumns;
+        private boolean isInsideHook;
+
+        private ReentrantAclSecurityContext(Hook hook, String innerSql, boolean isLenderAuthorized) {
+            this.hook = hook;
+            this.innerSql = innerSql;
+            this.isLenderAuthorized = isLenderAuthorized;
+        }
+
+        @Override
+        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+            if ("t".equals(tableToken.getTableName())) {
+                if (hook == Hook.AUTHORIZE_TABLE_COLUMNS && !isInsideHook) {
+                    runInnerSelect();
+                }
+                lastObservedTableColumns = columnNames.toString();
+                for (int i = 0, n = columnNames.size(); i < n; i++) {
+                    if (Chars.equalsIgnoreCase(columnNames.getQuick(i), "secret")) {
+                        throw CairoException.authorization().put("permission denied [table=t, column=secret]");
+                    }
+                }
+            }
+        }
+
+        @Override
+        public void authorizeSelect(ViewDefinition viewDefinition) {
+            if (hook == Hook.AUTHORIZE_VIEW && !isInsideHook && "v_in".equals(viewDefinition.getViewToken().getTableName())) {
+                runInnerSelect();
+            }
+        }
+
+        @Override
+        public boolean isSelectAuthorized(ViewDefinition viewDefinition) {
+            if (hook == Hook.IS_LENDER_AUTHORIZED && !isInsideHook) {
+                runInnerSelect();
+                return isLenderAuthorized;
+            }
+            return isLenderAuthorized;
+        }
+
+        private void runInnerSelect() {
+            isInsideHook = true;
+            try (
+                    SqlExecutionContext innerCtx = new SqlExecutionContextImpl(engine, 1).with(this);
+                    RecordCursorFactory factory = engine.select(innerSql, innerCtx);
+                    RecordCursor cursor = factory.getCursor(innerCtx)
+            ) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                    // drain
+                }
+                hookRan = true;
+            } catch (SqlException e) {
+                throw new AssertionError(e);
+            } finally {
+                isInsideHook = false;
+            }
+        }
+
+        private enum Hook {
+            AUTHORIZE_TABLE_COLUMNS,
+            AUTHORIZE_VIEW,
+            IS_LENDER_AUTHORIZED
         }
     }
 

@@ -43,8 +43,7 @@ import org.jetbrains.annotations.Nullable;
  * scan of each query level of the SELECT, so the principal that records a view may read what the SELECT itself reads.
  */
 public final class TableReadAuthorizer {
-    private static final FiberLocal<ObjList<CharSequence>> tlColumnNames = new FiberLocal<>(ObjList::new);
-    private static final FiberLocal<LowerCaseCharSequenceHashSet> tlLentColumns = new FiberLocal<>(LowerCaseCharSequenceHashSet::new);
+    private static final FiberLocal<FrameStack> tlFrames = new FiberLocal<>(FrameStack::new);
 
     private TableReadAuthorizer() {
     }
@@ -69,15 +68,16 @@ public final class TableReadAuthorizer {
             TableDescriptor table,
             boolean isUpdate
     ) throws SqlException {
-        final ObjList<CharSequence> columnNames = tlColumnNames.get();
-        columnNames.clear();
+        final FrameStack stack = tlFrames.get();
+        final Frame frame = stack.acquire();
         try {
+            final ObjList<CharSequence> columnNames = frame.columnNames;
             for (int i = 0, n = columnIndexes.size(); i < n; i++) {
                 columnNames.add(table.getColumnName(columnIndexes.getQuick(i)));
             }
-            authorizeSelect(executionContext, tableToken, viewRead, columnNames, isUpdate);
+            authorizeSelect(executionContext, tableToken, viewRead, columnNames, frame.lentColumns, isUpdate);
         } finally {
-            columnNames.clear();
+            stack.release(frame);
         }
     }
 
@@ -88,6 +88,7 @@ public final class TableReadAuthorizer {
             TableToken tableToken,
             @Nullable ViewRead viewRead,
             ObjList<CharSequence> columnNames,
+            LowerCaseCharSequenceHashSet lentColumns,
             boolean isUpdate
     ) throws SqlException {
         final SecurityContext securityContext = executionContext.getSecurityContext();
@@ -98,7 +99,7 @@ public final class TableReadAuthorizer {
                 throw SqlException.viewDoesNotExist(viewRead.getPosition(), viewRead.getName());
             }
             securityContext.authorizeSelect(view);
-            removeLentColumns(engine, securityContext, view, viewRead, tableToken.getTableName(), columnNames);
+            removeLentColumns(engine, securityContext, view, viewRead, tableToken.getTableName(), columnNames, lentColumns);
             if (columnNames.size() > 0) {
                 securityContext.authorizeSelect(tableToken, columnNames);
             }
@@ -143,13 +144,13 @@ public final class TableReadAuthorizer {
             ViewDefinition view,
             ViewRead viewRead,
             CharSequence tableName,
-            ObjList<CharSequence> columnNames
+            ObjList<CharSequence> columnNames,
+            LowerCaseCharSequenceHashSet lentColumns
     ) {
         if (columnNames.size() == 0) {
             return;
         }
         final ViewGraph viewGraph = engine.getViewGraph();
-        final LowerCaseCharSequenceHashSet lentColumns = tlLentColumns.get();
         lentColumns.clear();
         viewGraph.collectLentColumns(engine, view, tableName, viewRead.isReadOverridden(), lentColumns);
         removeLentColumns(lentColumns, columnNames);
@@ -163,6 +164,36 @@ public final class TableReadAuthorizer {
                     removeLentColumns(lentColumns, columnNames);
                 }
             }
+        }
+    }
+
+    private static final class Frame {
+        final ObjList<CharSequence> columnNames = new ObjList<>();
+        final LowerCaseCharSequenceHashSet lentColumns = new LowerCaseCharSequenceHashSet();
+
+        void clear() {
+            columnNames.clear();
+            lentColumns.clear();
+        }
+    }
+
+    private static final class FrameStack {
+        private final ObjList<Frame> frames = new ObjList<>();
+        private int depth;
+
+        Frame acquire() {
+            if (depth == frames.size()) {
+                frames.add(new Frame());
+            }
+            final Frame frame = frames.getQuick(depth++);
+            frame.clear();
+            return frame;
+        }
+
+        void release(Frame frame) {
+            frame.clear();
+            depth--;
+            assert frames.getQuick(depth) == frame;
         }
     }
 }

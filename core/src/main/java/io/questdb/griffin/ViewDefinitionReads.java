@@ -122,16 +122,13 @@ final class ViewDefinitionReads {
             return;
         }
         final ViewRead viewRead = scan.getViewRead();
-        lentColumns.clear();
-        otherReadLentColumns.clear();
         if (viewRead != null) {
-            final ViewDefinition view = viewRead.getDefinition();
-            final ViewGraph viewGraph = engine.getViewGraph();
-            viewGraph.collectLentColumns(engine, view, tableName, true, lentColumns);
-            if (!viewRead.isReadOverridden()) {
-                viewGraph.collectLentColumns(engine, view, tableName, false, otherReadLentColumns);
-            }
+            collectViewLentColumns(engine, viewRead, tableName);
+        } else {
+            lentColumns.clear();
+            otherReadLentColumns.clear();
         }
+        final boolean hasOtherReadWildcard = columns.contains(ViewDefinition.OTHER_READ_WILDCARD);
         final IntList columnIndexes = scan.getSourceColumnIndexes();
         for (int i = 0, n = columnIndexes.size(); i < n; i++) {
             final String columnName = table.getColumnName(columnIndexes.getQuick(i));
@@ -139,12 +136,48 @@ final class ViewDefinitionReads {
                 if (columns.add(columnName)) {
                     columns.remove(markedColumn(columnName));
                 }
-            } else if (columns.excludes(columnName)) {
+            } else if (!hasOtherReadWildcard && columns.excludes(columnName)) {
                 final int index = columns.keyIndex(markedColumn(columnName));
                 if (index > -1) {
                     columns.addAt(index, markedColumn.toString());
                 }
             }
+        }
+    }
+
+    private void collectViewLentColumns(CairoEngine engine, ViewRead viewRead, CharSequence tableName) {
+        lentColumns.clear();
+        otherReadLentColumns.clear();
+        final ViewDefinition view = viewRead.getDefinition();
+        final ViewGraph viewGraph = engine.getViewGraph();
+        viewGraph.collectLentColumns(engine, view, tableName, true, lentColumns);
+        if (!viewRead.isReadOverridden()) {
+            viewGraph.collectLentColumns(engine, view, tableName, false, otherReadLentColumns);
+        }
+    }
+
+    private void collectWildcardScan(
+            CairoEngine engine,
+            ScanPlan scan,
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+    ) {
+        final String tableName = scan.getTableToken().getTableName();
+        final LowerCaseCharSequenceHashSet columns = addTable(dependencies, tableName);
+        if (columns.contains("*")) {
+            return;
+        }
+        final ViewRead viewRead = scan.getViewRead();
+        if (viewRead == null) {
+            columns.clear();
+            columns.add("*");
+            return;
+        }
+        collectViewLentColumns(engine, viewRead, tableName);
+        if (ViewGraph.isLent(lentColumns, "*")) {
+            columns.clear();
+            columns.add("*");
+        } else if (ViewGraph.isLent(otherReadLentColumns, "*")) {
+            columns.add(ViewDefinition.OTHER_READ_WILDCARD);
         }
     }
 
@@ -175,7 +208,7 @@ final class ViewDefinitionReads {
      * @param planTables            the tables binding acquired, with the facts binding recorded on them
      * @param namedObjects          the objects binding met besides the tables, see
      *                              {@link io.questdb.griffin.bind.SqlBinder#getNamedObjects()}
-     * @param everyColumnReadTables the names of the tables the SELECT reads every column of, see
+     * @param everyColumnReadScans  the scans through which the SELECT reads every column of their tables, see
      *                              {@link io.questdb.griffin.bind.SqlBinder#getEveryColumnReadTables()}
      */
     void authorizeAndCollect(
@@ -183,7 +216,7 @@ final class ViewDefinitionReads {
             LogicalPlan plan,
             PlanTables planTables,
             ObjList<String> namedObjects,
-            LowerCaseCharSequenceHashSet everyColumnReadTables,
+            ObjList<ScanPlan> everyColumnReadScans,
             LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
     ) throws SqlException {
         try {
@@ -193,23 +226,24 @@ final class ViewDefinitionReads {
             for (int i = 0, n = planTables.getTableCount(); i < n; i++) {
                 final PlanTable table = planTables.getQuick(i);
                 if (table.isReadByPlan()) {
-                    final String tableName = table.getTableToken().getTableName();
-                    final LowerCaseCharSequenceHashSet columns = addTable(dependencies, tableName);
-                    if (everyColumnReadTables.contains(tableName)) {
-                        columns.add("*");
-                    }
+                    addTable(dependencies, table.getTableToken().getTableName());
                 }
             }
             for (int i = 0, n = namedObjects.size(); i < n; i++) {
                 addTable(dependencies, namedObjects.getQuick(i));
             }
             final CairoEngine engine = executionContext.getCairoEngine();
+            for (int i = 0, n = everyColumnReadScans.size(); i < n; i++) {
+                collectWildcardScan(engine, everyColumnReadScans.getQuick(i), dependencies);
+            }
             for (int i = 0, n = scans.size(); i < n; i++) {
                 final ScanPlan scan = scans.getQuick(i);
                 collectScan(engine, scan, planTables.of(scan), dependencies);
             }
         } finally {
             scans.clear();
+            lentColumns.clear();
+            otherReadLentColumns.clear();
         }
     }
 
