@@ -825,6 +825,7 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
                     "s in (select s from t union all select s from z_view)",
                     "s in (select a.s from t a join z_view b on a.s = b.s)",
                     "x > (select max(o.x) from (" + lateralNest(2, "select ts, x from z_view") + ") o)",
+                    "x > (select count() from t pivot (sum(x) for s in (select 'a' s from long_sequence(1) union select s from z_view) group by ts))",
             };
             for (String predicate : predicates) {
                 execute("create table t (ts timestamp, s symbol, x long) timestamp(ts) partition by day wal");

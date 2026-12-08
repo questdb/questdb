@@ -47,6 +47,7 @@ import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.PivotForColumn;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
@@ -192,6 +193,10 @@ public class SqlUtil {
             collectSubQueryModels(m.getLatestBy(), pending);
             collectSubQueryModels(m.getUnnestExpressions(), pending);
             collectSubQueryModelsFromColumns(m.getColumns(), pending);
+            final ObjList<PivotForColumn> pivotForColumns = m.getPivotForColumns();
+            for (int i = 0, n = pivotForColumns.size(); i < n; i++) {
+                collectSubQueryModels(pivotForColumns.getQuick(i).getSelectSubqueryExpr(), pending);
+            }
 
             final ObjList<QueryModel> joinModels = m.getJoinModels();
             for (int i = 0, n = joinModels.size(); i < n; i++) {
