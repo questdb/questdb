@@ -92,6 +92,13 @@ public final class QueryFuzzDriver {
     // measured per-arm fire rates run 49-88% by type, so at a pessimistic 30% it takes 20 arms for
     // an all-miss run to drop below 1e-3. See the guard in runFuzz.
     private static final int MIN_FAULT_QUERIES_PER_TYPE_FOR_FIRE_FLOOR = 20;
+    // Temporal joins over a slave that computes its timestamp, counting those whose pivot returned
+    // rows, that a run needs before runFuzz asserts that the memoization axis compared one of them.
+    // The optimiser memoizes that timestamp, so the axis compares every such join except one whose
+    // WHERE folds to false, which leaves no join in the plan: 4 of 824 over 150 default runs. Three
+    // of those in a row have a chance of about 1e-7. The runs counted 1 to 13 such joins each, and
+    // 140 of them reached this floor.
+    private static final int MIN_MEMO_SLAVE_JOINS = 3;
     // Differential queries a run needs before runFuzz asserts that a shape it could draw generated
     // at least one query. The rarest such shape takes ~4% of the differential queries, so at this
     // sample size an all-miss run sits below 1e-8; under it a zero is small-sample noise and
@@ -111,6 +118,11 @@ public final class QueryFuzzDriver {
     // guards it: no budget lifts POSTING off zero, because it needs the run's random schema to
     // carry a posting-indexed SYMBOL.
     static final int MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR = 25;
+    // Temporal joins a run needs before runFuzz asserts that one of them counted towards
+    // MIN_MEMO_SLAVE_JOINS. One temporal join in eight does, 824 of 6_441 over 150 default runs, so
+    // a run of this size that misses them all has a chance of about 1e-6. The default budget
+    // generates some 43 temporal joins, so only a soak reaches this floor.
+    private static final int MIN_TEMPORAL_JOINS_FOR_MEMO_SLAVE = 100;
     // Per-query chance, in percent, of generating a bind-variable variant.
     private static final int QUERY_BIND_PROBABILITY_PCT = 20;
     private static final int SERIAL_PROBABILITY_PCT = 5;
@@ -336,7 +348,10 @@ public final class QueryFuzzDriver {
                 .$();
         LOG.info().$("fuzz map page axis: ").$(runner.getMapPageAxisRuns()).$(" comparisons").$();
         LOG.info().$("fuzz stream axis: ").$(runner.getStreamAxisRuns()).$(" comparisons against the hash GROUP BY").$();
-        LOG.info().$("fuzz memoization axis: ").$(runner.getMemoAxisRuns()).$(" comparisons against memoization off").$();
+        LOG.info().$("fuzz memoization axis: ").$(runner.getMemoAxisRuns()).$(" comparisons against memoization off; ")
+                .$(runner.getMemoSlaveTimestampRuns()).$(" of them on the memoized slave timestamp of ")
+                .$(runner.getMemoSlaveJoinRuns()).$(" temporal joins")
+                .$();
         LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns()).$(" comparisons across ")
                 .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries")
                 .$();
@@ -432,14 +447,32 @@ public final class QueryFuzzDriver {
                     runner.getStreamAxisRuns() > 0
             );
         }
-        // A temporal join over a projection with a computed timestamp memoizes that timestamp, so the
-        // axis should run on a large enough sample of temporal joins.
-        final int temporalJoinGenerated = generatedByShape[QueryShape.TEMPORAL_JOIN.ordinal()];
-        if (config.isDiffMemoEnabled() && temporalJoinGenerated >= 4 * MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
-            Assert.assertTrue(
-                    "no query of " + temporalJoinGenerated + " temporal joins memoized a function; the memoization on/off axis looks vacuous",
-                    runner.getMemoAxisRuns() > 0
-            );
+        // Guard the memoization on/off axis against going vacuous on the joins it is there for. A
+        // slave that computes its timestamp memoizes it (see FuzzSource.temporalJoinSlave), so the
+        // axis has a comparison to run on every temporal join over such a slave whose pivot returned
+        // rows. If it ran none, the slave stopped memoizing its timestamp or the axis stopped
+        // running. A run with too few such joins logs that instead, unless it generated enough
+        // temporal joins to tell that the generator stopped emitting the slave.
+        if (config.isDiffMemoEnabled()) {
+            final int memoSlaveJoins = runner.getMemoSlaveJoinRuns();
+            if (memoSlaveJoins >= MIN_MEMO_SLAVE_JOINS) {
+                Assert.assertTrue(
+                        "the memoization on/off axis compared the memoized slave timestamp of none of the " + memoSlaveJoins
+                                + " temporal joins over a slave that computes its timestamp; the axis looks vacuous",
+                        runner.getMemoSlaveTimestampRuns() > 0
+                );
+            } else {
+                final int temporalJoinGenerated = generatedByShape[QueryShape.TEMPORAL_JOIN.ordinal()];
+                Assert.assertFalse(
+                        "none of the " + temporalJoinGenerated + " temporal joins ran over a slave that computes its timestamp;"
+                                + " the generator no longer feeds the memoization on/off axis",
+                        memoSlaveJoins == 0 && temporalJoinGenerated >= MIN_TEMPORAL_JOINS_FOR_MEMO_SLAVE
+                );
+                LOG.info().$("fuzz memoization axis below the sample size, NOT guarded this run: ")
+                        .$(memoSlaveJoins).$('/').$(MIN_MEMO_SLAVE_JOINS)
+                        .$(" temporal joins over a slave that computes its timestamp; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
+                        .$();
+            }
         }
         // Guard the reference axis against going vacuous. It compares only when a grouping sets
         // query and its UNION ALL rewrite both run, so a rewrite that stops compiling would leave

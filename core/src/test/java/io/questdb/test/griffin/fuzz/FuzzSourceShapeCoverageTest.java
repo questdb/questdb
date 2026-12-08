@@ -26,6 +26,7 @@ package io.questdb.test.griffin.fuzz;
 
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.types.IntType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
 import org.junit.Assert;
@@ -37,8 +38,10 @@ import org.junit.Test;
  * <p>
  * Pins the ASOF and LT JOIN slave that computes its designated timestamp as well: the optimiser memoizes that
  * timestamp, so the memoization on/off axis reaches a join that reads it through both records of the slave cursor.
+ * QueryFuzzTest compares nothing on a plan that memoizes nothing, so it stays green if the slave stops memoizing its
+ * timestamp; {@link #testTemporalJoinOverSlaveMemoizesItsTimestamp} compiles a join over the slave to catch that.
  */
-public class FuzzSourceShapeCoverageTest {
+public class FuzzSourceShapeCoverageTest extends AbstractCairoTest {
 
     @Test
     public void testSmallFramesSplitDays() {
@@ -96,6 +99,34 @@ public class FuzzSourceShapeCoverageTest {
         // A negative LIMIT over the stream reads it through a lax copy.
         Assert.assertTrue("only " + keyedLimited + " keyed and " + plainLimited + " plain sources take a negative LIMIT",
                 keyedLimited > 5 && plainLimited > 5);
+    }
+
+    @Test
+    public void testTemporalJoinOverSlaveMemoizesItsTimestamp() throws Exception {
+        allowFunctionMemoization();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT, ts TIMESTAMP, j INT) TIMESTAMP(ts) PARTITION BY DAY");
+            final ObjList<FuzzColumn> columns = new ObjList<>();
+            columns.add(new FuzzColumn("i", IntType.INSTANCE));
+            columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+            columns.add(new FuzzColumn("j", IntType.INSTANCE));
+            final FuzzTable table = new FuzzTable("t", columns, "ts");
+            final Rnd rnd = new Rnd();
+            FuzzSource slave;
+            do {
+                slave = FuzzSource.temporalJoinSlave(rnd, table);
+            } while (slave.isBareIdentifier());
+
+            // QueryRunner tells such a join by the first text and its memoized timestamp by the second
+            final String slaveSql = slave.getFromSql();
+            Assert.assertTrue(slaveSql, slaveSql.startsWith(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL));
+            // the join selects no column of the slave: the slave memoizes its timestamp whatever the outer query reads
+            for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
+                assertQuery("SELECT a.i FROM t a " + join + " " + slaveSql + " b")
+                        .noLeakCheck()
+                        .assertsPlanContaining(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_PLAN);
+            }
+        });
     }
 
     @Test

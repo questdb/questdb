@@ -71,6 +71,11 @@ import io.questdb.test.griffin.fuzz.types.LongType;
  * memoizes (see {@link #temporalJoinSlave}).
  */
 public final class FuzzSource {
+    // What the plan of a query over the projection of temporalJoinSlave() shows when the optimiser memoizes the
+    // projection's timestamp, and how the projection starts. No other generator emits dateadd(), so each text
+    // identifies the projection.
+    public static final String MEMOIZED_TIMESTAMP_SLAVE_PLAN = "memoize(dateadd('s',";
+    public static final String MEMOIZED_TIMESTAMP_SLAVE_SQL = "((SELECT dateadd('s', ";
     // Out of 100: how often temporalJoinSlave() reads a projection with a computed timestamp instead of the table.
     private static final int MEMOIZED_TIMESTAMP_SLAVE_PCT = 25;
     // Out of 100: how often rowIdJoinSide() reads a WINDOW JOIN sub-query instead of the table.
@@ -164,7 +169,7 @@ public final class FuzzSource {
         final ObjList<FuzzColumn> baseCols = table.getColumns();
         final ObjList<FuzzColumn> cols = new ObjList<>();
         final StringSink sql = new StringSink();
-        sql.put("((SELECT dateadd('s', ").put(rnd.nextInt(3)).put(", ").put(tsName).put(") AS rts, hour(rts) AS rh");
+        sql.put(MEMOIZED_TIMESTAMP_SLAVE_SQL).put(rnd.nextInt(3)).put(", ").put(tsName).put(") AS rts, hour(rts) AS rh");
         for (int i = 0, n = baseCols.size(); i < n; i++) {
             final FuzzColumn c = baseCols.getQuick(i);
             if (c.getName().equals(tsName)) {

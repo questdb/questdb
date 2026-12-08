@@ -270,8 +270,15 @@ public class QueryRunner {
     // Comparisons the map page axis ran: one per page size it tried on a differential query, and
     // as many again on a query whose pivot used the fused hash join GROUP BY.
     private int mapPageAxisRuns;
-    // Comparisons the memoization axis ran, i.e. queries whose plan memoizes a function.
+    // Comparisons of the memoization axis in which both runs returned rows and the plan of the run
+    // with memoization on memoizes a function.
     private int memoAxisRuns;
+    // Temporal joins over a slave that computes its timestamp (see FuzzSource.temporalJoinSlave)
+    // whose pivot returned rows, and the comparisons among memoAxisRuns on such a join whose plan
+    // memoizes that timestamp. The optimiser memoizes the timestamp of every such slave, so the
+    // second count stays at zero only when the axis has gone vacuous for these joins.
+    private int memoSlaveJoinRuns;
+    private int memoSlaveTimestampRuns;
     // Queries on which the fused axis compared two runs, those among them whose pivot compiled
     // and ran, and those whose pivot used the fused hash join GROUP BY. Only the last compare two
     // different plans, so they are what keeps the axis from going vacuous.
@@ -407,8 +414,30 @@ public class QueryRunner {
         return fusedAxisSelected;
     }
 
+    /**
+     * Comparisons of the memoization axis in which both runs returned rows and the plan of the run
+     * with function memoization on memoizes a function. A query that fails to compile or to run
+     * compares two errors, which says nothing about the memoized values.
+     */
     public int getMemoAxisRuns() {
         return memoAxisRuns;
+    }
+
+    /**
+     * Temporal joins over a slave that computes its timestamp, the projection of
+     * {@link FuzzSource#temporalJoinSlave}, whose pivot returned rows. The optimiser memoizes that
+     * timestamp, so the memoization axis has a comparison to run on each of them.
+     */
+    public int getMemoSlaveJoinRuns() {
+        return memoSlaveJoinRuns;
+    }
+
+    /**
+     * The comparisons among {@link #getMemoAxisRuns()} on a temporal join of
+     * {@link #getMemoSlaveJoinRuns()} whose plan memoizes the slave's timestamp.
+     */
+    public int getMemoSlaveTimestampRuns() {
+        return memoSlaveTimestampRuns;
     }
 
     public int getStreamAxisRuns() {
@@ -802,6 +831,12 @@ public class QueryRunner {
             return false;
         }
         return erroring.failure instanceof ImplicitCastException;
+    }
+
+    // Whether the query is a temporal join over a slave that computes its timestamp, the projection
+    // of FuzzSource.temporalJoinSlave().
+    private static boolean isMemoSlaveJoin(GeneratedQuery query) {
+        return query.shape() == QueryShape.TEMPORAL_JOIN && query.sql().contains(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL);
     }
 
     /**
@@ -1966,18 +2001,17 @@ public class QueryRunner {
         }
     }
 
-    // Compiles the query and reads its plan. A query that fails to compile counts as memoized: the
-    // run that follows reports the error, which the pivot must share.
-    private boolean hasMemoizedFunction(String sql) {
+    // Compiles the query and returns its plan, or null when the query does not compile. The next
+    // call, and the next runOnce(), overwrite the plan.
+    private CharSequence planOf(String sql) {
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
         ) {
             planSink.of(factory, executionContext);
-            final CharSequence plan = planSink.getSink();
-            return Chars.indexOf(plan, 0, plan.length(), "memoize(") >= 0;
+            return planSink.getSink();
         } catch (Exception e) {
-            return true;
+            return null;
         }
     }
 
@@ -2090,22 +2124,34 @@ public class QueryRunner {
     /**
      * Runs the query on the primary at JIT-off with function memoization on, as production does, and
      * reconciles it against the pivot {@code bJ}, which ran with memoization off, as every test does.
-     * A plan that memoizes nothing is the pivot's plan, so the axis skips it.
+     * A plan that memoizes nothing is the pivot's plan, so the axis skips it. A query that fails to
+     * compile runs nonetheless: the run reports the error, which the pivot must share.
      */
     private Result runMemoVariant(GeneratedQuery query, Outcome bJ) {
         executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-        final boolean wasMemoizationAllowed = SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
+        final boolean isMemoizationAllowed = SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
         SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = true;
-        Outcome bM;
+        final boolean isCompiled;
+        final boolean isSlaveTimestampMemoized;
+        final Outcome bM;
         try {
-            if (!hasMemoizedFunction(query.sql())) {
+            final CharSequence plan = planOf(query.sql());
+            isCompiled = plan != null;
+            if (isCompiled && !Chars.contains(plan, "memoize(")) {
                 return Result.ok();
             }
+            // runOnce() overwrites the plan
+            isSlaveTimestampMemoized = isCompiled && Chars.contains(plan, FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_PLAN);
             bM = runOnce(query.sql(), rowsE, primaryHasAnyParquet, query.deterministic());
         } finally {
-            SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = wasMemoizationAllowed;
+            SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = isMemoizationAllowed;
         }
-        memoAxisRuns++;
+        if (isCompiled && bJ.failure == null && bM.failure == null) {
+            memoAxisRuns++;
+            if (isSlaveTimestampMemoized && isMemoSlaveJoin(query)) {
+                memoSlaveTimestampRuns++;
+            }
+        }
         return reconcilePair(
                 query.sql(),
                 bJ,
@@ -2134,6 +2180,9 @@ public class QueryRunner {
             // any of the five diffs is on.
             executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             Outcome bJ = runOnce(sql, rowsB, primaryHasAnyParquet, query.deterministic());
+            if (bJ.failure == null && isMemoSlaveJoin(query)) {
+                memoSlaveJoinRuns++;
+            }
 
             Outcome aJ = null;
             Result jitResult = null;
