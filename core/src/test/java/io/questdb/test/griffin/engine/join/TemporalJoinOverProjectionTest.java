@@ -347,8 +347,16 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
 
             // non-SYMBOL slave keys keep their PARQUET(...) setting under default config
             final String[][] keyCases = {
-                    {"k", "ts\tk\tc\n2026-12-01T01:00:00.000000Z\t1\t1\n2026-12-01T02:00:00.000000Z\t2\t1\n"},
-                    {"vc", "ts\tvc\tc\n2026-12-01T01:00:00.000000Z\ta\t1\n2026-12-01T02:00:00.000000Z\tb\t1\n"},
+                    {"k", """
+                            ts\tk\tc
+                            2026-12-01T01:00:00.000000Z\t1\t1
+                            2026-12-01T02:00:00.000000Z\t2\t1
+                            """},
+                    {"vc", """
+                            ts\tvc\tc
+                            2026-12-01T01:00:00.000000Z\ta\t1
+                            2026-12-01T02:00:00.000000Z\tb\t1
+                            """},
             };
             for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
                 for (String[] keyCase : keyCases) {

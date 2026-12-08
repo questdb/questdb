@@ -112,10 +112,15 @@ public class FuzzSourceShapeCoverageTest extends AbstractCairoTest {
             columns.add(new FuzzColumn("j", IntType.INSTANCE));
             final FuzzTable table = new FuzzTable("t", columns, "ts");
             final Rnd rnd = new Rnd();
-            FuzzSource slave;
-            do {
-                slave = FuzzSource.temporalJoinSlave(rnd, table);
-            } while (slave.isBareIdentifier());
+            FuzzSource slave = null;
+            for (int i = 0; i < 1_000; i++) {
+                final FuzzSource candidate = FuzzSource.temporalJoinSlave(rnd, table);
+                if (!candidate.isBareIdentifier()) {
+                    slave = candidate;
+                    break;
+                }
+            }
+            Assert.assertNotNull("temporalJoinSlave() produced no projected slave in 1000 attempts", slave);
 
             // the two texts by which QueryRunner recognises the join and its memoized timestamp
             final String slaveSql = slave.getFromSql();

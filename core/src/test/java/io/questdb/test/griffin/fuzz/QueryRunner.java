@@ -2230,7 +2230,7 @@ public class QueryRunner {
         } finally {
             SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = isMemoizationAllowed;
         }
-        if (bJ.failure == null && bM.failure == null) {
+        if (bJ.failure == null && bM.failure == null && bJ.rowsRead > 0 && bM.rowsRead > 0) {
             memoAxisRuns++;
             if (isSlaveTimestampMemoized) {
                 memoSlaveTimestampRuns++;
@@ -2264,7 +2264,7 @@ public class QueryRunner {
             // any of the five diffs is on.
             executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             Outcome bJ = runOnce(sql, rowsB, primaryHasAnyParquet, query.deterministic());
-            if (bJ.failure == null && sql.contains(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL)) {
+            if (bJ.failure == null && bJ.rowsRead > 0 && sql.contains(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL)) {
                 memoSlaveJoinRuns++;
             }
 

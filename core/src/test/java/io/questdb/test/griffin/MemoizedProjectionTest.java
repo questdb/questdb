@@ -66,7 +66,7 @@ public class MemoizedProjectionTest extends AbstractCairoTest {
             assertQuery("SELECT DISTINCT ts, x % 2 a, a + 1 a1, count() OVER () c FROM dup ORDER BY ts, a")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .withPlanContaining("DistinctTimeSeries", "memoize(x%2)")
+                    .withPlanContaining("DistinctTimeSeries", "CachedWindowLight", "memoize(x%2)")
                     .returns("""
                             ts\ta\ta1\tc
                             2026-12-01T00:00:00.000000Z\t0\t1\t8
