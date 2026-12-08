@@ -270,13 +270,10 @@ public class QueryRunner {
     // Comparisons the map page axis ran: one per page size it tried on a differential query, and
     // as many again on a query whose pivot used the fused hash join GROUP BY.
     private int mapPageAxisRuns;
-    // Comparisons of the memoization axis in which both runs returned rows and the plan of the run
-    // with memoization on memoizes a function.
+    // Comparisons the memoization axis ran in which both runs returned rows.
     private int memoAxisRuns;
-    // Temporal joins over a slave that computes its timestamp (see FuzzSource.temporalJoinSlave)
-    // whose pivot returned rows, and the comparisons among memoAxisRuns on such a join whose plan
-    // memoizes that timestamp. The optimiser memoizes the timestamp of every such slave, so the
-    // second count stays at zero only when the axis has gone vacuous for these joins.
+    // Temporal joins over the projection of FuzzSource.temporalJoinSlave() whose pivot returned
+    // rows, and the comparisons of memoAxisRuns whose plan memoizes that projection's timestamp.
     private int memoSlaveJoinRuns;
     private int memoSlaveTimestampRuns;
     // Queries on which the fused axis compared two runs, those among them whose pivot compiled
@@ -414,28 +411,14 @@ public class QueryRunner {
         return fusedAxisSelected;
     }
 
-    /**
-     * Comparisons of the memoization axis in which both runs returned rows and the plan of the run
-     * with function memoization on memoizes a function. A query that fails to compile or to run
-     * compares two errors, which says nothing about the memoized values.
-     */
     public int getMemoAxisRuns() {
         return memoAxisRuns;
     }
 
-    /**
-     * Temporal joins over a slave that computes its timestamp, the projection of
-     * {@link FuzzSource#temporalJoinSlave}, whose pivot returned rows. The optimiser memoizes that
-     * timestamp, so the memoization axis has a comparison to run on each of them.
-     */
     public int getMemoSlaveJoinRuns() {
         return memoSlaveJoinRuns;
     }
 
-    /**
-     * The comparisons among {@link #getMemoAxisRuns()} on a temporal join of
-     * {@link #getMemoSlaveJoinRuns()} whose plan memoizes the slave's timestamp.
-     */
     public int getMemoSlaveTimestampRuns() {
         return memoSlaveTimestampRuns;
     }
@@ -831,12 +814,6 @@ public class QueryRunner {
             return false;
         }
         return erroring.failure instanceof ImplicitCastException;
-    }
-
-    // Whether the query is a temporal join over a slave that computes its timestamp, the projection
-    // of FuzzSource.temporalJoinSlave().
-    private static boolean isMemoSlaveJoin(GeneratedQuery query) {
-        return query.shape() == QueryShape.TEMPORAL_JOIN && query.sql().contains(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL);
     }
 
     /**
@@ -2001,8 +1978,7 @@ public class QueryRunner {
         }
     }
 
-    // Compiles the query and returns its plan, or null when the query does not compile. The next
-    // call, and the next runOnce(), overwrite the plan.
+    // Compiles the query and returns its plan, or null when the query does not compile.
     private CharSequence planOf(String sql) {
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
@@ -2131,24 +2107,22 @@ public class QueryRunner {
         executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
         final boolean isMemoizationAllowed = SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION;
         SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = true;
-        final boolean isCompiled;
         final boolean isSlaveTimestampMemoized;
         final Outcome bM;
         try {
             final CharSequence plan = planOf(query.sql());
-            isCompiled = plan != null;
-            if (isCompiled && !Chars.contains(plan, "memoize(")) {
+            if (plan != null && !Chars.contains(plan, "memoize(")) {
                 return Result.ok();
             }
             // runOnce() overwrites the plan
-            isSlaveTimestampMemoized = isCompiled && Chars.contains(plan, FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_PLAN);
+            isSlaveTimestampMemoized = plan != null && Chars.contains(plan, FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_PLAN);
             bM = runOnce(query.sql(), rowsE, primaryHasAnyParquet, query.deterministic());
         } finally {
             SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = isMemoizationAllowed;
         }
-        if (isCompiled && bJ.failure == null && bM.failure == null) {
+        if (bJ.failure == null && bM.failure == null) {
             memoAxisRuns++;
-            if (isSlaveTimestampMemoized && isMemoSlaveJoin(query)) {
+            if (isSlaveTimestampMemoized) {
                 memoSlaveTimestampRuns++;
             }
         }
@@ -2180,7 +2154,7 @@ public class QueryRunner {
             // any of the five diffs is on.
             executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             Outcome bJ = runOnce(sql, rowsB, primaryHasAnyParquet, query.deterministic());
-            if (bJ.failure == null && isMemoSlaveJoin(query)) {
+            if (bJ.failure == null && sql.contains(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL)) {
                 memoSlaveJoinRuns++;
             }
 

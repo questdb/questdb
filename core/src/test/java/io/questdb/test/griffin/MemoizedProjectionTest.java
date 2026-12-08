@@ -37,10 +37,10 @@ import org.junit.Test;
  * disable memoization by default, hence {@link #allowFunctionMemoization()}. Joins over such a
  * projection are in {@code TemporalJoinOverProjectionTest}.
  * <p>
- * Each test asserts the operator in its plan besides the memoized column. The same query returns
- * the right rows on another route, such as the encoded sort or the window cursor that
- * {@code cairo.sql.window.cached.light.enabled=false} selects, even with memoizers that mix the
- * two records up, so a test that takes such a route passes without checking anything.
+ * Each test also asserts the operator in its plan. With memoizers that mix the two records up,
+ * the same query still returns the right rows on another route, such as the encoded sort or the
+ * window cursor that {@code cairo.sql.window.cached.light.enabled=false} selects, and a test on
+ * that route proves nothing.
  */
 public class MemoizedProjectionTest extends AbstractCairoTest {
 

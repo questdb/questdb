@@ -4325,7 +4325,7 @@ public class CopyExportTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             allowFunctionMemoization();
             execute("CREATE TABLE memo_renamed_src (x LONG, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            // a NULL between values: a memoizer must tell a NULL from a value it has yet to compute
+            // one row holds a NULL in each memoized column
             execute("""
                     INSERT INTO memo_renamed_src VALUES
                     (1, 'v1', '2024-01-01T00:00:00.000000Z'),

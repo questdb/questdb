@@ -71,10 +71,9 @@ import io.questdb.test.griffin.fuzz.types.LongType;
  * memoizes (see {@link #temporalJoinSlave}).
  */
 public final class FuzzSource {
-    // What the plan of a query over the projection of temporalJoinSlave() shows when the optimiser memoizes the
-    // projection's timestamp, and how the projection starts. No other generator emits dateadd(), so each text
-    // identifies the projection.
+    // What a plan shows once the optimiser memoizes the timestamp of temporalJoinSlave()'s projection.
     public static final String MEMOIZED_TIMESTAMP_SLAVE_PLAN = "memoize(dateadd('s',";
+    // The start of that projection. No other generator emits dateadd(), so it identifies the projection.
     public static final String MEMOIZED_TIMESTAMP_SLAVE_SQL = "((SELECT dateadd('s', ";
     // Out of 100: how often temporalJoinSlave() reads a projection with a computed timestamp instead of the table.
     private static final int MEMOIZED_TIMESTAMP_SLAVE_PCT = 25;

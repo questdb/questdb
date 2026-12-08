@@ -38,8 +38,8 @@ import org.junit.Test;
  * <p>
  * Pins the ASOF and LT JOIN slave that computes its designated timestamp as well: the optimiser memoizes that
  * timestamp, so the memoization on/off axis reaches a join that reads it through both records of the slave cursor.
- * QueryFuzzTest compares nothing on a plan that memoizes nothing, so it stays green if the slave stops memoizing its
- * timestamp; {@link #testTemporalJoinOverSlaveMemoizesItsTimestamp} compiles a join over the slave to catch that.
+ * A fuzz run notices a slave that stopped memoizing its timestamp only when it draws enough such joins;
+ * {@link #testTemporalJoinOverSlaveMemoizesItsTimestamp} compiles one on every run.
  */
 public class FuzzSourceShapeCoverageTest extends AbstractCairoTest {
 
@@ -117,7 +117,7 @@ public class FuzzSourceShapeCoverageTest extends AbstractCairoTest {
                 slave = FuzzSource.temporalJoinSlave(rnd, table);
             } while (slave.isBareIdentifier());
 
-            // QueryRunner tells such a join by the first text and its memoized timestamp by the second
+            // the two texts by which QueryRunner recognises the join and its memoized timestamp
             final String slaveSql = slave.getFromSql();
             Assert.assertTrue(slaveSql, slaveSql.startsWith(FuzzSource.MEMOIZED_TIMESTAMP_SLAVE_SQL));
             // the join selects no column of the slave: the slave memoizes its timestamp whatever the outer query reads

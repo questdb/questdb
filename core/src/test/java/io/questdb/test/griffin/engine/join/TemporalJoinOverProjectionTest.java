@@ -274,7 +274,7 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                             S\t2
                             """);
 
-            // the cast has no static symbol table, and the master key's table does not make up for it
+            // a cast slave key is not static, whatever the master key
             for (String join : new String[]{"ASOF JOIN", "LT JOIN"}) {
                 assertSlaveKeyMetadata(recast + "SELECT f.ts, side2, bid FROM fills f " + join + " recast ON (f.side = recast.side2)", 0, false);
             }
@@ -655,7 +655,7 @@ public class TemporalJoinOverProjectionTest extends AbstractCairoTest {
                     UNION ALL
                     SELECT ts, side side2 FROM fills WHERE ts > '2026-12-01T00:00:02.500000Z') TIMESTAMP(ts))""",
             };
-            // the join, its TOLERANCE, the result and the name of the full-fat join in the plan
+            // the join, its TOLERANCE, the result and the plan's name for the keyed full-fat join
             final String[][] joinCases = {
                     {"ASOF JOIN", "", expected, "AsOf Join\n"},
                     {"LT JOIN", "", expected, "Lt Join\n"},
