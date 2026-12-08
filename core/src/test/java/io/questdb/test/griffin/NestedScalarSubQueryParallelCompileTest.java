@@ -313,13 +313,14 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("b_ts1"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
 
-            // Standalone TouchTableFunc without regex: thread-safe, runs touch() once in init(), updates on re-execution.
+            // Standalone TouchTableFunc without regex: borrows subquery factory across worker clones,
+            // materializes touch() once on the owner thread via offerStateTo(), and refreshes on re-execution.
             final String initialTouch = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM t)");
             TestCloseCounterFunctionFactory.reset();
             final String touchOnlySql = "SELECT count() FROM t WHERE id > 0 AND touch(SELECT * FROM t WHERE ts >= '2024-01-01T00:00:00.000000Z') = '" + initialTouch + "'";
             try (RecordCursorFactory factory = compiler.compile(touchOnlySql, ctx).getRecordCursorFactory()) {
                 assertSingleLongFromFactory(factory, ctx, 40);
-                // Re-execute after adding a new partition: touch() re-runs in init() and sees updated page count.
+                // Re-execute after adding a new partition: touch() re-runs and sees updated page count.
                 engine.execute(
                         "INSERT INTO t VALUES (41, 41L, 41.0, 'a41', 'k1', '{\"a\":41}', 1.0, '2024-01-03T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z')",
                         ctx

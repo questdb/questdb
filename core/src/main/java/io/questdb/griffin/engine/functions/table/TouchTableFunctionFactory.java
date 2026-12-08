@@ -48,6 +48,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8StringSink;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
@@ -83,12 +85,21 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         private final Function arg;
         private final StringSink result = new StringSink();
+        private final Utf8StringSink utf8Result = new Utf8StringSink();
         private boolean isStateInherited;
         private boolean isStateShared;
+        private boolean isTouched;
+        private SqlExecutionContext sqlExecutionContext;
 
         public TouchTableFunc(Function arg) {
             this.arg = arg;
             arg.markShareableWithWorkers();
+        }
+
+        @Override
+        public void cursorClosed() {
+            sqlExecutionContext = null;
+            UnaryFunction.super.cursorClosed();
         }
 
         @Override
@@ -103,12 +114,38 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
+            ensureTouched();
             return result;
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
+            ensureTouched();
             return result;
+        }
+
+        @Override
+        public int getStrLen(Record rec) {
+            ensureTouched();
+            return result.length();
+        }
+
+        @Override
+        public Utf8Sequence getVarcharA(Record rec) {
+            ensureTouched();
+            return utf8Result;
+        }
+
+        @Override
+        public Utf8Sequence getVarcharB(Record rec) {
+            ensureTouched();
+            return utf8Result;
+        }
+
+        @Override
+        public int getVarcharSize(Record rec) {
+            ensureTouched();
+            return utf8Result.size();
         }
 
         @Override
@@ -117,22 +154,37 @@ public class TouchTableFunctionFactory implements FunctionFactory {
             if (isStateInherited) {
                 return;
             }
+            sqlExecutionContext = executionContext;
+            isTouched = false;
             isStateShared = false;
-            touchTable(executionContext);
         }
 
         @Override
         public boolean isThreadSafe() {
-            // init() runs touchTable() once on the owner thread and freezes the JSON summary into
-            // result before workers read it via getStrA()/getStrB().
-            return true;
+            // Single-threaded queries evaluate touchTable() lazily on the first row read.
+            // Parallel operators clone this function (borrowing arg's factory) and call
+            // offerStateTo() on the owner thread before workers start, materializing the
+            // summary once and copying it into each worker's frozen sinks.
+            return false;
         }
 
         @Override
         public void offerStateTo(Function that) {
             if (that instanceof TouchTableFunc thatF) {
-                thatF.result.clear();
-                thatF.result.put(result);
+                // Shared consumers can receive offerStateTo() before openOwner() runs init(),
+                // leaving sqlExecutionContext null; ExplainPlanFactory opens the base cursor with
+                // a negative intervalPlanGeneration to prepare plans without reading rows. Skip
+                // touching in both cases while still marking the clone state-inherited.
+                if (sqlExecutionContext != null && sqlExecutionContext.getIntervalPlanGeneration() >= 0) {
+                    ensureTouched();
+                    thatF.result.clear();
+                    thatF.result.put(result);
+                    thatF.utf8Result.clear();
+                    thatF.utf8Result.put(utf8Result);
+                    thatF.isTouched = true;
+                } else {
+                    thatF.isTouched = false;
+                }
                 thatF.isStateInherited = this.isStateShared = true;
             }
             UnaryFunction.super.offerStateTo(that);
@@ -143,6 +195,14 @@ public class TouchTableFunctionFactory implements FunctionFactory {
             UnaryFunction.super.toPlan(sink);
             if (isStateShared) {
                 sink.val(" [state-shared]");
+            }
+        }
+
+        private void ensureTouched() {
+            if (!isTouched) {
+                assert sqlExecutionContext != null;
+                touchTable(sqlExecutionContext);
+                isTouched = true;
             }
         }
 
@@ -203,6 +263,8 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                     .put(", \"index_values_pages\": ")
                     .put(indexValuePages)
                     .put('}');
+            utf8Result.clear();
+            utf8Result.put(result);
         }
     }
 }
