@@ -413,9 +413,12 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         fn.init(null, sqlExecutionContext);
                         switch (targetType) {
                             case ColumnType.DATE -> Assert.assertEquals(1_704_067_200_123L, fn.getDate(null));
-                            case ColumnType.TIMESTAMP_MICRO -> Assert.assertEquals(1_704_067_200_123_456L, fn.getTimestamp(null));
-                            case ColumnType.TIMESTAMP_NANO -> Assert.assertEquals(1_704_067_200_123_456_000L, fn.getTimestamp(null));
-                            case ColumnType.IPv4 -> Assert.assertEquals(Numbers.parseIPv4("10.20.30.40"), fn.getIPv4(null));
+                            case ColumnType.TIMESTAMP_MICRO ->
+                                    Assert.assertEquals(1_704_067_200_123_456L, fn.getTimestamp(null));
+                            case ColumnType.TIMESTAMP_NANO ->
+                                    Assert.assertEquals(1_704_067_200_123_456_000L, fn.getTimestamp(null));
+                            case ColumnType.IPv4 ->
+                                    Assert.assertEquals(Numbers.parseIPv4("10.20.30.40"), fn.getIPv4(null));
                             default -> Assert.fail("unexpected type: " + targetType);
                         }
                         final long sinkDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;

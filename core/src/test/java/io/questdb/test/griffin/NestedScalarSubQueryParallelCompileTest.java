@@ -1355,7 +1355,8 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             switch (shape) {
                 case "in_sym" -> sb.append("SELECT sym FROM t WHERE ");
                 case "eq_scalar_limit1" -> sb.append("SELECT id FROM t WHERE ");
-                case "eq_scalar_max", "eq_scalar_max_nts" -> sb.append(i == 0 ? "SELECT id FROM t WHERE " : "SELECT max(id) FROM t WHERE ");
+                case "eq_scalar_max", "eq_scalar_max_nts" ->
+                        sb.append(i == 0 ? "SELECT id FROM t WHERE " : "SELECT max(id) FROM t WHERE ");
                 default -> throw new IllegalArgumentException(shape);
             }
             for (int j = 0; j < width; j++) {

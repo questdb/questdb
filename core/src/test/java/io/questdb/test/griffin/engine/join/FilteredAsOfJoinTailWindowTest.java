@@ -653,7 +653,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                         sIns.append(',');
                         final long delta = (shape == 3 && rnd.nextInt(4) == 0) ? 0
                                 : (shape == 2 && rnd.nextInt(20) == 0) ? 3 * DAY_MICROS
-                                : rnd.nextLong(Math.max(1, sSpan / sRows * 2));
+                                  : rnd.nextLong(Math.max(1, sSpan / sRows * 2));
                         curTs += delta;
                     }
                     final int v = switch (matchMode) {

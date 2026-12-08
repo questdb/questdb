@@ -3034,7 +3034,8 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
             return switch (mode) {
                 case MODE_VAL1 -> val1;
                 case MODE_VAL2 -> val2;
-                case MODE_DEFERRABLE_ERR -> throw ImplicitCastException.inconvertibleValue("deferred", ColumnType.STRING, type);
+                case MODE_DEFERRABLE_ERR ->
+                        throw ImplicitCastException.inconvertibleValue("deferred", ColumnType.STRING, type);
                 case MODE_NON_DEFERRABLE_OOM -> throw CairoException.nonCritical().setOutOfMemory(true).put("oom");
                 case MODE_FATAL_ERROR -> throw new AssertionError("fatal");
                 default -> throw new IllegalStateException("unexpected mode: " + mode);

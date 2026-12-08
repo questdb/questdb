@@ -419,8 +419,10 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 final Runnable throwFailure = () -> {
                     switch (idx) {
                         case 0 -> throw CairoException.critical(0).setOutOfMemory(true).put("synthetic critical oom");
-                        case 1 -> throw CairoException.nonCritical().setInterruption(true).put("synthetic interruption");
-                        default -> throw CairoException.nonCritical().setCancellation(true).put("synthetic cancellation");
+                        case 1 ->
+                                throw CairoException.nonCritical().setInterruption(true).put("synthetic interruption");
+                        default ->
+                                throw CairoException.nonCritical().setCancellation(true).put("synthetic cancellation");
                     }
                 };
                 try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {

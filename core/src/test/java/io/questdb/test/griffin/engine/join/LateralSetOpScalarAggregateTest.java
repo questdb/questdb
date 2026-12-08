@@ -1717,25 +1717,25 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
 
             assertSqlCursors(
                     """
-                    SELECT o.id, coalesce(agg.c, 0L) c
-                    FROM o
-                    LEFT JOIN (SELECT x, count(*) c FROM t GROUP BY x) agg ON agg.x = o.k
-                    UNION ALL
-                    SELECT o.id, t.id::LONG c
-                    FROM o
-                    JOIN t ON t.x = o.k
-                    ORDER BY 1, 2
-                    """,
+                            SELECT o.id, coalesce(agg.c, 0L) c
+                            FROM o
+                            LEFT JOIN (SELECT x, count(*) c FROM t GROUP BY x) agg ON agg.x = o.k
+                            UNION ALL
+                            SELECT o.id, t.id::LONG c
+                            FROM o
+                            JOIN t ON t.x = o.k
+                            ORDER BY 1, 2
+                            """,
                     """
-                    SELECT o.id, l.c
-                    FROM o
-                    JOIN LATERAL (
-                        SELECT count(*) c FROM t WHERE t.x = o.k
-                        UNION ALL
-                        SELECT t.id::LONG c FROM t WHERE t.x = o.k
-                    ) l
-                    ORDER BY 1, 2
-                    """
+                            SELECT o.id, l.c
+                            FROM o
+                            JOIN LATERAL (
+                                SELECT count(*) c FROM t WHERE t.x = o.k
+                                UNION ALL
+                                SELECT t.id::LONG c FROM t WHERE t.x = o.k
+                            ) l
+                            ORDER BY 1, 2
+                            """
             );
         });
     }
