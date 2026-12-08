@@ -62,6 +62,8 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 
 /**
@@ -102,6 +104,7 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
 
     @After
     public void restorePageFrameSizes() {
+        sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
         sqlExecutionContext.restoreToDefaultPageFrameSizes();
     }
 
@@ -187,12 +190,38 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
                 // The filter trips the breaker at the chunk's first pair, and the chunk observes it as
                 // it counts its fourth pair down, before it runs the filter over that pair.
-                assertCancelledAt(breaker, "t", "d", false, 7, 9, 1, expected);
+                assertCancelledAt(breaker, "t", "d", false, 7, 9, 1, expected, 3);
                 // Inside the first frame's task, at its second pair: the task observes it at its fourth.
-                assertCancelledAt(breaker, "t", "d", false, 2, 3, 0, expected);
+                assertCancelledAt(breaker, "t", "d", false, 2, 3, 0, expected, 3);
                 // The same over the rows that a probe filter kept, every row here.
-                assertCancelledAt(breaker, "t", "d", true, 7, 9, 1, expected);
-                assertCancelledAt(breaker, "t", "d", true, 2, 3, 0, expected);
+                assertCancelledAt(breaker, "t", "d", true, 7, 9, 1, expected, 3);
+                assertCancelledAt(breaker, "t", "d", true, 2, 3, 0, expected, 3);
+            } finally {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+            }
+        });
+    }
+
+    @Test
+    public void testCancelledInsideSingleFrameChunkAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // Four probe rows in one frame (frameLimit == 0), matching three rows of d under a cap of
+            // four tuples: task 0 joins two rows (six pairs), and chunk 1 runs on the owner over the
+            // remaining two rows, checking the breaker every four pairs (from pageFrameMaxRows = 4).
+            // Cancellation inside chunk 1 leaves no later frame to fetch, so hasNext() exits through
+            // its final-frame interruption guard rather than returning truncated EOF.
+            execute("CREATE TABLE t1 AS (SELECT 1 k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(4)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(3))");
+            sqlExecutionContext.changePageFrameSizes(4, 4);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+            final String expected = ordinaryRows("SELECT * FROM t1 LEFT JOIN d ON t1.k = d.k", sqlExecutionContext);
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine, 0);
+            try {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                assertCancelledAt(breaker, "t1", "d", false, 7, 9, 1, expected, 1);
+                assertCancelledAt(breaker, "t1", "d", true, 7, 9, 1, expected, 1);
             } finally {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
             }
@@ -213,7 +242,7 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine, 0);
             try {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
-                assertCancelledAt(breaker, "t", "u", false, 2, 3, 0, expected);
+                assertCancelledAt(breaker, "t", "u", false, 2, 3, 0, expected, 3);
             } finally {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
             }
@@ -316,6 +345,304 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(4, ring.getTuples(0).size());
                     Assert.assertEquals(-1, ring.getResumePosition(0));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInterruptedBeforeContinuationOfLastFrameInMultiFrameJoinAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // Two frames of four rows each (frameLimit == 1), where every probe row meets three build
+            // rows under an ON residual: frame 0 emits 12 rows (6 from task 0 + 6 from chunk 1), and
+            // frame 1 emits 6 rows from task 1 before continuing. Interrupting before frame 1's
+            // continuation must throw from hasNext()'s final-frame guard, release all resources, and
+            // leave the factory reusable.
+            execute("CREATE TABLE t AS (SELECT 1 k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(8)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(3))");
+            sqlExecutionContext.changePageFrameSizes(4, 4);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+            final String sql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v - 1_000";
+            final String expected = ordinary(sql, sqlExecutionContext);
+            final int[] reasons = {
+                    SqlExecutionCircuitBreaker.STATE_CANCELLED,
+                    SqlExecutionCircuitBreaker.STATE_TIMEOUT,
+                    SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION,
+            };
+            final String[] errors = {
+                    "cancelled by user",
+                    "timeout, query aborted",
+                    "remote disconnected, query aborted",
+            };
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(sql, join);
+                for (int i = 0; i < reasons.length; i++) {
+                    final int reason = reasons[i];
+                    final String expectedError = errors[i];
+                    final AtomicBoolean isTripped = new AtomicBoolean();
+                    final AtomicBooleanCircuitBreaker breaker = newTrippingBreaker(isTripped, reason);
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int rowsRead = 0;
+                        // Read all 12 rows of frame 0 plus the first row of frame 1.
+                        for (int row = 0; row < 13; row++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            rowsRead++;
+                        }
+                        Assert.assertEquals(2, join.getProbeFrameCount());
+                        Assert.assertEquals(1, join.getAtom().getContinuationCount());
+                        Assert.assertEquals(2, join.getAtom().getRing().getResumePosition(1));
+                        isTripped.set(true);
+                        try {
+                            while (cursor.hasNext()) {
+                                rowsRead++;
+                            }
+                            Assert.fail("expected interruption: " + expectedError + ", rowsRead=" + rowsRead);
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isInterruption());
+                            Assert.assertEquals(reason, e.getInterruptionReason());
+                            TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                            Assert.assertEquals(18, rowsRead);
+                            Assert.assertEquals(1, join.getAtom().getContinuationCount());
+                        }
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                    }
+                    assertReleased(join);
+                    Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                    Assert.assertEquals(2, join.getAtom().getContinuationCount());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInterruptedBeforeContinuationOfSingleFrameAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // Default frame sizes (100_000 join frame max, 1_000_000 page frame max, FIRST_TASK_ROWS =
+            // 4_096): a single-frame 6,000-row probe table caps task 0 at FIRST_TASK_ROWS and leaves
+            // the remaining rows to continueFrame() with frameLimit == 0.
+            execute("""
+                    CREATE TABLE p AS (
+                        SELECT
+                            CASE WHEN x % 11 = 0 THEN NULL ELSE (x % 5)::INT END k,
+                            x v,
+                            ('s' || (x % 6))::SYMBOL sym,
+                            timestamp_sequence('2024-01-01', 10_000_000) ts
+                        FROM long_sequence(6_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("CREATE TABLE pp AS (SELECT * FROM p) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("ALTER TABLE pp CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("""
+                    CREATE TABLE b AS (
+                        SELECT
+                            (x % 5)::INT k,
+                            x * 10 w,
+                            ('s' || x)::SYMBOL s
+                        FROM long_sequence(5)
+                    )
+                    """);
+            Assert.assertEquals(1_000_000, configuration.getSqlPageFrameMaxRows());
+            Assert.assertEquals(100_000, configuration.getSqlParallelHashJoinPageFrameMaxRows());
+            Assert.assertEquals(100_000, configuration.getSqlParallelHashJoinTaskOutputMaxRows());
+            final String[] queries = {
+                    "SELECT p.k, p.v, b.w FROM p JOIN b ON p.k = b.k",
+                    "SELECT p.k, p.v, b.w FROM p LEFT JOIN b ON p.k = b.k",
+                    "SELECT p.v, b.w, p.sym FROM p JOIN b ON p.sym = b.s",
+                    "SELECT p.k, p.v, b.w FROM p LEFT JOIN b ON p.k = b.k ORDER BY p.ts DESC",
+                    "SELECT pp.k, pp.v, b.w FROM pp LEFT JOIN b ON pp.k = b.k",
+            };
+            final int[] expectedFirstChunkRows = {
+                    3_724,
+                    4_096,
+                    3_414,
+                    4_096,
+                    4_096,
+            };
+            final int[] reasons = {
+                    SqlExecutionCircuitBreaker.STATE_OK,
+                    SqlExecutionCircuitBreaker.STATE_CANCELLED,
+                    SqlExecutionCircuitBreaker.STATE_TIMEOUT,
+                    SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION,
+            };
+            final String[] errors = {
+                    null,
+                    "cancelled by user",
+                    "timeout, query aborted",
+                    "remote disconnected, query aborted",
+            };
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                final int firstChunkRows = expectedFirstChunkRows[q];
+                final boolean isBackward = sql.endsWith("ORDER BY p.ts DESC");
+                final boolean isParquet = sql.contains("FROM pp ");
+                final String expected = ordinary(sql, sqlExecutionContext);
+                final String expectedRows = ordinaryRows(sql, sqlExecutionContext);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    if (isBackward) {
+                        TestUtils.assertContains(plan(factory, sqlExecutionContext), "Frame backward scan on: p");
+                    }
+                    for (int i = 0; i < reasons.length; i++) {
+                        final int reason = reasons[i];
+                        final String expectedError = errors[i];
+                        final AtomicBoolean isTripped = new AtomicBoolean();
+                        final AtomicBooleanCircuitBreaker breaker = newTrippingBreaker(isTripped, reason);
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final StringSink sink = new StringSink();
+                            final RecordMetadata metadata = factory.getMetadata();
+                            Assert.assertTrue(sql, cursor.hasNext());
+                            int rowsRead = 1;
+                            if (expectedError == null) {
+                                CursorPrinter.println(cursor.getRecord(), metadata, sink, true);
+                            }
+                            Assert.assertEquals(sql, 1, join.getProbeFrameCount());
+                            Assert.assertEquals(sql, AsyncHashJoinRecordCursorFactory.FIRST_TASK_ROWS, join.getAtom().getRing().getResumePosition(0));
+                            isTripped.set(true);
+                            try {
+                                while (cursor.hasNext()) {
+                                    rowsRead++;
+                                    if (expectedError == null) {
+                                        CursorPrinter.println(cursor.getRecord(), metadata, sink, true);
+                                    }
+                                }
+                                if (expectedError != null) {
+                                    Assert.fail(sql + ": expected interruption: " + expectedError + ", rowsRead=" + rowsRead);
+                                }
+                                TestUtils.assertEquals(expectedRows, sink);
+                                Assert.assertTrue(sql, join.getAtom().getContinuationCount() > 0);
+                            } catch (CairoException e) {
+                                Assert.assertNotNull(e.getMessage(), expectedError);
+                                Assert.assertTrue(sql, e.isInterruption());
+                                Assert.assertEquals(sql, reason, e.getInterruptionReason());
+                                TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                                Assert.assertEquals(sql, firstChunkRows, rowsRead);
+                                Assert.assertEquals(sql, 0, join.getAtom().getContinuationCount());
+                            }
+                        } finally {
+                            ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                        }
+                        if (isParquet) {
+                            Assert.assertEquals(sql, 1, join.getAtom().getParquetProbeFrameCount());
+                        }
+                        assertReleased(join);
+                        Assert.assertEquals(sql, expected, result(factory, sqlExecutionContext));
+                        Assert.assertTrue(sql, join.getAtom().getContinuationCount() > 0);
+                        if (isParquet) {
+                            Assert.assertEquals(sql, 1, join.getAtom().getParquetProbeFrameCount());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInterruptedBeforeSingleFrameFirstReadContinuationAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // Default frame sizes with a 500-row single-frame probe table (< FIRST_TASK_ROWS): only
+            // the client's firstReadRows hint (as PGWire portals pass for fetchSize) caps frame 0 at
+            // 100 rows and leaves the remaining 400 rows to continueFrame() with frameLimit == 0.
+            execute("""
+                    CREATE TABLE p AS (
+                        SELECT
+                            (x % 5)::INT k,
+                            x v,
+                            timestamp_sequence('2024-01-01', 10_000_000) ts
+                        FROM long_sequence(500)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("CREATE TABLE b AS (SELECT (x % 5)::INT k, x * 10 w FROM long_sequence(5))");
+            final String[] queries = {
+                    "SELECT p.k, p.v, b.w FROM p JOIN b ON p.k = b.k",
+                    "SELECT p.k, p.v, b.w FROM p LEFT JOIN b ON p.k = b.k",
+            };
+            final int[] reasons = {
+                    SqlExecutionCircuitBreaker.STATE_OK,
+                    SqlExecutionCircuitBreaker.STATE_CANCELLED,
+                    SqlExecutionCircuitBreaker.STATE_TIMEOUT,
+                    SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION,
+            };
+            final String[] errors = {
+                    null,
+                    "cancelled by user",
+                    "timeout, query aborted",
+                    "remote disconnected, query aborted",
+            };
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            for (String sql : queries) {
+                final String expected = ordinary(sql, sqlExecutionContext);
+                final String expectedRows = ordinaryRows(sql, sqlExecutionContext);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    Assert.assertTrue(sql, join.isClientRowSource());
+                    for (int i = 0; i < reasons.length; i++) {
+                        final int reason = reasons[i];
+                        final String expectedError = errors[i];
+                        final AtomicBoolean isTripped = new AtomicBoolean();
+                        final AtomicBooleanCircuitBreaker breaker = newTrippingBreaker(isTripped, reason);
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                        try (RecordCursor cursor = openUnder(factory, 100)) {
+                            Assert.assertEquals(sql, 100, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
+                            final StringSink sink = new StringSink();
+                            final RecordMetadata metadata = factory.getMetadata();
+                            for (int row = 0; row < 100; row++) {
+                                Assert.assertTrue(sql, cursor.hasNext());
+                                if (expectedError == null) {
+                                    CursorPrinter.println(cursor.getRecord(), metadata, sink, true);
+                                }
+                            }
+                            Assert.assertEquals(sql, 1, join.getProbeFrameCount());
+                            Assert.assertEquals(sql, 100, join.getAtom().getRing().getResumePosition(0));
+                            Assert.assertEquals(sql, 0, join.getAtom().getContinuationCount());
+                            isTripped.set(true);
+                            int extraRows = 0;
+                            try {
+                                while (cursor.hasNext()) {
+                                    extraRows++;
+                                    if (expectedError == null) {
+                                        CursorPrinter.println(cursor.getRecord(), metadata, sink, true);
+                                    }
+                                }
+                                if (expectedError != null) {
+                                    Assert.fail(sql + ": expected interruption: " + expectedError + ", extraRows=" + extraRows);
+                                }
+                                Assert.assertEquals(sql, 400, extraRows);
+                                TestUtils.assertEquals(expectedRows, sink);
+                                Assert.assertTrue(sql, join.getAtom().getContinuationCount() > 0);
+                            } catch (CairoException e) {
+                                Assert.assertNotNull(e.getMessage(), expectedError);
+                                Assert.assertTrue(sql, e.isInterruption());
+                                Assert.assertEquals(sql, reason, e.getInterruptionReason());
+                                TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                                Assert.assertEquals(sql, 0, extraRows);
+                                Assert.assertEquals(sql, 0, join.getAtom().getContinuationCount());
+                            }
+                        } finally {
+                            ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                        }
+                        assertReleased(join);
+                        try (RecordCursor cursor = openUnder(factory, 100)) {
+                            Assert.assertEquals(sql, 100, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
+                            Assert.assertEquals(sql, expectedRows, printRows(cursor, factory.getMetadata(), Integer.MAX_VALUE));
+                        }
+                        Assert.assertTrue(sql, join.getAtom().getContinuationCount() > 0);
+                        // Without firstReadRows, the 500-row table fits below FIRST_TASK_ROWS and
+                        // completes in one task without continuing.
+                        Assert.assertEquals(sql, expected, result(factory, sqlExecutionContext));
+                        Assert.assertEquals(sql, Long.MAX_VALUE, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
+                        Assert.assertEquals(sql, 0, join.getAtom().getContinuationCount());
+                    }
                 }
             }
         });
@@ -476,7 +803,8 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
             int tripAt,
             int pairsRun,
             int continuations,
-            String expected
+            String expected,
+            int expectedProbeFrames
     ) throws SqlException {
         for (boolean isCopy : new boolean[]{true, false}) {
             // The copies run from the first task.
@@ -489,17 +817,20 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
             ) {
                 Assert.assertEquals(isCopy, factory.getStepperClass(0).isHidden());
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    //noinspection StatementWithEmptyBody
-                    while (cursor.hasNext()) {
+                    try {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected cancellation");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isCancellation());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                        Assert.assertEquals(expectedProbeFrames, factory.getProbeFrameCount());
                     }
-                    Assert.fail("expected cancellation");
-                } catch (CairoException e) {
-                    Assert.assertTrue(e.isCancellation());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
                 }
                 Assert.assertEquals(pairsRun, filter.calls);
                 Assert.assertEquals(continuations, factory.getAtom().getContinuationCount());
-                Assert.assertEquals(0, factory.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                assertReleased(factory);
                 // The cancelled tasks and chunks ran the stepper under test.
                 assertStepperRuns(factory, isCopy, probeTable);
                 breaker.reset();
@@ -509,6 +840,12 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
                 restoreSteppers();
             }
         }
+    }
+
+    private static void assertReleased(AsyncHashJoinRecordCursorFactory join) {
+        Assert.assertEquals(0, join.getAtom().getRing().getAllocatedBytes());
+        Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+        Assert.assertEquals(0, engine.getBusyReaderCount());
     }
 
     // The continuation chunks that one execution of the query ran.
@@ -601,6 +938,31 @@ public class AsyncHashJoinContinuationTest extends AbstractCairoTest {
                 () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
                 1
         );
+    }
+
+    private static AtomicBooleanCircuitBreaker newTrippingBreaker(AtomicBoolean isTripped, int reason) {
+        return new AtomicBooleanCircuitBreaker(engine) {
+            @Override
+            public int getState() {
+                return isTripped.get() ? reason : super.getState();
+            }
+
+            @Override
+            public int getState(long millis, long fd) {
+                return isTripped.get() ? reason : super.getState(millis, fd);
+            }
+        };
+    }
+
+    // Opens the factory's cursor as a protocol does for a client that reads the given rows first:
+    // the hint reaches the getCursor() alone.
+    private static RecordCursor openUnder(RecordCursorFactory factory, long firstReadRows) throws SqlException {
+        sqlExecutionContext.setFirstReadRows(firstReadRows);
+        try {
+            return factory.getCursor(sqlExecutionContext);
+        } finally {
+            sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+        }
     }
 
     private static String printRows(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
