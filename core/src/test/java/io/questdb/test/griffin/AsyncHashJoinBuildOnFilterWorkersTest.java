@@ -80,6 +80,16 @@ public class AsyncHashJoinBuildOnFilterWorkersTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInactiveBuildOnFilterSkipsVariantInitOnFiberWorkers() throws Exception {
+        assertInactiveBuildOnFilterSkipsVariantInit(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testInactiveBuildOnFilterSkipsVariantInitOnThreadWorkers() throws Exception {
+        assertInactiveBuildOnFilterSkipsVariantInit(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
     public void testPushdownOnFiberWorkers() throws Exception {
         assertPushdown(WorkerPoolMode.FIBER_HOST);
     }
@@ -115,6 +125,16 @@ public class AsyncHashJoinBuildOnFilterWorkersTest extends AbstractCairoTest {
         Assert.assertEquals(sql, isHandedOn, join.getAtom().getContinuationCount() == 0);
         Assert.assertEquals(sql, 0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
         Assert.assertEquals(sql, 0, join.getBuildRoundAtom().getPerWorkerLocks().getAcquiredSlotCount());
+    }
+
+    // Each worker compiles a copy of every variant of the ON residual, which an execution initializes
+    // and closes only when it runs that variant; see
+    // AsyncHashJoinBuildOnFilterTest.assertInactiveBuildOnFilterSkipsVariantInit().
+    private static void assertInactiveBuildOnFilterSkipsVariantInit(WorkerPoolMode mode) throws Exception {
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
+            Assert.assertEquals(WORKER_COUNT, context.getSharedQueryWorkerCount());
+            AsyncHashJoinBuildOnFilterTest.assertInactiveBuildOnFilterSkipsVariantInit(db, context);
+        }));
     }
 
     private static void assertPushdown(WorkerPoolMode mode) throws Exception {

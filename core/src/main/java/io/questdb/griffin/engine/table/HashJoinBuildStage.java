@@ -599,10 +599,13 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
                     failure = cursorClosed(failure, workerBuildFilter);
                 }
             }
-            failure = cursorClosed(failure, buildOnFilter);
-            if (workerBuildOnFilters != null) {
-                for (int i = 0, n = workerBuildOnFilters.size(); i < n; i++) {
-                    failure = cursorClosed(failure, workerBuildOnFilters.getQuick(i));
+            // An execution that does not run the build ON filter left it and its copies alone.
+            if (isBuildOnFilterActive) {
+                failure = cursorClosed(failure, buildOnFilter);
+                if (workerBuildOnFilters != null) {
+                    for (int i = 0, n = workerBuildOnFilters.size(); i < n; i++) {
+                        failure = cursorClosed(failure, workerBuildOnFilters.getQuick(i));
+                    }
                 }
             }
         }
@@ -892,6 +895,15 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      */
     public boolean isBuildOnFilterApplied() {
         return isBuildOnFilterActive && !isBuildOnFilterAbandoned;
+    }
+
+    /**
+     * True when the open cursor's execution runs the build ON filter over the build's rows, as
+     * {@link #init} decided; a build that gave it up on a value failure keeps it initialized all the
+     * same. Read once the stage's init ran.
+     */
+    boolean isBuildOnFilterActive() {
+        return isBuildOnFilterActive;
     }
 
     /**
@@ -1558,7 +1570,8 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         final SymbolTableSource buildSymbols = buildFrames.getSymbolTableSource();
         isBuildFiltersInitialized = true;
         buildFilterContext.initFilters(buildSymbols, executionContext);
-        if (buildOnFilter != null) {
+        // An execution that does not run the build ON filter leaves it and its copies alone.
+        if (isBuildOnFilterActive) {
             buildOnFilter.init(buildSymbols, executionContext);
             if (workerBuildOnFilters != null) {
                 final boolean isCloneSymbolTables = executionContext.getCloneSymbolTables();

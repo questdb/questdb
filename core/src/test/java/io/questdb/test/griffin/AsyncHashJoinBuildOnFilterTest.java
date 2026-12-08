@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
@@ -34,7 +35,9 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
@@ -401,6 +404,11 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
             // After it, a conjunct of the build alone leads the rest.
             assertPushdown("t", "d", "t.k = d.k", "true AND d.w > 4 AND d.w > t.v", "d.w > 4", false, 0);
         });
+    }
+
+    @Test
+    public void testInactiveBuildOnFilterSkipsVariantInit() throws Exception {
+        assertMemoryLeak(() -> assertInactiveBuildOnFilterSkipsVariantInit(engine, sqlExecutionContext));
     }
 
     @Test
@@ -1303,6 +1311,347 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                     "SELECT count() FROM (SELECT k, count() c FROM dc WHERE w2 > 0) WHERE c > 1"
             );
         });
+    }
+
+    /**
+     * An execution whose size rule keeps the build ON filter off the build's rows runs the whole ON
+     * residual over the pairs, so it initializes, rewinds and closes the whole residual and its
+     * workers' copies alone: neither the build ON filter nor the rest of the residual, nor their
+     * copies. Each test_latched_counter() counts the copies of it that an execution initializes,
+     * rewinds and closes. Every variant of each residual runs a regex, which is not thread safe, so
+     * that each of the context's workers compiles a copy of each variant: an active execution
+     * initializes the whole residual's copies, the build ON filter's and the rest's, and an inactive
+     * one the whole residual's alone. The executions of one factory go from active to inactive and
+     * back as the build table grows past the probe table and the probe table catches up, as the size
+     * rule reads the tables' rows. Every result compares with the ordinary plan, in order.
+     */
+    static void assertInactiveBuildOnFilterSkipsVariantInit(CairoEngine db, SqlExecutionContext context) throws Exception {
+        final int copies = 1 + context.getSharedQueryWorkerCount();
+        final AtomicInteger inits = new AtomicInteger();
+        final AtomicInteger toTops = new AtomicInteger();
+        final AtomicInteger closes = new AtomicInteger();
+        final AtomicBoolean isFailingBuild = new AtomicBoolean();
+        final AtomicBoolean isFailingClose = new AtomicBoolean();
+        final AtomicInteger[] counters = {inits, toTops, closes};
+        // The functions take the callback when they compile.
+        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+            @Override
+            public void onCursorClosed() {
+                closes.incrementAndGet();
+                if (isFailingClose.get()) {
+                    throw CairoException.nonCritical().put("injected residual cleanup failure");
+                }
+            }
+
+            @Override
+            public boolean onGet(Record rec, int count) {
+                if (isFailingBuild.get() && rec instanceof PageFrameMemoryRecord) {
+                    throw CairoException.nonCritical().put("test value failure");
+                }
+                return true;
+            }
+
+            @Override
+            public void onInit() {
+                inits.incrementAndGet();
+            }
+
+            @Override
+            public void onToTop() {
+                toTops.incrementAndGet();
+            }
+        });
+        final BindVariableService bindVariables = context.getBindVariableService();
+        context.setParallelHashJoinEnabled(true);
+        try {
+            // The residual, the test_latched_counter() calls in its leading conjuncts of b alone, and
+            // those in the rest of it; bind variables of each execution, null for none.
+            final Object[][] residuals = {
+                    {"b.vch ~ 'v[12]' AND test_latched_counter() AND p.vch ~ 'a' AND test_latched_counter()", 1, 1, null},
+                    {"b.vch ~ 'v[12]' AND test_latched_counter()", 1, 0, null},
+                    {"lower(b.s) ~ 's[12]' AND test_latched_counter() AND lower(p.s) ~ 's[12]' AND test_latched_counter()", 1, 1, null},
+                    {"b.vch ~ $1 AND test_latched_counter() AND p.vch ~ $2 AND test_latched_counter()", 1, 1,
+                            new String[][]{{"v[12]", "a"}, {null, "a"}, {"zzz", null}, {"v", "b"}}},
+            };
+            for (Object[] residual : residuals) {
+                final String sql = "SELECT p.k, p.v, b.w FROM p LEFT JOIN b ON p.k = b.k AND " + residual[0];
+                final int pushed = (Integer) residual[1];
+                final int rest = (Integer) residual[2];
+                final String[][] binds = residual[3] != null ? (String[][]) residual[3] : new String[][]{null};
+                bind(bindVariables, binds[0]);
+                createVariantTables(db, context, 20, 20);
+                long pRows = 20;
+                long bRows = 20;
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    TestUtils.assertContains(plan(factory, context), PUSHDOWN_RULE);
+                    // Equal tables, then one more build row, then one more probe row, then an empty
+                    // build, then a build larger than the probe, then an empty probe.
+                    final String[] changes = {
+                            null,
+                            "INSERT INTO b VALUES (1, 100, 's1', 'v1')",
+                            "INSERT INTO p VALUES (1, 100, 's1', 'a100', '2024-01-02')",
+                            "TRUNCATE TABLE b",
+                            "INSERT INTO b SELECT (x % 5)::INT, x, ('s' || (5 - x % 5))::SYMBOL, ('v' || x)::VARCHAR FROM long_sequence(30)",
+                            "TRUNCATE TABLE p",
+                    };
+                    final long[][] rowsAfter = {{20, 20}, {20, 21}, {21, 21}, {21, 0}, {21, 30}, {0, 30}};
+                    for (int i = 0; i < changes.length; i++) {
+                        if (changes[i] != null) {
+                            db.execute(changes[i], context);
+                        }
+                        pRows = rowsAfter[i][0];
+                        bRows = rowsAfter[i][1];
+                        final boolean isActive = bRows <= pRows;
+                        for (String[] values : binds) {
+                            bind(bindVariables, values);
+                            final String message = sql + ", probe rows " + pRows + ", build rows " + bRows;
+                            assertVariantCounts(factory, context, message, counters, isActive ? 2 * (pushed + rest) * copies : (pushed + rest) * copies,
+                                    isActive ? pushed + 2 * rest : pushed + rest, isActive);
+                            Assert.assertEquals(message, ordinary(sql, context), result(factory, context));
+                        }
+                    }
+                    Assert.assertEquals(sql, 0, pRows);
+                    Assert.assertEquals(sql, 30, bRows);
+                }
+            }
+
+            final String sql = "SELECT p.k, p.v, b.w FROM p LEFT JOIN b ON p.k = b.k AND b.vch ~ 'v[12]' AND test_latched_counter() AND p.vch ~ 'a' AND test_latched_counter()";
+            // A build that gives up its active build ON filter on a value failure keeps every variant
+            // initialized, and closes every one of them.
+            createVariantTables(db, context, 20, 20);
+            try (RecordCursorFactory factory = db.select(sql, context)) {
+                final String expected = ordinary(sql, context);
+                isFailingBuild.set(true);
+                try {
+                    assertVariantCounts(factory, context, sql, counters, 4 * copies, 3, false);
+                    Assert.assertEquals(sql, expected, result(factory, context));
+                } finally {
+                    isFailingBuild.set(false);
+                }
+                assertVariantCounts(factory, context, sql, counters, 4 * copies, 3, true);
+            }
+
+            // A cleanup failure of the whole residual of an inactive execution: every initialized copy
+            // still closes, none that the execution left alone, and the factory runs again.
+            createVariantTables(db, context, 20, 21);
+            try (RecordCursorFactory factory = db.select(sql, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(sql, join);
+                final String expected = ordinary(sql, context);
+                resetCounters(counters);
+                isFailingClose.set(true);
+                try {
+                    // The query's own wrapper logs a cursor's close failure, so the case reads the
+                    // operator's cursor directly.
+                    final RecordCursor cursor = join.getCursor(context);
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.assertFalse(sql, join.getAtom().getStage(0).isBuildOnFilterApplied());
+                    try {
+                        cursor.close();
+                        Assert.fail("expected the residual's cleanup to fail");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "injected residual cleanup failure");
+                    }
+                } finally {
+                    isFailingClose.set(false);
+                }
+                Assert.assertEquals(sql, 2 * copies, inits.get());
+                // An AND closes its left operand before its right one, so the first call of each
+                // copy of the whole residual throws and its second call never closes: one call per
+                // copy, and none of the copies of the build ON filter or of the rest of the residual.
+                Assert.assertEquals(sql, copies, closes.get());
+                Assert.assertEquals(sql, 0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                assertVariantCounts(factory, context, sql, counters, 2 * copies, 2, false);
+                Assert.assertEquals(sql, expected, result(factory, context));
+            }
+
+            // A pattern that fails to compile when the execution initializes its filters: an inactive
+            // execution fails on the whole residual, and closes its copies alone; an active one fails
+            // on the build ON filter, and closes its copies alone. Either way the factory then runs
+            // with a valid pattern.
+            final String bound = "SELECT p.k, p.v, b.w FROM p LEFT JOIN b ON p.k = b.k AND b.vch ~ $1 AND test_latched_counter() AND p.vch ~ $2 AND test_latched_counter()";
+            // The JDK reports an unclosed character class at index 0, and the error points past it.
+            final int errorPosition = bound.indexOf("$1") + 1;
+            for (long buildRows : new long[]{21, 20}) {
+                final boolean isActive = buildRows <= 20;
+                createVariantTables(db, context, 20, buildRows);
+                bind(bindVariables, new String[]{"v[12]", "a"});
+                try (RecordCursorFactory factory = db.select(bound, context)) {
+                    final String expected = ordinary(bound, context);
+                    bind(bindVariables, new String[]{"[", "a"});
+                    resetCounters(counters);
+                    try {
+                        factory.getCursor(context).close();
+                        Assert.fail("expected the pattern to fail to compile");
+                    } catch (SqlException e) {
+                        Assert.assertEquals(errorPosition, e.getPosition());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed character class");
+                    }
+                    Assert.assertEquals(bound, isActive ? copies : 2 * copies, closes.get());
+                    bind(bindVariables, new String[]{"v[12]", "a"});
+                    assertVariantCounts(factory, context, bound, counters, isActive ? 4 * copies : 2 * copies, isActive ? 3 : 2, isActive);
+                    Assert.assertEquals(bound, expected, result(factory, context));
+                }
+            }
+
+            // A stack of two LEFT joins: the first stage's build table holds no more rows than the
+            // probe table, and the second stage's more, so the first runs its build ON filter and the
+            // second the whole residual over the pairs.
+            createVariantTables(db, context, 20, 20);
+            db.execute("CREATE TABLE c AS (SELECT (x % 5)::INT k, x w, ('v' || x)::VARCHAR vch FROM long_sequence(25))", context);
+            final String stacked = sql.replace("SELECT p.k, p.v, b.w FROM", "SELECT p.k, p.v, b.w, c.w cw FROM")
+                    + " LEFT JOIN c ON p.k = c.k AND c.vch ~ 'v[34]' AND test_latched_counter() AND p.vch ~ 'b' AND test_latched_counter()";
+            try (RecordCursorFactory factory = db.select(stacked, context)) {
+                Assert.assertNotNull(stacked, find(factory));
+                assertVariantCounts(factory, context, stacked, counters, (4 + 2) * copies, 3 + 2, true, false);
+                Assert.assertEquals(stacked, ordinary(stacked, context), result(factory, context));
+            }
+            db.execute("DROP TABLE c", context);
+
+            // A stack whose first join swaps its inputs, since its left input l is the smaller: the
+            // first stage, an inner join, has no residual, and the second stage's size rule reads the
+            // left input's rows, which l's 5 rows are. Its build table holds more rows, then fewer.
+            createVariantTables(db, context, 20, 20);
+            db.execute("""
+                    CREATE TABLE l AS (
+                        SELECT (x % 5)::INT k, x v, CASE WHEN x % 2 = 0 THEN 'a' || x ELSE 'b' || x END::VARCHAR vch,
+                            timestamp_sequence('2024-01-01', 600_000_000) ts
+                        FROM long_sequence(5)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR
+                    """, context);
+            final String swapped = "SELECT l.v, p.v pv, b.w FROM l JOIN p ON l.k = p.k"
+                    + " LEFT JOIN b ON l.k = b.k AND b.vch ~ 'v[12]' AND test_latched_counter() AND l.vch ~ 'a' AND test_latched_counter()";
+            try (RecordCursorFactory factory = db.select(swapped, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(swapped, join);
+                for (long buildRows : new long[]{20, 3}) {
+                    if (buildRows == 3) {
+                        db.execute("TRUNCATE TABLE b", context);
+                        db.execute("INSERT INTO b VALUES (1, 1, 's1', 'v1'), (2, 2, 's2', 'v2'), (3, 3, 's3', 'v3')", context);
+                    }
+                    final boolean isActive = buildRows <= 5;
+                    final String message = swapped + ", build rows " + buildRows;
+                    assertVariantCounts(factory, context, message, counters, isActive ? 4 * copies : 2 * copies, isActive ? 3 : 2, false, isActive);
+                    Assert.assertTrue(message, join.getAtom().isSwapped());
+                    Assert.assertEquals(message, ordinary(swapped, context), result(factory, context));
+                }
+            }
+            db.execute("DROP TABLE l", context);
+
+            // A build ON filter of comparisons, which the size rule does not govern and which is
+            // thread safe, so that the workers share its single instance: every execution runs it,
+            // also over a build table larger than the probe table, and initializes the whole
+            // residual's copies, its one instance and the rest of the residual's copies.
+            final String cheap = "SELECT p.k, p.v, b.w FROM p LEFT JOIN b ON p.k = b.k AND test_latched_counter() AND b.w % 3 = 0 AND p.vch ~ 'a' AND test_latched_counter()";
+            for (long buildRows : new long[]{20, 21}) {
+                createVariantTables(db, context, 20, buildRows);
+                try (RecordCursorFactory factory = db.select(cheap, context)) {
+                    final String plan = plan(factory, context);
+                    TestUtils.assertContains(plan, "buildOnFilter: (test_latched_counter() and w%3=0)");
+                    Assert.assertFalse(plan, plan.contains(PUSHDOWN_RULE));
+                    final String message = cheap + ", build rows " + buildRows;
+                    assertVariantCounts(factory, context, message, counters, 3 * copies + 1, 3, true);
+                    Assert.assertEquals(message, ordinary(cheap, context), result(factory, context));
+                }
+            }
+
+            // Functions that compile with a callback that counts nothing, or with none, run as ever
+            // when the cursor initializes and rewinds them, and reach no earlier callback.
+            for (TestLatchedCounterFunctionFactory.Callback callback : new TestLatchedCounterFunctionFactory.Callback[]{
+                    new TestLatchedCounterFunctionFactory.Callback() {
+                    },
+                    null
+            }) {
+                TestLatchedCounterFunctionFactory.reset(callback);
+                resetCounters(counters);
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final String expected = ordinary(sql, context);
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        cursor.toTop();
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                    }
+                    Assert.assertEquals(sql, expected, result(factory, context));
+                }
+                for (AtomicInteger counter : counters) {
+                    Assert.assertEquals(sql, 0, counter.get());
+                }
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+            bindVariables.clear();
+        }
+    }
+
+    // Executes the factory, rewinding its cursor before the first row and after the last, and asserts
+    // the copies of test_latched_counter() that the execution initialized, rewound and closed, and
+    // whether each stage's build ran its build ON filter.
+    private static void assertVariantCounts(
+            RecordCursorFactory factory,
+            SqlExecutionContext context,
+            String message,
+            AtomicInteger[] counters,
+            int expectedInits,
+            int expectedToTops,
+            boolean... isApplied
+    ) throws SqlException {
+        final AsyncHashJoinRecordCursorFactory join = find(factory);
+        resetCounters(counters);
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            Assert.assertEquals(message, expectedInits, counters[0].get());
+            cursor.toTop();
+            Assert.assertEquals(message, expectedToTops, counters[1].get());
+            long rows = 0;
+            while (cursor.hasNext()) {
+                rows++;
+            }
+            for (int k = 0; k < isApplied.length; k++) {
+                Assert.assertEquals(message + ", stage " + k, isApplied[k], join.getAtom().getStage(k).isBuildOnFilterApplied());
+            }
+            cursor.toTop();
+            Assert.assertEquals(message, 2 * expectedToTops, counters[1].get());
+            long rewoundRows = 0;
+            while (cursor.hasNext()) {
+                rewoundRows++;
+            }
+            Assert.assertEquals(message, rows, rewoundRows);
+            Assert.assertEquals(message, expectedInits, counters[0].get());
+            Assert.assertEquals(message, 0, counters[2].get());
+        }
+        Assert.assertEquals(message, expectedInits, counters[2].get());
+    }
+
+    private static void bind(BindVariableService bindVariables, @Nullable String[] values) throws SqlException {
+        bindVariables.clear();
+        if (values != null) {
+            bindVariables.setStr(0, values[0]);
+            bindVariables.setStr(1, values[1]);
+        }
+    }
+
+    // p, the probe table, and b, the build table, of the given rows; p's VARCHAR texts start with 'a'
+    // in every third row and with 'b' in the others, and b's VARCHAR is NULL in every fourth row.
+    private static void createVariantTables(CairoEngine db, SqlExecutionContext context, long probeRows, long buildRows) throws SqlException {
+        db.execute("DROP TABLE IF EXISTS p", context);
+        db.execute("DROP TABLE IF EXISTS b", context);
+        db.execute("CREATE TABLE p AS ("
+                + "SELECT (x % 5)::INT k, x v, ('s' || (x % 4))::SYMBOL s, CASE WHEN x % 3 = 0 THEN 'a' || x ELSE 'b' || x END::VARCHAR vch,"
+                + " timestamp_sequence('2024-01-01', 600_000_000) ts FROM long_sequence(" + probeRows + ")"
+                + ") TIMESTAMP(ts) PARTITION BY HOUR", context);
+        db.execute("CREATE TABLE b AS ("
+                + "SELECT (x % 5)::INT k, x w, ('s' || (5 - x % 5))::SYMBOL s, CASE WHEN x % 4 = 0 THEN NULL ELSE 'v' || x END::VARCHAR vch"
+                + " FROM long_sequence(" + buildRows + "))", context);
+    }
+
+    private static void resetCounters(AtomicInteger[] counters) {
+        for (AtomicInteger counter : counters) {
+            counter.set(0);
+        }
     }
 
     // Asserts that the stage's build of an execution of the factory ran its pushed conjuncts, or not,

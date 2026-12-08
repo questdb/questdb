@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.test;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
@@ -75,6 +76,20 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
         default boolean onGet(Record rec, int count) {
             return true;
         }
+
+        /**
+         * Runs when the cursor that the function filters initializes it, see {@link Function#init},
+         * so that a test can count the copies that an execution initializes.
+         */
+        default void onInit() {
+        }
+
+        /**
+         * Runs when the cursor that the function filters goes back to the top, see
+         * {@link Function#toTop()}, so that a test can count the copies that a rewind rewinds.
+         */
+        default void onToTop() {
+        }
     }
 
     private static class TestLatchFunction extends BooleanFunction {
@@ -108,6 +123,13 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+            if (callback != null) {
+                callback.onInit();
+            }
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return true;
         }
@@ -115,6 +137,13 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val(SIGNATURE);
+        }
+
+        @Override
+        public void toTop() {
+            if (callback != null) {
+                callback.onToTop();
+            }
         }
     }
 }

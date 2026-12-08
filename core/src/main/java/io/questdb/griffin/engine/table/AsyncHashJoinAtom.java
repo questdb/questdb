@@ -424,7 +424,11 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             for (int k = 0, n = specs.size(); k < n; k++) {
                 final HashJoinStageSpec stageSpec = specs.getQuick(k);
                 failure = cursorClosed(failure, stageSpec.getOnFilter(-1), stageSpec.getWorkerOnFilters());
-                failure = cursorClosed(failure, stageSpec.getRemainingOnFilter(-1), stageSpec.getWorkerRemainingOnFilters());
+                // The stages have not cleared yet, so each still tells whether its execution ran the
+                // build ON filter, and with it the rest of the residual.
+                if (executionStages.getQuick(k).isBuildOnFilterActive()) {
+                    failure = cursorClosed(failure, stageSpec.getRemainingOnFilter(-1), stageSpec.getWorkerRemainingOnFilters());
+                }
                 failure = cursorClosed(failure, stageSpec.getPostFilter(-1), stageSpec.getWorkerPostFilters());
             }
         }
@@ -673,7 +677,10 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         for (int k = 0, n = specs.size(); k < n; k++) {
             final HashJoinStageSpec stageSpec = specs.getQuick(k);
             initFilter(stageSpec.getOnFilter(-1), stageSpec.getWorkerOnFilters(), executionContext);
-            initFilter(stageSpec.getRemainingOnFilter(-1), stageSpec.getWorkerRemainingOnFilters(), executionContext);
+            // The rest of the residual runs only after a build that ran the build ON filter.
+            if (executionStages.getQuick(k).isBuildOnFilterActive()) {
+                initFilter(stageSpec.getRemainingOnFilter(-1), stageSpec.getWorkerRemainingOnFilters(), executionContext);
+            }
             initFilter(stageSpec.getPostFilter(-1), stageSpec.getWorkerPostFilters(), executionContext);
         }
     }
@@ -1140,7 +1147,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         for (int k = 0, n = specs.size(); k < n; k++) {
             final HashJoinStageSpec stageSpec = specs.getQuick(k);
             toTop(stageSpec.getOnFilter(-1));
-            toTop(stageSpec.getRemainingOnFilter(-1));
+            if (executionStages.getQuick(k).isBuildOnFilterActive()) {
+                toTop(stageSpec.getRemainingOnFilter(-1));
+            }
             toTop(stageSpec.getPostFilter(-1));
         }
     }
