@@ -3777,6 +3777,21 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    private void commitHeadMissReplaceRangeFenced(
+            LiveViewInstance instance,
+            WalWriter walWriter,
+            long seqTxn,
+            long replaceLowTs,
+            long replaceHighTs,
+            boolean isRetiringCommit
+    ) {
+        if (isRetiringCommit) {
+            commitLiveViewWithRetiringReplaceRangeFenced(instance, walWriter, seqTxn, replaceLowTs, replaceHighTs);
+        } else {
+            commitLiveViewWithReplaceRangeFenced(instance, walWriter, seqTxn, replaceLowTs, replaceHighTs);
+        }
+    }
+
     private void commitLiveViewWithReplaceRangeFenced(
             LiveViewInstance instance,
             WalWriter walWriter,
@@ -3793,6 +3808,47 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             instance.setWindowStateDirty(false);
         } finally {
             lock.unlock();
+        }
+    }
+
+    /**
+     * Commits a replacement that invalidates the whole checkpoint timeline, keeping
+     * the timeline intact across a commit failure and retiring it once the commit
+     * lands.
+     * <p>
+     * When a valid, non-refused timeline stands on disk, this method writes a
+     * pre-commit repair marker recording the view's current WAL seqTxn ahead of the
+     * commit and retires the timeline immediately after the commit returns:
+     * <ul>
+     *   <li>if the commit throws or the process crashes before the commit lands,
+     *   the timeline stays untouched and the marker reads as stale under the
+     *   unchanged seqTxn, so in-place recovery and restart restore from the
+     *   timeline rather than falling back to an applied-base rebuild the
+     *   restatement guard may refuse;</li>
+     *   <li>if the process crashes after the commit lands and before the retire
+     *   removes the timeline, the view's WAL or table has moved past the recorded
+     *   seqTxn, so the marker reads as live and forces a rebuild rather than
+     *   restoring stale roots;</li>
+     *   <li>if writing the marker fails, no valid timeline stands on disk, or a
+     *   prior retire is pending, this method retires ahead of the commit so no
+     *   stale root can outlive the replacement.</li>
+     * </ul>
+     */
+    private void commitLiveViewWithRetiringReplaceRangeFenced(
+            LiveViewInstance instance,
+            WalWriter walWriter,
+            long seqTxn,
+            long replaceLowTs,
+            long replaceHighTs
+    ) {
+        final boolean isGuardedByMarker = !instance.isCheckpointTimelineRetirePending()
+                && writeCheckpointRepairMarker(instance, replaceLowTs);
+        if (!isGuardedByMarker) {
+            retireCheckpointTimeline(instance);
+        }
+        commitLiveViewWithReplaceRangeFenced(instance, walWriter, seqTxn, replaceLowTs, replaceHighTs);
+        if (isGuardedByMarker) {
+            retireCheckpointTimeline(instance);
         }
     }
 
@@ -10220,6 +10276,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // whether its timeline can be spliced. Read once here and never derived again.
         final boolean fullRebuild = route.isViewRebuild();
         final boolean localized = route.isLocalized();
+        final boolean isRetiringCommit = !localized && !(fullRebuild && instance.isCheckpointUpgradeRebuildPending());
         final long scanLowTs = route.getScanLowTs();
         final long emitLowTs = route.getEmitLowTs();
         final boolean finiteHighBound = route.isFiniteHighBound();
@@ -10681,15 +10738,6 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         hasReplayRow = probeSource.hasNext();
                     }
                 }
-                if (!hasReplayRow && !fullRebuild) {
-                    // An unlocalized rebuild whose probe found no row replays nothing, so the
-                    // retire it owes - after its replay, just before its replacement commits;
-                    // see below - has nothing left to wait for. Taken now, ahead of the pure
-                    // delete that clears the view, or of the watermark advance of a rebuild that
-                    // replaces nothing. Only an unlocalized rebuild can get here: a localized one
-                    // always has a replay row.
-                    retireCheckpointTimeline(instance);
-                }
 
                 if (hasReplayRow) {
                     if (!resuming) {
@@ -11142,19 +11190,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 // for recomputes every value from the rows the base still holds.
                                 // Asked here, while the view's table still holds the rows the
                                 // replacement moves, and reported once the replacement commits.
-                                // Asked ahead of the retire: the check reads the view's table,
-                                // and a throw it lets through must find the timeline the
-                                // uncommitted replacement has moved nothing under.
+                                // commitLiveViewWithRetiringReplaceRangeFenced guards the commit
+                                // with a pre-commit marker and retires the timeline only once
+                                // the commit lands, so a throw here or in the commit leaves the
+                                // timeline intact for in-place and restart recovery.
                                 lostRowTs = findDurableRowTheBaseLost(instance, reader, effectiveSeqTxn);
-                                // The unlocalized rebuild's retire, at the same point and in the
-                                // same order as the whole-view rebuild's above. Its replay and
-                                // the check are over, so no breaker trip, fault or crash inside
-                                // them can leave the view without the timeline its uncommitted
-                                // replacement has moved nothing under; and it still precedes the
-                                // commit, so a crash between the two leaves no root describing
-                                // output the replacement has moved. The rebuild never yields - it
-                                // holds no session - so this is the turn that commits.
-                                retireCheckpointTimeline(instance);
                             }
 
                             // Every candidate root the repair owed is frozen and the runtime
@@ -11340,10 +11380,19 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                             .$(", highTsExclusive=").$ts(driver, timelineHighTsExclusive).I$();
                                     commitLiveViewWithUpsertFenced(instance, walWriter, effectiveSeqTxn);
                                 } else {
-                                    commitLiveViewWithReplaceRangeFenced(instance, walWriter,
+                                    // Unlocalized and non-upgrade whole-view rebuilds invalidate
+                                    // the whole timeline: guard the commit with a pre-commit
+                                    // repair marker and retire the timeline once the commit lands.
+                                    // Localized repairs manage their own marker/truncate above, and
+                                    // upgrade rebuilds keep their older-format directory until the
+                                    // post-commit retire below.
+                                    commitHeadMissReplaceRangeFenced(
+                                            instance,
+                                            walWriter,
                                             effectiveSeqTxn,
                                             replaceLowTs,
-                                            replaceHighTs
+                                            replaceHighTs,
+                                            isRetiringCommit
                                     );
                                     if (replaceHighTs == Long.MAX_VALUE && !route.hasKeyedReplay()) {
                                         // Every row the view holds at and above the floor now
@@ -11404,10 +11453,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     repairPublication.candidateReady(runtimeDisposition(isPrimaryKept));
                     route.ofReplacePublication();
                     try (WalWriter walWriter = engine.getWalWriter(instance.getLiveViewToken())) {
-                        commitLiveViewWithReplaceRangeFenced(instance, walWriter,
+                        commitHeadMissReplaceRangeFenced(
+                                instance,
+                                walWriter,
                                 effectiveSeqTxn,
                                 deleteLowTs,
-                                Long.MAX_VALUE
+                                Long.MAX_VALUE,
+                                isRetiringCommit
                         );
                         repairPublication.replacementCommitted(walWriter.getLastSeqTxn());
                     }
@@ -11790,6 +11842,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         persistState(instance);
                     }
                     repairPublication.watermarkAdvanced();
+                    // Every non-localized O3 repair carries a DATA trigger (non-DATA triggers
+                    // run as whole-view rebuilds), so it always commits either a replacement
+                    // or a pure delete and retires its timeline through
+                    // commitLiveViewWithRetiringReplaceRangeFenced.
+                    assert repairPublication.hasCommittedReplacement() || localized || fullRebuild
+                            : "an unlocalized O3 repair must have committed a replacement or pure delete";
                     // Whether the head seal below runs: the replay emitted rows, or the repair kept
                     // the primary runtime, which stands at its own frontier.
                     final boolean isSealable = appendedRows > 0 || repairPublication.isKeepPrimaryRuntime();
@@ -17113,27 +17171,24 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
-     * The last step of a whole-view rebuild before its replacement commits: the guard's row
-     * shortfall, then the timeline retire every such rebuild owes. Ordered so a refusal leaves
-     * the timeline standing - the restart that retries the recovery restores from it whenever
-     * it can - and so the retire still precedes the commit, as it did when it ran before the
-     * scan: a crash between the two leaves no root describing output the replacement has
-     * moved.
+     * Checks the restatement guard's row shortfall for a whole-view rebuild and
+     * clears its in-memory head metadata ahead of the replacement commit. A refusal
+     * leaves both the head and the timeline standing so the restart that retries
+     * recovery restores from it whenever it can.
      * <p>
-     * A view carried over from an older checkpoint format clears the head here and keeps its
-     * directory until after the commit, where {@link #o3HeadMissReplay} retires it ahead of the
-     * post-replay seal. The reason to retire first does not hold for it - this build never
-     * restores from the older layout, so a restart re-derives the upgrade rebuild rather than
-     * restoring stale roots - and retiring after the commit is what makes a crash between the
-     * two cost a second rebuild rather than a restart without the older superblock, which would
-     * take the missing-timeline route and its guard over rows the first rebuild never replaced.
+     * Neither upgrade rebuilds nor ordinary whole-view rebuilds delete the on-disk
+     * timeline here: ordinary rebuilds commit through
+     * {@link #commitLiveViewWithRetiringReplaceRangeFenced}, which guards the commit
+     * with a pre-commit repair marker and retires the timeline once the commit
+     * lands, while upgrade rebuilds keep their older-format directory until the
+     * post-commit retire in {@link #o3HeadMissReplay}.
      */
     private void prepareWholeViewReplacement(LiveViewInstance instance) {
         if (restatementGuard.isRowShortfall()) {
             restatementGuard.refuse(LiveViewRebuildRestatementGuard.VERDICT_ROW_SHORTFALL);
             throw RebuildRefusedException.instance();
         }
-        retireCheckpointStateOnO3(instance, !instance.isCheckpointUpgradeRebuildPending());
+        retireCheckpointStateOnO3(instance, false);
     }
 
     /**

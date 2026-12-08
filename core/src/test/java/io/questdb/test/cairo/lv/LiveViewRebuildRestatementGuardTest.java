@@ -1497,6 +1497,220 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     @Test
+    public void testAnUnlocalizedRepairsReplacementCommitFaultRestoresInPlaceOverALostMiddleDay() throws Exception {
+        // An unlocalized rebuild guards its replacement commit with a pre-commit repair marker and
+        // retires the timeline only after the commit lands. A commit fault leaves the timeline
+        // untouched and the marker stale under the unchanged seqTxn, so in-place recovery restores
+        // from the timeline and the retry commits and counts the day the base lost.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failUnlocalizedReplacementCommitOverALostMiddleDay(fault, false));
+    }
+
+    @Test
+    public void testACrashAtAnUnlocalizedRepairsReplacementCommitRestoresOverALostMiddleDay() throws Exception {
+        // Same window across a restart: the crash lands after the pre-commit marker is durable and
+        // before the replacement commit lands. Restart reads the marker as stale under the unchanged
+        // seqTxn, clears it, restores from the timeline, and retries the unlocalized repair cleanly.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failUnlocalizedReplacementCommitOverALostMiddleDay(fault, true));
+    }
+
+    @Test
+    public void testACrashBetweenAnUnlocalizedRepairsReplacementCommitAndItsRetireRebuildsBehindTheMarker() throws Exception {
+        // The other side of the marker's window on an unlocalized rebuild. Once the replacement has
+        // committed, the timeline on disk still stands at the generation the marker recorded while
+        // the view's WAL has moved past the seqTxn it recorded. A crash before the post-commit
+        // retire must leave the marker live so restart rebuilds from the applied base instead of
+        // restoring stale roots.
+        final RetireAfterCommitWitness witness = new RetireAfterCommitWitness();
+        assertMemoryLeak(witness, () -> crashBetweenUnlocalizedReplacementCommitAndRetire(witness, false));
+    }
+
+    @Test
+    public void testACrashThatLostTheViewsTxnLogTailOverAnUnlocalizedReplacementRebuildsBehindTheMarker() throws Exception {
+        // NOSYNC/ASYNC crash variant of the post-commit window: the view's txnlog loses the record
+        // of the unlocalized replacement while the view's table keeps the applied replacement. Only
+        // the table's applied seqTxn proves output moved; the marker must still read as live.
+        final RetireAfterCommitWitness witness = new RetireAfterCommitWitness();
+        assertMemoryLeak(witness, () -> crashBetweenUnlocalizedReplacementCommitAndRetire(witness, true));
+    }
+
+    @Test
+    public void testAnUnwritableMarkerRetiresAnUnlocalizedRepairAheadOfItsCommit() throws Exception {
+        // When the pre-commit marker cannot be written, the retiring commit helper falls back to
+        // retiring the timeline ahead of the commit so no stale root can outlive the replacement.
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final AtomicBoolean isTimelinePresentAtCommit = new AtomicBoolean(true);
+        final AtomicInteger markerAttempts = new AtomicInteger();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isArmed.get() && Utf8s.containsAscii(to, LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)) {
+                    markerAttempts.incrementAndGet();
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            seedUnlocalizedView();
+            dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+            final LiveViewInstance instance = instance("lv");
+            final long processedBefore = instance.getLastProcessedSeqTxn();
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            try (Path checkpoints = checkpointsDir(instance); Path timeline = new Path()) {
+                LiveViewCheckpointLayout.timelinePath(timeline, checkpoints);
+                isArmed.set(true);
+                CairoEngine.setRoleSwitchMintObserver(() -> {
+                    if (isArmed.get()) {
+                        isTimelinePresentAtCommit.set(ff.exists(timeline.$()));
+                    }
+                });
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                    isArmed.set(false);
+                }
+                Assert.assertEquals("the helper must attempt the marker once", 1, markerAttempts.get());
+                Assert.assertFalse("unwritable marker must retire the timeline ahead of the commit", isTimelinePresentAtCommit.get());
+                Assert.assertFalse(
+                        "a retired timeline owes no marker",
+                        LiveViewCheckpointRepairMarker.exists(ff, checkpoints)
+                );
+            }
+            capture.drain();
+            capture.assertLogged("could not write the live view checkpoint repair marker [view=lv");
+            capture.assertLogged("live view O3 head-miss replay completed [view=lv");
+            capture.assertLogged("localized=false");
+            Assert.assertEquals("the correction must be consumed", processedBefore + 1, instance.getLastProcessedSeqTxn());
+            Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertLostRowsRebuilds(1);
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAnUnlocalizedRepairWithAPendingTimelineRetireRetiresAheadOfItsCommit() throws Exception {
+        // When an earlier retire left a refused _timeline on disk (isCheckpointTimelineRetirePending),
+        // the next retiring commit must not write a new pre-commit marker over it: it retries the
+        // retire ahead of its commit and clears the pending flag once _timeline is gone.
+        final AtomicBoolean isBlockingTimelineRemove = new AtomicBoolean();
+        final AtomicBoolean isTrackingSecondRepair = new AtomicBoolean();
+        final AtomicInteger markerWritesDuringSecondRepair = new AtomicInteger();
+        final AtomicBoolean isTimelinePresentAtSecondCommit = new AtomicBoolean(true);
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (isBlockingTimelineRemove.get()
+                        && Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.TIMELINE_FILE_NAME)) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isTrackingSecondRepair.get()
+                        && Utf8s.endsWithAscii(to, LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)) {
+                    markerWritesDuringSecondRepair.incrementAndGet();
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            seedUnlocalizedView();
+            final LiveViewInstance instance = instance("lv");
+            // First unlocalized repair: block _timeline removal so its post-commit retire leaves
+            // _timeline on disk and arms isCheckpointTimelineRetirePending().
+            isBlockingTimelineRemove.set(true);
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+            drainWalQueue();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            Assert.assertTrue(
+                    "a blocked timeline unlink must leave retire pending",
+                    instance.isCheckpointTimelineRetirePending()
+            );
+
+            // Second unlocalized repair: lift the unlink block and verify the retiring commit
+            // skips writing a pre-commit marker and removes _timeline ahead of the commit.
+            isBlockingTimelineRemove.set(false);
+            execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:06:00.000000Z', 'acct-2', 128.0)");
+            drainWalQueue();
+            try (Path checkpoints = checkpointsDir(instance); Path timeline = new Path()) {
+                LiveViewCheckpointLayout.timelinePath(timeline, checkpoints);
+                isTrackingSecondRepair.set(true);
+                CairoEngine.setRoleSwitchMintObserver(() -> {
+                    if (isTrackingSecondRepair.get()) {
+                        isTimelinePresentAtSecondCommit.set(ff.exists(timeline.$()));
+                    }
+                });
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                    isTrackingSecondRepair.set(false);
+                }
+                Assert.assertEquals(
+                        "a pending retire must not write a new pre-commit marker",
+                        0,
+                        markerWritesDuringSecondRepair.get()
+                );
+                Assert.assertFalse(
+                        "a pending retire must remove _timeline ahead of the commit",
+                        isTimelinePresentAtSecondCommit.get()
+                );
+                Assert.assertFalse(
+                        "retire pending flag must clear once _timeline is removed",
+                        instance.isCheckpointTimelineRetirePending()
+                );
+                Assert.assertFalse(
+                        "no repair marker may remain once the timeline is gone",
+                        LiveViewCheckpointRepairMarker.exists(ff, checkpoints)
+                );
+            }
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        });
+    }
+
+    @Test
+    public void testAPureDeleteUnlocalizedRepairsReplacementCommitFaultRestoresInPlaceOverALostDay() throws Exception {
+        // The no-replay-row pure-delete arm of o3HeadMissReplay must not retire the timeline ahead
+        // of its commit either. A commit fault leaves the timeline intact behind a stale marker, so
+        // in-place recovery restores from the timeline over the dropped first day instead of hitting
+        // REBUILD_BLOCKED, and the retry clears only day two while keeping the frozen day-one row.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failPureDeleteUnlocalizedReplacementCommitOverALostDay(fault, false));
+    }
+
+    @Test
+    public void testACrashAtAPureDeleteUnlocalizedRepairsReplacementCommitRestoresOverALostDay() throws Exception {
+        // Restart counterpart of the pure-delete commit fault: a crash inside the pre-commit marker
+        // window restores from the timeline on restart and then completes the pure-delete cleanly.
+        final ReplacementCommitFault fault = new ReplacementCommitFault();
+        assertMemoryLeak(fault, () -> failPureDeleteUnlocalizedReplacementCommitOverALostDay(fault, true));
+    }
+
+    @Test
     public void testARestartDuringAFilteredResumeWithNoCaptureRestoresOverTheDayTheBaseLost() throws Exception {
         // A resume that declines the checkpoint chain truncates the timeline instead of
         // re-versioning the roots above its anchor. Its own row loop never consults the circuit
@@ -5868,6 +6082,317 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         return processedBefore;
     }
 
+    private void failUnlocalizedReplacementCommitOverALostMiddleDay(
+            ReplacementCommitFault fault,
+            boolean isCrash
+    ) throws Exception {
+        seedUnlocalizedView();
+        dropPartitionAndRefresh("2026-01-02", UNLOCALIZED_ROWS);
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        final boolean[] isMarkerOnDiskAtFault = {false};
+        final long[] generationAtFault = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            fault.arm(() -> {
+                isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtFault[0] = newestGeneration(instance);
+                lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                if (isCrash) {
+                    TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+                }
+            });
+            CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                if (isCrash) {
+                    for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && !fault.hasFired(); pass++) {
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                        drainWalQueue();
+                        job.processNotificationsForTest();
+                    }
+                } else {
+                    driveRefreshToQuiescence(job);
+                }
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the unlocalized repair must reach its marker-guarded commit", fault.hasFired());
+            Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+            Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+            Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+            capture.drain();
+            if (isCrash) {
+                Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
+                assertViewRows(UNLOCALIZED_ROWS);
+                shutdown();
+                Assert.assertTrue(ff.rmdir(checkpoints));
+                TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+                Assert.assertTrue(ff.rmdir(crashImage));
+            } else {
+                Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=" + MID_DRAIN_CAUSE);
+                capture.assertNotLogged("live view rebuild from the applied base refused");
+                capture.assertLogged("live view O3 head-miss replay completed [view=lv");
+                capture.assertLogged("localized=false");
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals("the commit fault is the one fault", 1, instance.getRefreshFaultCount());
+                Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+                Assert.assertFalse("the completed repair owes no marker", LiveViewCheckpointRepairMarker.exists(ff, checkpoints));
+                assertUnlocalizedViewMatchesItsSelectOverTheBase();
+                assertLostRowsRebuilds(1);
+                shutdown();
+            }
+        }
+
+        restart();
+        final LiveViewInstance restored = instance("lv");
+        if (isCrash) {
+            // Restart restored from the pre-crash timeline (clearing the stale marker), then the
+            // pending unlocalized repair ran and legitimately retired that timeline once.
+            Assert.assertEquals(LiveViewCheckpointRecoveryPhase.ROUTE_TIMELINE_RESTORE, restored.getCheckpointRestoreRoute());
+            Assert.assertEquals(0L, restored.getCheckpointRebuildAttempts());
+            Assert.assertEquals(1L, restored.getCheckpointTimelineResets());
+            Assert.assertEquals(generationBefore, restored.getCheckpointRestoreGeneration());
+            Assert.assertNotEquals(Numbers.LONG_NULL, restored.getCheckpointRestoreCheckpointId());
+        } else {
+            assertRestoredFromTimeline("lv");
+        }
+        Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+        Assert.assertEquals("the correction must be consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+        assertUnlocalizedViewMatchesItsSelectOverTheBase();
+        if (isCrash) {
+            assertLostRowsRebuilds(1);
+        }
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(restored)) {
+            Assert.assertFalse(
+                    "no repair marker may remain after recovery",
+                    LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+            );
+        }
+
+        if (isCrash) {
+            shutdown();
+            restart();
+            assertRestoredFromTimeline("lv");
+            Assert.assertFalse(instance("lv").isCheckpointRecoveryBlocked());
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+        }
+    }
+
+    private void crashBetweenUnlocalizedReplacementCommitAndRetire(
+            RetireAfterCommitWitness witness,
+            boolean isTxnLogTailLost
+    ) throws Exception {
+        seedUnlocalizedView();
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-03T09:05:00.000000Z', 'acct-1', 64.0)");
+        drainWalQueue();
+        final boolean[] isMarkerOnDiskAtCrash = {false};
+        final long[] generationAtCrash = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtCrash = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            witness.arm(() -> {
+                isMarkerOnDiskAtCrash[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtCrash[0] = newestGeneration(instance);
+                lvSeqTxnAtCrash[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+            });
+            CairoEngine.setRoleSwitchMintObserver(witness::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the post-commit retire must have run", witness.hasFired());
+            capture.drain();
+            capture.assertLogged("live view O3 head-miss replay completed [view=lv");
+            capture.assertLogged("localized=false");
+            assertUnlocalizedViewMatchesItsSelectOverTheBase();
+            assertNoRefreshFaults("lv");
+
+            shutdown();
+            Assert.assertTrue(ff.rmdir(checkpoints));
+            TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+            Assert.assertTrue(ff.rmdir(crashImage));
+        }
+        if (isTxnLogTailLost) {
+            Assert.assertEquals(
+                    "the table must hold the replacement the txnlog loses",
+                    lvSeqTxnBefore + 1,
+                    loseLiveViewTxnLogTail(lvToken, lvSeqTxnBefore)
+            );
+        }
+        Assert.assertTrue("the crash must land after the marker is durable", isMarkerOnDiskAtCrash[0]);
+        Assert.assertEquals("the timeline must still stand at the marker's generation", generationBefore, generationAtCrash[0]);
+        Assert.assertEquals("the replacement must have committed ahead of the retire", lvSeqTxnBefore + 1, lvSeqTxnAtCrash[0]);
+
+        restart();
+        capture.drain();
+        capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+        assertRebuiltFromAppliedBase("lv");
+        final LiveViewInstance rebuilt = instance("lv");
+        Assert.assertFalse(rebuilt.isCheckpointRecoveryBlocked());
+        Assert.assertEquals(processedBefore + 1, rebuilt.getLastProcessedSeqTxn());
+        assertUnlocalizedViewMatchesItsSelectOverTheBase();
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(rebuilt)) {
+            Assert.assertFalse(
+                    "the rebuild retires the timeline and the marker with it",
+                    LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+            );
+        }
+    }
+
+    private void failPureDeleteUnlocalizedReplacementCommitOverALostDay(
+            ReplacementCommitFault fault,
+            boolean isCrash
+    ) throws Exception {
+        execute("CREATE TABLE tx (created_at TIMESTAMP, account_id SYMBOL, amount DOUBLE) "
+                + "TIMESTAMP(created_at) PARTITION BY DAY WAL DEDUP UPSERT KEYS(created_at, account_id)");
+        execute("""
+                CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS
+                SELECT created_at, account_id,
+                       sum(amount) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_sum,
+                       count(account_id) OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS cumulative_count,
+                       lag(amount, 1) IGNORE NULLS OVER (PARTITION BY account_id ORDER BY created_at ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS previous_amount
+                FROM tx
+                WHERE amount > 0""");
+        final String twoDayRows = """
+                created_at\taccount_id\tcumulative_sum\tcumulative_count
+                2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
+                2026-01-02T09:00:00.000000Z\tacct-1\t3.0\t2
+                """;
+        final String frozenDayOneRows = """
+                created_at\taccount_id\tcumulative_sum\tcumulative_count
+                2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
+                """;
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            driveSeedToCompletion(job, "lv");
+            execute("""
+                    INSERT INTO tx (created_at, account_id, amount) VALUES
+                        ('2026-01-01T09:00:00.000000Z', 'acct-1', 1.0),
+                        ('2026-01-02T09:00:00.000000Z', 'acct-1', 2.0)""");
+            drainWalQueue();
+            driveRefreshToQuiescence(job);
+        }
+        assertViewRows(twoDayRows);
+        Assert.assertEquals("one boundary for the one commit", 1, countSealedBoundaries("lv"));
+        dropPartitionAndRefresh("2026-01-01", twoDayRows);
+
+        final LiveViewInstance instance = instance("lv");
+        final TableToken lvToken = instance.getLiveViewToken();
+        final long processedBefore = instance.getLastProcessedSeqTxn();
+        final long generationBefore = newestGeneration(instance);
+        final long lvSeqTxnBefore = engine.getTableSequencerAPI().lastTxn(lvToken);
+        // Replace day two's only row with one the filter rejects: the base now holds zero
+        // qualifying rows and the DATA trigger at day two authorises a pure-delete REPLACE_RANGE
+        // over [2026-01-02T09:00, +inf), leaving frozen day one standing.
+        execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:00:00.000000Z', 'acct-1', -1.0)");
+        drainWalQueue();
+
+        final boolean[] isMarkerOnDiskAtFault = {false};
+        final long[] generationAtFault = {Numbers.LONG_NULL};
+        final long[] lvSeqTxnAtFault = {Numbers.LONG_NULL};
+        try (
+                Path crashImage = new Path().of(engine.getConfiguration().getDbRoot()).concat(CRASH_IMAGE_DIR_NAME).slash();
+                Path checkpoints = checkpointsDir(instance).slash()
+        ) {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            fault.arm(() -> {
+                isMarkerOnDiskAtFault[0] = LiveViewCheckpointRepairMarker.exists(ff, checkpoints);
+                generationAtFault[0] = newestGeneration(instance);
+                lvSeqTxnAtFault[0] = engine.getTableSequencerAPI().lastTxn(lvToken);
+                if (isCrash) {
+                    TestUtils.copyDirectory(checkpoints, crashImage, engine.getConfiguration().getMkDirMode());
+                }
+            });
+            CairoEngine.setRoleSwitchMintObserver(fault::onMint);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                if (isCrash) {
+                    for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && !fault.hasFired(); pass++) {
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                        drainWalQueue();
+                        job.processNotificationsForTest();
+                    }
+                } else {
+                    driveRefreshToQuiescence(job);
+                }
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+            }
+            Assert.assertTrue("the pure-delete repair must reach its marker-guarded commit", fault.hasFired());
+            Assert.assertTrue("the marker must be durable ahead of the commit", isMarkerOnDiskAtFault[0]);
+            Assert.assertEquals("nothing may publish or retire ahead of the commit", generationBefore, generationAtFault[0]);
+            Assert.assertEquals("the fault must land ahead of the commit", lvSeqTxnBefore, lvSeqTxnAtFault[0]);
+            capture.drain();
+            if (isCrash) {
+                Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(lvSeqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
+                assertViewRows(twoDayRows);
+                shutdown();
+                Assert.assertTrue(ff.rmdir(checkpoints));
+                TestUtils.copyDirectory(crashImage, checkpoints, engine.getConfiguration().getMkDirMode());
+                Assert.assertTrue(ff.rmdir(crashImage));
+            } else {
+                Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
+                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=" + MID_DRAIN_CAUSE);
+                capture.assertNotLogged("live view rebuild from the applied base refused");
+                capture.assertLogged("live view O3 head-miss replay cleared emptied range [view=lv");
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals("the commit fault is the one fault", 1, instance.getRefreshFaultCount());
+                Assert.assertEquals("the retry must consume the correction", processedBefore + 1, instance.getLastProcessedSeqTxn());
+                Assert.assertFalse("the completed pure-delete owes no marker", LiveViewCheckpointRepairMarker.exists(ff, checkpoints));
+                try (Path timeline = new Path()) {
+                    LiveViewCheckpointLayout.timelinePath(timeline, checkpoints);
+                    Assert.assertFalse("the pure-delete must retire the timeline after committing", ff.exists(timeline.$()));
+                }
+                assertViewRows(frozenDayOneRows);
+                return;
+            }
+        }
+
+        restart();
+        capture.drain();
+        final LiveViewInstance restored = instance("lv");
+        // Restart restored from the pre-crash timeline (clearing the stale marker), then the
+        // pending pure-delete repair ran and legitimately retired that timeline once.
+        Assert.assertEquals(LiveViewCheckpointRecoveryPhase.ROUTE_TIMELINE_RESTORE, restored.getCheckpointRestoreRoute());
+        Assert.assertEquals(0L, restored.getCheckpointRebuildAttempts());
+        Assert.assertEquals(1L, restored.getCheckpointTimelineResets());
+        Assert.assertEquals(generationBefore, restored.getCheckpointRestoreGeneration());
+        Assert.assertNotEquals(Numbers.LONG_NULL, restored.getCheckpointRestoreCheckpointId());
+        capture.assertLogged("live view O3 head-miss replay cleared emptied range [view=lv");
+        Assert.assertFalse("the view must keep refreshing", restored.isCheckpointRecoveryBlocked());
+        Assert.assertEquals("the correction must be consumed", processedBefore + 1, restored.getLastProcessedSeqTxn());
+        assertViewRows(frozenDayOneRows);
+        assertNoRefreshFaults("lv");
+        try (Path dir = checkpointsDir(restored); Path timeline = new Path()) {
+            LiveViewCheckpointLayout.timelinePath(timeline, dir);
+            Assert.assertFalse("the completed pure-delete owes no marker", LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir));
+            Assert.assertFalse("the pure-delete must retire the timeline after committing", engine.getConfiguration().getFilesFacade().exists(timeline.$()));
+        }
+    }
+
     /**
      * Commits {@code correction}, whose repair replays through the primary runtime, and has
      * {@code fault} fail that replay's read of day three: past the wipe that leaves the runtime
@@ -6991,6 +7516,60 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
         void arm(Runnable onPublication) {
             this.onPublication = onPublication;
+            hasFired.set(false);
+            isCommitMinted.set(false);
+            isMarkerPublished.set(false);
+            isArmed.set(true);
+        }
+
+        boolean hasFired() {
+            return hasFired.get();
+        }
+
+        void onMint() {
+            if (isMarkerPublished.get()) {
+                isCommitMinted.set(true);
+            }
+        }
+    }
+
+    /**
+     * Runs the armed action once, immediately before the first removal of {@code _timeline} that
+     * follows a marker-guarded replacement commit. The action observes the committed replacement,
+     * the live repair marker still on disk, and the timeline still standing at the generation the
+     * marker recorded. Fails nothing.
+     */
+    private static final class RetireAfterCommitWitness extends TestFilesFacadeImpl {
+        private final AtomicBoolean hasFired = new AtomicBoolean();
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private final AtomicBoolean isCommitMinted = new AtomicBoolean();
+        private final AtomicBoolean isMarkerPublished = new AtomicBoolean();
+        private volatile Runnable onRetire;
+
+        @Override
+        public boolean removeQuiet(LPSZ name) {
+            if (isCommitMinted.get()
+                    && Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.TIMELINE_FILE_NAME)
+                    && isArmed.compareAndSet(true, false)) {
+                onRetire.run();
+                hasFired.set(true);
+            }
+            return super.removeQuiet(name);
+        }
+
+        @Override
+        public int rename(LPSZ from, LPSZ to) {
+            final int result = super.rename(from, to);
+            if (result == Files.FILES_RENAME_OK
+                    && isArmed.get()
+                    && Utf8s.endsWithAscii(to, LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME)) {
+                isMarkerPublished.set(true);
+            }
+            return result;
+        }
+
+        void arm(Runnable onRetire) {
+            this.onRetire = onRetire;
             hasFired.set(false);
             isCommitMinted.set(false);
             isMarkerPublished.set(false);
