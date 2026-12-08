@@ -234,6 +234,11 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
     }
 
     @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
+    }
+
+    @Override
     public void toTop() {
         currentAddr = startAddr;
         endAddr = startAddr + count * entrySize;
@@ -249,18 +254,10 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
             keyHeap.close();
         }
         // Pre-allocate if size is known
-        long estimatedSize = baseCursor.sizeEstimate();
-        final boolean isExactSize = estimatedSize > 0 && baseCursor.isSizeCheap();
         long maxEntries = SortKeyEncoder.maxEntries(keyCapBytes, valueCapBytes, keyType);
         long maxEntryMemBytes = maxEntries * entrySize;
-        if (estimatedSize > 0) {
-            if (estimatedSize > maxEntries) {
-                if (isExactSize) {
-                    SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
-                }
-                estimatedSize = maxEntries;
-            }
-            entryMem.setCapacity(estimatedSize * longsPerEntry);
+        if (!SortKeyEncoder.presizeEntries(baseCursor, entryMem, maxEntries, longsPerEntry)) {
+            SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
         }
 
         // Collect (key, rowId) entries
@@ -279,14 +276,6 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
                 if (count * entrySize + keyHeap.getAppendOffset() > maxEntryMemBytes) {
                     SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
                 }
-            }
-        } else if (isExactSize) {
-            while (baseCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                long addr = entryMem.getAppendAddress();
-                encoder.encode(baseRecord, addr, baseRecord.getRowId());
-                entryMem.skip(longsPerEntry);
-                count++;
             }
         } else {
             while (baseCursor.hasNext()) {

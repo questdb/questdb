@@ -2447,12 +2447,18 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 public long sizeEstimate() {
                     return 1234;
                 }
+
+                @Override
+                public long sizeUpperBound() {
+                    return 1350;
+                }
             };
             try (PageFrameRecordCursorImpl entityCursor = new PageFrameRecordCursorImpl(
                     configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
                 entityCursor.of(deltaCursor, sqlExecutionContext);
                 Assert.assertFalse(entityCursor.isSizeCheap());
                 Assert.assertEquals(1234, entityCursor.sizeEstimate());
+                Assert.assertEquals(1350, entityCursor.sizeUpperBound());
                 Assert.assertEquals("sizeEstimate() must not call size()", 0, sizeCalls[0]);
                 Assert.assertEquals("sizeEstimate() must not call hasInexactFrames()", 0, hasInexactCalls[0]);
             }
@@ -2460,6 +2466,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                     configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), false, null)) {
                 nonEntityCursor.of(deltaCursor, sqlExecutionContext);
                 Assert.assertEquals(-1, nonEntityCursor.sizeEstimate());
+                Assert.assertEquals(-1, nonEntityCursor.sizeUpperBound());
                 Assert.assertEquals(0, sizeCalls[0]);
                 Assert.assertEquals(0, hasInexactCalls[0]);
             }

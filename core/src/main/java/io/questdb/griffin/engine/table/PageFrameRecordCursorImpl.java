@@ -273,6 +273,14 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     }
 
     @Override
+    public long sizeUpperBound() {
+        if (!entityCursor || frameCursor == null || frameCursor.hasActivePushdownFilter()) {
+            return -1;
+        }
+        return frameCursor.sizeUpperBound();
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long requestedMaxRowsAfterSkip) {
         if (isExhausted) {
             return;

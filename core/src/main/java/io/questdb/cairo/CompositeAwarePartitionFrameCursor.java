@@ -174,6 +174,11 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
     }
 
     @Override
+    public long sizeUpperBound() {
+        return delegate.sizeUpperBound();
+    }
+
+    @Override
     public boolean supportsSizeCalculation() {
         return delegate.supportsSizeCalculation();
     }

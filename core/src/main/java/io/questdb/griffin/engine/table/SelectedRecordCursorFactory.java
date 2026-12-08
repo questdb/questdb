@@ -745,6 +745,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
+        }
+
+        @Override
         public boolean supportsSizeCalculation() {
             return baseCursor.supportsSizeCalculation();
         }

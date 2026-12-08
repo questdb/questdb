@@ -231,6 +231,11 @@ class SortKeyMaterializingRecordCursor implements DelegatingRecordCursor {
     }
 
     @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
+    }
+
+    @Override
     public void toTop() {
         baseCursor.toTop();
         if (!materialized) {

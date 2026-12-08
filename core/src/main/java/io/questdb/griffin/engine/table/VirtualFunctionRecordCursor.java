@@ -204,6 +204,11 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
         assert baseCursor != null;
         baseCursor.skipRows(rowCount, maxRowsAfterSkip);

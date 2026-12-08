@@ -104,6 +104,11 @@ public abstract class AbstractFullPartitionFrameCursor implements PartitionFrame
     }
 
     @Override
+    public long sizeUpperBound() {
+        return reader.getLogicalRowCount();
+    }
+
+    @Override
     public void toPartition(int targetPartitionIndex) {
         this.partitionIndex = targetPartitionIndex;
         this.partitionScanHi = targetPartitionIndex + 1;

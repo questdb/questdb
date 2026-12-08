@@ -153,6 +153,11 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long sizeUpperBound() {
+        return baseCursor.sizeUpperBound();
+    }
+
+    @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
         baseCursor.skipRows(rowCount, maxRowsAfterSkip);
     }

@@ -406,6 +406,16 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     }
 
     /**
+     * Returns a row-count upper bound (never less than the rows yielded), or -1 if unavailable.
+     * May open Delta partition catalogs on cold Delta tables to include late Run rows, unlike
+     * {@link #sizeEstimate()} which stays O(1) on already-loaded metadata. Intended for full-scan
+     * consumers (such as sort buffers) that are about to visit every partition anyway.
+     */
+    default long sizeUpperBound() {
+        return sizeEstimate();
+    }
+
+    /**
      * Attempts to efficiently skip the specified number of rows from the current cursor position.
      * <p>
      * This method tries to position the cursor at a location that is the specified number
