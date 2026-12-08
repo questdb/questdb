@@ -721,7 +721,9 @@ mod tests {
         assert!(r2, "rg 2 [200..299] does not contain 50, skip");
     }
 
-    fn build_dedup_sorted_meta(row_groups: &[(i64, i64, i64, Option<(&[u8], &[u8])>)]) -> Vec<u8> {
+    type DedupRowGroupSpec<'a> = (i64, i64, i64, Option<(&'a [u8], &'a [u8])>);
+
+    fn build_dedup_sorted_meta(row_groups: &[DedupRowGroupSpec<'_>]) -> Vec<u8> {
         let mut writer = ParquetMetaWriter::new();
         writer
             .designated_timestamp(0)
