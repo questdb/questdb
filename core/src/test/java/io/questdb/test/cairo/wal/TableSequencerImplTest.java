@@ -42,8 +42,10 @@ import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.MetadataServiceStub;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.SequencerMetadata;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
+import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.seq.TableSequencerImpl;
 import io.questdb.cairo.wal.seq.TableTransactionLog;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
@@ -170,6 +172,157 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                     }
                 }
         );
+    }
+
+    @Test
+    public void testEvictSequencerAndReleaseInactive() throws Exception {
+        final Set<Long> txnLogFds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        final AtomicInteger txnLogOpenCount = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                txnLogFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                    txnLogFds.add(fd);
+                    txnLogOpenCount.incrementAndGet();
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE evict_normal (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO evict_normal VALUES (1, '2024-01-01')");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("evict_normal");
+            final TableSequencerAPI api = engine.getTableSequencerAPI();
+            final long lastTxn = api.lastTxn(token);
+            Assert.assertEquals(1, txnLogFds.size());
+
+            // Evicting a cached sequencer closes its log fd while keeping the table's SeqTxnTracker.
+            api.evictSequencer(token);
+            Assert.assertEquals(0, txnLogFds.size());
+            final SeqTxnTracker tracker = api.getTxnTrackerIfExists(token);
+            Assert.assertNotNull(tracker);
+            Assert.assertEquals(lastTxn, tracker.getSeqTxn());
+
+            // Evicting an absent entry is a safe no-op.
+            api.evictSequencer(token);
+            Assert.assertEquals(0, txnLogFds.size());
+
+            // The next lookup reopens a fresh sequencer from disk.
+            final int opensBeforeReopen = txnLogOpenCount.get();
+            Assert.assertEquals(lastTxn, api.lastTxn(token));
+            Assert.assertEquals(opensBeforeReopen + 1, txnLogOpenCount.get());
+            Assert.assertEquals(1, txnLogFds.size());
+
+            // releaseInactive() closes and removes the idle sequencer.
+            Assert.assertTrue(api.releaseInactive());
+            Assert.assertEquals(0, txnLogFds.size());
+            Assert.assertTrue(api.releaseInactive());
+            Assert.assertEquals(0, txnLogFds.size());
+        });
+    }
+
+    @Test
+    public void testEvictSequencerRaceWithReleaseInactive() throws Exception {
+        final Set<Long> txnLogFds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        final AtomicInteger txnLogOpenCount = new AtomicInteger();
+        final AtomicBoolean isCloseHoldArmed = new AtomicBoolean();
+        final CountDownLatch closeHeld = new CountDownLatch(1);
+        final CountDownLatch releaseClose = new CountDownLatch(1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (txnLogFds.remove(fd) && isCloseHoldArmed.compareAndSet(true, false)) {
+                    // TableSequencerImpl.closeLocked() sets closed = true before closing the txnlog fd,
+                    // so pausing here holds releaseEntries() after checkClose() marks S1 closed and before
+                    // releaseEntries() removes S1 from seqRegistry.
+                    closeHeld.countDown();
+                    TestUtils.await(releaseClose);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                    txnLogFds.add(fd);
+                    txnLogOpenCount.incrementAndGet();
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE evict_race (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO evict_race VALUES (1, '2024-01-01')");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("evict_race");
+            final TableSequencerAPI api = engine.getTableSequencerAPI();
+            final long lastTxn = api.lastTxn(token);
+            Assert.assertEquals(1, txnLogFds.size());
+
+            final AtomicBoolean isReleased = new AtomicBoolean();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final Thread closer = new Thread(() -> {
+                try {
+                    isReleased.set(api.releaseInactive());
+                } catch (Throwable th) {
+                    failure.set(th);
+                } finally {
+                    closeHeld.countDown();
+                    Path.clearThreadLocals();
+                }
+            });
+
+            isCloseHoldArmed.set(true);
+            closer.start();
+            final int opensAfterS2;
+            try {
+                TestUtils.await(closeHeld);
+                Assert.assertNull(failure.get());
+                Assert.assertFalse("precondition: releaseInactive closed S1's txnlog fd", isCloseHoldArmed.get());
+
+                // evictSequencer() sees S1.isClosed() == true and removes S1 from seqRegistry.
+                api.evictSequencer(token);
+
+                // A concurrent lookup inserts a live S2 under the same table directory.
+                final int opensBeforeS2 = txnLogOpenCount.get();
+                Assert.assertEquals(lastTxn, api.lastTxn(token));
+                opensAfterS2 = txnLogOpenCount.get();
+                Assert.assertEquals(opensBeforeS2 + 1, opensAfterS2);
+                Assert.assertEquals(1, txnLogFds.size());
+            } finally {
+                releaseClose.countDown();
+                closer.join();
+            }
+            Assert.assertNull(failure.get());
+            Assert.assertTrue(isReleased.get());
+
+            // Resuming releaseEntries() must not evict live S2; a subsequent lookup reuses S2 without
+            // opening a duplicate S3.
+            Assert.assertEquals(lastTxn, api.lastTxn(token));
+            Assert.assertEquals("releaseEntries must not evict replacement sequencer S2", opensAfterS2, txnLogOpenCount.get());
+            Assert.assertEquals(1, txnLogFds.size());
+
+            // Writes continue through S2 without opening another sequencer.
+            execute("INSERT INTO evict_race VALUES (2, '2024-01-02')");
+            drainWalQueue();
+            Assert.assertEquals(lastTxn + 1, api.lastTxn(token));
+            Assert.assertEquals(opensAfterS2, txnLogOpenCount.get());
+
+            // S2 remains registered, so releaseAll() closes it and leaves no leaked fds or native memory.
+            Assert.assertTrue(api.releaseAll());
+            Assert.assertEquals(0, txnLogFds.size());
+        });
     }
 
     @Test

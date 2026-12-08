@@ -52,7 +52,6 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
-import java.util.Iterator;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -834,15 +833,13 @@ public class TableSequencerAPI implements QuietCloseable {
             return true;
         }
         boolean removed = false;
-        final Iterator<CharSequence> iterator = seqRegistry.keySet().iterator();
-        while (iterator.hasNext()) {
-            final CharSequence tableDir = iterator.next();
+        for (CharSequence tableDir : seqRegistry.keySet()) {
             final TableSequencerImpl sequencer = seqRegistry.get(tableDir);
             if (sequencer != null && deadline >= sequencer.releaseTime && !sequencer.isClosed()) {
-                // Remove from registry only if this thread closed the instance
+                // Remove from registry only if this thread closed the instance and the entry still points to it.
                 if (sequencer.checkClose()) {
                     LOG.debug().$("releasing idle table sequencer [tableDir=").$safe(tableDir).I$();
-                    iterator.remove();
+                    seqRegistry.remove(tableDir, sequencer);
                     removed = true;
                 }
             }
